@@ -43,12 +43,13 @@ process:
 - `space_id`: tenant boundary.
 - `provider`: `codex`, `claude`, `kimi`, `opencode`, `acp`, `a2a`, or a registered
   future adapter.
-- `provider_account_ref`: optional opaque account/profile scope; never a secret.
+- `provider_scope_ref`: non-null opaque account/profile scope; never a secret or
+  direct PII. ADR-0001 defines safe `default` and legacy values.
 - `provider_conversation_ref`: provider's stable thread/session identifier.
 - `compat_session_id`: existing `agent_sessions.session_id` exposed to 1.0 clients.
 - `active_generation`, `projection_revision`, `created_at`, `updated_at`.
 
-Unique key: `(space_id, provider, provider_account_ref,
+Unique key: `(space_id, provider, provider_scope_ref,
 provider_conversation_ref)`. Provider refs are normalized only by that provider's
 adapter; cross-provider string equality never merges conversations.
 
@@ -59,20 +60,25 @@ Identity for one attach/start/restart/handoff generation:
 - `runtime_id`: AgentHub UUID primary key.
 - `conversation_id`, `space_id`, `worker_id`.
 - `generation`: server-issued monotonic integer for the conversation.
-- `worker_boot_id`: opaque identifier regenerated when the worker process starts.
+- controlling `worker_id` plus a separately leased producer epoch.
 - `provider_runtime_ref`: optional process/run identifier.
 - `adapter_name`, `adapter_version`, `protocol_version`.
 - `started_at`, `last_seen_at`, `ended_at`, `terminal_reason`.
 
 Unique key: `(conversation_id, generation)`. A worker may not invent or reuse a
-generation. Restart or accepted handoff creates a new generation; events from an
-older generation remain auditable but cannot change the active projection.
+generation. A collector-process restart creates a new `producer_epoch`, not
+necessarily a new runtime generation. A proven reattach may keep its generation;
+terminal restart, accepted handoff, ownership change, or explicit fencing creates
+the next generation. Events from an older generation remain auditable but cannot
+change the active projection.
 
 ### `runtime_events`
 
-- `event_id`: time-sortable AgentHub UUID/ULID.
+- `server_event_id`: server-generated AgentHub row identity; `event_id` is the
+  producer's opaque idempotency ID and carries no ordering semantics.
 - `space_id`, `conversation_id`, `runtime_id`, `generation`.
-- `adapter_seq`: strictly increasing sequence within a runtime instance.
+- `producer_epoch`, `stream_id`, and `producer_seq`: the sequence is strictly
+  increasing per runtime/producer epoch/stream and may restart only in a new epoch.
 - `provider_event_id`: optional provider idempotency identifier.
 - `event_type`: versioned name such as `runtime.started`, `runtime.heartbeat`,
   `execution.changed`, `attention.requested`, `permission.requested`,
@@ -81,12 +87,13 @@ older generation remain auditable but cannot change the active projection.
 - `source`: `provider_structured`, `agenthub_control`, `provider_hook`,
   `transcript_tail`, `process_probe`, or `legacy_discovery`.
 - `source_cursor`, `source_schema`, `payload_schema`, `payload`.
-- `provider_at`, `observed_at`, `received_at`, `expires_at`.
+- `provider_at`, `observed_at`, server-owned `received_at` and `expires_at`.
 - `idempotency_key`, `accepted`, and optional `rejection_reason`.
 
-Required uniqueness is `(runtime_id, adapter_seq)` plus a scoped provider-event or
-idempotency key when present. Payloads are size-bounded and schema-validated before
-storage. Secrets and full environment/process command lines are forbidden.
+Required uniqueness is
+`(runtime_id, producer_epoch, stream_id, producer_seq)` plus a scoped provider-event
+or idempotency key when present. Payloads are size-bounded and schema-validated
+before storage. Secrets and full environment/process command lines are forbidden.
 
 ### Projection, capability, cursor, and lease records
 
@@ -101,17 +108,18 @@ storage. Secrets and full environment/process command lines are forbidden.
   file identity/offset/last-record hash when a transcript adapter needs them. The
   normal path starts at a bounded cursor and never rereads a full multi-gigabyte
   transcript. Historical rebuild is an explicit maintenance operation.
-- `runtime_leases` reserves the identity and generation-fencing contract needed by
-  P3 orchestration. P1 may read/write only an owner, generation, expiry, and
-  revocation state; scheduling, budgets, and concurrent orchestration remain P3.
+- `runtime_writer_leases` contains only the owner/generation/producer epoch, hashed
+  writer token, revision, expiry, and revocation needed to fence event writers.
+  Scheduling, budgets, agent selection, and concurrent orchestration remain P3.
 
 ## Ingestion protocol
 
 1. Worker authenticates as today and advertises `runtime_events_v1` in its live
    capability snapshot.
-2. Server issues or confirms `conversation_id`, `runtime_id`, and `generation`.
-3. Worker sends a bounded batch containing worker boot ID, runtime/generation,
-   first/last adapter sequence, and schema-versioned events.
+2. Server issues or confirms `conversation_id`, `runtime_id`, `generation`, and a
+   one-time writer lease token for the producer epoch.
+3. Worker sends a bounded single-stream batch containing producer epoch,
+   runtime/generation, first/last producer sequence, and schema-versioned events.
 4. Server validates tenant and worker ownership, generation, schema, size,
    idempotency, and sequence continuity in one transaction.
 5. Accepted events are inserted append-only and folded into the projection. The
@@ -119,7 +127,9 @@ storage. Secrets and full environment/process command lines are forbidden.
 6. Response acknowledges the highest contiguous sequence and reports gaps,
    rejected event IDs, current generation, and whether a bounded resync is needed.
 7. Worker retains a bounded durable outbox until acknowledgement. Retry is
-   idempotent; reconnect does not reset sequence or reread whole histories.
+   idempotent; reconnect does not reset its producer epoch/sequence or reread whole
+   histories. A worker-process restart opens a new epoch and reattaches only when
+   runtime continuity is proven.
 
 Old workers continue using the existing discovered-session and timeline routes.
 The server converts each legacy snapshot into `legacy_discovery` observations under
@@ -192,18 +202,26 @@ is added.
 
 ## Review decisions required
 
-Reviewers must explicitly approve or change:
+ADR-0001 now gives a recommended resolution for each open question. Reviewers must
+explicitly approve or change:
 
-1. whether conversation identity includes `provider_account_ref` in the unique key;
-2. server-issued generation semantics for process restart versus cross-worker
-   handoff;
+1. the non-null `provider_scope_ref` identity and conservative legacy scope;
+2. separation of server-issued runtime generation from worker producer epoch,
+   including reattach versus cross-worker handoff;
 3. field-specific precedence, especially the boundary between AgentHub job intent
    and provider execution truth;
 4. TTL defaults and the representation of expired/unknown state;
-5. whether rejected stale-generation events are stored in the ledger or only in a
-   bounded rejection audit;
+5. accepted-ledger-only storage, pending-gap behavior, and payload-free bounded
+   rejection audit;
 6. the compatibility dual-write duration and removal criteria;
-7. the minimal P1 lease fields reserved for P3 without implementing orchestration.
+7. the minimal writer-lease fields that fence P1 ingestion without implementing P3
+   orchestration.
 
 No Runtime Fabric product code or production migration should begin until these
 decisions and the P0 migration/rollback gates are reviewed.
+
+Review packet:
+
+- [ADR-0001 recommended contract](./adr/0001-runtime-fabric-v1-contract.md)
+- [P1 acceptance contract](./2026-08-12-p1-runtime-fabric-acceptance.md)
+- [approval-gated implementation plan](../superpowers/plans/2026-08-12-runtime-fabric-p1.md)

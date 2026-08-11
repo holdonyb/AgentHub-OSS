@@ -1,17 +1,13 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-11T21:44:01Z",
+  "generated_at": "2026-08-11T21:47:24Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "docs/next-p0-baseline-20260812",
-    "head": "1910ee6a06f8bdfd07512ce68038ef7c29e3c883",
+    "head": "3d7798598781ef98a41a50b7b8db4777023e8a3d",
     "dirty_paths": [
-      "docs/next/2026-08-12-capability-ledger.md",
-      "docs/next/2026-08-12-compatibility-release-gates.md",
-      "docs/next/2026-08-12-p0-truth-baseline.md",
-      "docs/next/2026-08-12-p1-runtime-fabric-design.md",
       "packages/worker-cli/src/cli.mjs"
     ]
   },
@@ -76,6 +72,15 @@ product code or production state:
 - [capability ledger and branch decisions](docs/next/2026-08-12-capability-ledger.md)
 - [compatibility, backup, migration, health, and rollback gates](docs/next/2026-08-12-compatibility-release-gates.md)
 - [P1 Runtime Fabric proposal for review](docs/next/2026-08-12-p1-runtime-fabric-design.md)
+- [ADR-0001 recommended Runtime Fabric v1 contract](docs/next/adr/0001-runtime-fabric-v1-contract.md)
+- [P1 Runtime Fabric acceptance contract](docs/next/2026-08-12-p1-runtime-fabric-acceptance.md)
+- [approval-gated P1 implementation plan](docs/superpowers/plans/2026-08-12-runtime-fabric-p1.md)
+
+P1 remains at the design-review gate. The recommended contract separates runtime
+generation from worker producer epoch, uses a hashed writer lease, accepts only
+schema/source-authorized events, and defines field-specific state precedence,
+bounded gap handling, mixed-version fallback, and behavior rollback. Product code
+and production state remain unchanged until Decisions 1–7 are approved.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
