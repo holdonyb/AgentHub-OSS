@@ -31,6 +31,8 @@ A green narrow unit test cannot substitute for the mixed-version and failure tes
 | Tenant/security | every ID lookup includes `space_id`; lease token is hashed at rest and redacted from logs/audit; payload schema rejects secrets | tenant leak or credential persistence |
 | Time/source trust | expiry derives from server receipt time; worker clock skew is bounded; requested source is allowed only for the negotiated adapter/schema | future timestamps or forged source rank extending/overriding state |
 | Migration | fresh and versioned local upgrade pass; exact restored production snapshot passes the separate schema-adoption rehearsal | destructive upgrade of the unversioned live database |
+| Concurrency | two simultaneous opens/event batches resolve through unique constraints and revision CAS with one winning generation/projection | SQLite/PostgreSQL split-brain or lost update |
+| Retention | compaction is disabled initially; later compaction preserves hashes, winners, audit-critical events, replay, and tenant bounds | unbounded growth or audit destruction |
 
 ## Required state-machine scenarios
 
@@ -165,3 +167,7 @@ P1 is implementation-complete only after:
 6. no P2 Work Graph or P3 scheduler behavior has leaked into the P1 lease scope.
 
 Until then, the feature remains disabled by default and production is unchanged.
+
+The exact table/index, timestamp, transaction, trust-boundary, relay, and retention
+requirements are normative in the
+[schema, concurrency, and security contract](./2026-08-12-p1-runtime-fabric-schema-security.md).

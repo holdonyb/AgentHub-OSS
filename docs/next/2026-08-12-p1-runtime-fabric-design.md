@@ -104,10 +104,11 @@ before storage. Secrets and full environment/process command lines are forbidden
 - `runtime_capabilities` stores live capability keys, values, source event,
   confidence, observation time, and expiry. A stale capability becomes unknown;
   it does not silently fall back to a hard-coded promise.
-- `runtime_ingest_cursors` stores an opaque cursor per runtime/source/stream plus
-  file identity/offset/last-record hash when a transcript adapter needs them. The
-  normal path starts at a bounded cursor and never rereads a full multi-gigabyte
-  transcript. Historical rebuild is an explicit maintenance operation.
+- `runtime_stream_cursors` stores server sequence checkpoints and an optional
+  opaque source-cursor digest. Detailed transcript file identity/path/offset/hash
+  remains in the protected worker-local cursor store. The normal path starts at a
+  bounded cursor and never rereads a full multi-gigabyte transcript. Historical
+  rebuild is an explicit maintenance operation.
 - `runtime_writer_leases` contains only the owner/generation/producer epoch, hashed
   writer token, revision, expiry, and revocation needed to fence event writers.
   Scheduling, budgets, agent selection, and concurrent orchestration remain P3.
@@ -224,4 +225,5 @@ Review packet:
 
 - [ADR-0001 recommended contract](./adr/0001-runtime-fabric-v1-contract.md)
 - [P1 acceptance contract](./2026-08-12-p1-runtime-fabric-acceptance.md)
+- [schema, concurrency, and security contract](./2026-08-12-p1-runtime-fabric-schema-security.md)
 - [approval-gated implementation plan](../superpowers/plans/2026-08-12-runtime-fabric-p1.md)

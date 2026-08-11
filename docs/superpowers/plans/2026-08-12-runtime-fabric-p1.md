@@ -53,6 +53,11 @@ ADR uniqueness rules. Do not alter/drop current session/timeline constraints in
 this migration. Prove fresh and already-versioned upgrade, repeatability, index
 names, uniqueness, and rollback behavior on disposable databases.
 
+Use the exact table/index/timestamp contract in
+`docs/next/2026-08-12-p1-runtime-fabric-schema-security.md`. Add SQLite 3.22
+execution coverage and PostgreSQL dialect compilation/concurrency coverage; do not
+assume row locks exist on SQLite.
+
 Do not run this migration on the unversioned production database. The exact
 production snapshot first requires the separate schema-adoption rehearsal.
 
@@ -69,7 +74,8 @@ fold, expiry transitions, and payload-free rejection audit. All tenant/owner/
 generation/lease validation and event insertion/projection update happen in one
 transaction.
 
-Tests must inject commit failure and retry to prove no event/projection split-brain.
+Tests must inject commit failure, concurrent open/batch CAS races, and retry to
+prove no event/projection split-brain.
 
 ## Task 4: Add versioned private and relay APIs
 

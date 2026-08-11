@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-11T21:47:24Z",
+  "generated_at": "2026-08-11T21:58:15Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "docs/next-p0-baseline-20260812",
-    "head": "3d7798598781ef98a41a50b7b8db4777023e8a3d",
+    "head": "dde4f9c128d9d2c35ab886d78ba2afdc79ef08f0",
     "dirty_paths": [
       "packages/worker-cli/src/cli.mjs"
     ]
@@ -74,6 +74,7 @@ product code or production state:
 - [P1 Runtime Fabric proposal for review](docs/next/2026-08-12-p1-runtime-fabric-design.md)
 - [ADR-0001 recommended Runtime Fabric v1 contract](docs/next/adr/0001-runtime-fabric-v1-contract.md)
 - [P1 Runtime Fabric acceptance contract](docs/next/2026-08-12-p1-runtime-fabric-acceptance.md)
+- [P1 schema, concurrency, and security contract](docs/next/2026-08-12-p1-runtime-fabric-schema-security.md)
 - [approval-gated P1 implementation plan](docs/superpowers/plans/2026-08-12-runtime-fabric-p1.md)
 
 P1 remains at the design-review gate. The recommended contract separates runtime

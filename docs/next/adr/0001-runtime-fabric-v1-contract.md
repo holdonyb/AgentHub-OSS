@@ -317,5 +317,7 @@ Approval must record `Accept`, `Accept with changes`, or `Reject` for Decisions 
 Implementation begins only after all seven have a recorded outcome and the
 acceptance contract linked below is agreed.
 
-See the
-[P1 Runtime Fabric acceptance contract](../2026-08-12-p1-runtime-fabric-acceptance.md).
+Review supplements:
+
+- [P1 Runtime Fabric acceptance contract](../2026-08-12-p1-runtime-fabric-acceptance.md)
+- [schema, concurrency, and security contract](../2026-08-12-p1-runtime-fabric-schema-security.md)
