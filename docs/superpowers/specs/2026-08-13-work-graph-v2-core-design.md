@@ -1,9 +1,13 @@
 # AgentHub Next Work Graph V2 Core Design
 
 Date: 2026-08-13
-Status: approved architecture and data-model design; written-spec review pending
+Status: approved architecture; drift-audited implementation contract
 Branch: `docs/work-graph-v2-design-20260812`
 Base: Runtime Fabric P1 checkpoint `341efe2`
+
+This is a local stacked design/implementation base, not a deployment base. P1 must
+land first; P2A is then rebased onto the latest `origin/main` and the full P1/P2A
+compatibility matrix is rerun before P2A review or merge.
 
 ## Decision
 
@@ -99,8 +103,9 @@ ready does not dispatch work automatically.
 ```text
 WorkProject (graph_version)
   -> WorkTaskHead <-> AgentTask (1.0 compatibility object)
+       -> WorkTaskRevision (append-only brief and criterion truth)
        -> WorkTaskRelation (parent | blocks | related)
-       -> WorkRun (version, topology_revision)
+        -> WorkRun (version, topology_revision, frozen criterion snapshot)
             -> WorkStep (version)
                  -> WorkStepDependency
                  -> WorkExecutionLink
@@ -108,15 +113,25 @@ WorkProject (graph_version)
                  -> WorkCheckpoint (immutable)
                  -> WorkHandoff (immutable envelope)
                       -> WorkHandoffReceipt (immutable acknowledgement)
-                 -> WorkArtifactEvidence (immutable provenance)
+                 -> WorkArtifactEvidence (immutable capture/provenance)
+                      -> WorkArtifactVerification (append-only criterion decision)
        -> WorkReviewDecision (immutable, version-bound)
 
 WorkMutationReceipt (idempotency result for every V2 mutation)
+WorkAdoptionRun -> WorkAdoptionItem (durable cursor and per-source classification)
+WorkShadowComparison (payload-free legacy/canonical comparison)
 ```
 
 All new rows have a non-null `space_id`. Public identifiers remain opaque strings.
 Every lookup and uniqueness rule is tenant-scoped even when a public identifier is
 currently globally unique in 1.0.
+
+Every new parent table exposes a unique `(space_id, public_id)` key, and every
+reference between new P2A tables is a composite foreign key carrying `space_id`.
+References to 1.0 tables remain scalar only where those tables have no compatible
+tenant-composite key; the service validates those references before mutation. Migration
+and service tests prove that a new-table cross-tenant reference fails at the database
+boundary as well as the service boundary.
 
 ### WorkProject
 
@@ -133,10 +148,11 @@ Graph mutations acquire the project revision before validating and writing topol
 That single revision serializes relation writers and makes concurrent cycle checks
 sound on SQLite and PostgreSQL.
 
-### WorkTaskHead
+### WorkTaskHead And WorkTaskRevision
 
-There is at most one head per `(space_id, AgentTask.task_id)`. It does not duplicate
-the brief or display fields already stored in `AgentTask`.
+There is at most one head per `(space_id, AgentTask.task_id)`. The mutable head does
+not duplicate brief or display fields; append-only revisions preserve their historical
+canonical values.
 
 Required fields:
 
@@ -146,6 +162,7 @@ Required fields:
 - `lifecycle_state`: `active | archived`;
 - `execution_state`, `review_state`, `attention_state`;
 - `current_run_id`, `latest_review_decision_id`;
+- `current_task_revision_id`;
 - `compat_source_updated_at`, `compat_projected_at`;
 - `created_at`, `updated_at`.
 
@@ -153,6 +170,14 @@ Required fields:
 update concurrently using their own versions. Their user-visible summary converges
 through `projection_revision` without creating false conflicts on the task's editable
 brief or review version.
+
+Each successful task-content mutation appends a `WorkTaskRevision` containing the
+exact canonical title, brief, bounded ordered acceptance-criterion objects, criterion
+schema version, predecessor revision ID, source classification, and envelope SHA-256.
+The head points at the current immutable revision. A criterion has a stable key only
+within that revision and includes bounded text plus an explicit verification contract.
+Historical revisions never read current mutable `AgentTask` text to reconstruct what
+a reviewer saw.
 
 Archiving is a separate lifecycle dimension. It requires no active run, preserves all
 relations and evidence, and takes precedence in the 1.0 projection. Restoring an
@@ -177,15 +202,18 @@ A run is one versioned execution plan for an exact task version.
 
 Required fields:
 
-- `run_id`, `space_id`, `project_id`, `task_id`, `based_on_task_version`;
+- `run_id`, `space_id`, `project_id`, `task_id`, `based_on_task_version`, exact
+  `task_revision_id`, and task-revision digest;
 - `revision`, `predecessor_run_id`, `version`, `topology_revision`;
 - `state`: `draft | active | succeeded | failed | cancelled | superseded`;
 - `activated_at`, `terminal_at`, `terminal_reason`, timestamps.
 
 A task has at most one active run. A draft run may add, edit, reorder, or remove
 steps and dependencies using `expected_version`. Activation freezes its step
-definitions and dependency topology. Rework creates a successor run revision; it
-does not rewrite an activated run.
+definitions, dependency topology, and exact `WorkTaskRevision` criterion snapshot.
+The run stores that snapshot's canonical digest rather than copying mutable current
+task text. Rework creates a successor run revision; it does not rewrite an activated
+run or reuse a key with different criterion content under the same snapshot digest.
 
 ### WorkStep And WorkStepDependency
 
@@ -214,11 +242,16 @@ This immutable link associates one step attempt with existing execution primitiv
 - `execution_link_id`, `space_id`, `run_id`, `step_id`, `attempt_number`;
 - optional `AgentTaskExecution.execution_id`, `Job.job_id`, `Session.session_id`;
 - optional Runtime Fabric `runtime_id` and exact `runtime_generation`;
-- `linked_at`, `unlinked_at`, `link_reason`.
+- `linked_at`, `link_reason`, optional predecessor/supersession reason.
 
 One step may have multiple attempts. An execution attempt links to at most one step.
-The link does not grant ownership. P3 will add a separate step lease rather than
-reusing the Runtime Fabric writer lease.
+An operator or trusted server compatibility adapter creates the link by binding an
+already-existing job/execution to an active-run step after verifying tenant, task,
+worker, and optional runtime-generation association. This is a manual binding command,
+not dispatch or assignment. Links have no update/delete API and no mutable
+`unlinked_at`; supersession is represented by a later immutable attempt while history
+remains intact. The link does not grant ownership. P3 will add a separate
+step lease rather than reusing the Runtime Fabric writer lease.
 
 ### WorkCheckpoint
 
@@ -255,8 +288,8 @@ activates a step or transfers a runtime/step lease.
 ### WorkReviewDecision
 
 Review decisions are immutable and bind to the exact task, run, artifact set, and
-versions the reviewer saw. Decisions are `propose_completion`, `request_changes`,
-`accept`, and `reject`.
+versions the reviewer saw, including the task-revision and criterion-snapshot digests.
+Decisions are `propose_completion`, `request_changes`, `accept`, and `reject`.
 
 Agents and workers may propose completion. Operators may request changes, accept, or
 reject. A future deterministic policy may accept only through a separately versioned
@@ -266,21 +299,54 @@ An accept/reject request fails if the task version, run revision, proposal ID, o
 artifact evidence set has changed. Requesting changes creates a successor run rather
 than mutating the reviewed run.
 
-### WorkArtifactEvidence
+### WorkArtifactEvidence And WorkArtifactVerification
 
-This immutable one-to-one extension of an existing `AgentArtifact` records:
+`WorkArtifactEvidence` is an immutable one-to-one extension of an existing
+`AgentArtifact` and records:
 
 - artifact, task, run, step, and optional checkpoint identity;
 - producer execution/runtime and runtime generation;
 - content/source kind, MIME type, byte size, SHA-256, and capture timestamp;
-- stable criterion keys it is offered to prove;
-- `verification_state`: `unverified | hash_verified | criterion_verified | rejected`;
-- verifier actor/policy identity and verification timestamp when applicable.
+- whether complete captured bytes were hash-verified at creation;
+- the exact run criterion-snapshot digest and stable criterion keys it is offered to
+  prove.
+
+Criterion verification is never written back into the immutable evidence row.
+`WorkArtifactVerification` is an append-only decision bound to the evidence ID,
+artifact digest, run criterion-snapshot digest, one criterion key, predecessor
+verification ID/sequence, decision (`criterion_verified | rejected`), verifier
+actor/policy identity, reason classification, and timestamp. The effective API state
+`unverified | hash_verified | criterion_verified | rejected` is a deterministic
+projection of capture verification plus the latest valid decision for the exact
+criterion snapshot. Concurrent decisions serialize per evidence/criterion and stale
+predecessors fail closed.
 
 An inline body or captured file snapshot can be hash-verified. A mutable legacy path
-alone cannot be treated as verified evidence. Existing artifacts without this row
-remain visible in old and new clients but cannot automatically satisfy a V2 criterion.
-P2B will replace legacy path interpretation with canonical `FileRef`.
+alone cannot be treated as verified evidence. Existing artifacts without an evidence
+row remain visible in old and new clients but cannot automatically satisfy a V2
+criterion. A criterion decision with a missing or mismatched snapshot digest/key is
+rejected; display text or a bare key is never proof. P2B will replace legacy path
+interpretation with canonical `FileRef`.
+
+### WorkAdoptionRun, WorkAdoptionItem, And WorkShadowComparison
+
+`WorkAdoptionRun` is the durable state machine for one bounded historical import. It
+stores tenant/project identity, frozen selection/classifier versions and digests,
+state, a stable source-order cursor, counters, version, and start/update/completion
+timestamps. Each bounded batch advances the cursor and writes its mutation receipt in
+one transaction; a restart resumes after the last committed cursor.
+
+`WorkAdoptionItem` records each source task ID, source watermark/digest, adoption
+revision, optional task-head ID, and outcome (`adopted | no_op | reconciled |
+quarantined`) with a bounded classification code. Unknown, contradictory, or changed
+sources are quarantined durably and cannot advance canonical state until an explicit
+operator reconciliation mutation records a successor classification.
+
+`WorkShadowComparison` is an append-only, payload-free observation keyed by tenant,
+source mutation/audit identity, task, and classifier version. It records source and
+canonical digests/statuses plus `match | expected_divergence | unknown |
+contradiction`. Shadow mode never makes canonical writes and never treats a missing
+comparison as success.
 
 ### WorkMutationReceipt
 
@@ -395,6 +461,14 @@ Failure before commit leaves no receipt, graph row, compatibility change, or aud
 event. Failure after commit is recovered through the receipt. Commit-failure injection
 must prove this boundary.
 
+That rule governs the success transaction. After rolling back a rejected security,
+tenant, producer-proof, digest, or optimistic-version mutation, the service writes a
+separate payload-minimized failure audit transaction containing only actor/operation,
+safe target digest, error classification, observed safe version, and timestamp. It
+does not create a mutation receipt or reveal whether a cross-tenant public ID exists.
+If failure-audit persistence itself fails, the original mutation remains rolled back
+and the request fails closed with an internal audit-unavailable classification.
+
 ## API Contract
 
 P2A uses a versioned namespace: `/api/work-graph/v2`. Existing `/api/tasks` responses
@@ -419,20 +493,20 @@ Operator mutations:
 - add/remove task relation;
 - create/edit/activate/supersede a run;
 - add/edit/remove draft steps and dependencies;
+- bind an already-existing job/execution attempt to an active-run step;
 - request changes, accept, or reject exact review proposals.
 
 Authenticated worker mutations:
 
-- link an execution after the server verifies its worker/tenant/task association;
 - emit a checkpoint, handoff envelope, handoff receipt, artifact evidence, or
   completion proposal;
 - update a linked step execution state with exact step version and runtime proof.
 
 Worker proof authenticates producer identity. When a Runtime Fabric identity is
 present, the server verifies the runtime and generation link and rejects stale or
-cross-tenant producers. A worker cannot create or claim an execution link; the server
-creates it while dispatching an existing job, and the worker may update only that
-exact linked attempt. This is not a P3 step lease and cannot authorize scheduling,
+cross-tenant producers. A worker cannot create or claim an execution link. An
+operator/server binding command creates it for an existing job/execution; the worker
+may update only that exact linked attempt. This is not a P3 step lease and cannot authorize scheduling,
 acceptance, relation changes, or project/task editing.
 
 Stable error codes include:
@@ -444,7 +518,8 @@ Stable error codes include:
 - `WORK_GRAPH_ACTIVE_RUN_EXISTS`, `WORK_GRAPH_STATE_INVALID`;
 - `WORK_GRAPH_REVIEW_TARGET_STALE`, `WORK_GRAPH_ARTIFACT_UNVERIFIED`;
 - `WORK_GRAPH_HANDOFF_DIGEST_MISMATCH`, `WORK_GRAPH_PRODUCER_FENCED`;
-- `WORK_GRAPH_LIMIT_EXCEEDED`, `WORK_GRAPH_PROJECTION_CONFLICT`.
+- `WORK_GRAPH_LIMIT_EXCEEDED`, `WORK_GRAPH_PROJECTION_CONFLICT`;
+- `WORK_GRAPH_AUDIT_UNAVAILABLE`.
 
 Errors expose safe current versions and retry classification but not cross-tenant
 existence, raw SQL, local paths, handoff content, or runtime/lease secrets.
@@ -471,8 +546,10 @@ not weaken tenant, version, cycle, or payload-schema validation.
   internal evidence endpoints bound to their worker and linked execution/runtime.
 - Arbitrary JSON fields use explicit schemas, depth/count/text bounds, and known enum
   values. Unknown authority claims are rejected, not silently treated as enforced.
-- Audit records store operation, identities, versions, hashes, classification, and
-  outcome. Sensitive bodies remain in their access-controlled domain tables.
+- Successful audit records commit atomically with the domain mutation. Rejected
+  security/version attempts use the separate failure-audit transaction described
+  above. Both store only operation, safe identities/digests, versions,
+  classification, and outcome; sensitive bodies remain in access-controlled tables.
 - Artifact/checkpoint/handoff hashes use canonical encoding. A digest mismatch is a
   hard failure.
 - Agent-authored text is evidence, never a trusted control-plane instruction.
@@ -496,6 +573,11 @@ or an enabled tenant:
 5. compare the projected 1.0 status with the stored status;
 6. quarantine unknown or contradictory rows for operator classification;
 7. commit in bounded batches with a resumable cursor.
+
+The cursor and each source outcome live in `WorkAdoptionRun` and `WorkAdoptionItem`;
+they are not inferred from task-head existence or transient process memory. A batch
+cannot mark its cursor past a quarantined source without durably recording that
+classification. Operator reconciliation is a separate idempotent mutation.
 
 The operation never fabricates verified artifact evidence. Re-running the same source
 digest is a no-op. A changed source is reconciled through an explicit new adoption
@@ -575,12 +657,15 @@ P2A is locally implementation-complete only when direct tests prove:
 7. exact mutation retries return stable responses after simulated acknowledgement
    loss, while mutation-ID reuse and sequence/version conflicts fail closed;
 8. checkpoints, handoffs, receipts, review decisions, and artifact evidence are
-   immutable, tenant-scoped, digest-checked, and bound to exact versions;
+   immutable, tenant-scoped, digest-checked, and bound to exact versions; artifact
+   verification is append-only and binds exact evidence and criterion snapshots, and
+   historical review truth remains reconstructible from `WorkTaskRevision`;
 9. stale completion/review, stale runtime generation, wrong worker, and cross-tenant
    attempts do not change any canonical or compatibility state;
 10. one multi-step task survives API/server restart and client full refresh, rejects
     a stale mutation, presents hash-bound artifacts, and reaches explicit human
-    acceptance without relying on a transcript scan;
+    acceptance without relying on a transcript scan or direct database seeding; its
+    existing execution is attached through the public operator/server binding command;
 11. disabling V2 restores the 1.0 Workbench behavior while retaining graph evidence;
 12. no scheduler lease, retry policy, automatic assignment, workspace ownership,
     `FileRef`, UI redesign, deployment, or production mutation leaked into P2A.

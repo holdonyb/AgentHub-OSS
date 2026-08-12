@@ -10,6 +10,12 @@
 
 **Normative design:** `docs/superpowers/specs/2026-08-13-work-graph-v2-core-design.md`
 
+**Branch topology:** implementation is intentionally stacked on the reviewed P1
+Runtime Fabric checkpoint because P2A consumes its identity/projection contracts. This
+branch is local-only and must never deploy. Landing order is P1 first; after P1 reaches
+`origin/main`, rebase P2A onto the then-latest `origin/main`, resolve without dropping
+P1 evidence, and rerun every P2A/P1 compatibility gate before review or merge.
+
 ---
 
 ## File Structure
@@ -131,10 +137,13 @@ git commit -m "feat(work-graph): add pure graph contract"
 
 ```python
 WORK_GRAPH_TABLES = {
-    "work_projects", "work_task_heads", "work_task_relations", "work_runs",
+    "work_projects", "work_task_heads", "work_task_revisions",
+    "work_task_relations", "work_runs",
     "work_steps", "work_step_dependencies", "work_execution_links",
     "work_checkpoints", "work_handoffs", "work_handoff_receipts",
-    "work_review_decisions", "work_artifact_evidence", "work_mutation_receipts",
+    "work_review_decisions", "work_artifact_evidence", "work_artifact_verifications",
+    "work_mutation_receipts", "work_adoption_runs", "work_adoption_items",
+    "work_shadow_comparisons",
 }
 
 
@@ -149,11 +158,19 @@ def test_work_graph_models_are_exact_additive_tenant_tables() -> None:
 def test_task_head_and_active_run_uniqueness() -> None:
     assert "uq_work_task_heads_space_task" in index_names("work_task_heads")
     assert "uq_work_runs_active_task" in index_names("work_runs")
+
+
+def test_new_graph_references_use_tenant_composite_foreign_keys() -> None:
+    assert_composite_fk("work_runs", ("space_id", "task_revision_id"),
+                        "work_task_revisions", ("space_id", "task_revision_id"))
+    assert_cross_tenant_insert_fails("work_steps", parent_table="work_runs")
 ```
 
 Add tests for nonnegative versions, enum checks, unique canonical relations, one parent,
-one execution-attempt link, immutable evidence IDs, 64-character SHA-256 checks, and
-SQLite/PostgreSQL compilation of partial active-run indexes.
+one execution-attempt link, immutable evidence/verification/adoption IDs, durable
+adoption cursor and classification constraints, payload-free shadow rows,
+64-character SHA-256 checks, and SQLite/PostgreSQL compilation of partial active-run
+indexes.
 
 - [ ] **Step 2: Verify the schema tests fail**
 
@@ -187,9 +204,11 @@ class WorkTaskHead(Base):
     current_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 ```
 
-Implement every field and relationship named in the design. Use explicit scalar IDs
-for compatibility objects where current 1.0 tenant-composite foreign keys do not exist;
-the service must validate those references. Use true FKs among new P2A tables.
+Implement every field and relationship named in the design, including immutable
+`WorkTaskRevision` and `current_task_revision_id`. Every new parent table has a unique
+`(space_id, public_id)` key and every new-table reference uses a composite FK carrying
+`space_id`. Use explicit scalar IDs only for compatibility objects where current 1.0
+tenant-composite foreign keys do not exist; the service must validate those references.
 
 - [ ] **Step 4: Implement `0010_work_graph_v2` with migration-local shape fingerprints**
 
@@ -201,6 +220,7 @@ down_revision = "0009_runtime_fabric_v1"
 WORK_GRAPH_TABLES = {
     "work_projects",
     "work_task_heads",
+    "work_task_revisions",
     "work_task_relations",
     "work_runs",
     "work_steps",
@@ -211,7 +231,11 @@ WORK_GRAPH_TABLES = {
     "work_handoff_receipts",
     "work_review_decisions",
     "work_artifact_evidence",
+    "work_artifact_verifications",
     "work_mutation_receipts",
+    "work_adoption_runs",
+    "work_adoption_items",
+    "work_shadow_comparisons",
 }
 ```
 
@@ -221,13 +245,16 @@ reverse dependency order during disposable downgrade. Freeze expected SQLite and
 PostgreSQL fingerprints inside this migration; do not import live ORM metadata to
 decide compatibility.
 
-- [ ] **Step 5: Prove fresh, upgrade, downgrade, repeat, partial-adoption, and PostgreSQL DDL**
+- [ ] **Step 5: Prove fresh, upgrade, downgrade, repeat, partial-adoption, and real PostgreSQL migration**
 
 Run: `E:\Work\AgentHub-OSS\.venv\Scripts\python.exe -m pytest apps/api/tests/test_work_graph_migration.py -q`
 
-Expected: PASS with fresh `head`, `0009 -> 0010 -> 0009`, repeated upgrade, exact
-bootstrap adoption, partial-shape rejection, constraint enforcement, and PostgreSQL
-DDL compilation.
+Expected locally: PASS with fresh `head`, `0009 -> 0010 -> 0009`, repeated upgrade,
+exact bootstrap adoption, partial-shape rejection, and constraint enforcement on
+SQLite. With the disposable PostgreSQL DSN, run the same actual Alembic paths against
+PostgreSQL 16: fresh upgrade, `0009 -> 0010 -> 0009`, repeat, exact ORM bootstrap
+adoption, partial/unknown shape rejection, and fingerprint mismatch. SQL compilation
+is supplemental and never substitutes for those real migrations.
 
 - [ ] **Step 6: Commit**
 
@@ -270,10 +297,28 @@ def test_adoption_does_not_invent_artifact_provenance(db: Session) -> None:
     result = service_for(db).adopt_task(adopt_command(task), actor=operator())
     assert result.task_id == task.task_id
     assert db.query(WorkArtifactEvidence).count() == 0
+
+
+def test_adoption_resumes_after_last_committed_cursor(session_factory) -> None:
+    run_id = start_adoption(session_factory(), batch_size=2)
+    adopt_next_batch(session_factory(), run_id)
+    cursor = load_adoption_run(session_factory(), run_id).cursor_after_task_id
+    adopt_next_batch(session_factory(), run_id)
+    assert adopted_source_ids(session_factory(), run_id) == expected_source_ids()
+    assert cursor is not None
+
+
+def test_ambiguous_adoption_is_durably_quarantined(db: Session) -> None:
+    result = service_for(db).adopt_next_batch(run_with_contradictory_source(db))
+    assert result.quarantined == 1
+    assert load_item(db, result.item_id).outcome == "quarantined"
 ```
 
 Add commit-failure tests proving no receipt, audit, head, project, or legacy change
-survives rollback; changed-source adoption must classify rather than overwrite.
+survives rollback; changed-source adoption must classify rather than overwrite. Add
+rejection tests proving the domain transaction is empty, a separate payload-minimized
+failure audit is durable, cross-tenant existence is not disclosed, and failure-audit
+persistence failure fails closed.
 
 - [ ] **Step 2: Verify failure**
 
@@ -306,8 +351,13 @@ def _with_receipt(self, operation: str, command: object, actor: WorkActor, mutat
 ```
 
 Implement create/update/archive project, deterministic imported-project creation,
-bounded single-task and batch adoption, adoption digest/cursor, task-head CAS, tenant
-checks, audit writes, and safe serializers. Use one commit per command.
+`WorkAdoptionRun`/`WorkAdoptionItem`, bounded single-task and batch adoption, durable
+selection/classifier digest and stable cursor, explicit quarantine/reconciliation,
+task-head CAS, append-only `WorkTaskRevision` creation for each adopted/edited canonical
+brief, tenant checks, success/failure audit writes, and safe serializers. Use one
+commit per successful command/batch; cursor advancement, item classification, graph
+changes, success audit, and receipt commit atomically. Rejections first roll back and
+then use the isolated failure-audit path without a receipt.
 
 - [ ] **Step 4: Run focused tests and existing Workbench regression**
 
@@ -407,15 +457,17 @@ def test_request_changes_creates_successor_instead_of_rewriting_run(db: Session)
 ```
 
 Cover draft edit CAS, DAG cycle, duplicate step key, step/dependency limits, activation
-against stale task version, one active run under concurrent sessions, successor history,
-and immutable activated definitions.
+against stale task version/revision digest, one active run under concurrent sessions,
+successor history, and immutable activated definitions plus the exact referenced
+`WorkTaskRevision`/criterion snapshot.
 
 - [ ] **Step 2: Implement run/step/dependency commands**
 
 Use run CAS for draft topology, increment `topology_revision` once per successful
-topology command, validate the entire DAG on activation, and enforce the partial unique
-active-run index. A successor copies definitions into new rows with new IDs and an
-explicit predecessor link; it never mutates the predecessor topology.
+topology command, validate the entire DAG on activation, canonicalize and freeze the
+referenced task-revision/criterion digest, and enforce the partial unique active-run
+index. A successor copies definitions into new rows with new IDs and an explicit
+predecessor link; it never mutates predecessor topology or task revisions.
 
 - [ ] **Step 3: Run focused tests**
 
@@ -462,12 +514,23 @@ def test_old_job_completion_cannot_overwrite_accepted_task(db: Session) -> None:
 ```
 
 Cover server-only link creation, one attempt/one step, wrong worker, stale runtime
-generation, old attempt completion, failure/blocked attention, archive/restore, and
-feature-off legacy byte-for-byte behavior.
+generation, old attempt completion, failure/blocked attention, archive/restore,
+payload-free shadow `match/expected_divergence/unknown/contradiction` records, shadow
+commit-failure rollback, and feature-off legacy byte-for-byte behavior.
+
+Add an operator-path test that creates a run/step, creates an ordinary existing
+job/execution through supported service fixtures, binds it through the public domain
+command, then proves the linked worker update succeeds without direct graph-table
+seeding. Prove workers cannot call the binding command and binding does not dispatch,
+assign, or create a job.
 
 - [ ] **Step 2: Implement link and projection locking**
 
-Server dispatch creates `WorkExecutionLink`; workers cannot claim links. A step update
+An operator or trusted server compatibility adapter calls
+`bind_existing_execution()` to create `WorkExecutionLink` after tenant/task/worker and
+optional runtime-generation verification. Workers cannot claim links. The binding
+command accepts only an already-existing job/execution and performs no dispatch or
+assignment. A step update
 CASes its version, then locks/CASes the task head, reloads all current-run step states,
 folds canonical dimensions, increments `projection_revision` once, and updates
 `AgentTask.status` in the same transaction. PostgreSQL uses row locks; SQLite retries
@@ -478,6 +541,12 @@ bounded lock/CAS conflicts after full rollback.
 Keep the current `project_task_job_lifecycle()` path when flags are off or the task is
 not adopted. For adopted tasks, call the service with job/execution identity; never
 write a graph row directly in the router/lifecycle module.
+
+When only shadow mode is enabled, compute the candidate canonical projection without
+writing a task head or legacy status, and append one idempotently keyed
+`WorkShadowComparison` containing only statuses, digests, classifier version, and
+classification. A comparison write failure rolls back with the legacy mutation; a
+missing comparison is observable and is never counted as a match.
 
 - [ ] **Step 4: Run focused and legacy tests**
 
@@ -521,14 +590,20 @@ def test_legacy_path_artifact_is_visible_but_not_verified(db: Session) -> None:
 
 Cover predecessor checkpoint digest, payload bounds, immutable update/delete absence,
 worker/runtime proof, exact receipt replay, cross-tenant IDs, agent completion proposal,
-human-only accept/reject, criterion keys, and request-changes successor run.
+human-only accept/reject, frozen criterion snapshot digests, append-only artifact
+verification decisions, stale predecessor rejection, and request-changes successor run.
 
 - [ ] **Step 2: Implement evidence commands and review state machine**
 
 Canonicalize and server-hash every immutable envelope. Store bodies only in domain
 tables; audit/receipt rows contain hashes and classifications. Verify artifact byte
-size/hash and producer link before `hash_verified`. Bind proposals and decisions to
-exact task version, run revision, proposal ID, and sorted artifact evidence IDs.
+size/hash and producer link while creating immutable evidence. Freeze bounded,
+versioned criterion objects and their canonical digest when the run activates. Store
+criterion verification/rejection only as append-only `WorkArtifactVerification` rows
+bound to evidence digest, criterion key, snapshot digest, and predecessor sequence.
+Bind proposals and decisions to exact task version, run revision, proposal ID, sorted
+artifact evidence IDs, immutable task-revision/criterion digest, and effective
+verification set.
 
 - [ ] **Step 3: Run focused tests**
 
@@ -575,7 +650,8 @@ def test_snapshot_page_rejects_changed_graph_version(enabled_client: TestClient)
 
 Cover viewer/operator separation, tenant non-disclosure, CSRF, worker token binding,
 payload bounds, safe version conflict body, exact mutation replay, private/relay route
-parity, and no lease/path/body leakage.
+parity, operator-only existing-execution binding, adoption cursor/quarantine reads,
+shadow classification reads, and no lease/path/body leakage.
 
 - [ ] **Step 2: Add settings**
 
@@ -598,6 +674,10 @@ All mutation inputs include `mutation_id` and exact target versions. Public rout
 derive `space_id` from `Actor`; worker routes derive worker/space from bearer auth.
 Map only `WorkGraphError` to stable HTTP results. Register `work_graph.router` in
 `factory.py` without changing existing route order or response models.
+
+Expose an operator mutation under `/api/work-graph/v2` for binding an existing
+job/execution to a step. It delegates to `bind_existing_execution()` and does not expose
+a scheduler, worker claim, implicit dispatch, or direct graph-row creation primitive.
 
 - [ ] **Step 4: Run API tests**
 
@@ -700,7 +780,8 @@ def test_multistep_graph_survives_restart_rejects_stale_write_and_accepts_verifi
     app_factory, tmp_path: Path
 ) -> None:
     # Create/adopt task; build plan -> implement/test parallel -> review DAG; activate.
-    # Link existing jobs/runtimes; commit checkpoints and hash-bound artifacts.
+    # Bind existing jobs/runtimes through the operator API; commit checkpoints and
+    # hash-bound artifacts without direct Work Graph table seeding.
     # Close app/DB sessions and recreate the app against the same database.
     # Fetch a full versioned snapshot and prove identical topology/state.
     # Submit a stale step/review version and assert no state/revision changes.
@@ -720,8 +801,10 @@ Expected: PASS. Instrument transcript readers and assert zero full-file reads.
 
 - [ ] **Step 3: Add PostgreSQL adoption/run/projection concurrency**
 
-The opt-in suite must execute actual `create_all -> stamp 0009 -> upgrade 0010`,
-concurrent active-run creation, relation cycle race, and parallel step projection.
+The opt-in suite must execute fresh Alembic upgrade, `0009 -> 0010 -> 0009`, repeated
+upgrade, exact `create_all -> stamp 0009 -> upgrade 0010` adoption, partial/unknown
+shape and fingerprint mismatch rejection, concurrent active-run creation, relation
+cycle race, and parallel step projection.
 
 - [ ] **Step 4: Commit**
 
@@ -746,19 +829,28 @@ E:\Work\AgentHub-OSS\.venv\Scripts\python.exe -m pytest apps/api/tests/test_work
 
 Expected: all non-PostgreSQL tests pass; PostgreSQL tests skip only without the opt-in DSN.
 
-- [ ] **Step 2: Run the full API and relevant shared-client suites**
+- [ ] **Step 2: Run the full P1 compatibility/client matrix**
 
 Run:
 
 ```powershell
 E:\Work\AgentHub-OSS\.venv\Scripts\python.exe -m pytest apps/api/tests -q
-npm --workspace @agenthub/client-core run test -- --run
-npm --workspace @agenthub/web run test -- --run
-npm --workspace @agenthub/web run build
-node scripts/check-release-version.mjs
+npm run client:core:test
+npm run web:test
+npm run web:build
+npm run mobile:test
+npm run mobile:native:test
+npm run mobile:native:typecheck
+npm run desktop:test
+npm run desktop:build
+npm run worker:cli:test
+npm run worker:version:check
+npm run release:version:check
 ```
 
-Expected: PASS; versions remain `1.0.10` because P2A is not a release.
+Expected: PASS across API, client-core, Web, Capacitor/WebView mobile, React Native,
+Desktop, worker CLI/macOS asset flow, shared protocol consumers, and version checks;
+versions remain `1.0.10` because P2A is not a release.
 
 - [ ] **Step 3: Run disposable PostgreSQL 16 evidence**
 
@@ -767,7 +859,7 @@ Run these commands individually and record exact results:
 ```powershell
 docker run --name agenthub-p2a-pg-20260813 -e POSTGRES_PASSWORD=agenthub -e POSTGRES_USER=agenthub -e POSTGRES_DB=agenthub -p 127.0.0.1:55442:5432 -d postgres:16
 $env:AGENTHUB_TEST_POSTGRES_URL='postgresql+psycopg://agenthub:agenthub@127.0.0.1:55442/agenthub'
-E:\Work\AgentHub-OSS\.venv\Scripts\python.exe -m pytest apps/api/tests/test_work_graph_postgres.py -q
+E:\Work\AgentHub-OSS\.venv\Scripts\python.exe -m pytest apps/api/tests/test_work_graph_migration.py apps/api/tests/test_work_graph_postgres.py -q
 docker rm -f agenthub-p2a-pg-20260813
 ```
 
