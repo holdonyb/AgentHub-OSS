@@ -84,6 +84,42 @@ export interface AgentSession {
   updated_at?: string;
 }
 
+export interface RuntimeProjectionField {
+  state: string;
+  event_id?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+  request_id?: string | null;
+}
+
+export interface RuntimeCapabilityProjection {
+  capability_key: string;
+  value?: unknown;
+  availability: 'known' | 'unavailable' | 'unknown';
+  event_id?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+}
+
+export interface RuntimeProjectionV1 {
+  protocol_version: '1';
+  conversation_id: string;
+  runtime_id: string;
+  compat_session_id: string;
+  provider: string;
+  generation: number;
+  revision: number;
+  control: RuntimeProjectionField;
+  execution: RuntimeProjectionField;
+  attention_kind: RuntimeProjectionField;
+  attention_ack: RuntimeProjectionField;
+  connectivity: RuntimeProjectionField;
+  health: RuntimeProjectionField;
+  capabilities: RuntimeCapabilityProjection[];
+}
+
 export interface AgentTimelineItem {
   session_id: string;
   seq: number;

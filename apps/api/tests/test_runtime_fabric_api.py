@@ -655,3 +655,48 @@ def test_heartbeat_advertises_runtime_fabric_disabled_without_hiding_legacy_work
 
     assert response.status_code == 200, response.text
     assert response.json()["runtime_fabric"]["enabled"] is False
+def test_runtime_projection_read_is_additive_tenant_scoped_and_provenanced(
+    runtime_api_client: TestClient,
+) -> None:
+    worker_id, headers = _prepare_worker(runtime_api_client)
+    opened = _open(runtime_api_client, "/api/internal", worker_id, headers)
+    accepted = runtime_api_client.post(
+        "/api/internal/runtime/v1/events",
+        headers={**headers, "X-AgentHub-Runtime-Lease": opened["lease_token"]},
+        json=_event_payload(opened, worker_id),
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    response = runtime_api_client.get("/api/sessions/legacy-session/runtime-projection/v1")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    projection = response.json()["projection"]
+    assert projection["protocol_version"] == "1"
+    assert projection["conversation_id"] == opened["conversation_id"]
+    assert projection["runtime_id"] == opened["runtime_id"]
+    assert projection["compat_session_id"] == "legacy-session"
+    assert projection["generation"] == 1
+    assert projection["revision"] == 1
+    assert projection["execution"]["state"] == "running"
+    assert projection["execution"]["source"] == "provider_structured"
+    assert projection["execution"]["observed_at"] == "2026-08-12T01:00:00Z"
+    assert projection["execution"]["event_id"].startswith("rte_")
+    assert projection["execution"]["valid_until"] is not None
+    assert "lease_token" not in response.text
+    assert "producer_epoch" not in response.text
+
+
+def test_runtime_projection_read_falls_back_without_changing_session_response(
+    runtime_api_client: TestClient,
+) -> None:
+    _prepare_worker(runtime_api_client)
+    runtime_api_client.app.state.settings.runtime_fabric_enabled = False
+
+    unavailable = runtime_api_client.get("/api/sessions/legacy-session/runtime-projection/v1")
+    legacy = runtime_api_client.get("/api/sessions/legacy-session")
+
+    assert unavailable.status_code == 404
+    assert unavailable.json()["detail"]["code"] == "RUNTIME_PROJECTION_UNAVAILABLE"
+    assert legacy.status_code == 200
+    assert "runtime_projection" not in legacy.json()["session"]

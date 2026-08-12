@@ -140,4 +140,49 @@ describe('client-core HTTP transport', () => {
     });
     await expect(client.get('/api/empty')).resolves.toBeUndefined();
   });
+
+  it('reads Runtime Fabric projection and falls back on old or disabled servers', async () => {
+    const responses = [
+      new Response(JSON.stringify({ projection: { protocol_version: '1', revision: 7 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(JSON.stringify({ detail: { code: 'RUNTIME_PROJECTION_UNAVAILABLE' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(null, { status: 426 }),
+    ];
+    const fetcher = vi.fn(async () => responses.shift()!);
+    const client = createAgentHubClient({ fetcher });
+
+    await expect(client.getRuntimeProjection('session/with spaces')).resolves.toMatchObject({
+      protocol_version: '1',
+      revision: 7,
+    });
+    await expect(client.getRuntimeProjection('legacy-session')).resolves.toBeNull();
+    await expect(client.getRuntimeProjection('legacy-session')).resolves.toBeNull();
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      '/api/sessions/session%2Fwith%20spaces/runtime-projection/v1',
+      { credentials: 'include' },
+    );
+  });
+
+  it('does not hide projection authorization or server failures', async () => {
+    const responses = [
+      new Response(JSON.stringify({ detail: { code: 'FORBIDDEN', message: 'Forbidden' } }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(JSON.stringify({ detail: { code: 'RUNTIME_READ_FAILED', message: 'failed' } }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ];
+    const client = createAgentHubClient({ fetcher: vi.fn(async () => responses.shift()!) });
+
+    await expect(client.getRuntimeProjection('session')).rejects.toMatchObject({ status: 403 });
+    await expect(client.getRuntimeProjection('session')).rejects.toMatchObject({ status: 500 });
+  });
 });

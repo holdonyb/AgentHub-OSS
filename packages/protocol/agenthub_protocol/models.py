@@ -95,6 +95,42 @@ class SessionSnapshot(BaseModel):
             self.runtime_metadata["timeline"] = [item.model_dump(mode="json") for item in self.timeline]
 
 
+class RuntimeProjectionField(BaseModel):
+    state: str
+    event_id: str | None = None
+    source: str | None = None
+    observed_at: datetime | None = None
+    valid_until: datetime | None = None
+    request_id: str | None = None
+
+
+class RuntimeCapabilityProjection(BaseModel):
+    capability_key: str
+    value: Any = None
+    availability: Literal["known", "unavailable", "unknown"]
+    event_id: str | None = None
+    source: str | None = None
+    observed_at: datetime | None = None
+    valid_until: datetime | None = None
+
+
+class RuntimeProjectionV1(BaseModel):
+    protocol_version: Literal["1"] = "1"
+    conversation_id: str
+    runtime_id: str
+    compat_session_id: str
+    provider: str
+    generation: int
+    revision: int
+    control: RuntimeProjectionField = Field(default_factory=lambda: RuntimeProjectionField(state="none"))
+    execution: RuntimeProjectionField = Field(default_factory=lambda: RuntimeProjectionField(state="unknown"))
+    attention_kind: RuntimeProjectionField = Field(default_factory=lambda: RuntimeProjectionField(state="none"))
+    attention_ack: RuntimeProjectionField = Field(default_factory=lambda: RuntimeProjectionField(state="none"))
+    connectivity: RuntimeProjectionField = Field(default_factory=lambda: RuntimeProjectionField(state="unknown"))
+    health: RuntimeProjectionField = Field(default_factory=lambda: RuntimeProjectionField(state="unknown"))
+    capabilities: list[RuntimeCapabilityProjection] = Field(default_factory=list)
+
+
 class JobEnvelope(BaseModel):
     job_id: str
     kind: JobKind

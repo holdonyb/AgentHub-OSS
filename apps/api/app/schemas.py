@@ -405,6 +405,46 @@ class AgentTimelineItemOut(BaseModel):
     updated_at: datetime
 
 
+class RuntimeProjectionFieldOut(BaseModel):
+    state: str
+    event_id: str | None = None
+    source: str | None = None
+    observed_at: str | None = None
+    valid_until: str | None = None
+    request_id: str | None = None
+
+
+class RuntimeCapabilityProjectionOut(BaseModel):
+    capability_key: str
+    value: Any = None
+    availability: Literal["known", "unavailable", "unknown"]
+    event_id: str
+    source: str
+    observed_at: str | None = None
+    valid_until: str | None = None
+
+
+class RuntimeProjectionV1Out(BaseModel):
+    protocol_version: Literal["1"] = "1"
+    conversation_id: str
+    runtime_id: str
+    compat_session_id: str
+    provider: str
+    generation: int
+    revision: int
+    control: RuntimeProjectionFieldOut
+    execution: RuntimeProjectionFieldOut
+    attention_kind: RuntimeProjectionFieldOut
+    attention_ack: RuntimeProjectionFieldOut
+    connectivity: RuntimeProjectionFieldOut
+    health: RuntimeProjectionFieldOut
+    capabilities: list[RuntimeCapabilityProjectionOut] = Field(default_factory=list)
+
+
+class RuntimeProjectionEnvelopeOut(BaseModel):
+    projection: RuntimeProjectionV1Out
+
+
 class TimelinePublishIn(BaseModel):
     worker_id: str
     items: list[AgentTimelineItemIn]

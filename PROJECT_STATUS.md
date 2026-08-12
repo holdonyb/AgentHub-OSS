@@ -1,13 +1,23 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T04:59:51Z",
+  "generated_at": "2026-08-12T05:26:48Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "650bc130860824ff4c71d182f0b7c3a32fdb84b8",
-    "dirty_paths": []
+    "head": "6e49f08b3ac595fff9e97749a7fdf32a314d44b2",
+    "dirty_paths": [
+      "apps/api/app/routers/sessions.py",
+      "apps/api/app/schemas.py",
+      "apps/api/tests/test_runtime_fabric_api.py",
+      "apps/api/tests/test_runtime_projection_protocol.py",
+      "packages/client-core/src/index.test.ts",
+      "packages/client-core/src/index.ts",
+      "packages/protocol/agenthub_protocol/__init__.py",
+      "packages/protocol/agenthub_protocol/models.py",
+      "packages/protocol/ts/src/index.ts"
+    ]
   },
   "versions": {
     "package.json": "1.0.10",
@@ -144,6 +154,16 @@ multi-gigabyte sparse-file tests prove bounded reads. Timeline precedence is fol
 from accepted ledger history across proven producer-epoch reattach, so a restart
 cannot erase a structured winner. The full API suite passes with this slice, and
 production remains untouched.
+
+The eighth checkpoint adds a separate authenticated Runtime Fabric projection read
+for clients without changing the existing Session list/detail contract or UI. The
+versioned response exposes canonical conversation/runtime identity, generation,
+revision, independent state dimensions, capabilities, and bounded winning-event
+provenance; it excludes writer leases and producer epochs. Shared Python and
+TypeScript protocol models are additive. Client core returns `null` for an old
+server, disabled feature, or session without a projection, while preserving
+authorization and server failures. Feature-off tests prove the 1.0 Session response
+remains unchanged.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,

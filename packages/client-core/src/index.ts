@@ -16,6 +16,42 @@ export interface AgentHubClientOptions {
   getBearerToken?: () => string | null | undefined | Promise<string | null | undefined>;
 }
 
+export interface RuntimeProjectionField {
+  state: string;
+  event_id?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+  request_id?: string | null;
+}
+
+export interface RuntimeCapabilityProjection {
+  capability_key: string;
+  value?: unknown;
+  availability: 'known' | 'unavailable' | 'unknown';
+  event_id?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+}
+
+export interface RuntimeProjectionV1 {
+  protocol_version: '1';
+  conversation_id: string;
+  runtime_id: string;
+  compat_session_id: string;
+  provider: string;
+  generation: number;
+  revision: number;
+  control: RuntimeProjectionField;
+  execution: RuntimeProjectionField;
+  attention_kind: RuntimeProjectionField;
+  attention_ack: RuntimeProjectionField;
+  connectivity: RuntimeProjectionField;
+  health: RuntimeProjectionField;
+  capabilities: RuntimeCapabilityProjection[];
+}
+
 export class AgentHubApiError extends Error {
   readonly status: number;
   readonly code: string | null;
@@ -109,11 +145,33 @@ export function createAgentHubClient(options: AgentHubClientOptions = {}) {
     return response.json() as Promise<T>;
   }
 
+  async function getRuntimeProjection(
+    sessionId: string,
+    requestOptions: RequestOptions = {},
+  ): Promise<RuntimeProjectionV1 | null> {
+    const encodedSessionId = encodeURIComponent(sessionId);
+    try {
+      const payload = await request<{ projection: RuntimeProjectionV1 }>(
+        'GET',
+        `/api/sessions/${encodedSessionId}/runtime-projection/v1`,
+        undefined,
+        requestOptions,
+      );
+      return payload.projection;
+    } catch (error) {
+      if (error instanceof AgentHubApiError && (error.status === 404 || error.status === 426)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   return {
     get: <T>(path: string, requestOptions?: RequestOptions) => request<T>('GET', path, undefined, requestOptions),
     post: <T>(path: string, body: unknown, requestOptions?: RequestOptions) => request<T>('POST', path, body, requestOptions),
     patch: <T>(path: string, body: unknown, requestOptions?: RequestOptions) => request<T>('PATCH', path, body, requestOptions),
     putRaw: <T>(path: string, body: BodyInit, requestOptions?: RequestOptions) => requestRaw<T>('PUT', path, body, requestOptions),
     delete: <T>(path: string, requestOptions?: RequestOptions) => request<T>('DELETE', path, undefined, requestOptions),
+    getRuntimeProjection,
   };
 }

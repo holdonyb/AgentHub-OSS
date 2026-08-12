@@ -5,7 +5,7 @@ import binascii
 import re
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import case
 from sqlalchemy.orm import load_only
 
@@ -15,8 +15,20 @@ from app.core.config import get_settings
 from app.core.job_recovery import recover_stale_running_jobs_for_space
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import mark_session_attention_seen, set_session_status
-from app.models import AgentPermission, AgentSession, AgentTimeline, Job, ProviderSnapshot, Worker, utcnow
+from app.models import (
+    AgentPermission,
+    AgentSession,
+    AgentTimeline,
+    Job,
+    ProviderSnapshot,
+    RuntimeCapability,
+    RuntimeConversation,
+    RuntimeProjectionRecord,
+    Worker,
+    utcnow,
+)
 from app.schemas import (
+    RuntimeProjectionEnvelopeOut,
     SessionBtwIn,
     SessionControlsIn,
     SessionCreateIn,
@@ -730,6 +742,122 @@ def get_session(session_id: str, db: DbSession, actor: Actor = Depends(require_m
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
     return {"session": session_out(session)}
+
+
+def _runtime_timestamp(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    aware = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return aware.isoformat().replace("+00:00", "Z")
+
+
+def _runtime_projection_field(projection: RuntimeProjectionRecord, field: str) -> dict[str, object]:
+    return {
+        "state": getattr(projection, f"{field}_state"),
+        "event_id": getattr(projection, f"{field}_event_id"),
+        "source": getattr(projection, f"{field}_source"),
+        "observed_at": _runtime_timestamp(getattr(projection, f"{field}_observed_at")),
+        "valid_until": _runtime_timestamp(getattr(projection, f"{field}_valid_until")),
+        "request_id": projection.attention_request_id if field.startswith("attention_") else None,
+    }
+
+
+@router.get(
+    "/api/sessions/{session_id}/runtime-projection/v1",
+    response_model=RuntimeProjectionEnvelopeOut,
+)
+def get_runtime_projection(
+    session_id: str,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    if not request.app.state.settings.runtime_fabric_enabled:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Runtime projection is not enabled",
+                "code": "RUNTIME_PROJECTION_UNAVAILABLE",
+            },
+        )
+    conversation = (
+        db.query(RuntimeConversation)
+        .filter(
+            RuntimeConversation.space_id == actor.space_id,
+            RuntimeConversation.compat_session_id == session_id,
+        )
+        .one_or_none()
+    )
+    if conversation is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Runtime projection is not available for this session",
+                "code": "RUNTIME_PROJECTION_UNAVAILABLE",
+            },
+        )
+    projection = (
+        db.query(RuntimeProjectionRecord)
+        .filter(
+            RuntimeProjectionRecord.space_id == actor.space_id,
+            RuntimeProjectionRecord.conversation_id == conversation.conversation_id,
+        )
+        .one_or_none()
+    )
+    if projection is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Runtime projection is not available for this session",
+                "code": "RUNTIME_PROJECTION_UNAVAILABLE",
+            },
+        )
+    capabilities = (
+        db.query(RuntimeCapability)
+        .filter(
+            RuntimeCapability.space_id == actor.space_id,
+            RuntimeCapability.runtime_id == projection.runtime_id,
+            RuntimeCapability.generation == projection.generation,
+        )
+        .order_by(RuntimeCapability.capability_key)
+        .all()
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "projection": {
+            "protocol_version": "1",
+            "conversation_id": conversation.conversation_id,
+            "runtime_id": projection.runtime_id,
+            "compat_session_id": conversation.compat_session_id,
+            "provider": conversation.provider,
+            "generation": projection.generation,
+            "revision": projection.revision,
+            **{
+                field: _runtime_projection_field(projection, field)
+                for field in (
+                    "control",
+                    "execution",
+                    "attention_kind",
+                    "attention_ack",
+                    "connectivity",
+                    "health",
+                )
+            },
+            "capabilities": [
+                {
+                    "capability_key": capability.capability_key,
+                    "value": loads_json(capability.value_json, None),
+                    "availability": capability.availability,
+                    "event_id": capability.winning_event_id,
+                    "source": capability.winning_source,
+                    "observed_at": _runtime_timestamp(capability.observed_at),
+                    "valid_until": _runtime_timestamp(capability.valid_until),
+                }
+                for capability in capabilities
+            ],
+        }
+    }
 
 
 @router.post("/api/sessions/{session_id}/attention/seen")
