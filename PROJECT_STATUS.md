@@ -190,6 +190,20 @@ PostgreSQL 16 `create_all -> stamp 0008 -> upgrade 0009` rehearsal now joins the
 concurrency tests. These are local disposable-database results, not production
 migration authority.
 
+## AgentHub Next P2 Design
+
+On 2026-08-13 the user approved the additive Work Graph architecture: P2A Graph
+Core with a 1.0 compatibility projection, followed by P2B workspace/FileRef and P2C
+surface/E2E slices. The formal P2A contract is
+[the Work Graph V2 core design](docs/superpowers/specs/2026-08-13-work-graph-v2-core-design.md).
+It specifies project/task graph revisions, separated lifecycle/execution/review/
+attention dimensions, draft-frozen run topology, independently versioned steps,
+immutable checkpoints/handoffs/review decisions/artifact evidence, mutation receipts,
+historical adoption, mixed-version projection, and behavior rollback. It explicitly
+excludes P3 scheduling/leases and P2B workspace/FileRef behavior. Product implementation
+has not started; the next gate is user review of the written spec, followed by a TDD
+implementation plan. Production and the deployment overlay remain untouched.
+
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
 desktop, and macOS worker capabilities are already represented or superseded on
