@@ -70,9 +70,9 @@ def canonical_sha256(value: object) -> str:
             separators=(",", ":"),
             allow_nan=False,
         )
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
     except (TypeError, ValueError, OverflowError) as exc:
         raise WorkGraphContractError("value is not canonical JSON") from exc
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def _reject_non_string_object_keys(value: object, seen: set[int] | None = None) -> None:

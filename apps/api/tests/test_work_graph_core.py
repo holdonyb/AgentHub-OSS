@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import FrozenInstanceError, asdict
 
 import pytest
@@ -109,6 +110,13 @@ def test_canonical_envelope_hash_is_key_order_independent_and_unicode_stable() -
 def test_canonical_envelope_hash_rejects_non_finite_numbers(value: float) -> None:
     with pytest.raises(WorkGraphContractError, match="canonical JSON"):
         canonical_sha256({"value": value})
+
+
+def test_canonical_envelope_hash_rejects_invalid_unicode() -> None:
+    value = json.loads('{"unicode":"\\ud800"}')
+
+    with pytest.raises(WorkGraphContractError, match="canonical JSON"):
+        canonical_sha256(value)
 
 
 @pytest.mark.parametrize(
