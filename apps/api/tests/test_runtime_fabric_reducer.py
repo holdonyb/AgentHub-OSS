@@ -425,7 +425,9 @@ def test_expiry_materializes_unknown_and_increments_projection_revision() -> Non
     assert before_expiry.projection == current
     assert expired.decision == "expired"
     assert expired.projection.execution.value == "unknown"
-    assert expired.projection.execution.event_id == "expiry:evt-running:2026-08-12T00:01:30"
+    assert expired.projection.execution.event_id is not None
+    assert expired.projection.execution.event_id.startswith("expiry:")
+    assert len(expired.projection.execution.event_id) <= 64
     assert expired.projection.execution.source == "server_expiry"
     assert expired.projection.revision == current.revision + 1
 

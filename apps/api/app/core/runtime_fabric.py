@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
+import hashlib
 from typing import Any
 
 
@@ -470,7 +471,7 @@ def expire_projection(projection: RuntimeProjection, *, now: datetime) -> Reduct
             continue
         updates[field_name] = FieldState(
             value="unknown",
-            event_id=f"expiry:{current.event_id}:{current.valid_until.isoformat()}",
+            event_id=_expiry_event_id(field_name, current.event_id, current.valid_until),
             source="server_expiry",
             received_at=now,
             observed_at=now,
@@ -488,7 +489,11 @@ def expire_projection(projection: RuntimeProjection, *, now: datetime) -> Reduct
                 current,
                 value=None,
                 availability="unknown",
-                event_id=f"expiry:{current.event_id}:{current.valid_until.isoformat()}",
+                event_id=_expiry_event_id(
+                    f"capability:{current.capability_key}",
+                    current.event_id,
+                    current.valid_until,
+                ),
                 source="server_expiry",
                 producer_epoch="server",
                 stream_id="expiry",
@@ -506,3 +511,8 @@ def expire_projection(projection: RuntimeProjection, *, now: datetime) -> Reduct
         replace(projection, revision=projection.revision + 1, **updates),
         "expired",
     )
+
+
+def _expiry_event_id(kind: str, event_id: str | None, valid_until: datetime) -> str:
+    material = f"{kind}\0{event_id or ''}\0{valid_until.isoformat()}".encode("utf-8")
+    return f"expiry:{hashlib.sha256(material).hexdigest()[:56]}"

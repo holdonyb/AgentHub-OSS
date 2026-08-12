@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T02:48:05Z",
+  "generated_at": "2026-08-12T03:10:47Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "38f659be19fc96afa94bf9032645db77b4af6fb1",
+    "head": "54da091387afb634353d849c19f09102edd04962",
     "dirty_paths": []
   },
   "versions": {
@@ -98,6 +98,14 @@ adoption, fail-closed partial/incompatible adoption, uniqueness and bounds, and
 model/migration PK/FK/CHECK/index parity. PostgreSQL DDL compilation covers all
 tables and partial unique indexes. No migration was run against production or a
 production database copy.
+
+The third checkpoint adds one route-independent transactional domain service for
+runtime open/reattach, generation CAS, lease rotation/fencing, bounded event
+acceptance, idempotency, contiguous acknowledgement, pending gaps, deterministic
+state/capability folding, and expiry materialization. Commit-failure injection and
+real concurrent SQLite sessions prove conversation/runtime/projection/lease and
+event/cursor/projection changes do not split. The service has no registered HTTP
+route and remains unreachable from deployed workers or clients.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
