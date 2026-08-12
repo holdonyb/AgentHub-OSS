@@ -1,0 +1,110 @@
+# Runtime Fabric P1 Local Acceptance Evidence
+
+Status: local implementation gate complete; production release gate not entered
+
+Date: 2026-08-12
+
+Branch: `feature/runtime-fabric-v1`
+
+Base: `origin/main` at `1910ee6a06f8bdfd07512ce68038ef7c29e3c883`
+
+## Scope and safety result
+
+This evidence covers the approved ADR-0001 Decisions 1–7 and P1 Tasks 1–9. The
+Runtime Fabric remains disabled by default, the 1.0 Session read/write paths remain
+the compatibility and rollback surface, and no Cockpit or Session UI was rewritten.
+No production service, database, deployment overlay, public artifact, or user main
+worktree change was made.
+
+This is not a production-release acceptance. Exact restored-production migration,
+shadow classification, immutable candidate artifact reconciliation, canary, and
+physical-device checks remain gated by P0 and require a separately authorized
+deployment/rehearsal phase.
+
+## Acceptance traceability
+
+| Contract area | Direct local evidence | Result |
+| --- | --- | --- |
+| Identity, open, reattach, generation, leases | `test_runtime_fabric_service.py`, `test_runtime_fabric_api.py`, `test_runtime_fabric_e2e.py` | Tenant-scoped uniqueness, deterministic legacy identity, safe same-worker legacy-shadow promotion, idempotent reattach, uncertain-continuity generation advance, lease hashing/rotation, and stale-writer fencing pass. Unsafe collisions still fail closed. |
+| Ordering, idempotency, concurrency | Reducer/service/API tests | Duplicate batch/provider IDs are stable; gaps remain pending and fold once; bounded resync, sequence reuse rejection, commit rollback, projection CAS retry, and concurrent SQLite open/batch convergence pass. PostgreSQL DDL/locking assumptions are covered without treating SQLite as row-locking. |
+| Field semantics and expiry | Table-driven reducer and service tests | Independent control, execution, attention, connectivity, health, capability, cancellation, permission request identity, terminal protection, source precedence, clock-skew, and expiry rules pass with winning provenance/revision assertions. |
+| Timeline authority | Reducer/service/compat/Codex/E2E tests | Structured revisions beat transcript and legacy observations, transcript fills only missing items, historical winners survive producer-epoch reattach, and multiple same-batch items use the in-transaction winner. |
+| Ingestion/security bounds | Migration/service/API tests | 64 KiB event, 256 KiB batch, count/gap/text/schema/source limits, authenticated tenant/worker binding, payload-free rejection audit, hashed lease storage, and response/log redaction pass. |
+| Durable worker path | `test_worker_runtime_events.py`, `test_worker_runtime.py` | Negotiation, atomic single-writer outbox, event/disk bounds, `5xx`, acknowledgement loss, crash/restart, new producer epoch, proven reattach, retained uncertain-generation events, degraded health, and 404/426 cooldown pass. |
+| Codex adapter and large transcript | `test_codex_runtime_events.py` | Structured lifecycle/execution/permission/timeline/terminal mapping and provider IDs/revisions pass. Backfill is explicit and lower-authority; its cursor persists file identity/offset/hash. A sparse 2 GiB fixture proves bounded reads without whole-file scanning. |
+| Mixed versions and rollback | API/compat/client-core/E2E tests | Feature-off old/new workers stay on 1.0 paths; private/relay parity passes; old client payloads are unchanged; new clients fall back on 404/426; shadow is non-owning; disabling canonical reads/writes leaves legacy access usable and retains the ledger. |
+| Migration and retention posture | `test_runtime_fabric_migration.py` plus configuration review | Fresh and `0008 -> 0009 -> 0008` disposable migrations, adoption validation, SQLite 3.22-compatible DDL, PostgreSQL DDL, constraints, and indexes pass. Compaction/retention jobs do not exist and are therefore disabled for initial rollout. |
+| Scope containment | Branch diff and version checks | No P2 Work Graph or P3 scheduler behavior was added; all package/release versions remain `1.0.10`. |
+
+## Mixed-version holistic scenario
+
+`test_runtime_fabric_worker_to_server_restart_permission_timeline_and_rollback_e2e`
+starts with a 1.0 discovery shadow, promotes the same authenticated worker/provider
+identity to the structured adapter without changing the canonical conversation ID,
+publishes through the durable outbox, resolves a permission request, prevents a
+same-batch transcript downgrade, restarts the worker under a new producer epoch,
+proves reattach, accepts terminal state, fences the stale writer, disables Runtime
+Fabric behavior, confirms the old Session endpoint still works, and confirms ledger
+rows remain auditable.
+
+The feature-off matrix separately covers workers that do and do not advertise
+`runtime_events_v1`. Existing protocol and client-core tests cover new-client
+fallback against old/disabled servers; route parameterization covers private/relay
+equivalence.
+
+## Local performance baseline
+
+Measured on a disposable local SQLite database and temporary worker state; these
+numbers establish a comparison point, not a production SLO:
+
+| Measurement | Result |
+| --- | ---: |
+| 1-event ingest transaction | 26.774 ms |
+| 25-event ingest transaction | 28.131 ms |
+| 100-event ingest transaction | 84.555 ms |
+| Projection read after 10,000 events | 1.319 ms |
+| One-session 10,000-event replay | 197.697 ms |
+| Replay revision | 10,000 (exact) |
+| Disposable DB size after 10,000 events | 12,771,328 bytes |
+| Rough whole-DB growth ratio | 1,277.13 bytes/event |
+
+Pending-gap and durable-outbox limits are executable tests. Production-scale
+session/tenant latency, restored-production storage growth, and any future
+compaction policy remain canary/rehearsal evidence; no compaction is enabled in P1.
+
+## Verification record
+
+All JavaScript verification below used Node `22.22.1`:
+
+- API: `732 passed, 4 skipped`
+- Web: `226 passed`; production build passed
+- Capacitor/WebView mobile: `16 passed`
+- React Native: `221 passed`; TypeScript typecheck passed
+- Desktop: `34 passed`; TypeScript build passed
+- Worker CLI/macOS asset flow: `21 passed`
+- Shared client core: `9 passed`
+- Release version check: `1.0.10`
+- `git diff --check`: passed
+
+One React Native test exceeded its 5-second timeout while the full API suite was
+running concurrently. The exact test then passed three isolated runs in 571–629 ms,
+and the complete native suite passed in an exclusive rerun. No timeout or product
+code was changed in response.
+
+## Remaining release gates
+
+The next evidence requires deployment/rehearsal authority and is intentionally not
+performed by this branch:
+
+1. Take a fresh WAL-consistent production backup and validate restore.
+2. Rehearse schema adoption and `0009` on an exact restored production snapshot;
+   classify every shadow mismatch and record production-scale replay/storage data.
+3. Repair and verify the public worker bundle/manifest/checksum split, then build an
+   immutable reviewed candidate from main with Node 22.
+4. Canary mixed workers/clients and exercise disconnect, worker/provider restart,
+   permission, large sessions, health, and behavior rollback.
+5. Complete separate physical Android WebView and React Native checks plus required
+   signed Windows/macOS/iOS distribution evidence.
+
+Until those gates are green, Runtime Fabric stays disabled by default and P1 must
+not be described as production-ready or released.

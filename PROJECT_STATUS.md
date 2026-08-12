@@ -1,23 +1,13 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T05:26:48Z",
+  "generated_at": "2026-08-12T05:27:28Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "6e49f08b3ac595fff9e97749a7fdf32a314d44b2",
-    "dirty_paths": [
-      "apps/api/app/routers/sessions.py",
-      "apps/api/app/schemas.py",
-      "apps/api/tests/test_runtime_fabric_api.py",
-      "apps/api/tests/test_runtime_projection_protocol.py",
-      "packages/client-core/src/index.test.ts",
-      "packages/client-core/src/index.ts",
-      "packages/protocol/agenthub_protocol/__init__.py",
-      "packages/protocol/agenthub_protocol/models.py",
-      "packages/protocol/ts/src/index.ts"
-    ]
+    "head": "0261682a222ac14abbe95659b2d6af22af1a1b75",
+    "dirty_paths": []
   },
   "versions": {
     "package.json": "1.0.10",
@@ -165,6 +155,17 @@ server, disabled feature, or session without a projection, while preserving
 authorization and server failures. Feature-off tests prove the 1.0 Session response
 remains unchanged.
 
+The ninth checkpoint closes the local mixed-version and rollback slice. A holistic
+test now starts from a legacy discovery shadow, safely promotes the same authenticated
+worker/provider identity to the structured adapter, exercises durable delivery,
+same-time ordering, permission resolution, structured-over-transcript timeline
+precedence, proven worker restart, terminal state, stale-writer fencing, and behavior
+rollback while retaining the ledger. Unsafe identity collisions still fail closed,
+and an in-transaction timeline winner cache prevents a lower-authority event later in
+the same batch from replacing the structured winner. The detailed local evidence and
+remaining production gates are recorded in
+[the P1 local acceptance report](docs/next/2026-08-12-p1-local-acceptance.md).
+
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
 desktop, and macOS worker capabilities are already represented or superseded on
@@ -185,8 +186,13 @@ The isolated P0 worktree passed:
 - Shared client core: `7 passed`
 - Release version check: `1.0.10`
 
-The JavaScript checks ran under Node `20.9.0`, below the repository-supported Node
-`>=22.12.0`; release verification must repeat them on Node 22.
+The P1 JavaScript verification repeated the complete local matrix under supported
+Node `22.22.1`: Web `226 passed` plus build; Capacitor/WebView `16 passed`; React
+Native `221 passed` plus typecheck; Desktop `34 passed` plus build; Worker CLI/macOS
+asset flow `21 passed`; client core `9 passed`; and version check `1.0.10`. The full
+API suite passed `732 passed, 4 skipped`. These are local implementation results,
+not substitutes for restored-production, canary, signed-artifact, or real-device
+evidence.
 
 ## Release Blockers and Proof Gaps
 

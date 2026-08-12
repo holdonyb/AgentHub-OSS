@@ -230,11 +230,33 @@ class RuntimeFabricService:
                     "Provider and compatibility identities resolve to different conversations",
                 )
             if conversation is None and compat_conversation is not None:
-                self._reject_open(
-                    command,
-                    "RUNTIME_CONVERSATION_IDENTITY_CONFLICT",
-                    "Compatibility identity is already bound to another provider conversation",
+                legacy_runtime = self.db.scalar(
+                    select(RuntimeInstance).where(
+                        RuntimeInstance.space_id == command.space_id,
+                        RuntimeInstance.conversation_id == compat_conversation.conversation_id,
+                        RuntimeInstance.lifecycle_state == "active",
+                    )
                 )
+                can_adopt_legacy_shadow = (
+                    compat_conversation.provider == provider
+                    and compat_conversation.provider_conversation_ref
+                    == command.provider_conversation_ref
+                    and legacy_runtime is not None
+                    and legacy_runtime.adapter_name == "legacy-compat"
+                    and legacy_runtime.owner_worker_id == command.worker_id
+                )
+                if not can_adopt_legacy_shadow:
+                    self._reject_open(
+                        command,
+                        "RUNTIME_CONVERSATION_IDENTITY_CONFLICT",
+                        "Compatibility identity is already bound to another provider conversation",
+                    )
+                conversation = compat_conversation
+                # The synthetic legacy scope is deliberately conservative. Once
+                # the same authenticated worker proves the same provider ref via
+                # a structured adapter, promote the canonical identity in place;
+                # the legacy runtime is fenced below and its ledger stays intact.
+                conversation.provider_scope_ref = command.provider_scope_ref
             now = self.clock()
             if conversation is None:
                 conversation = RuntimeConversation(
@@ -549,20 +571,24 @@ class RuntimeFabricService:
                 )
 
             domain_projection = self._load_domain_projection(projection, lease.owner_producer_epoch)
+            timeline_winners: dict[str, TimelineItemState | None] = {}
             for row in contiguous_rows:
                 domain_event = self._domain_event(row)
                 if isinstance(domain_event, CapabilityEvent):
                     reduction = reduce_capability(domain_projection, domain_event, now=received_at)
                 elif isinstance(domain_event, TimelineItemEvent):
-                    timeline_reduction = reduce_timeline_item(
-                        self._load_timeline_winner(
+                    if domain_event.provider_item_id not in timeline_winners:
+                        timeline_winners[domain_event.provider_item_id] = self._load_timeline_winner(
                             runtime,
                             domain_event.provider_item_id,
-                        ),
+                        )
+                    timeline_reduction = reduce_timeline_item(
+                        timeline_winners[domain_event.provider_item_id],
                         domain_event,
                         generation=runtime.generation,
                         writer_producer_epoch=lease.owner_producer_epoch,
                     )
+                    timeline_winners[domain_event.provider_item_id] = timeline_reduction.item
                     reduction = Reduction(
                         projection=(
                             replace(domain_projection, revision=domain_projection.revision + 1)
