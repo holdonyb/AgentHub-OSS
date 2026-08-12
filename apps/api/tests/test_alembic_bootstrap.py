@@ -34,11 +34,14 @@ def test_fresh_sqlite_upgrade_bootstraps_current_schema(
             "notification_records",
             "notification_deliveries",
             "push_devices",
+            "runtime_conversations",
+            "runtime_events",
+            "runtime_projections",
             "spaces",
         }.issubset(tables)
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0008_file_transfers"
+        assert revision == "0009_runtime_fabric_v1"
     finally:
         engine.dispose()
 
@@ -74,7 +77,7 @@ def test_existing_sqlite_upgrade_commits_revision_and_is_repeatable(
         )
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0008_file_transfers"
+        assert revision == "0009_runtime_fabric_v1"
     finally:
         engine.dispose()
 
@@ -105,6 +108,6 @@ def test_upgrade_adopts_file_transfer_table_created_by_compatibility_bootstrap(
         assert "file_transfers" in inspect(engine).get_table_names()
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0008_file_transfers"
+        assert revision == "0009_runtime_fabric_v1"
     finally:
         engine.dispose()

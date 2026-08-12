@@ -1,15 +1,13 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-11T21:58:15Z",
+  "generated_at": "2026-08-12T02:48:05Z",
   "project_root": ".",
   "git": {
     "available": true,
-    "branch": "docs/next-p0-baseline-20260812",
-    "head": "dde4f9c128d9d2c35ab886d78ba2afdc79ef08f0",
-    "dirty_paths": [
-      "packages/worker-cli/src/cli.mjs"
-    ]
+    "branch": "feature/runtime-fabric-v1",
+    "head": "38f659be19fc96afa94bf9032645db77b4af6fb1",
+    "dirty_paths": []
   },
   "versions": {
     "package.json": "1.0.10",
@@ -37,7 +35,8 @@ Windows, Linux, and macOS workers discover local sessions and execute scoped wor
 - Latest public release: `v1.0.10` at commit
   `613e62a173790f876a03329b388c85eeae78de4c`
 - Repository/package version: `1.0.10`
-- Database migration head: `0008_file_transfers`
+- Database migration head: `0009_runtime_fabric_v1` on the P1 feature branch;
+  production remains at its previously observed unversioned schema
 - P0 baseline date: 2026-08-12
 
 AgentHub 1.0.x includes Session and Workbench modes, secure remote workspace,
@@ -91,6 +90,14 @@ path activation. The reducer covers field-specific precedence, generation and
 producer-epoch fences, causal sequence handling, terminal-generation protection,
 permission request identity, expiry-to-unknown, capability authority, and timeline
 downgrade prevention.
+
+The second checkpoint adds seven empty, additive `runtime_*` ORM tables and the
+`0009_runtime_fabric_v1` migration. Disposable SQLite tests prove fresh bootstrap,
+real `0008 -> 0009 -> 0008` migration, repeatability, compatibility-bootstrap
+adoption, fail-closed partial/incompatible adoption, uniqueness and bounds, and
+model/migration PK/FK/CHECK/index parity. PostgreSQL DDL compilation covers all
+tables and partial unique indexes. No migration was run against production or a
+production database copy.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,

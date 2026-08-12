@@ -3,7 +3,18 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -460,6 +471,410 @@ class Event(Base):
     level: Mapped[str] = mapped_column(String(32), default="info", nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class RuntimeConversation(Base):
+    __tablename__ = "runtime_conversations"
+    __table_args__ = (
+        CheckConstraint("active_generation >= 0", name="ck_runtime_conversations_generation"),
+        CheckConstraint(
+            "projection_revision >= 0",
+            name="ck_runtime_conversations_projection_revision",
+        ),
+        Index(
+            "uq_runtime_conversations_provider_identity",
+            "space_id",
+            "provider",
+            "provider_scope_ref",
+            "provider_conversation_ref",
+            unique=True,
+        ),
+        Index(
+            "uq_runtime_conversations_compat_session",
+            "space_id",
+            "compat_session_id",
+            unique=True,
+        ),
+    )
+
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("cnv")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_scope_ref: Mapped[str] = mapped_column(String(180), nullable=False)
+    provider_conversation_ref: Mapped[str] = mapped_column(String(320), nullable=False)
+    compat_session_id: Mapped[str] = mapped_column(String(180), nullable=False)
+    active_generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    projection_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class RuntimeInstance(Base):
+    __tablename__ = "runtime_instances"
+    __table_args__ = (
+        CheckConstraint("generation >= 1", name="ck_runtime_instances_generation"),
+        CheckConstraint(
+            "lifecycle_state IN ('active', 'terminal', 'fenced')",
+            name="ck_runtime_instances_lifecycle_state",
+        ),
+        Index(
+            "uq_runtime_instances_generation",
+            "space_id",
+            "conversation_id",
+            "generation",
+            unique=True,
+        ),
+        Index(
+            "uq_runtime_instances_active_conversation",
+            "space_id",
+            "conversation_id",
+            unique=True,
+            sqlite_where=text("lifecycle_state = 'active'"),
+            postgresql_where=text("lifecycle_state = 'active'"),
+        ),
+        Index(
+            "ix_runtime_instances_owner_lifecycle",
+            "space_id",
+            "owner_worker_id",
+            "lifecycle_state",
+            "last_seen_at",
+        ),
+    )
+
+    runtime_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("rtm")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_conversations.conversation_id"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    owner_worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    provider_runtime_ref: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    adapter_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    adapter_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    protocol_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    lifecycle_state: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    fenced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    terminal_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fence_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class RuntimeWriterLease(Base):
+    __tablename__ = "runtime_writer_leases"
+    __table_args__ = (
+        CheckConstraint("generation >= 1", name="ck_runtime_writer_leases_generation"),
+        CheckConstraint("lease_revision >= 1", name="ck_runtime_writer_leases_revision"),
+        Index("uq_runtime_writer_leases_token_hash", "token_hash", unique=True),
+        Index(
+            "uq_runtime_writer_leases_active_runtime",
+            "space_id",
+            "runtime_id",
+            unique=True,
+            sqlite_where=text("revoked_at IS NULL"),
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+        Index(
+            "ix_runtime_writer_leases_space_runtime_generation",
+            "space_id",
+            "runtime_id",
+            "generation",
+        ),
+    )
+
+    lease_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("rwl")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_conversations.conversation_id"), nullable=False
+    )
+    runtime_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_instances.runtime_id"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    owner_worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    owner_producer_epoch: Mapped[str] = mapped_column(String(64), nullable=False)
+    lease_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    renew_by: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revocation_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class RuntimeEventRecord(Base):
+    __tablename__ = "runtime_events"
+    __table_args__ = (
+        CheckConstraint(
+            "producer_seq >= 1 AND payload_bytes >= 0",
+            name="ck_runtime_events_sequence_payload",
+        ),
+        CheckConstraint(
+            "fold_status IN ('pending_gap', 'folded', 'no_projection_change')",
+            name="ck_runtime_events_fold_status",
+        ),
+        Index(
+            "uq_runtime_events_stream_sequence",
+            "space_id",
+            "runtime_id",
+            "producer_epoch",
+            "stream_id",
+            "producer_seq",
+            unique=True,
+        ),
+        Index(
+            "uq_runtime_events_producer_event",
+            "space_id",
+            "runtime_id",
+            "producer_event_id",
+            unique=True,
+        ),
+        Index(
+            "uq_runtime_events_provider_event",
+            "space_id",
+            "conversation_id",
+            "provider_event_id",
+            unique=True,
+            sqlite_where=text("provider_event_id IS NOT NULL"),
+            postgresql_where=text("provider_event_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_runtime_events_conversation_received",
+            "space_id",
+            "conversation_id",
+            "received_at",
+            "runtime_event_id",
+        ),
+        Index(
+            "ix_runtime_events_stream_fold",
+            "space_id",
+            "runtime_id",
+            "producer_epoch",
+            "stream_id",
+            "fold_status",
+            "producer_seq",
+        ),
+        Index(
+            "ix_runtime_events_type_received",
+            "space_id",
+            "event_type",
+            "received_at",
+        ),
+    )
+
+    runtime_event_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("rte")
+    )
+    producer_event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_conversations.conversation_id"), nullable=False
+    )
+    runtime_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_instances.runtime_id"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    producer_epoch: Mapped[str] = mapped_column(String(64), nullable=False)
+    stream_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    producer_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider_event_id: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_schema: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    fold_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    projection_revision_applied: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class RuntimeStreamCursor(Base):
+    __tablename__ = "runtime_stream_cursors"
+    __table_args__ = (
+        CheckConstraint(
+            "acked_through >= 0 AND highest_seen >= 0 AND acked_through <= highest_seen",
+            name="ck_runtime_stream_cursors_sequence",
+        ),
+        CheckConstraint(
+            "pending_count >= 0 AND pending_count <= 256",
+            name="ck_runtime_stream_cursors_pending_count",
+        ),
+        CheckConstraint(
+            "pending_bytes >= 0 AND pending_bytes <= 1048576",
+            name="ck_runtime_stream_cursors_pending_bytes",
+        ),
+        CheckConstraint(
+            "cursor_revision >= 0",
+            name="ck_runtime_stream_cursors_revision",
+        ),
+        Index(
+            "uq_runtime_stream_cursors_stream",
+            "space_id",
+            "runtime_id",
+            "producer_epoch",
+            "stream_id",
+            unique=True,
+        ),
+        Index(
+            "ix_runtime_stream_cursors_space_runtime",
+            "space_id",
+            "runtime_id",
+        ),
+    )
+
+    cursor_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("rsc")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    runtime_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_instances.runtime_id"), nullable=False
+    )
+    producer_epoch: Mapped[str] = mapped_column(String(64), nullable=False)
+    stream_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    acked_through: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    highest_seen: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pending_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pending_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cursor_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    source_cursor_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class RuntimeProjectionRecord(Base):
+    __tablename__ = "runtime_projections"
+    __table_args__ = (
+        CheckConstraint("generation >= 1", name="ck_runtime_projections_generation"),
+        CheckConstraint("revision >= 0", name="ck_runtime_projections_revision"),
+        Index(
+            "ix_runtime_projections_attention",
+            "space_id",
+            "attention_kind_state",
+            "attention_ack_state",
+            "updated_at",
+        ),
+        Index(
+            "ix_runtime_projections_execution",
+            "space_id",
+            "execution_state",
+            "updated_at",
+        ),
+        Index(
+            "ix_runtime_projections_connectivity",
+            "space_id",
+            "connectivity_state",
+            "updated_at",
+        ),
+        Index("ix_runtime_projections_next_expiry", "next_expiry_at"),
+    )
+
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_conversations.conversation_id"), primary_key=True
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    runtime_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_instances.runtime_id"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    control_state: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    control_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    control_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    control_observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    control_valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    execution_state: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    execution_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    execution_valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attention_kind_state: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    attention_kind_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attention_kind_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attention_kind_observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attention_kind_valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attention_ack_state: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    attention_ack_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attention_ack_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attention_ack_observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attention_ack_valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attention_request_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    connectivity_state: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    connectivity_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    connectivity_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    connectivity_observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    connectivity_valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    health_state: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    health_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    health_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    health_observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    health_valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_expiry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class RuntimeCapability(Base):
+    __tablename__ = "runtime_capabilities"
+    __table_args__ = (
+        CheckConstraint("generation >= 1", name="ck_runtime_capabilities_generation"),
+        CheckConstraint(
+            "availability IN ('known', 'unavailable', 'unknown')",
+            name="ck_runtime_capabilities_availability",
+        ),
+        Index(
+            "ix_runtime_capabilities_key_availability_expiry",
+            "space_id",
+            "capability_key",
+            "availability",
+            "valid_until",
+        ),
+        Index(
+            "ix_runtime_capabilities_runtime",
+            "space_id",
+            "runtime_id",
+            "generation",
+        ),
+    )
+
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), primary_key=True, nullable=False, index=True
+    )
+    runtime_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_instances.runtime_id"), primary_key=True, nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=False)
+    capability_key: Mapped[str] = mapped_column(String(120), primary_key=True, nullable=False)
+    value_json: Mapped[str] = mapped_column(Text, nullable=False)
+    value_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    availability: Mapped[str] = mapped_column(String(16), nullable=False)
+    winning_event_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    winning_source: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
 class Memory(Base):
