@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.json import dumps_json, loads_json
 from app.models import Job, ProviderSnapshot, Worker, utcnow
 from app.routers.internal import _assert_worker_binding
+from app.routers.internal import _runtime_limits
+from app.runtime_compat import RuntimeCompatibilityService, run_shadow_operation
 from app.schemas import ProviderSnapshotsIn
 from app.services import provider_snapshot_out, job_out
 
@@ -98,6 +100,7 @@ def logout_provider(
 @router.post("/api/internal/providers/snapshot")
 def publish_provider_snapshots(
     payload: ProviderSnapshotsIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -132,5 +135,16 @@ def publish_provider_snapshots(
         snapshot.fetched_at = item.fetched_at or now
         snapshot.updated_at = now
         saved.append(snapshot)
+    run_shadow_operation(
+        db,
+        enabled=request.app.state.settings.runtime_fabric_shadow_enabled,
+        space_id=worker.space_id,
+        worker_id=worker.worker_id,
+        operation="provider_snapshot",
+        callback=lambda: RuntimeCompatibilityService(
+            db,
+            limits=_runtime_limits(request),
+        ).observe_provider_snapshots(worker, payload.providers),
+    )
     db.commit()
     return {"items": [provider_snapshot_out(item) for item in saved]}

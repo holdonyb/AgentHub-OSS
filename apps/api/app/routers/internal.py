@@ -23,6 +23,7 @@ from app.runtime_fabric_service import (
     RuntimeFabricService,
     RuntimeOpenCommand,
 )
+from app.runtime_compat import RuntimeCompatibilityService, run_shadow_operation
 from app.schemas import (
     ClaimJobIn,
     CompleteJobIn,
@@ -606,6 +607,7 @@ def fail_job(
 @router.post("/api/internal/sessions/discovered")
 def discovered_sessions(
     payload: DiscoveredSessionsIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -618,6 +620,18 @@ def discovered_sessions(
         if item.worker_id != worker.worker_id:
             raise HTTPException(status_code=400, detail={"message": "Discovered session worker mismatch", "code": "SESSION_WORKER_MISMATCH"})
         sessions.append(upsert_session(db, item, space_id=worker.space_id))
+    for session in sessions:
+        run_shadow_operation(
+            db,
+            enabled=request.app.state.settings.runtime_fabric_shadow_enabled,
+            space_id=worker.space_id,
+            worker_id=worker.worker_id,
+            operation="session_discovery",
+            callback=lambda session=session: RuntimeCompatibilityService(
+                db,
+                limits=_runtime_limits(request),
+            ).observe_session(session),
+        )
     write_event(
         db,
         space_id=worker.space_id,

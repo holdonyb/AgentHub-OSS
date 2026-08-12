@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import and_, or_
 
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.models import AgentSession, AgentTimeline
 from app.routers.internal import _assert_worker_binding
+from app.routers.internal import _runtime_limits
+from app.runtime_compat import RuntimeCompatibilityService, run_shadow_operation
 from app.schemas import TimelinePublishIn
 from app.services import (
     ensure_codex_plan_exit_permission_from_timeline,
@@ -82,6 +84,7 @@ def get_session_timeline(
 def publish_session_timeline(
     session_id: str,
     payload: TimelinePublishIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -95,5 +98,16 @@ def publish_session_timeline(
     sync_session_from_timeline(db, session)
     expire_pending_permissions_superseded_by_timeline(db, session, saved)
     ensure_codex_plan_exit_permission_from_timeline(db, session, saved)
+    run_shadow_operation(
+        db,
+        enabled=request.app.state.settings.runtime_fabric_shadow_enabled,
+        space_id=worker.space_id,
+        worker_id=worker.worker_id,
+        operation="timeline_publish",
+        callback=lambda: RuntimeCompatibilityService(
+            db,
+            limits=_runtime_limits(request),
+        ).observe_timeline(session, saved, replace=payload.replace),
+    )
     db.commit()
     return {"items": [timeline_item_out(item) for item in saved]}

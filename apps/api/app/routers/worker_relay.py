@@ -176,23 +176,34 @@ def fail_job_public(job_id: str, payload: FailJobIn, db: DbSession, actor: Actor
 
 
 @router.post("/api/worker/sessions/discovered")
-def discovered_sessions_public(payload: DiscoveredSessionsIn, db: DbSession, actor: Actor = Depends(require_worker)):
-    return discovered_sessions_internal(payload, db=db, actor=actor)
+def discovered_sessions_public(
+    payload: DiscoveredSessionsIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    return discovered_sessions_internal(payload, request, db=db, actor=actor)
 
 
 @router.post("/api/worker/providers/snapshot")
-def publish_provider_snapshots_public(payload: ProviderSnapshotsIn, db: DbSession, actor: Actor = Depends(require_worker)):
-    return publish_provider_snapshots(payload, db=db, actor=actor)
+def publish_provider_snapshots_public(
+    payload: ProviderSnapshotsIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    return publish_provider_snapshots(payload, request, db=db, actor=actor)
 
 
 @router.post("/api/worker/sessions/{session_id}/timeline")
 def publish_session_timeline_public(
     session_id: str,
     payload: TimelinePublishIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
-    return publish_session_timeline(session_id, payload, db=db, actor=actor)
+    return publish_session_timeline(session_id, payload, request, db=db, actor=actor)
 
 
 @router.post("/api/worker/permissions/requested")

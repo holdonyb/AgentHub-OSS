@@ -35,3 +35,17 @@ def test_settings_accept_operator_friendly_cors_origin_values(
 def test_runtime_fabric_settings_reject_incoherent_safety_bounds(overrides: dict[str, int]) -> None:
     with pytest.raises(ValueError, match="Runtime Fabric"):
         Settings(_env_file=None, **overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"runtime_fabric_max_pending_events": 257},
+        {"runtime_fabric_max_pending_bytes": 1024 * 1024 + 1},
+    ],
+)
+def test_runtime_fabric_settings_cannot_exceed_persisted_cursor_bounds(
+    overrides: dict[str, int],
+) -> None:
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, **overrides)

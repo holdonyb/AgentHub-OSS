@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T03:44:07Z",
+  "generated_at": "2026-08-12T04:15:21Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "87b5796b285b83b555ee1bb43bfe391de208485c",
+    "head": "5a2de4b69465a9d3a0be1b3cb1bae620addebae2",
     "dirty_paths": []
   },
   "versions": {
@@ -115,6 +115,15 @@ oversized bodies before handlers, return stable errors, redact lease tokens, and
 apply runtime-specific rate limits. Enabled test instances prove private/relay
 parity; existing deployments receive `RUNTIME_FABRIC_DISABLED` until negotiation is
 explicitly enabled in a later rollout gate.
+
+The fifth checkpoint adds a separate default-off shadow flag for old worker
+discovery, timeline, and provider snapshot writes. The compatibility adapter emits
+bounded lowest-authority observations without changing legacy responses or owning
+the legacy transaction, preserves canonical writer provenance, retains structured
+timeline winners, and records only payload-free mismatch/failure classifications.
+Disabling shadow and event ingestion leaves the 1.0 write path usable and retains
+the append-only ledger for audit and replay. No canonical projection is written
+back into `agent_sessions` while this slice remains shadow-only.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,

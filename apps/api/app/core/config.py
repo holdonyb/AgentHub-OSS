@@ -26,11 +26,12 @@ class Settings(BaseSettings):
     heartbeat_offline_seconds: Annotated[int, Field(ge=1)] = 180
     claimed_job_stale_seconds: Annotated[int, Field(ge=1)] = 900
     runtime_fabric_enabled: bool = False
+    runtime_fabric_shadow_enabled: bool = False
     runtime_fabric_max_events_per_batch: Annotated[int, Field(ge=1, le=1000)] = 100
     runtime_fabric_max_event_bytes: Annotated[int, Field(ge=256, le=1024 * 1024)] = 64 * 1024
     runtime_fabric_max_batch_bytes: Annotated[int, Field(ge=1024, le=16 * 1024 * 1024)] = 256 * 1024
-    runtime_fabric_max_pending_events: Annotated[int, Field(ge=1, le=4096)] = 256
-    runtime_fabric_max_pending_bytes: Annotated[int, Field(ge=1024, le=64 * 1024 * 1024)] = 1024 * 1024
+    runtime_fabric_max_pending_events: Annotated[int, Field(ge=1, le=256)] = 256
+    runtime_fabric_max_pending_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 1024 * 1024
     runtime_fabric_state_ttl_seconds: Annotated[int, Field(ge=30, le=300)] = 90
     runtime_fabric_capability_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 300
     runtime_fabric_lease_renew_seconds: Annotated[int, Field(ge=30, le=3600)] = 180
