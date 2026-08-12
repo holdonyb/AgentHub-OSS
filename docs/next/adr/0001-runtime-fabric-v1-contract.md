@@ -1,6 +1,6 @@
 # ADR-0001: Runtime Fabric v1 Contract
 
-Status: Proposed — requires explicit review before implementation
+Status: Accepted — Decisions 1–7 approved by the user on 2026-08-12
 
 Date: 2026-08-12
 
@@ -313,9 +313,10 @@ Costs and risks:
 
 ## Review outcome
 
-Approval must record `Accept`, `Accept with changes`, or `Reject` for Decisions 1–7.
-Implementation begins only after all seven have a recorded outcome and the
-acceptance contract linked below is agreed.
+Decisions 1–7 were accepted without changes on 2026-08-12. P1 implementation may
+proceed test-first in the isolated `feature/runtime-fabric-v1` worktree. Production
+migration and deployment remain gated by the P0 backup, schema-adoption, artifact,
+health, canary, and rollback requirements.
 
 Review supplements:
 

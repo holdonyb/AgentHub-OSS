@@ -77,11 +77,20 @@ product code or production state:
 - [P1 schema, concurrency, and security contract](docs/next/2026-08-12-p1-runtime-fabric-schema-security.md)
 - [approval-gated P1 implementation plan](docs/superpowers/plans/2026-08-12-runtime-fabric-p1.md)
 
-P1 remains at the design-review gate. The recommended contract separates runtime
+ADR-0001 Decisions 1–7 were accepted on 2026-08-12 and P1 implementation is active
+in the isolated `feature/runtime-fabric-v1` worktree. The contract separates runtime
 generation from worker producer epoch, uses a hashed writer lease, accepts only
 schema/source-authorized events, and defines field-specific state precedence,
 bounded gap handling, mixed-version fallback, and behavior rollback. Product code
-and production state remain unchanged until Decisions 1–7 are approved.
+changes remain feature-disabled until their own tests pass; production state remains
+unchanged until the P0 rollout gates are satisfied.
+
+The first P1 checkpoint adds only the pure, immutable Runtime Fabric reducer and
+its contract tests. It has no database tables, routes, worker negotiation, or read
+path activation. The reducer covers field-specific precedence, generation and
+producer-epoch fences, causal sequence handling, terminal-generation protection,
+permission request identity, expiry-to-unknown, capability authority, and timeline
+downgrade prevention.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
