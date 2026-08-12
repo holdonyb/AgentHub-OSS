@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import FrozenInstanceError, asdict
 
 import pytest
@@ -114,6 +115,15 @@ def test_canonical_envelope_hash_rejects_non_finite_numbers(value: float) -> Non
 
 def test_canonical_envelope_hash_rejects_invalid_unicode() -> None:
     value = json.loads('{"unicode":"\\ud800"}')
+
+    with pytest.raises(WorkGraphContractError, match="canonical JSON"):
+        canonical_sha256(value)
+
+
+def test_canonical_envelope_hash_rejects_excessively_deep_json() -> None:
+    value: object = None
+    for _ in range(sys.getrecursionlimit() + 50):
+        value = [value]
 
     with pytest.raises(WorkGraphContractError, match="canonical JSON"):
         canonical_sha256(value)

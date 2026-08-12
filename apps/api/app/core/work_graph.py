@@ -61,8 +61,8 @@ class WorkGraphLimits:
 def canonical_sha256(value: object) -> str:
     """Hash a value using the Work Graph canonical JSON encoding."""
 
-    _reject_non_string_object_keys(value)
     try:
+        _reject_non_string_object_keys(value)
         body = json.dumps(
             value,
             ensure_ascii=False,
@@ -71,7 +71,7 @@ def canonical_sha256(value: object) -> str:
             allow_nan=False,
         )
         return hashlib.sha256(body.encode("utf-8")).hexdigest()
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise WorkGraphContractError("value is not canonical JSON") from exc
 
 
