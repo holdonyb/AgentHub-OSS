@@ -14,6 +14,12 @@ from typing import Any, Protocol
 from agenthub_worker.executor import execute_job
 from agenthub_worker.paths import normalize_workspace_root
 from agenthub_worker.providers import provider_snapshots_from_capabilities
+from agenthub_worker.runtime_events import (
+    RuntimeConversationIdentity,
+    RuntimeEventOutbox,
+    RuntimeEventPublisher,
+    RuntimeOutboxBounds,
+)
 
 SESSION_DISCOVERY_BATCH_SIZE = 25
 MAX_DISCOVERY_PAYLOAD_BYTES = 700_000
@@ -37,6 +43,20 @@ class WorkerClient(Protocol):
     def publish_provider_snapshots(self, providers: list[dict[str, Any]]) -> None: ...
 
     def publish_timeline(self, session_id: str, items: list[dict[str, Any]], *, replace: bool = False) -> None: ...
+
+    def open_runtime(
+        self,
+        payload: dict[str, Any],
+        *,
+        previous_lease_token: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def publish_runtime_events(
+        self,
+        payload: dict[str, Any],
+        *,
+        lease_token: str,
+    ) -> dict[str, Any]: ...
 
     def request_permission(self, permission: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -76,6 +96,8 @@ class WorkerRuntime:
     max_concurrent_jobs: int = 2
     job_poll_interval_seconds: float = 5.0
     heartbeat_interval_seconds: float = 30.0
+    runtime_event_state_dir: Path | None = None
+    runtime_outbox_bounds: dict[str, int] | None = None
 
     def __post_init__(self) -> None:
         self.max_concurrent_jobs = self._normalize_max_concurrent_jobs(self.max_concurrent_jobs)
@@ -90,6 +112,20 @@ class WorkerRuntime:
         self._heartbeat_poller_thread: threading.Thread | None = None
         self._published_timeline_digests: dict[str, str] = {}
         self._pending_max_concurrent_jobs: int | None = None
+        self.runtime_fabric_enabled = False
+        self.runtime_fabric_settings: dict[str, Any] = {}
+        self._runtime_fabric_suppressed_until = 0.0
+        self.runtime_event_outbox: RuntimeEventOutbox | None = None
+        self.runtime_event_publisher: RuntimeEventPublisher | None = None
+        if self.runtime_event_state_dir is not None:
+            bounds = RuntimeOutboxBounds(**(self.runtime_outbox_bounds or {}))
+            self.runtime_event_outbox = RuntimeEventOutbox(self.runtime_event_state_dir, bounds=bounds)
+            self.runtime_event_publisher = RuntimeEventPublisher(
+                self.client,
+                self.runtime_event_outbox,
+                worker_id=self.worker_id,
+                unsupported_callback=self.handle_runtime_transport_failure,
+            )
 
     @staticmethod
     def _normalize_max_concurrent_jobs(value: Any) -> int:
@@ -122,6 +158,72 @@ class WorkerRuntime:
             self._set_max_concurrent_jobs(next_max)
         self.job_poll_interval_seconds = next_job_poll
         self.heartbeat_interval_seconds = next_heartbeat
+
+    def _apply_runtime_fabric_advertisement(self, advertisement: Any) -> None:
+        self.runtime_fabric_enabled = False
+        self.runtime_fabric_settings = {}
+        if time.monotonic() < self._runtime_fabric_suppressed_until:
+            return
+        if not isinstance(advertisement, dict) or advertisement.get("enabled") is not True:
+            return
+        if advertisement.get("protocol_version") != "1":
+            return
+        limits = advertisement.get("limits")
+        schemas = advertisement.get("supported_payload_schemas")
+        ttl_seconds = advertisement.get("ttl_seconds")
+        required_limits = {
+            "max_events_per_batch",
+            "max_event_bytes",
+            "max_batch_bytes",
+            "max_pending_events",
+            "max_pending_bytes",
+        }
+        if (
+            not isinstance(limits, dict)
+            or not required_limits.issubset(limits)
+            or any(not isinstance(limits[key], int) or limits[key] < 1 for key in required_limits)
+            or not isinstance(schemas, list)
+            or not schemas
+            or any(not isinstance(schema, str) or not schema for schema in schemas)
+            or not isinstance(ttl_seconds, dict)
+        ):
+            return
+        self.runtime_fabric_enabled = True
+        self.runtime_fabric_settings = {
+            "enabled": True,
+            "protocol_version": "1",
+            "supported_payload_schemas": list(schemas),
+            "limits": {key: int(limits[key]) for key in required_limits},
+            "ttl_seconds": dict(ttl_seconds),
+        }
+
+    def disable_runtime_fabric(self) -> None:
+        self.runtime_fabric_enabled = False
+        self.runtime_fabric_settings = {}
+
+    def handle_runtime_transport_failure(self, status_code: int) -> None:
+        if status_code not in {404, 426}:
+            return
+        self._runtime_fabric_suppressed_until = time.monotonic() + max(
+            300.0,
+            self.heartbeat_interval_seconds * 2,
+        )
+        self.disable_runtime_fabric()
+
+    def queue_runtime_event(
+        self,
+        identity: RuntimeConversationIdentity,
+        stream_id: str,
+        event: dict[str, Any],
+    ) -> None:
+        if self.runtime_event_publisher is None:
+            return
+        self.runtime_event_publisher.enqueue(identity, stream_id, event)
+
+    def flush_runtime_events(self, identity: RuntimeConversationIdentity) -> int:
+        if not self.runtime_fabric_enabled or self.runtime_event_publisher is None:
+            return 0
+        return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
 
     def _drain_jobs(self) -> None:
         if self.background_jobs:
@@ -212,12 +314,19 @@ class WorkerRuntime:
         capabilities = self.discover_capabilities()
         workspace_roots = [normalize_workspace_root(str(root)) for root in self.workspace_roots]
         reachable_backends = [name for name, available in capabilities.items() if available]
+        advertised_capabilities = dict(capabilities)
+        if self.runtime_event_outbox is not None:
+            advertised_capabilities["runtime_events_v1"] = True
+        outbox_degraded = (
+            self.runtime_event_outbox is not None
+            and self.runtime_event_outbox.health()["status"] == "degraded"
+        )
         response = self.client.heartbeat(
             {
-                "status": "online" if reachable_backends else "degraded",
+                "status": "online" if reachable_backends and not outbox_degraded else "degraded",
                 "reachable_backends": reachable_backends,
                 "workspace_roots": workspace_roots,
-                "capabilities": capabilities,
+                "capabilities": advertised_capabilities,
                 "active_job_ids": self._active_job_ids_snapshot(),
             }
         )
@@ -230,6 +339,9 @@ class WorkerRuntime:
                 if isinstance(worker_payload, dict) and isinstance(worker_payload.get("runtime_settings"), dict):
                     runtime_settings = worker_payload.get("runtime_settings")
         self._apply_runtime_settings(runtime_settings)
+        self._apply_runtime_fabric_advertisement(
+            response.get("runtime_fabric") if isinstance(response, dict) else None
+        )
         return capabilities
 
     def _set_max_concurrent_jobs(self, desired: int) -> None:
@@ -283,6 +395,8 @@ class WorkerRuntime:
             self._executor.shutdown(wait=wait)
             if wait:
                 self._collect_finished_jobs()
+        if self.runtime_event_outbox is not None:
+            self.runtime_event_outbox.close()
         close_client = getattr(self.client, "close", None)
         if callable(close_client):
             close_client()

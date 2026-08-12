@@ -12,6 +12,7 @@ from app.routers.internal import (
     _assert_worker_binding,
     _recover_orphaned_running_jobs,
     _recover_stale_running_jobs,
+    _runtime_fabric_advertisement,
     claim_job as claim_job_internal,
     complete_job as complete_job_internal,
     discovered_sessions as discovered_sessions_internal,
@@ -112,7 +113,12 @@ def enroll_worker(payload: WorkerEnrollIn, db: DbSession):
 
 
 @router.post("/api/worker/heartbeat")
-def heartbeat_public(payload: WorkerHeartbeatIn, db: DbSession, actor: Actor = Depends(require_worker)):
+def heartbeat_public(
+    payload: WorkerHeartbeatIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
     worker = actor.worker
     assert worker is not None
     worker.status = payload.status
@@ -149,7 +155,11 @@ def heartbeat_public(payload: WorkerHeartbeatIn, db: DbSession, actor: Actor = D
     )
     db.commit()
     space_id = worker.space_id or actor.space_id or ensure_default_space(db).space_id
-    return {"worker": worker_out(worker), "runtime_settings": get_worker_runtime_defaults(db, space_id=space_id)}
+    return {
+        "worker": worker_out(worker),
+        "runtime_settings": get_worker_runtime_defaults(db, space_id=space_id),
+        "runtime_fabric": _runtime_fabric_advertisement(request),
+    }
 
 
 @router.post("/api/worker/jobs/claim")

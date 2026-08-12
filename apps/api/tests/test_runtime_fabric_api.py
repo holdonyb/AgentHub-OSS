@@ -612,3 +612,45 @@ def test_runtime_api_is_hidden_while_feature_flag_is_disabled(client: TestClient
 
     assert response.status_code == 404
     assert response.json()["detail"]["code"] == "RUNTIME_FABRIC_DISABLED"
+
+
+@pytest.mark.parametrize("prefix", ROUTE_PREFIXES)
+def test_heartbeat_explicitly_advertises_runtime_fabric_contract(
+    runtime_api_client: TestClient,
+    prefix: str,
+) -> None:
+    worker_id, headers = _prepare_worker(runtime_api_client)
+    path = (
+        f"/api/workers/{worker_id}/heartbeat"
+        if prefix == "/api/internal"
+        else "/api/worker/heartbeat"
+    )
+
+    response = runtime_api_client.post(
+        path,
+        headers=headers,
+        json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+    )
+
+    assert response.status_code == 200, response.text
+    advertised = response.json()["runtime_fabric"]
+    assert advertised["enabled"] is True
+    assert advertised["protocol_version"] == "1"
+    assert "execution.changed.v1" in advertised["supported_payload_schemas"]
+    assert advertised["limits"]["max_events_per_batch"] == 100
+    assert advertised["ttl_seconds"] == {"structured_state": 90, "capability": 300}
+
+
+def test_heartbeat_advertises_runtime_fabric_disabled_without_hiding_legacy_worker_api(
+    client: TestClient,
+) -> None:
+    worker_id, headers = _prepare_worker(client)
+
+    response = client.post(
+        f"/api/workers/{worker_id}/heartbeat",
+        headers=headers,
+        json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["runtime_fabric"]["enabled"] is False

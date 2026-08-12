@@ -1036,11 +1036,11 @@ class RuntimeFabricService:
             )
         )
         if producer_existing is not None:
-            if (
-                producer_existing.producer_epoch == batch.producer_epoch
-                and producer_existing.stream_id == batch.stream_id
-                and producer_existing.producer_seq == event.seq
-                and self._same_event(producer_existing, event, payload_sha256, require_producer_id=True)
+            if self._same_event(
+                producer_existing,
+                event,
+                payload_sha256,
+                require_producer_id=True,
             ):
                 return True
             self._reject_idempotency_conflict(batch)
@@ -1077,6 +1077,15 @@ class RuntimeFabricService:
             and existing.payload_sha256 == payload_sha256
             and existing.payload_schema == event.payload_schema
             and existing.event_type == event.event_type
+            and existing.source == event.source
+            and (
+                not require_producer_id
+                or (
+                    existing.provider_event_id == event.provider_event_id
+                    and existing.provider_at == event.provider_at
+                    and existing.observed_at == event.observed_at
+                )
+            )
         )
 
     def _reject_idempotency_conflict(self, batch: RuntimeEventBatch) -> None:

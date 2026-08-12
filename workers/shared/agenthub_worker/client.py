@@ -155,6 +155,37 @@ class AgentHubClient:
         response = self._post(path, json={"worker_id": self.worker_id, "items": items, "replace": replace})
         response.raise_for_status()
 
+    def open_runtime(
+        self,
+        payload: dict[str, Any],
+        *,
+        previous_lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        path = self._worker_path("/api/internal/runtime/v1/open", "/api/worker/runtime/v1/open")
+        headers = self._headers()
+        if previous_lease_token:
+            headers["X-AgentHub-Runtime-Lease"] = previous_lease_token
+        response = self._post(path, json=payload, headers=headers)
+        response.raise_for_status()
+        body = response.json()
+        return body if isinstance(body, dict) else {}
+
+    def publish_runtime_events(
+        self,
+        payload: dict[str, Any],
+        *,
+        lease_token: str,
+    ) -> dict[str, Any]:
+        path = self._worker_path("/api/internal/runtime/v1/events", "/api/worker/runtime/v1/events")
+        response = self._post(
+            path,
+            json=payload,
+            headers={**self._headers(), "X-AgentHub-Runtime-Lease": lease_token},
+        )
+        response.raise_for_status()
+        body = response.json()
+        return body if isinstance(body, dict) else {}
+
     def request_permission(self, permission: dict[str, Any]) -> dict[str, Any]:
         path = self._worker_path("/api/internal/permissions/requested", "/api/worker/permissions/requested")
         response = self._post(path, json={"worker_id": self.worker_id, "permission": permission})

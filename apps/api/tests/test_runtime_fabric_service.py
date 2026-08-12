@@ -267,6 +267,35 @@ def test_new_producer_epoch_reattaches_only_with_the_current_lease(
     assert active_lease.token_hash == hash_token("rwl_second-token")
 
 
+def test_new_epoch_can_replay_unacknowledged_event_by_stable_producer_event_id(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        first = service.open(_command())
+        event = _event(1, "running", event_id="durable-event-1", provider_event_id=None)
+        service.accept_events(_batch(first, event), lease_token=first.lease_token)
+        reattached = service.open(
+            _command(
+                producer_epoch=EPOCH_2,
+                previous_runtime_id=first.runtime_id,
+                previous_generation=first.generation,
+            ),
+            previous_lease_token=first.lease_token,
+        )
+
+        replay = service.accept_events(
+            _batch(reattached, event, producer_epoch=EPOCH_2),
+            lease_token=reattached.lease_token,
+        )
+        rows = db.scalars(select(RuntimeEventRecord)).all()
+
+    assert replay.status == "duplicate"
+    assert replay.acked_through == 1
+    assert replay.duplicate_sequences == (1,)
+    assert len(rows) == 1
+
+
 def test_unproven_new_epoch_fences_old_runtime_and_issues_new_generation(
     runtime_session_factory: sessionmaker[Session],
 ) -> None:
@@ -819,7 +848,7 @@ def test_expired_lease_is_revoked_before_new_generation_lease_is_issued(
 ) -> None:
     with runtime_session_factory() as db:
         service = _service(db)
-        first = service.open(_command())
+        service.open(_command())
         service.clock = lambda: NOW + timedelta(minutes=6)
         second = service.open(_command(producer_epoch=EPOCH_2))
         leases = db.scalars(

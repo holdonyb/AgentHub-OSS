@@ -12,7 +12,11 @@ from app.core.security import generate_token, hash_token
 from app.core.settings_store import default_worker_runtime_defaults, get_worker_runtime_defaults
 from app.core.spaces import ensure_default_space
 from app.models import Worker, WorkerEnrollment, utcnow
-from app.routers.internal import _recover_orphaned_running_jobs, _recover_stale_running_jobs
+from app.routers.internal import (
+    _recover_orphaned_running_jobs,
+    _recover_stale_running_jobs,
+    _runtime_fabric_advertisement,
+)
 from app.schemas import WorkerEnrollmentCreateIn, WorkerHeartbeatIn, WorkerRegisterIn, WorkerRuntimeSettingsPatchIn
 from app.services import worker_out
 
@@ -133,6 +137,7 @@ def register_worker(payload: WorkerRegisterIn, request: Request, db: DbSession):
 def heartbeat_worker(
     worker_id: str,
     payload: WorkerHeartbeatIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -172,7 +177,11 @@ def heartbeat_worker(
         payload={"status": worker.status, "transport_state": worker.transport_state},
     )
     db.commit()
-    return {"worker": worker_out(worker), "runtime_settings": runtime_defaults}
+    return {
+        "worker": worker_out(worker),
+        "runtime_settings": runtime_defaults,
+        "runtime_fabric": _runtime_fabric_advertisement(request),
+    }
 
 
 @router.get("/api/workers")

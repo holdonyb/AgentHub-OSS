@@ -120,6 +120,26 @@ def _runtime_limits(request: Request) -> RuntimeFabricLimits:
     )
 
 
+def _runtime_fabric_advertisement(request: Request) -> dict[str, object]:
+    limits = _runtime_limits(request)
+    return {
+        "enabled": bool(request.app.state.settings.runtime_fabric_enabled),
+        "protocol_version": "1",
+        "supported_payload_schemas": sorted([*STATE_SCHEMAS, CAPABILITY_SCHEMA]),
+        "limits": {
+            "max_events_per_batch": limits.max_events_per_batch,
+            "max_event_bytes": limits.max_event_bytes,
+            "max_batch_bytes": limits.max_batch_bytes,
+            "max_pending_events": limits.max_pending_events,
+            "max_pending_bytes": limits.max_pending_bytes,
+        },
+        "ttl_seconds": {
+            "structured_state": limits.state_ttl_seconds,
+            "capability": limits.capability_ttl_seconds,
+        },
+    }
+
+
 def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
     now = utcnow()
     schedules = (

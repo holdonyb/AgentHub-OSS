@@ -15,6 +15,20 @@ import agenthub_worker.runtime as runtime_module
 import agenthub_worker.discovery as discovery_module
 from agenthub_worker.providers import AgentProvider
 from agenthub_worker.runtime import WorkerRuntime
+from agenthub_worker.runtime_events import RuntimeOutboxFull
+
+
+def _event(event_id: str) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "provider_event_id": f"provider-{event_id}",
+        "event_type": "execution.changed",
+        "source": "provider_structured",
+        "payload_schema": "execution.changed.v1",
+        "provider_at": None,
+        "observed_at": "2026-08-12T01:00:00Z",
+        "payload": {"execution": "running"},
+    }
 
 
 class FakeClient:
@@ -100,6 +114,128 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
     assert client.published_sessions[0][0]["worker_id"] == "test-worker"
     assert client.published_providers[0][0]["backend"] == "codex"
     assert client.published_providers[0][0]["status"] == "ready"
+
+
+def test_worker_advertises_runtime_events_flat_capability_and_requires_server_opt_in(
+    tmp_path: Path,
+) -> None:
+    client = FakeClient(
+        heartbeat_worker={"worker_id": "test-worker"},
+    )
+    runtime = WorkerRuntime(
+        client=client,
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+    )
+
+    runtime.heartbeat_once()
+
+    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "runtime_events_v1": True}
+    assert client.heartbeats[-1]["reachable_backends"] == ["codex"]
+    assert runtime.runtime_fabric_enabled is False
+    runtime.shutdown()
+
+
+def test_worker_applies_only_explicit_enabled_runtime_fabric_advertisement(tmp_path: Path) -> None:
+    class RuntimeServerClient(FakeClient):
+        def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.heartbeats.append(payload)
+            return {
+                "worker": {"worker_id": "test-worker"},
+                "runtime_fabric": {
+                    "enabled": True,
+                    "protocol_version": "1",
+                    "supported_payload_schemas": ["execution.changed.v1"],
+                    "limits": {
+                        "max_events_per_batch": 25,
+                        "max_event_bytes": 4096,
+                        "max_batch_bytes": 8192,
+                        "max_pending_events": 8,
+                        "max_pending_bytes": 16384,
+                    },
+                    "ttl_seconds": {"structured_state": 120, "capability": 600},
+                },
+            }
+
+    runtime = WorkerRuntime(
+        client=RuntimeServerClient(),
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+    )
+
+    runtime.heartbeat_once()
+
+    assert runtime.runtime_fabric_enabled is True
+    assert runtime.runtime_fabric_settings["limits"]["max_events_per_batch"] == 25
+    runtime.shutdown()
+
+
+def test_runtime_endpoint_404_suppresses_reprobe_across_heartbeats(tmp_path: Path) -> None:
+    class RuntimeServerClient(FakeClient):
+        def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.heartbeats.append(payload)
+            return {
+                "worker": {"worker_id": "test-worker"},
+                "runtime_fabric": {
+                    "enabled": True,
+                    "protocol_version": "1",
+                    "supported_payload_schemas": ["execution.changed.v1"],
+                    "limits": {
+                        "max_events_per_batch": 25,
+                        "max_event_bytes": 4096,
+                        "max_batch_bytes": 8192,
+                        "max_pending_events": 8,
+                        "max_pending_bytes": 16384,
+                    },
+                    "ttl_seconds": {"structured_state": 120, "capability": 600},
+                },
+            }
+
+    runtime = WorkerRuntime(
+        client=RuntimeServerClient(),
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+    )
+    runtime.heartbeat_once()
+    assert runtime.runtime_fabric_enabled is True
+
+    runtime.handle_runtime_transport_failure(404)
+    runtime.heartbeat_once()
+
+    assert runtime.runtime_fabric_enabled is False
+    runtime.shutdown()
+
+
+def test_degraded_outbox_surfaces_degraded_worker_health(tmp_path: Path) -> None:
+    client = FakeClient()
+    runtime = WorkerRuntime(
+        client=client,
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+        runtime_outbox_bounds={"max_events": 1, "max_disk_bytes": 4096, "max_event_bytes": 2048},
+    )
+    assert runtime.runtime_event_outbox is not None
+    runtime.runtime_event_outbox.enqueue("conversation-1", "provider-events", _event("event-1"))
+    with pytest.raises(RuntimeOutboxFull):
+        runtime.runtime_event_outbox.enqueue("conversation-1", "provider-events", _event("event-2"))
+
+    runtime.heartbeat_once()
+
+    assert client.heartbeats[-1]["status"] == "degraded"
+    assert client.heartbeats[-1]["capabilities"]["runtime_events_v1"] is True
+    runtime.shutdown()
 
 
 def test_worker_runtime_marks_discovery_publication_after_summary_and_timeline_succeed() -> None:

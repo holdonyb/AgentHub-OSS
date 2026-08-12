@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T04:15:21Z",
+  "generated_at": "2026-08-12T04:36:43Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "5a2de4b69465a9d3a0be1b3cb1bae620addebae2",
+    "head": "5b5da08cb038cb46bb1e567cc49653cd5f512ba6",
     "dirty_paths": []
   },
   "versions": {
@@ -124,6 +124,15 @@ timeline winners, and records only payload-free mismatch/failure classifications
 Disabling shadow and event ingestion leaves the 1.0 write path usable and retains
 the append-only ledger for audit and replay. No canonical projection is written
 back into `agent_sessions` while this slice remains shadow-only.
+
+The sixth checkpoint adds explicit heartbeat negotiation and a bounded durable
+worker outbox. Workers advertise flat `runtime_events_v1`, activate only from a
+valid enabled server contract, and cool down after `404/426`. Windows, Linux, and
+macOS store the single-writer atomic outbox beside their worker credential state;
+unsent events, runtime proof, and lease continuity survive restart without entering
+logs or health payloads. ACK loss and `5xx` replay identically, a new process uses a
+new producer epoch, stable event IDs deduplicate across proven reattach, and an
+unproven generation change retains events while surfacing degraded health.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,

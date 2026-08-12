@@ -206,6 +206,7 @@ def main() -> None:
         max_concurrent_jobs=args.max_concurrent_jobs,
         job_poll_interval_seconds=args.job_poll_interval_seconds,
         heartbeat_interval_seconds=args.heartbeat_interval_seconds,
+        runtime_event_state_dir=token_path.parent / f"{token_path.stem}.runtime-events-v1",
     )
     if args.once:
         runtime.run_once()

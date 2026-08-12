@@ -98,6 +98,55 @@ def test_worker_client_reuses_one_http_connection_pool(monkeypatch) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("mode", "open_path", "events_path"),
+    [
+        ("private", "/api/internal/runtime/v1/open", "/api/internal/runtime/v1/events"),
+        ("public_relay", "/api/worker/runtime/v1/open", "/api/worker/runtime/v1/events"),
+    ],
+)
+def test_worker_client_runtime_transport_uses_mode_parity_and_lease_headers(
+    monkeypatch,
+    mode: str,
+    open_path: str,
+    events_path: str,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def post(self, url: str, **kwargs) -> httpx.Response:
+            calls.append((url, kwargs))
+            payload = {"runtime_id": "rtm-1"} if url.endswith("/open") else {"acked_through": 1}
+            return httpx.Response(200, request=httpx.Request("POST", url), json=payload)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    client = AgentHubClient(
+        "https://agenthub.example.com",
+        "worker-1",
+        "worker-token",
+        mode=mode,  # type: ignore[arg-type]
+    )
+
+    assert client.open_runtime({"worker_id": "worker-1"}, previous_lease_token="previous-lease") == {
+        "runtime_id": "rtm-1"
+    }
+    assert client.publish_runtime_events(
+        {"worker_id": "worker-1"},
+        lease_token="current-lease",
+    ) == {"acked_through": 1}
+
+    assert calls[0][0] == f"https://agenthub.example.com{open_path}"
+    assert calls[0][1]["headers"]["X-AgentHub-Runtime-Lease"] == "previous-lease"
+    assert calls[1][0] == f"https://agenthub.example.com{events_path}"
+    assert calls[1][1]["headers"]["X-AgentHub-Runtime-Lease"] == "current-lease"
+
+
 def test_worker_client_encodes_unicode_transfer_filename_header(monkeypatch, tmp_path: Path) -> None:
     captured_headers: dict[str, str] = {}
 
@@ -192,4 +241,3 @@ def test_worker_client_rejects_transfer_without_valid_server_checksum(
         client.download_transfer("xfr-test", destination)
 
     assert not destination.exists()
-
