@@ -48,6 +48,37 @@ class RuntimeConversationIdentity:
     adapter_version: str
     mode: str = "attach"
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conversation_key": self.conversation_key,
+            "provider": self.provider,
+            "provider_scope_ref": self.provider_scope_ref,
+            "provider_conversation_ref": self.provider_conversation_ref,
+            "provider_runtime_ref": self.provider_runtime_ref,
+            "compat_session_id": self.compat_session_id,
+            "adapter_name": self.adapter_name,
+            "adapter_version": self.adapter_version,
+            "mode": self.mode,
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "RuntimeConversationIdentity":
+        return cls(
+            conversation_key=str(value["conversation_key"]),
+            provider=str(value["provider"]),
+            provider_scope_ref=str(value["provider_scope_ref"]),
+            provider_conversation_ref=str(value["provider_conversation_ref"]),
+            provider_runtime_ref=(
+                str(value["provider_runtime_ref"])
+                if value.get("provider_runtime_ref") is not None
+                else None
+            ),
+            compat_session_id=str(value["compat_session_id"]),
+            adapter_name=str(value["adapter_name"]),
+            adapter_version=str(value["adapter_version"]),
+            mode=str(value.get("mode") or "attach"),
+        )
+
 
 def _canonical_bytes(value: Any) -> bytes:
     return json.dumps(
@@ -81,6 +112,8 @@ class RuntimeEventOutbox:
                 if self.state_path.stat().st_size > self.bounds.max_disk_bytes:
                     raise ValueError("Runtime outbox state exceeds its configured bound")
                 loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("version") == STATE_VERSION:
+                    loaded.setdefault("identities", {})
                 self._validate_state(loaded)
                 self._state = loaded
                 persisted_reason = loaded.get("degraded_reason")
@@ -253,6 +286,26 @@ class RuntimeEventOutbox:
         binding = self._state["bindings"].get(conversation_key)
         return deepcopy(binding) if isinstance(binding, dict) else None
 
+    def set_conversation_identity(self, identity: RuntimeConversationIdentity) -> None:
+        self._ensure_writable()
+        candidate = deepcopy(self._state)
+        candidate["identities"][identity.conversation_key] = identity.to_dict()
+        self._persist_candidate(candidate)
+
+    def pending_identities(self) -> list[RuntimeConversationIdentity]:
+        keys = {str(entry["conversation_key"]) for entry in self._state["entries"]}
+        identities: list[RuntimeConversationIdentity] = []
+        for key in sorted(keys):
+            value = self._state["identities"].get(key)
+            if not isinstance(value, dict):
+                self.mark_degraded("missing_conversation_identity")
+                continue
+            try:
+                identities.append(RuntimeConversationIdentity.from_dict(value))
+            except (KeyError, TypeError, ValueError):
+                self.mark_degraded("invalid_conversation_identity")
+        return identities
+
     def health(self) -> dict[str, Any]:
         serialized_bytes = len(_canonical_bytes(self._state))
         return {
@@ -290,6 +343,7 @@ class RuntimeEventOutbox:
             "previous_producer_epoch": None,
             "streams": {},
             "bindings": {},
+            "identities": {},
             "entries": [],
             "degraded_reason": None,
         }
@@ -304,7 +358,11 @@ class RuntimeEventOutbox:
             raise ValueError("unsupported Runtime outbox state")
         if not isinstance(state.get("entries"), list):
             raise ValueError("invalid Runtime outbox entries")
-        if not isinstance(state.get("streams"), dict) or not isinstance(state.get("bindings"), dict):
+        if (
+            not isinstance(state.get("streams"), dict)
+            or not isinstance(state.get("bindings"), dict)
+            or not isinstance(state.get("identities"), dict)
+        ):
             raise ValueError("invalid Runtime outbox maps")
         for entry in state["entries"]:
             if not isinstance(entry, dict) or not isinstance(entry.get("event"), dict):
@@ -421,6 +479,7 @@ class RuntimeEventPublisher:
         stream_id: str,
         event: dict[str, Any],
     ) -> None:
+        self.outbox.set_conversation_identity(identity)
         self.outbox.enqueue(identity.conversation_key, stream_id, event)
 
     def flush(

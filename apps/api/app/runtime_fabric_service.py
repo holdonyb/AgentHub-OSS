@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -16,11 +16,15 @@ from app.core.runtime_fabric import (
     CapabilityEvent,
     CapabilityState,
     FieldState,
+    Reduction,
     RuntimeEvent,
     RuntimeProjection,
+    TimelineItemEvent,
+    TimelineItemState,
     expire_projection,
     reduce_capability,
     reduce_event,
+    reduce_timeline_item,
 )
 from app.core.security import constant_time_equal, generate_token, hash_token
 from app.models import (
@@ -55,6 +59,7 @@ STATE_SCHEMAS = {
     "health.changed.v1": ("health.changed", "health", "health", {"adapter_diagnostic"}),
 }
 CAPABILITY_SCHEMA = "capability.changed.v1"
+TIMELINE_SCHEMA = "timeline.item.v1"
 CAPABILITY_REGISTRY = {
     "permission_events": "boolean",
     "runtime_heartbeat": "boolean",
@@ -546,11 +551,28 @@ class RuntimeFabricService:
             domain_projection = self._load_domain_projection(projection, lease.owner_producer_epoch)
             for row in contiguous_rows:
                 domain_event = self._domain_event(row)
-                reduction = (
-                    reduce_capability(domain_projection, domain_event, now=received_at)
-                    if isinstance(domain_event, CapabilityEvent)
-                    else reduce_event(domain_projection, domain_event, now=received_at)
-                )
+                if isinstance(domain_event, CapabilityEvent):
+                    reduction = reduce_capability(domain_projection, domain_event, now=received_at)
+                elif isinstance(domain_event, TimelineItemEvent):
+                    timeline_reduction = reduce_timeline_item(
+                        self._load_timeline_winner(
+                            runtime,
+                            domain_event.provider_item_id,
+                        ),
+                        domain_event,
+                        generation=runtime.generation,
+                        writer_producer_epoch=lease.owner_producer_epoch,
+                    )
+                    reduction = Reduction(
+                        projection=(
+                            replace(domain_projection, revision=domain_projection.revision + 1)
+                            if timeline_reduction.decision == "applied"
+                            else domain_projection
+                        ),
+                        decision=timeline_reduction.decision,
+                    )
+                else:
+                    reduction = reduce_event(domain_projection, domain_event, now=received_at)
                 if reduction.decision == "applied":
                     domain_projection = reduction.projection
                     row.fold_status = "folded"
@@ -904,7 +926,7 @@ class RuntimeFabricService:
         total_bytes = 0
         for event in batch.events:
             state_schema = STATE_SCHEMAS.get(event.payload_schema)
-            if state_schema is None and event.payload_schema != CAPABILITY_SCHEMA:
+            if state_schema is None and event.payload_schema not in {CAPABILITY_SCHEMA, TIMELINE_SCHEMA}:
                 self._reject_events(batch, "RUNTIME_SCHEMA_UNSUPPORTED", "Payload schema is not negotiated")
             if runtime.adapter_name != "codex-app-server":
                 self._reject_events(batch, "RUNTIME_SOURCE_NOT_GRANTED", "Source is not granted to this adapter")
@@ -952,7 +974,7 @@ class RuntimeFabricService:
                     self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "State payload is invalid")
                 if field == "attention_kind" and not str(event.payload.get("request_id", "")).strip():
                     self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "Attention request ID is required")
-            else:
+            elif event.payload_schema == CAPABILITY_SCHEMA:
                 if event.source != "provider_structured":
                     self._reject_events(
                         batch,
@@ -982,6 +1004,36 @@ class RuntimeFabricService:
                     self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "Capability value type is invalid")
                 if availability != "known" and value is not None:
                     self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "Unknown capability must not retain a value")
+            else:
+                if event.source not in {"provider_structured", "transcript_backfill"}:
+                    self._reject_events(
+                        batch,
+                        "RUNTIME_SOURCE_NOT_GRANTED",
+                        "Source is not granted to this adapter schema",
+                    )
+                if event.event_type != "timeline.item":
+                    self._reject_events(
+                        batch,
+                        "RUNTIME_EVENT_TYPE_MISMATCH",
+                        "Event type does not match its schema",
+                    )
+                if set(event.payload) != {"provider_item_id", "provider_revision", "text"}:
+                    self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "Timeline payload is invalid")
+                provider_item_id = event.payload.get("provider_item_id")
+                provider_revision = event.payload.get("provider_revision")
+                text_value = event.payload.get("text")
+                if (
+                    not isinstance(provider_item_id, str)
+                    or not provider_item_id.strip()
+                    or len(provider_item_id) > 320
+                    or not isinstance(text_value, str)
+                    or (
+                        provider_revision is not None
+                        and (not isinstance(provider_revision, int) or provider_revision < 0)
+                    )
+                    or (event.source == "provider_structured" and provider_revision is None)
+                ):
+                    self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "Timeline payload is invalid")
             try:
                 payload_json = json.dumps(
                     event.payload,
@@ -1100,6 +1152,8 @@ class RuntimeFabricService:
             return None
         if event.payload_schema == CAPABILITY_SCHEMA:
             return received_at + timedelta(seconds=self.limits.capability_ttl_seconds)
+        if event.payload_schema == TIMELINE_SCHEMA:
+            return None
         return received_at + timedelta(seconds=self.limits.state_ttl_seconds)
 
     def _load_domain_projection(
@@ -1169,7 +1223,7 @@ class RuntimeFabricService:
         )
 
     @staticmethod
-    def _domain_event(row: RuntimeEventRecord) -> RuntimeEvent | CapabilityEvent:
+    def _domain_event(row: RuntimeEventRecord) -> RuntimeEvent | CapabilityEvent | TimelineItemEvent:
         payload = json.loads(row.payload_json)
         if row.payload_schema == CAPABILITY_SCHEMA:
             return CapabilityEvent(
@@ -1186,6 +1240,20 @@ class RuntimeFabricService:
                 observed_at=row.observed_at,
                 valid_until=row.expires_at,
             )
+        if row.payload_schema == TIMELINE_SCHEMA:
+            return TimelineItemEvent(
+                event_id=row.runtime_event_id,
+                generation=row.generation,
+                producer_epoch=row.producer_epoch,
+                stream_id=row.stream_id,
+                producer_seq=row.producer_seq,
+                provider_item_id=payload["provider_item_id"],
+                provider_revision=payload["provider_revision"],
+                text=payload["text"],
+                source=row.source,
+                received_at=row.received_at,
+                observed_at=row.observed_at,
+            )
         _, field, payload_key, _ = STATE_SCHEMAS[row.payload_schema]
         return RuntimeEvent(
             event_id=row.runtime_event_id,
@@ -1201,6 +1269,51 @@ class RuntimeFabricService:
             valid_until=row.expires_at,
             request_id=payload.get("request_id"),
         )
+
+    def _load_timeline_winner(
+        self,
+        runtime: RuntimeInstance,
+        provider_item_id: str,
+    ) -> TimelineItemState | None:
+        current: TimelineItemState | None = None
+        rows = self.db.scalars(
+            select(RuntimeEventRecord)
+            .where(
+                RuntimeEventRecord.space_id == runtime.space_id,
+                RuntimeEventRecord.runtime_id == runtime.runtime_id,
+                RuntimeEventRecord.generation == runtime.generation,
+                RuntimeEventRecord.payload_schema == TIMELINE_SCHEMA,
+                RuntimeEventRecord.fold_status != "pending_gap",
+            )
+            .order_by(RuntimeEventRecord.received_at, RuntimeEventRecord.runtime_event_id)
+        ).all()
+        for row in rows:
+            payload = json.loads(row.payload_json)
+            if payload.get("provider_item_id") != provider_item_id:
+                continue
+            reduction = reduce_timeline_item(
+                current,
+                TimelineItemEvent(
+                    event_id=row.runtime_event_id,
+                    generation=row.generation,
+                    producer_epoch=row.producer_epoch,
+                    stream_id=row.stream_id,
+                    producer_seq=row.producer_seq,
+                    provider_item_id=provider_item_id,
+                    provider_revision=payload.get("provider_revision"),
+                    text=str(payload.get("text") or ""),
+                    source=row.source,
+                    received_at=row.received_at,
+                    observed_at=row.observed_at,
+                ),
+                generation=runtime.generation,
+                # These rows were already accepted while their epoch held the
+                # lease. Replaying history must not erase the winner merely
+                # because a proven restart rotated the current producer epoch.
+                writer_producer_epoch=row.producer_epoch,
+            )
+            current = reduction.item
+        return current
 
     @staticmethod
     def _projection_values(

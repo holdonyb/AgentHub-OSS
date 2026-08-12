@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T04:36:43Z",
+  "generated_at": "2026-08-12T04:59:51Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "5b5da08cb038cb46bb1e567cc49653cd5f512ba6",
+    "head": "650bc130860824ff4c71d182f0b7c3a32fdb84b8",
     "dirty_paths": []
   },
   "versions": {
@@ -133,6 +133,17 @@ unsent events, runtime proof, and lease continuity survive restart without enter
 logs or health payloads. ACK loss and `5xx` replay identically, a new process uses a
 new producer epoch, stable event IDs deduplicate across proven reattach, and an
 unproven generation change retains events while surfacing degraded health.
+
+The seventh checkpoint adds the first authoritative provider adapter for Codex
+app-server. It maps structured lifecycle, execution, permission/user-input,
+capability, terminal, and revisioned timeline evidence into negotiated schemas and
+the durable outbox while keeping legacy timeline publication unchanged. Transcript
+ingestion is an explicit lower-authority backfill only; its protected worker-local
+cursor records file identity, byte offset, and last-record hash, and synthetic
+multi-gigabyte sparse-file tests prove bounded reads. Timeline precedence is folded
+from accepted ledger history across proven producer-epoch reattach, so a restart
+cannot erase a structured winner. The full API suite passes with this slice, and
+production remains untouched.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,

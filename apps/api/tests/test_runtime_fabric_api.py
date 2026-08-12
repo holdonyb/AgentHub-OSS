@@ -144,6 +144,7 @@ def test_runtime_open_has_private_relay_parity_and_stores_only_token_hash(
         "connectivity.changed.v1",
         "execution.changed.v1",
         "health.changed.v1",
+        "timeline.item.v1",
     ]
     assert opened["limits"] == {
         "max_events_per_batch": 100,

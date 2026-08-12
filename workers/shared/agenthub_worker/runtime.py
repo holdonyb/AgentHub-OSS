@@ -83,6 +83,38 @@ class WorkerClient(Protocol):
     def download_transfer(self, transfer_id: str, destination: Path) -> dict[str, Any]: ...
 
 
+class _RuntimeAwareClient:
+    def __init__(self, runtime: "WorkerRuntime") -> None:
+        self._runtime = runtime
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._runtime.client, name)
+
+    @property
+    def runtime_fabric_enabled(self) -> bool:
+        return self._runtime.runtime_fabric_enabled
+
+    @property
+    def runtime_event_state_dir(self) -> Path | None:
+        return self._runtime.runtime_event_state_dir
+
+    @property
+    def runtime_fabric_supported_schemas(self) -> frozenset[str]:
+        schemas = self._runtime.runtime_fabric_settings.get("supported_payload_schemas", [])
+        return frozenset(str(schema) for schema in schemas)
+
+    def queue_runtime_event(
+        self,
+        identity: RuntimeConversationIdentity,
+        stream_id: str,
+        event: dict[str, Any],
+    ) -> None:
+        self._runtime.queue_runtime_event(identity, stream_id, event)
+
+    def flush_runtime_events(self, identity: RuntimeConversationIdentity) -> int:
+        return self._runtime.flush_runtime_events(identity)
+
+
 @dataclass
 class WorkerRuntime:
     client: WorkerClient
@@ -112,6 +144,7 @@ class WorkerRuntime:
         self._heartbeat_poller_thread: threading.Thread | None = None
         self._published_timeline_digests: dict[str, str] = {}
         self._pending_max_concurrent_jobs: int | None = None
+        self._runtime_aware_client = _RuntimeAwareClient(self)
         self.runtime_fabric_enabled = False
         self.runtime_fabric_settings: dict[str, Any] = {}
         self._runtime_fabric_suppressed_until = 0.0
@@ -225,6 +258,20 @@ class WorkerRuntime:
             return 0
         return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
 
+    def flush_pending_runtime_events(self) -> int:
+        if not self.runtime_fabric_enabled or self.runtime_event_publisher is None or self.runtime_event_outbox is None:
+            return 0
+        flushed = 0
+        for identity in self.runtime_event_outbox.pending_identities():
+            try:
+                flushed += self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
+            except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
+                print(
+                    f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+        return flushed
+
     def _drain_jobs(self) -> None:
         if self.background_jobs:
             self._drain_jobs_background()
@@ -235,14 +282,17 @@ class WorkerRuntime:
                 break
             job_id = job["job_id"]
             try:
-                self.client.complete_job(job_id, execute_job(job, client=self.client, worker_id=self.worker_id))
+                self.client.complete_job(
+                    job_id,
+                    execute_job(job, client=self._runtime_aware_client, worker_id=self.worker_id),
+                )
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
                 self.client.fail_job(job_id, str(exc))
 
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         try:
-            result = execute_job(job, client=self.client, worker_id=self.worker_id)
+            result = execute_job(job, client=self._runtime_aware_client, worker_id=self.worker_id)
         except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:
                 self.client.fail_job(job_id, str(exc))
@@ -403,6 +453,7 @@ class WorkerRuntime:
 
     def run_once(self) -> None:
         capabilities = self.heartbeat_once()
+        self.flush_pending_runtime_events()
         self._drain_jobs()
 
         if hasattr(self.client, "publish_provider_snapshots"):

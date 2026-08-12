@@ -143,10 +143,11 @@ def _schema_event(
     source: str,
     payload_schema: str,
     payload: dict[str, object],
+    event_id: str | None = None,
 ) -> RuntimeEventInput:
     return RuntimeEventInput(
         seq=seq,
-        event_id=f"producer-event-{seq}-{payload_schema}",
+        event_id=event_id or f"producer-event-{seq}-{payload_schema}",
         provider_event_id=None,
         event_type=event_type,
         source=source,
@@ -570,6 +571,110 @@ def test_provider_event_duplicate_across_sequence_is_idempotent(
     assert duplicate.acked_through == 2
     assert len(rows) == 1
     assert projection is not None and projection.revision == 1
+
+
+def test_structured_timeline_revision_cannot_be_downgraded_by_transcript_backfill(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        structured = _schema_event(
+            1,
+            event_type="timeline.item",
+            source="provider_structured",
+            payload_schema="timeline.item.v1",
+            payload={
+                "provider_item_id": "item-1",
+                "provider_revision": 3,
+                "text": "structured revision 3",
+            },
+        )
+        transcript = _schema_event(
+            2,
+            event_type="timeline.item",
+            source="transcript_backfill",
+            payload_schema="timeline.item.v1",
+            payload={
+                "provider_item_id": "item-1",
+                "provider_revision": None,
+                "text": "older transcript",
+            },
+        )
+        newer = _schema_event(
+            3,
+            event_type="timeline.item",
+            source="provider_structured",
+            payload_schema="timeline.item.v1",
+            payload={
+                "provider_item_id": "item-1",
+                "provider_revision": 4,
+                "text": "structured revision 4",
+            },
+        )
+
+        first = service.accept_events(_batch(opened, structured), lease_token=opened.lease_token)
+        second = service.accept_events(_batch(opened, transcript), lease_token=opened.lease_token)
+        third = service.accept_events(_batch(opened, newer), lease_token=opened.lease_token)
+        rows = db.scalars(
+            select(RuntimeEventRecord).order_by(RuntimeEventRecord.producer_seq)
+        ).all()
+
+    assert first.projection_revision == 1
+    assert second.projection_revision == 1
+    assert third.projection_revision == 2
+    assert [row.fold_status for row in rows] == ["folded", "no_projection_change", "folded"]
+
+
+def test_structured_timeline_winner_survives_proven_producer_epoch_reattach(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        first = service.open(_command())
+        structured = _schema_event(
+            1,
+            event_type="timeline.item",
+            source="provider_structured",
+            payload_schema="timeline.item.v1",
+            payload={
+                "provider_item_id": "item-cross-epoch",
+                "provider_revision": 8,
+                "text": "structured winner",
+            },
+        )
+        service.accept_events(_batch(first, structured), lease_token=first.lease_token)
+        reattached = service.open(
+            _command(
+                producer_epoch=EPOCH_2,
+                previous_runtime_id=first.runtime_id,
+                previous_generation=first.generation,
+            ),
+            previous_lease_token=first.lease_token,
+        )
+        transcript = _schema_event(
+            1,
+            event_type="timeline.item",
+            source="transcript_backfill",
+            payload_schema="timeline.item.v1",
+            event_id="producer-event-epoch-2-transcript",
+            payload={
+                "provider_item_id": "item-cross-epoch",
+                "provider_revision": None,
+                "text": "lower authority after restart",
+            },
+        )
+
+        result = service.accept_events(
+            _batch(reattached, transcript, producer_epoch=EPOCH_2),
+            lease_token=reattached.lease_token,
+        )
+        rows = db.scalars(
+            select(RuntimeEventRecord).order_by(RuntimeEventRecord.received_at, RuntimeEventRecord.runtime_event_id)
+        ).all()
+
+    assert result.projection_revision == 1
+    assert sorted(row.fold_status for row in rows) == ["folded", "no_projection_change"]
 
 
 def test_sequence_key_reuse_with_different_content_is_rejected_without_new_ledger_row(

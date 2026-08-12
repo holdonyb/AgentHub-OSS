@@ -16,6 +16,7 @@ from app.routers.sessions import upsert_session
 from app.runtime_fabric_service import (
     CAPABILITY_SCHEMA,
     STATE_SCHEMAS,
+    TIMELINE_SCHEMA,
     RuntimeEventBatch,
     RuntimeEventInput,
     RuntimeFabricError,
@@ -125,7 +126,7 @@ def _runtime_fabric_advertisement(request: Request) -> dict[str, object]:
     return {
         "enabled": bool(request.app.state.settings.runtime_fabric_enabled),
         "protocol_version": "1",
-        "supported_payload_schemas": sorted([*STATE_SCHEMAS, CAPABILITY_SCHEMA]),
+        "supported_payload_schemas": sorted([*STATE_SCHEMAS, CAPABILITY_SCHEMA, TIMELINE_SCHEMA]),
         "limits": {
             "max_events_per_batch": limits.max_events_per_batch,
             "max_event_bytes": limits.max_event_bytes,
@@ -719,7 +720,7 @@ def runtime_open(
         "projection_revision": opened.projection_revision,
         "reattached": opened.reattached,
         "protocol_version": "1",
-        "supported_payload_schemas": sorted([*STATE_SCHEMAS, CAPABILITY_SCHEMA]),
+        "supported_payload_schemas": sorted([*STATE_SCHEMAS, CAPABILITY_SCHEMA, TIMELINE_SCHEMA]),
         "limits": {
             "max_events_per_batch": limits.max_events_per_batch,
             "max_event_bytes": limits.max_event_bytes,
