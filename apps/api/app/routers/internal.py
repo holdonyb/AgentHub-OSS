@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from app.core.audit import write_event
 from app.core.config import get_settings
@@ -13,7 +13,24 @@ from app.core.json import dumps_json, loads_json
 from app.core.session_state import set_session_status
 from app.models import AgentPermission, AgentSession, AgentTimeline, Job, Schedule, Worker, utcnow
 from app.routers.sessions import upsert_session
-from app.schemas import ClaimJobIn, CompleteJobIn, DiscoveredSessionsIn, FailJobIn
+from app.runtime_fabric_service import (
+    CAPABILITY_SCHEMA,
+    STATE_SCHEMAS,
+    RuntimeEventBatch,
+    RuntimeEventInput,
+    RuntimeFabricError,
+    RuntimeFabricLimits,
+    RuntimeFabricService,
+    RuntimeOpenCommand,
+)
+from app.schemas import (
+    ClaimJobIn,
+    CompleteJobIn,
+    DiscoveredSessionsIn,
+    FailJobIn,
+    RuntimeEventBatchIn,
+    RuntimeOpenIn,
+)
 from app.services import ALLOWED_JOB_KINDS, ensure_codex_plan_exit_permission, job_out, sync_session_from_timeline, upsert_timeline_items
 from app.task_lifecycle import project_task_job_lifecycle
 
@@ -43,6 +60,63 @@ def _assert_worker_binding(actor: Actor, worker_id: str) -> Worker:
     if actor.worker.worker_id != worker_id:
         raise HTTPException(status_code=403, detail={"message": "Worker token is bound to another worker", "code": "WORKER_ID_MISMATCH"})
     return actor.worker
+
+
+def _runtime_http_error(error: RuntimeFabricError) -> HTTPException:
+    if error.code in {
+        "RUNTIME_LEASE_INVALID",
+        "RUNTIME_LEASE_EXPIRED",
+        "RUNTIME_LEASE_OWNER_MISMATCH",
+    }:
+        status_code = 403
+    elif error.code in {"RUNTIME_NOT_FOUND", "RUNTIME_WORKER_NOT_FOUND", "RUNTIME_COMPAT_SESSION_NOT_FOUND"}:
+        status_code = 404
+    elif error.code in {
+        "RUNTIME_SCHEMA_UNSUPPORTED",
+        "RUNTIME_SOURCE_NOT_GRANTED",
+        "RUNTIME_EVENT_TYPE_MISMATCH",
+        "RUNTIME_PAYLOAD_INVALID",
+        "RUNTIME_CAPABILITY_UNREGISTERED",
+        "RUNTIME_BATCH_COUNT_INVALID",
+        "RUNTIME_BATCH_SEQUENCE_INVALID",
+        "RUNTIME_OPEN_INVALID",
+        "RUNTIME_OPEN_MODE_INVALID",
+        "RUNTIME_PRODUCER_EPOCH_INVALID",
+    }:
+        status_code = 422
+    elif error.code in {"RUNTIME_EVENT_TOO_LARGE", "RUNTIME_BATCH_TOO_LARGE"}:
+        status_code = 413
+    else:
+        status_code = error.status_code
+    return HTTPException(
+        status_code=status_code,
+        detail={"message": error.message, "code": error.code},
+    )
+
+
+def _utc_naive(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _rfc3339_z(value: datetime) -> str:
+    return f"{value.replace(tzinfo=timezone.utc).isoformat().replace('+00:00', 'Z')}"
+
+
+def _runtime_limits(request: Request) -> RuntimeFabricLimits:
+    settings = request.app.state.settings
+    return RuntimeFabricLimits(
+        max_events_per_batch=settings.runtime_fabric_max_events_per_batch,
+        max_event_bytes=settings.runtime_fabric_max_event_bytes,
+        max_batch_bytes=settings.runtime_fabric_max_batch_bytes,
+        max_pending_events=settings.runtime_fabric_max_pending_events,
+        max_pending_bytes=settings.runtime_fabric_max_pending_bytes,
+        state_ttl_seconds=settings.runtime_fabric_state_ttl_seconds,
+        capability_ttl_seconds=settings.runtime_fabric_capability_ttl_seconds,
+        lease_renew_seconds=settings.runtime_fabric_lease_renew_seconds,
+        lease_ttl_seconds=settings.runtime_fabric_lease_ttl_seconds,
+    )
 
 
 def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
@@ -556,3 +630,136 @@ def discovered_sessions(
     )
     db.commit()
     return {"items": [{"session_id": session.session_id} for session in sessions]}
+
+
+@router.post("/api/internal/runtime/v1/open")
+def runtime_open(
+    payload: RuntimeOpenIn,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+    runtime_lease: str | None = Header(default=None, alias="X-AgentHub-Runtime-Lease"),
+):
+    worker = _assert_worker_binding(actor, payload.worker_id)
+    if worker.space_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Worker has no tenant binding", "code": "WORKER_SPACE_REQUIRED"},
+        )
+    command = RuntimeOpenCommand(
+        space_id=worker.space_id,
+        worker_id=worker.worker_id,
+        producer_epoch=payload.producer_epoch,
+        provider=payload.provider,
+        provider_scope_ref=payload.provider_scope_ref,
+        provider_conversation_ref=payload.provider_conversation_ref,
+        provider_runtime_ref=payload.provider_runtime_ref,
+        compat_session_id=payload.compat_session_id,
+        adapter_name=payload.adapter.name,
+        adapter_version=payload.adapter.version,
+        protocol_version=payload.protocol_version,
+        mode=payload.mode,
+        open_idempotency_key=payload.open_idempotency_key,
+        previous_runtime_id=payload.previous.runtime_id,
+        previous_generation=payload.previous.generation,
+    )
+    limits = _runtime_limits(request)
+    try:
+        opened = RuntimeFabricService(db, limits=limits).open(
+            command,
+            previous_lease_token=runtime_lease,
+        )
+    except RuntimeFabricError as error:
+        raise _runtime_http_error(error) from error
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "conversation_id": opened.conversation_id,
+        "runtime_id": opened.runtime_id,
+        "generation": opened.generation,
+        "producer_epoch": opened.producer_epoch,
+        "lease_token": opened.lease_token,
+        "lease_revision": opened.lease_revision,
+        "lease_renew_by": _rfc3339_z(opened.lease_renew_by),
+        "lease_expires_at": _rfc3339_z(opened.lease_expires_at),
+        "projection_revision": opened.projection_revision,
+        "reattached": opened.reattached,
+        "protocol_version": "1",
+        "supported_payload_schemas": sorted([*STATE_SCHEMAS, CAPABILITY_SCHEMA]),
+        "limits": {
+            "max_events_per_batch": limits.max_events_per_batch,
+            "max_event_bytes": limits.max_event_bytes,
+            "max_batch_bytes": limits.max_batch_bytes,
+            "max_pending_events": limits.max_pending_events,
+            "max_pending_bytes": limits.max_pending_bytes,
+        },
+        "ttl_seconds": {
+            "structured_state": limits.state_ttl_seconds,
+            "capability": limits.capability_ttl_seconds,
+        },
+    }
+
+
+@router.post("/api/internal/runtime/v1/events")
+def runtime_events(
+    payload: RuntimeEventBatchIn,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+    runtime_lease: str = Header(alias="X-AgentHub-Runtime-Lease"),
+):
+    worker = _assert_worker_binding(actor, payload.worker_id)
+    if worker.space_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Worker has no tenant binding", "code": "WORKER_SPACE_REQUIRED"},
+        )
+    batch = RuntimeEventBatch(
+        batch_id=payload.batch_id,
+        space_id=worker.space_id,
+        worker_id=worker.worker_id,
+        runtime_id=payload.runtime_id,
+        generation=payload.generation,
+        producer_epoch=payload.producer_epoch,
+        stream_id=payload.stream_id,
+        first_seq=payload.first_seq,
+        last_seq=payload.last_seq,
+        events=tuple(
+            RuntimeEventInput(
+                seq=event.seq,
+                event_id=event.event_id,
+                provider_event_id=event.provider_event_id,
+                event_type=event.event_type,
+                source=event.source,
+                payload_schema=event.payload_schema,
+                provider_at=_utc_naive(event.provider_at),
+                observed_at=_utc_naive(event.observed_at),
+                payload=event.payload,
+            )
+            for event in payload.events
+        ),
+    )
+    limits = _runtime_limits(request)
+    try:
+        accepted = RuntimeFabricService(db, limits=limits).accept_events(
+            batch,
+            lease_token=runtime_lease,
+        )
+    except RuntimeFabricError as error:
+        raise _runtime_http_error(error) from error
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "status": accepted.status,
+        "acked_through": accepted.acked_through,
+        "duplicate_sequences": list(accepted.duplicate_sequences),
+        "pending_sequences": list(accepted.pending_sequences),
+        "missing_sequences": list(accepted.missing_sequences),
+        "current_generation": accepted.current_generation,
+        "projection_revision": accepted.projection_revision,
+        "resync": (
+            {"reason": "pending_gap_limit", "from_seq": accepted.acked_through + 1}
+            if accepted.status == "resync_required"
+            else None
+        ),
+    }

@@ -929,13 +929,13 @@ def test_sparse_gap_window_is_bounded_before_insertion(
         service = _service(db)
         opened = service.open(_command())
 
-        with pytest.raises(RuntimeFabricError) as exc_info:
-            service.accept_events(
-                _batch(opened, _event(257, "running")),
-                lease_token=opened.lease_token,
-            )
+        result = service.accept_events(
+            _batch(opened, _event(257, "running")),
+            lease_token=opened.lease_token,
+        )
 
-        assert exc_info.value.code == "RUNTIME_PENDING_GAP_LIMIT"
+        assert result.status == "resync_required"
+        assert result.acked_through == 0
         assert db.scalar(select(RuntimeEventRecord)) is None
         assert db.scalar(select(RuntimeStreamCursor)) is None
 

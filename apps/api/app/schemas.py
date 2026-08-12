@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 Role = Literal["owner", "admin", "operator", "viewer"]
@@ -46,6 +46,66 @@ RuntimeStatus = Literal["started", "running", "completed", "failed"]
 PermissionKind = Literal["tool", "tool_approval", "command_approval", "plan", "plan_exit", "question", "mode", "other"]
 PermissionAction = Literal["allow", "deny", "answer", "edit_and_allow"]
 PermissionStatus = Literal["pending", "allowed", "denied", "answered", "expired"]
+
+
+class RuntimeStrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RuntimeAdapterIn(RuntimeStrictModel):
+    name: str = Field(min_length=1, max_length=80)
+    version: str = Field(min_length=1, max_length=64)
+
+
+class RuntimePreviousIn(RuntimeStrictModel):
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    generation: int | None = Field(default=None, ge=1)
+
+
+class RuntimeOpenIn(RuntimeStrictModel):
+    worker_id: str = Field(min_length=1, max_length=160)
+    producer_epoch: str = Field(min_length=36, max_length=36)
+    provider: str = Field(min_length=1, max_length=32)
+    provider_scope_ref: str = Field(min_length=1, max_length=180)
+    provider_conversation_ref: str = Field(min_length=1, max_length=320)
+    provider_runtime_ref: str | None = Field(default=None, min_length=1, max_length=320)
+    compat_session_id: str = Field(min_length=1, max_length=180)
+    adapter: RuntimeAdapterIn
+    protocol_version: Literal["1"] = "1"
+    mode: Literal["attach", "start", "handoff"]
+    open_idempotency_key: str = Field(min_length=1, max_length=128)
+    previous: RuntimePreviousIn = Field(default_factory=RuntimePreviousIn)
+
+
+class RuntimeEventIn(RuntimeStrictModel):
+    seq: int = Field(ge=1)
+    event_id: str = Field(min_length=1, max_length=128)
+    provider_event_id: str | None = Field(default=None, min_length=1, max_length=320)
+    event_type: str = Field(min_length=1, max_length=120)
+    source: str = Field(min_length=1, max_length=64)
+    payload_schema: str = Field(min_length=1, max_length=120)
+    provider_at: datetime | None = None
+    observed_at: datetime | None = None
+    payload: dict[str, Any]
+
+    @field_validator("provider_at", "observed_at")
+    @classmethod
+    def require_timestamp_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("RUNTIME_TIMESTAMP_TIMEZONE_REQUIRED")
+        return value
+
+
+class RuntimeEventBatchIn(RuntimeStrictModel):
+    batch_id: str = Field(min_length=1, max_length=128)
+    worker_id: str = Field(min_length=1, max_length=160)
+    runtime_id: str = Field(min_length=1, max_length=64)
+    generation: int = Field(ge=1)
+    producer_epoch: str = Field(min_length=36, max_length=36)
+    stream_id: str = Field(min_length=1, max_length=80)
+    first_seq: int = Field(ge=1)
+    last_seq: int = Field(ge=1)
+    events: list[RuntimeEventIn] = Field(min_length=1, max_length=1000)
 
 
 class UserOut(BaseModel):

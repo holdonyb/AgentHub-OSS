@@ -4,7 +4,7 @@ import json
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -25,6 +25,18 @@ class Settings(BaseSettings):
     mutation_rate_limit_window_seconds: Annotated[int, Field(ge=1)] = 60
     heartbeat_offline_seconds: Annotated[int, Field(ge=1)] = 180
     claimed_job_stale_seconds: Annotated[int, Field(ge=1)] = 900
+    runtime_fabric_enabled: bool = False
+    runtime_fabric_max_events_per_batch: Annotated[int, Field(ge=1, le=1000)] = 100
+    runtime_fabric_max_event_bytes: Annotated[int, Field(ge=256, le=1024 * 1024)] = 64 * 1024
+    runtime_fabric_max_batch_bytes: Annotated[int, Field(ge=1024, le=16 * 1024 * 1024)] = 256 * 1024
+    runtime_fabric_max_pending_events: Annotated[int, Field(ge=1, le=4096)] = 256
+    runtime_fabric_max_pending_bytes: Annotated[int, Field(ge=1024, le=64 * 1024 * 1024)] = 1024 * 1024
+    runtime_fabric_state_ttl_seconds: Annotated[int, Field(ge=30, le=300)] = 90
+    runtime_fabric_capability_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 300
+    runtime_fabric_lease_renew_seconds: Annotated[int, Field(ge=30, le=3600)] = 180
+    runtime_fabric_lease_ttl_seconds: Annotated[int, Field(ge=60, le=7200)] = 300
+    runtime_fabric_rate_limit_count: Annotated[int, Field(ge=1, le=100_000)] = 600
+    runtime_fabric_rate_limit_window_seconds: Annotated[int, Field(ge=1, le=3600)] = 60
     orphaned_claimed_job_grace_seconds: Annotated[int, Field(ge=1)] = 120
     default_session_job_timeout_seconds: Annotated[int, Field(ge=60)] = 3600
     legacy_file_job_body_ttl_seconds: Annotated[int, Field(ge=60)] = 86400
@@ -75,6 +87,16 @@ class Settings(BaseSettings):
     voice_agent_base_url: str = "https://api.openai.com/v1"
     voice_agent_model: str = "gpt-4.1-mini"
     voice_agent_timeout_seconds: Annotated[float, Field(ge=1, le=120)] = 30.0
+
+    @model_validator(mode="after")
+    def validate_runtime_fabric_bounds(self) -> "Settings":
+        if self.runtime_fabric_lease_renew_seconds >= self.runtime_fabric_lease_ttl_seconds:
+            raise ValueError("Runtime Fabric lease renew deadline must precede lease expiry")
+        if self.runtime_fabric_max_event_bytes > self.runtime_fabric_max_batch_bytes:
+            raise ValueError("Runtime Fabric event bound cannot exceed the batch bound")
+        if self.runtime_fabric_max_event_bytes > self.runtime_fabric_max_pending_bytes:
+            raise ValueError("Runtime Fabric event bound cannot exceed the pending-byte bound")
+        return self
 
     @field_validator("cors_origins", mode="before")
     @classmethod

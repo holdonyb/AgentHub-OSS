@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
@@ -89,8 +90,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "X-AgentHub-Runtime-Lease",
+        ],
     )
+
+    @app.middleware("http")
+    async def enforce_runtime_fabric_boundary(request: Request, call_next):
+        path = request.url.path
+        if path.startswith(("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")):
+            if not settings.runtime_fabric_enabled:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "detail": {
+                            "message": "Runtime Fabric is disabled",
+                            "code": "RUNTIME_FABRIC_DISABLED",
+                        }
+                    },
+                )
+            content_encoding = request.headers.get("content-encoding", "").strip().lower()
+            if content_encoding not in {"", "identity"}:
+                return JSONResponse(
+                    status_code=415,
+                    content={
+                        "detail": {
+                            "message": "Runtime Fabric does not accept compressed request bodies",
+                            "code": "RUNTIME_CONTENT_ENCODING_UNSUPPORTED",
+                        }
+                    },
+                )
+            content_length = request.headers.get("content-length")
+            if content_length and content_length.isdigit() and int(content_length) > settings.runtime_fabric_max_batch_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": {
+                            "message": "Runtime Fabric request body exceeds the configured bound",
+                            "code": "RUNTIME_BATCH_TOO_LARGE",
+                        }
+                    },
+                )
+            body = await request.body()
+            if len(body) > settings.runtime_fabric_max_batch_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": {
+                            "message": "Runtime Fabric request body exceeds the configured bound",
+                            "code": "RUNTIME_BATCH_TOO_LARGE",
+                        }
+                    },
+                )
+        return await call_next(request)
 
     app.include_router(auth.router)
     app.include_router(workers.router)
@@ -119,6 +174,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if status_code >= 500:
             logger.warning("Database operation failed during %s %s: %s", request.method, request.url.path, exc)
         return JSONResponse(status_code=status_code, content={"detail": detail})
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith(("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")):
+            timezone_required = any(
+                "RUNTIME_TIMESTAMP_TIMEZONE_REQUIRED" in str(error.get("msg", ""))
+                for error in exc.errors()
+            )
+            lease_required = any(
+                tuple(error.get("loc", ())) == ("header", "X-AgentHub-Runtime-Lease")
+                or tuple(error.get("loc", ())) == ("header", "x-agenthub-runtime-lease")
+                for error in exc.errors()
+            )
+            code = (
+                "RUNTIME_TIMESTAMP_TIMEZONE_REQUIRED"
+                if timezone_required
+                else "RUNTIME_LEASE_REQUIRED"
+                if lease_required
+                else "RUNTIME_REQUEST_INVALID"
+            )
+            message = (
+                "Runtime provenance timestamps require Z or an explicit offset"
+                if timezone_required
+                else "Runtime writer lease header is required"
+                if lease_required
+                else "Runtime Fabric request validation failed"
+            )
+            return JSONResponse(status_code=422, content={"detail": {"message": message, "code": code}})
+        from fastapi.exception_handlers import request_validation_exception_handler
+
+        return await request_validation_exception_handler(request, exc)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

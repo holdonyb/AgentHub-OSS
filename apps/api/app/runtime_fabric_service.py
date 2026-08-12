@@ -133,6 +133,19 @@ class RuntimeEventBatchResult:
     projection_revision: int
 
 
+@dataclass(frozen=True)
+class RuntimeFabricLimits:
+    max_events_per_batch: int = 100
+    max_event_bytes: int = 65_536
+    max_batch_bytes: int = 262_144
+    max_pending_events: int = 256
+    max_pending_bytes: int = 1_048_576
+    state_ttl_seconds: int = 90
+    capability_ttl_seconds: int = 300
+    lease_renew_seconds: int = 180
+    lease_ttl_seconds: int = 300
+
+
 class RuntimeFabricError(Exception):
     def __init__(self, code: str, message: str, *, status_code: int = 409) -> None:
         super().__init__(message)
@@ -148,10 +161,12 @@ class RuntimeFabricService:
         *,
         clock: Callable[[], datetime] = utcnow,
         token_factory: Callable[[str], str] = generate_token,
+        limits: RuntimeFabricLimits = RuntimeFabricLimits(),
     ) -> None:
         self.db = db
         self.clock = clock
         self.token_factory = token_factory
+        self.limits = limits
 
     def open(
         self,
@@ -424,11 +439,19 @@ class RuntimeFabricService:
                 )
                 self.db.add(cursor)
                 self.db.flush()
-            if batch.last_seq - cursor.acked_through > 256:
-                self._reject_events(
-                    batch,
-                    "RUNTIME_PENDING_GAP_LIMIT",
-                    "Producer sequence exceeds the configured resync window",
+            if batch.last_seq - cursor.acked_through > self.limits.max_pending_events:
+                acked_through = cursor.acked_through
+                projection_revision = projection.revision
+                generation = runtime.generation
+                self.db.rollback()
+                return RuntimeEventBatchResult(
+                    status="resync_required",
+                    acked_through=acked_through,
+                    duplicate_sequences=(),
+                    pending_sequences=(),
+                    missing_sequences=(),
+                    current_generation=generation,
+                    projection_revision=projection_revision,
                 )
 
             duplicate_sequences: list[int] = []
@@ -540,11 +563,22 @@ class RuntimeFabricService:
             ]
             pending_count = len(pending_rows)
             pending_bytes = sum(row.payload_bytes for row in pending_rows)
-            if pending_count > 256 or pending_bytes > 1_048_576:
-                self._reject_events(
-                    batch,
-                    "RUNTIME_PENDING_GAP_LIMIT",
-                    "Pending sequence gap exceeds the configured bound",
+            if (
+                pending_count > self.limits.max_pending_events
+                or pending_bytes > self.limits.max_pending_bytes
+            ):
+                acked_through = cursor.acked_through
+                projection_revision = projection.revision
+                generation = runtime.generation
+                self.db.rollback()
+                return RuntimeEventBatchResult(
+                    status="resync_required",
+                    acked_through=acked_through,
+                    duplicate_sequences=tuple(sorted(duplicate_sequences)),
+                    pending_sequences=(),
+                    missing_sequences=(),
+                    current_generation=generation,
+                    projection_revision=projection_revision,
                 )
 
             old_projection_revision = projection.revision
@@ -624,8 +658,8 @@ class RuntimeFabricService:
                     "Stream cursor revision changed during event acceptance",
                 )
             if lease.revoked_at is None:
-                lease.renew_by = received_at + timedelta(minutes=3)
-                lease.expires_at = received_at + timedelta(minutes=5)
+                lease.renew_by = received_at + timedelta(seconds=self.limits.lease_renew_seconds)
+                lease.expires_at = received_at + timedelta(seconds=self.limits.lease_ttl_seconds)
             self.db.commit()
             self.db.expire_all()
             projection = self.db.get(RuntimeProjectionRecord, conversation.conversation_id)
@@ -856,7 +890,7 @@ class RuntimeFabricService:
         batch: RuntimeEventBatch,
         runtime: RuntimeInstance,
     ) -> tuple[tuple[str, str, int], ...]:
-        if not batch.events or len(batch.events) > 100:
+        if not batch.events or len(batch.events) > self.limits.max_events_per_batch:
             self._reject_events(batch, "RUNTIME_BATCH_COUNT_INVALID", "Event batch count is outside bounds")
         sequences = tuple(event.seq for event in batch.events)
         expected = tuple(range(batch.first_seq, batch.last_seq + 1))
@@ -959,7 +993,7 @@ class RuntimeFabricService:
                 self._reject_events(batch, "RUNTIME_PAYLOAD_INVALID", "Payload is not canonical JSON")
                 raise AssertionError("unreachable")
             payload_bytes = len(payload_json.encode("utf-8"))
-            if payload_bytes > 65_536:
+            if payload_bytes > self.limits.max_event_bytes:
                 self._reject_events(batch, "RUNTIME_EVENT_TOO_LARGE", "Event payload exceeds the configured bound")
             total_bytes += payload_bytes
             canonical.append(
@@ -969,7 +1003,7 @@ class RuntimeFabricService:
                     payload_bytes,
                 )
             )
-        if total_bytes > 262_144:
+        if total_bytes > self.limits.max_batch_bytes:
             self._reject_events(batch, "RUNTIME_BATCH_TOO_LARGE", "Event batch exceeds the configured bound")
         return tuple(canonical)
 
@@ -1052,13 +1086,12 @@ class RuntimeFabricService:
             "An event idempotency key was reused with different content",
         )
 
-    @staticmethod
-    def _event_expiry(event: RuntimeEventInput, received_at: datetime) -> datetime | None:
+    def _event_expiry(self, event: RuntimeEventInput, received_at: datetime) -> datetime | None:
         if event.payload.get("execution") in {"succeeded", "failed", "cancelled", "terminated"}:
             return None
         if event.payload_schema == CAPABILITY_SCHEMA:
-            return received_at + timedelta(minutes=5)
-        return received_at + timedelta(seconds=90)
+            return received_at + timedelta(seconds=self.limits.capability_ttl_seconds)
+        return received_at + timedelta(seconds=self.limits.state_ttl_seconds)
 
     def _load_domain_projection(
         self,
@@ -1379,8 +1412,8 @@ class RuntimeFabricService:
             lease_revision=lease_revision,
             token_hash=hash_token(token),
             issued_at=now,
-            renew_by=now + timedelta(minutes=3),
-            expires_at=now + timedelta(minutes=5),
+            renew_by=now + timedelta(seconds=self.limits.lease_renew_seconds),
+            expires_at=now + timedelta(seconds=self.limits.lease_ttl_seconds),
         )
         self.db.add(lease)
         return lease, token

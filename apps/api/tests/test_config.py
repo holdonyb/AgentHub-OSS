@@ -22,3 +22,16 @@ def test_settings_accept_operator_friendly_cors_origin_values(
     settings = Settings(_env_file=None)
 
     assert settings.cors_origins == expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"runtime_fabric_lease_renew_seconds": 300, "runtime_fabric_lease_ttl_seconds": 300},
+        {"runtime_fabric_max_event_bytes": 4096, "runtime_fabric_max_batch_bytes": 2048},
+        {"runtime_fabric_max_pending_bytes": 1024, "runtime_fabric_max_event_bytes": 2048},
+    ],
+)
+def test_runtime_fabric_settings_reject_incoherent_safety_bounds(overrides: dict[str, int]) -> None:
+    with pytest.raises(ValueError, match="Runtime Fabric"):
+        Settings(_env_file=None, **overrides)

@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T03:10:47Z",
+  "generated_at": "2026-08-12T03:44:07Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/runtime-fabric-v1",
-    "head": "54da091387afb634353d849c19f09102edd04962",
+    "head": "87b5796b285b83b555ee1bb43bfe391de208485c",
     "dirty_paths": []
   },
   "versions": {
@@ -106,6 +106,15 @@ state/capability folding, and expiry materialization. Commit-failure injection a
 real concurrent SQLite sessions prove conversation/runtime/projection/lease and
 event/cursor/projection changes do not split. The service has no registered HTTP
 route and remains unreachable from deployed workers or clients.
+
+The fourth checkpoint exposes private and relay `runtime/v1/open` and
+`runtime/v1/events` routes through that same service, but a new server setting keeps
+them disabled by default. Strict envelopes require offset-bearing provenance
+timestamps, derive tenant/worker identity from authentication, reject compressed or
+oversized bodies before handlers, return stable errors, redact lease tokens, and
+apply runtime-specific rate limits. Enabled test instances prove private/relay
+parity; existing deployments receive `RUNTIME_FABRIC_DISABLED` until negotiation is
+explicitly enabled in a later rollout gate.
 
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
