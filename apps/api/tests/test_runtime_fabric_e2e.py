@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +157,86 @@ class _ApiBridge:
         )
         assert response.status_code == 200, response.text
         return response.json()
+
+
+class _LoseFirstPublishAckBridge(_ApiBridge):
+    def __init__(self, client: TestClient, headers: dict[str, str]) -> None:
+        super().__init__(client, headers)
+        self.lost_ack = False
+
+    def publish_runtime_events(
+        self,
+        payload: dict[str, Any],
+        *,
+        lease_token: str,
+    ) -> dict[str, Any]:
+        committed = super().publish_runtime_events(payload, lease_token=lease_token)
+        if not self.lost_ack:
+            self.lost_ack = True
+            raise TimeoutError("simulated terminal acknowledgement loss")
+        return committed
+
+
+@pytest.mark.parametrize("retry_mode", ["restart", "delayed"])
+def test_terminal_event_ack_loss_replays_through_the_real_publisher(
+    runtime_e2e_client: TestClient,
+    tmp_path: Path,
+    retry_mode: str,
+) -> None:
+    worker_id, headers = _prepare(runtime_e2e_client)
+    identity = _identity()
+    state_root = tmp_path / f"terminal-ack-loss-state-{retry_mode}"
+    outbox = RuntimeEventOutbox(state_root)
+    publisher = RuntimeEventPublisher(
+        _LoseFirstPublishAckBridge(runtime_e2e_client, headers),
+        outbox,
+        worker_id=worker_id,
+    )
+    publisher.enqueue(
+        identity,
+        "provider-events",
+        _event(
+            "terminal-ack-loss",
+            event_type="execution.changed",
+            source="provider_structured",
+            payload_schema="execution.changed.v1",
+            payload={"execution": "succeeded"},
+            provider_event_id="provider-terminal-ack-loss",
+        ),
+    )
+
+    with pytest.raises(TimeoutError, match="acknowledgement loss"):
+        publisher.flush(identity, _advertisement())
+    if retry_mode == "restart":
+        previous_epoch = outbox.producer_epoch
+        outbox.close()
+        outbox = RuntimeEventOutbox(state_root)
+        assert outbox.producer_epoch != previous_epoch
+        publisher = RuntimeEventPublisher(
+            _ApiBridge(runtime_e2e_client, headers),
+            outbox,
+            worker_id=worker_id,
+        )
+    else:
+        publisher = RuntimeEventPublisher(
+            _ApiBridge(runtime_e2e_client, headers),
+            outbox,
+            worker_id=worker_id,
+            clock=lambda: datetime(2100, 1, 1, tzinfo=timezone.utc),
+        )
+    assert publisher.flush(identity, _advertisement()) == 1
+    assert outbox.pending_count == 0
+    outbox.close()
+
+    with runtime_e2e_client.app.state.SessionLocal() as db:
+        rows = db.scalars(
+            select(RuntimeEventRecord).where(
+                RuntimeEventRecord.provider_event_id == "provider-terminal-ack-loss"
+            )
+        ).all()
+        projection = db.scalar(select(RuntimeProjectionRecord))
+    assert len(rows) == 1
+    assert projection is not None and projection.execution_state == "succeeded"
 
 
 def test_runtime_fabric_worker_to_server_restart_permission_timeline_and_rollback_e2e(

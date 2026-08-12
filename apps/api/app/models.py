@@ -704,6 +704,7 @@ class RuntimeEventRecord(Base):
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    clock_skewed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     fold_status: Mapped[str] = mapped_column(String(32), nullable=False)
     projection_revision_applied: Mapped[int | None] = mapped_column(Integer, nullable=True)
 

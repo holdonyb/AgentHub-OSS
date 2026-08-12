@@ -4,6 +4,7 @@ import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
+from ipaddress import ip_address, ip_network
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -60,9 +61,25 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def _client_ip(self, request: Request) -> str:
         forwarded = request.headers.get("x-forwarded-for")
         peer = request.client.host if request.client else "unknown"
-        if forwarded and peer in self.settings.trusted_proxy_ips:
-            return forwarded.split(",", 1)[0].strip()
+        if forwarded and self._is_trusted_proxy(peer):
+            chain = [candidate.strip() for candidate in forwarded.split(",") if candidate.strip()]
+            for candidate in reversed(chain):
+                if not self._is_trusted_proxy(candidate):
+                    return candidate
+            if chain:
+                return chain[0]
         return peer
+
+    def _is_trusted_proxy(self, candidate: str) -> bool:
+        for configured in self.settings.trusted_proxy_ips:
+            if candidate == configured:
+                return True
+            try:
+                if ip_address(candidate) in ip_network(configured, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def _limit_for(self, request: Request) -> tuple[int, int] | None:
         path = request.url.path

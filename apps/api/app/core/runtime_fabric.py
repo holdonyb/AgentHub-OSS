@@ -277,6 +277,11 @@ def reduce_event(projection: RuntimeProjection, event: RuntimeEvent, *, now: dat
         return Reduction(projection, "generation_terminal")
     if event.field == "attention_ack" and event.request_id != projection.attention_kind.request_id:
         return Reduction(projection, "attention_request_mismatch")
+    if event.field == "attention_ack" and (
+        projection.attention_kind.value == "none"
+        or projection.attention_ack.value != "unseen"
+    ):
+        return Reduction(projection, "attention_request_inactive")
     if (
         event.field == "attention_kind"
         and event.value == "none"
@@ -313,6 +318,7 @@ def reduce_event(projection: RuntimeProjection, event: RuntimeEvent, *, now: dat
             source=event.source,
             received_at=event.received_at,
             observed_at=event.observed_at,
+            valid_until=event.valid_until,
             request_id=event.request_id,
         )
     if (
@@ -326,6 +332,7 @@ def reduce_event(projection: RuntimeProjection, event: RuntimeEvent, *, now: dat
             source=event.source,
             received_at=event.received_at,
             observed_at=event.observed_at,
+            valid_until=event.valid_until,
             request_id=event.request_id,
         )
     return Reduction(
@@ -461,7 +468,14 @@ def reduce_timeline_item(
 
 def expire_projection(projection: RuntimeProjection, *, now: datetime) -> Reduction:
     updates: dict[str, FieldState] = {}
-    for field_name in ("control", "execution", "attention_kind", "connectivity", "health"):
+    for field_name in (
+        "control",
+        "execution",
+        "attention_kind",
+        "attention_ack",
+        "connectivity",
+        "health",
+    ):
         current = getattr(projection, field_name)
         if (
             (field_name == "execution" and current.value in TERMINAL_EXECUTION_VALUES)

@@ -904,6 +904,118 @@ def test_expiry_materializes_each_expired_non_terminal_field_in_one_revision() -
     assert result.projection.revision == current.revision + 1
 
 
+def test_expiry_materializes_attention_ack_instead_of_leaving_seen_stale() -> None:
+    runtime = runtime_fabric()
+    projection = runtime.RuntimeProjection.initial(generation=2, writer_producer_epoch="producer-current")
+    requested = runtime.reduce_event(
+        projection,
+        runtime.RuntimeEvent(
+            event_id="evt-attention-request",
+            generation=2,
+            producer_epoch="producer-current",
+            stream_id="provider-events",
+            producer_seq=1,
+            field="attention_kind",
+            value="permission",
+            source="provider_structured",
+            received_at=NOW,
+            valid_until=NOW + timedelta(seconds=1),
+            request_id="permission-1",
+        ),
+        now=NOW,
+    ).projection
+    assert requested.attention_ack.value == "unseen"
+    assert requested.attention_ack.valid_until == NOW + timedelta(seconds=1)
+    unseen_expired = runtime.expire_projection(
+        requested,
+        now=NOW + timedelta(seconds=1),
+    )
+    assert unseen_expired.projection.attention_ack.value == "unknown"
+    acknowledged = runtime.reduce_event(
+        requested,
+        runtime.RuntimeEvent(
+            event_id="evt-attention-ack",
+            generation=2,
+            producer_epoch="server",
+            stream_id="attention-ack",
+            producer_seq=1,
+            field="attention_ack",
+            value="seen",
+            source="human_ack",
+            received_at=NOW,
+            valid_until=NOW + timedelta(seconds=1),
+            request_id="permission-1",
+        ),
+        now=NOW,
+    ).projection
+
+    result = runtime.expire_projection(acknowledged, now=NOW + timedelta(seconds=1))
+
+    assert result.decision == "expired"
+    assert result.projection.attention_kind.value == "unknown"
+    assert result.projection.attention_ack.value == "unknown"
+    assert result.projection.attention_ack.request_id == "permission-1"
+
+
+def test_resolved_attention_cannot_be_downgraded_by_a_late_seen_ack() -> None:
+    runtime = runtime_fabric()
+    projection = runtime.RuntimeProjection.initial(generation=2, writer_producer_epoch="producer-current")
+    requested = runtime.reduce_event(
+        projection,
+        runtime.RuntimeEvent(
+            event_id="evt-request",
+            generation=2,
+            producer_epoch="producer-current",
+            stream_id="provider-events",
+            producer_seq=1,
+            field="attention_kind",
+            value="permission",
+            source="provider_structured",
+            received_at=NOW,
+            request_id="permission-1",
+        ),
+        now=NOW,
+    ).projection
+    resolved = runtime.reduce_event(
+        requested,
+        runtime.RuntimeEvent(
+            event_id="evt-resolved",
+            generation=2,
+            producer_epoch="producer-current",
+            stream_id="provider-events",
+            producer_seq=2,
+            field="attention_kind",
+            value="none",
+            source="provider_structured",
+            received_at=NOW + timedelta(seconds=1),
+            request_id="permission-1",
+        ),
+        now=NOW + timedelta(seconds=1),
+    ).projection
+
+    late_seen = runtime.reduce_event(
+        resolved,
+        runtime.RuntimeEvent(
+            event_id="evt-late-seen",
+            generation=2,
+            producer_epoch="server",
+            stream_id="attention-ack",
+            producer_seq=1,
+            field="attention_ack",
+            value="seen",
+            source="human_ack",
+            received_at=NOW + timedelta(seconds=2),
+            request_id="permission-1",
+        ),
+        now=NOW + timedelta(seconds=2),
+    )
+
+    assert resolved.attention_kind.value == "none"
+    assert resolved.attention_ack.value == "resolved"
+    assert late_seen.decision == "attention_request_inactive"
+    assert late_seen.projection == resolved
+
+
 @pytest.mark.parametrize(
     ("acked_through", "sequences", "expected_contiguous", "expected_missing", "expected_pending"),
     [

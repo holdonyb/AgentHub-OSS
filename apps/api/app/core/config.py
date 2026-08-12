@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     runtime_fabric_max_pending_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 1024 * 1024
     runtime_fabric_state_ttl_seconds: Annotated[int, Field(ge=30, le=300)] = 90
     runtime_fabric_capability_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 300
+    runtime_fabric_provenance_skew_seconds: Annotated[int, Field(ge=60, le=604800)] = 86400
     runtime_fabric_lease_renew_seconds: Annotated[int, Field(ge=30, le=3600)] = 180
     runtime_fabric_lease_ttl_seconds: Annotated[int, Field(ge=60, le=7200)] = 300
     runtime_fabric_rate_limit_count: Annotated[int, Field(ge=1, le=100_000)] = 600

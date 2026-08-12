@@ -178,6 +178,17 @@ history reads and binds forwarded-address rate limiting to configured trusted pr
 Focused regression tests and a disposable PostgreSQL 16 concurrency run cover these
 corrections; production remains untouched and the release gates below remain open.
 
+A second independent review of that hardening candidate found one critical and six
+important gaps. The final correction allows only exact committed terminal-batch ACK
+replay after response loss, recovers the latest deterministic lease after a lost
+renewal response, expires all attention dimensions, prevents resolved or repeated
+seen acknowledgements from revising canonical state, parses trusted proxy chains from
+the trusted edge inward, records configured provenance-clock-skew diagnostics, and
+replaces ORM-dependent adoption checks with immutable 0009 fingerprints. A real
+PostgreSQL 16 `create_all -> stamp 0008 -> upgrade 0009` rehearsal now joins the
+concurrency tests. These are local disposable-database results, not production
+migration authority.
+
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
 desktop, and macOS worker capabilities are already represented or superseded on
@@ -202,9 +213,12 @@ The P1 JavaScript verification repeated the complete local matrix under supporte
 Node `22.22.1`: Web `226 passed` plus build; Capacitor/WebView `16 passed`; React
 Native `221 passed` plus typecheck; Desktop `34 passed` plus build; Worker CLI/macOS
 asset flow `21 passed`; client core `9 passed`; and version check `1.0.10`. The full
-API suite passed `742 passed, 6 skipped`; the focused Runtime Fabric suite passed
-`237 passed, 2 skipped`, and its opt-in disposable PostgreSQL 16 suite passed
-`2 passed`. These are local implementation results,
+API suite passed `754 passed, 8 skipped`; the focused Runtime Fabric suite passed
+`282 passed, 4 skipped`, and its opt-in disposable PostgreSQL 16 suite passed
+`4 passed`. The terminal-event replay evidence includes delayed retry, worker restart,
+and replay of an older terminal generation while a newer generation remains active;
+server-owned state mutation also converges under concurrent SQLite and PostgreSQL
+writers. These are local implementation results,
 not substitutes for restored-production, canary, signed-artifact, or real-device
 evidence.
 

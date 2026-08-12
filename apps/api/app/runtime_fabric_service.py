@@ -150,6 +150,7 @@ class RuntimeFabricLimits:
     max_pending_bytes: int = 1_048_576
     state_ttl_seconds: int = 90
     capability_ttl_seconds: int = 300
+    provenance_skew_seconds: int = 86_400
     lease_renew_seconds: int = 180
     lease_ttl_seconds: int = 300
 
@@ -324,6 +325,39 @@ class RuntimeFabricService:
                 and previous_lease_token is not None
                 and constant_time_equal(active_lease.token_hash, hash_token(previous_lease_token))
             )
+            previous_revision_lease = (
+                self.db.scalar(
+                    select(RuntimeWriterLease).where(
+                        RuntimeWriterLease.space_id == command.space_id,
+                        RuntimeWriterLease.runtime_id == active_runtime.runtime_id,
+                        RuntimeWriterLease.lease_revision == active_lease.lease_revision - 1,
+                        RuntimeWriterLease.token_hash == hash_token(previous_lease_token),
+                        RuntimeWriterLease.revoked_at.is_not(None),
+                    )
+                )
+                if (
+                    same_open_request
+                    and active_runtime is not None
+                    and active_lease is not None
+                    and active_lease.lease_revision > 1
+                    and previous_lease_token is not None
+                )
+                else None
+            )
+            lost_open_response_proven = (
+                previous_revision_lease is not None
+                and (
+                    (
+                        previous_revision_lease.revocation_reason == "lease_renewal"
+                        and previous_revision_lease.owner_producer_epoch == command.producer_epoch
+                    )
+                    or (
+                        previous_revision_lease.revocation_reason == "producer_reattach"
+                        and command.previous_runtime_id == active_runtime.runtime_id
+                        and command.previous_generation == active_runtime.generation
+                    )
+                )
+            )
             proven_reattach = (
                 same_runtime_evidence
                 and active_lease is not None
@@ -334,7 +368,9 @@ class RuntimeFabricService:
                 and active_lease.expires_at > now
             )
 
-            if same_open_request and previous_lease_token is None:
+            if same_open_request and (
+                previous_lease_token is None or lost_open_response_proven
+            ):
                 assert active_runtime is not None
                 assert active_lease is not None
                 lease_token = self._derive_lease_token(
@@ -393,6 +429,84 @@ class RuntimeFabricService:
                     active_runtime,
                     lease,
                     lease_token,
+                    projection,
+                    reattached=True,
+                )
+
+            terminal_runtime = (
+                self.db.scalar(
+                    select(RuntimeInstance).where(
+                        RuntimeInstance.space_id == command.space_id,
+                        RuntimeInstance.conversation_id == conversation.conversation_id,
+                        RuntimeInstance.runtime_id == command.previous_runtime_id,
+                        RuntimeInstance.generation == command.previous_generation,
+                        RuntimeInstance.owner_worker_id == command.worker_id,
+                        RuntimeInstance.provider_runtime_ref == command.provider_runtime_ref,
+                        RuntimeInstance.lifecycle_state == "terminal",
+                    )
+                )
+                if command.previous_runtime_id is not None
+                and command.previous_generation is not None
+                and previous_lease_token is not None
+                else None
+            )
+            terminal_proof = (
+                self.db.scalar(
+                    select(RuntimeWriterLease).where(
+                        RuntimeWriterLease.space_id == command.space_id,
+                        RuntimeWriterLease.runtime_id == terminal_runtime.runtime_id,
+                        RuntimeWriterLease.owner_worker_id == command.worker_id,
+                        RuntimeWriterLease.token_hash == hash_token(previous_lease_token),
+                    )
+                )
+                if terminal_runtime is not None
+                else None
+            )
+            if terminal_runtime is not None and terminal_proof is not None:
+                replay_lease = self.db.scalar(
+                    select(RuntimeWriterLease)
+                    .where(
+                        RuntimeWriterLease.space_id == command.space_id,
+                        RuntimeWriterLease.runtime_id == terminal_runtime.runtime_id,
+                        RuntimeWriterLease.owner_worker_id == command.worker_id,
+                        RuntimeWriterLease.owner_producer_epoch == command.producer_epoch,
+                        RuntimeWriterLease.open_idempotency_key_hash == open_key_hash,
+                        RuntimeWriterLease.revocation_reason == "terminal_replay",
+                    )
+                    .order_by(RuntimeWriterLease.lease_revision.desc())
+                )
+                if replay_lease is None:
+                    replay_lease, replay_token = self._issue_lease(
+                        command,
+                        conversation,
+                        terminal_runtime,
+                        now,
+                    )
+                    replay_lease.revoked_at = now
+                    replay_lease.revocation_reason = "terminal_replay"
+                else:
+                    replay_token = self._derive_lease_token(
+                        command,
+                        terminal_runtime,
+                        replay_lease.lease_revision,
+                    )
+                    if replay_token is None or not constant_time_equal(
+                        replay_lease.token_hash,
+                        hash_token(replay_token),
+                    ):
+                        self._reject_open(
+                            command,
+                            "RUNTIME_OPEN_REPLAY_UNAVAILABLE",
+                            "Terminal replay proof cannot recover its bounded replay token",
+                        )
+                self.db.commit()
+                projection = self.db.get(RuntimeProjectionRecord, conversation.conversation_id)
+                assert projection is not None
+                return self._open_result(
+                    conversation,
+                    terminal_runtime,
+                    replay_lease,
+                    replay_token,
                     projection,
                     reattached=True,
                 )
@@ -493,7 +607,7 @@ class RuntimeFabricService:
         _attempt: int = 0,
     ) -> RuntimeEventBatchResult:
         try:
-            runtime, conversation, projection, lease = self._validate_event_authority(
+            runtime, conversation, projection, lease, replay_only = self._validate_event_authority(
                 batch,
                 lease_token,
             )
@@ -506,6 +620,41 @@ class RuntimeFabricService:
                     RuntimeStreamCursor.stream_id == batch.stream_id,
                 )
             )
+            if replay_only:
+                duplicate_sequences = []
+                for event, (_, payload_sha256, _) in zip(
+                    batch.events,
+                    canonical_events,
+                    strict=True,
+                ):
+                    if not self._classify_duplicate(
+                        batch,
+                        conversation.conversation_id,
+                        event,
+                        payload_sha256,
+                    ):
+                        self._reject_events(
+                            batch,
+                            "RUNTIME_GENERATION_FENCED",
+                            "Terminal runtime accepts only an exact committed batch replay",
+                        )
+                    duplicate_sequences.append(event.seq)
+                if cursor is None:
+                    acked_through = batch.last_seq
+                    pending: tuple[int, ...] = ()
+                    missing: tuple[int, ...] = ()
+                else:
+                    acked_through = max(cursor.acked_through, batch.last_seq)
+                    pending, missing = self._pending_state(cursor)
+                return RuntimeEventBatchResult(
+                    status="duplicate",
+                    acked_through=acked_through,
+                    duplicate_sequences=tuple(sorted(duplicate_sequences)),
+                    pending_sequences=pending,
+                    missing_sequences=missing,
+                    current_generation=runtime.generation,
+                    projection_revision=projection.revision,
+                )
             if cursor is None:
                 now = self.clock()
                 cursor = RuntimeStreamCursor(
@@ -578,6 +727,7 @@ class RuntimeFabricService:
                     payload_json=payload_json,
                     payload_sha256=payload_sha256,
                     payload_bytes=payload_bytes,
+                    clock_skewed=self._clock_skewed(event, received_at),
                     fold_status="pending_gap",
                 )
                 self.db.add(row)
@@ -848,6 +998,7 @@ class RuntimeFabricService:
         value: str,
         source: str,
         request_id: str | None = None,
+        _attempt: int = 0,
     ) -> bool:
         if (field, source) not in {
             ("control", "human_control"),
@@ -918,6 +1069,14 @@ class RuntimeFabricService:
                 request_id=request_id,
             )
             domain_projection = self._load_domain_projection(projection, writer_epoch)
+            if field == "control" and domain_projection.control.value == value:
+                return False
+            if field == "attention_ack" and (
+                domain_projection.attention_kind.value == "none"
+                or domain_projection.attention_ack.value != "unseen"
+                or domain_projection.attention_kind.request_id != request_id
+            ):
+                return False
             reduction = reduce_event(domain_projection, domain_event, now=now)
             if reduction.decision != "applied":
                 raise RuntimeFabricError(
@@ -1005,6 +1164,54 @@ class RuntimeFabricService:
             )
             self.db.flush()
             return True
+        except RuntimeFabricError as exc:
+            self.db.rollback()
+            self.db.expire_all()
+            if exc.code == "RUNTIME_PROJECTION_CONFLICT" and _attempt < 2:
+                return self.record_server_state(
+                    space_id=space_id,
+                    compat_session_id=compat_session_id,
+                    actor_id=actor_id,
+                    field=field,
+                    value=value,
+                    source=source,
+                    request_id=request_id,
+                    _attempt=_attempt + 1,
+                )
+            raise
+        except IntegrityError:
+            self.db.rollback()
+            self.db.expire_all()
+            if _attempt < 2:
+                return self.record_server_state(
+                    space_id=space_id,
+                    compat_session_id=compat_session_id,
+                    actor_id=actor_id,
+                    field=field,
+                    value=value,
+                    source=source,
+                    request_id=request_id,
+                    _attempt=_attempt + 1,
+                )
+            raise RuntimeFabricError(
+                "RUNTIME_SERVER_STATE_CONFLICT",
+                "Concurrent server-owned state mutation did not converge",
+            )
+        except OperationalError as exc:
+            self.db.rollback()
+            self.db.expire_all()
+            if "locked" in str(exc).lower() and _attempt < 2:
+                return self.record_server_state(
+                    space_id=space_id,
+                    compat_session_id=compat_session_id,
+                    actor_id=actor_id,
+                    field=field,
+                    value=value,
+                    source=source,
+                    request_id=request_id,
+                    _attempt=_attempt + 1,
+                )
+            raise
         except Exception:
             self.db.rollback()
             raise
@@ -1140,6 +1347,7 @@ class RuntimeFabricService:
         RuntimeConversation,
         RuntimeProjectionRecord,
         RuntimeWriterLease,
+        bool,
     ]:
         runtime = self.db.scalar(
             select(RuntimeInstance).where(
@@ -1156,24 +1364,43 @@ class RuntimeFabricService:
                 "RUNTIME_LEASE_OWNER_MISMATCH",
                 "Worker does not own this runtime generation",
             )
-        if runtime.lifecycle_state != "active" or runtime.generation != batch.generation:
+        if runtime.generation != batch.generation:
             self._reject_events(
                 batch,
                 "RUNTIME_GENERATION_FENCED",
                 "Runtime generation is not active",
             )
-        lease = self.db.scalar(
-            select(RuntimeWriterLease).where(
-                RuntimeWriterLease.space_id == batch.space_id,
-                RuntimeWriterLease.runtime_id == batch.runtime_id,
-                RuntimeWriterLease.revoked_at.is_(None),
+        replay_only = runtime.lifecycle_state == "terminal"
+        if runtime.lifecycle_state not in {"active", "terminal"}:
+            self._reject_events(
+                batch,
+                "RUNTIME_GENERATION_FENCED",
+                "Runtime generation is not active",
             )
-        )
+        if replay_only:
+            lease = self.db.scalar(
+                select(RuntimeWriterLease).where(
+                    RuntimeWriterLease.space_id == batch.space_id,
+                    RuntimeWriterLease.runtime_id == batch.runtime_id,
+                    RuntimeWriterLease.token_hash == hash_token(lease_token),
+                    RuntimeWriterLease.revocation_reason.in_(
+                        ("runtime_terminal", "terminal_replay")
+                    ),
+                )
+            )
+        else:
+            lease = self.db.scalar(
+                select(RuntimeWriterLease).where(
+                    RuntimeWriterLease.space_id == batch.space_id,
+                    RuntimeWriterLease.runtime_id == batch.runtime_id,
+                    RuntimeWriterLease.revoked_at.is_(None),
+                )
+            )
         if lease is None or not constant_time_equal(lease.token_hash, hash_token(lease_token)):
             self._reject_events(batch, "RUNTIME_LEASE_INVALID", "Runtime writer lease is invalid")
         assert lease is not None
         now = self.clock()
-        if lease.expires_at <= now:
+        if not replay_only and lease.expires_at <= now:
             self._reject_events(batch, "RUNTIME_LEASE_EXPIRED", "Runtime writer lease has expired")
         if lease.owner_producer_epoch != batch.producer_epoch:
             self._reject_events(
@@ -1195,7 +1422,7 @@ class RuntimeFabricService:
         )
         assert conversation is not None
         assert projection is not None
-        return runtime, conversation, projection, lease
+        return runtime, conversation, projection, lease, replay_only
 
     def _validate_event_batch(
         self,
@@ -1348,6 +1575,13 @@ class RuntimeFabricService:
         if total_bytes > self.limits.max_batch_bytes:
             self._reject_events(batch, "RUNTIME_BATCH_TOO_LARGE", "Event batch exceeds the configured bound")
         return tuple(canonical)
+
+    def _clock_skewed(self, event: RuntimeEventInput, received_at: datetime) -> bool:
+        bound = timedelta(seconds=self.limits.provenance_skew_seconds)
+        return any(
+            timestamp is not None and abs(timestamp - received_at) > bound
+            for timestamp in (event.provider_at, event.observed_at)
+        )
 
     def _classify_duplicate(
         self,

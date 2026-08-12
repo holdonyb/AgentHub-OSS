@@ -1,6 +1,6 @@
 # P1 Runtime Fabric Schema, Concurrency, and Security Contract
 
-Status: review supplement; no schema or product code has been changed
+Status: approved P1 contract; implemented and locally verified; production migration not authorized
 
 This document makes ADR-0001 concrete enough to review against AgentHub's current
 SQLite-first implementation. It is normative for P1 implementation after approval.
@@ -114,6 +114,7 @@ only in the open/reattach response and the redacted
 | `provider_at`, `observed_at` | optional normalized provenance timestamps |
 | `received_at`, `expires_at` | server-owned authority timestamps |
 | `payload_json`, `payload_sha256`, `payload_bytes` | validated bounded content and digest |
+| `clock_skewed` | server-owned diagnostic when either provenance timestamp exceeds the configured skew bound |
 | `fold_status` | `pending_gap`, `folded`, or `no_projection_change` |
 | `projection_revision_applied` | nullable revision produced by this event |
 
@@ -268,7 +269,7 @@ Provider process/transcript ── adapter ──> Worker ── HTTPS/Tailscale
 | Old writer overwrites handoff | server generation, hashed writer lease, producer epoch, CAS projection | stale generation/epoch/lease tests leave revision unchanged |
 | Replay/ack loss | sequence and two idempotency keys; committed contiguous ack | retry after response loss creates no row/revision/notification duplicate |
 | Source-rank spoof | source/schema granted by negotiated server adapter registry | transcript labeled structured is rejected before ledger insertion |
-| Clock manipulation | TTL and lease use server time; strict timezone input; skew diagnostics | ±24-hour worker clock tests preserve authority duration |
+| Clock manipulation | TTL and lease use server time; strict timezone input; configured skew diagnostics | ±24-hour values preserve authority duration; ±48-hour values are retained and flagged |
 | Token leakage | high-entropy token, SHA-256 at rest, custom header redaction, parameter hiding, no audit/body echo | log/audit/error snapshots contain no bearer/lease token |
 | Payload/storage amplification | request/content-encoding policy, event/batch/gap/rate/disk bounds, canonical byte count | exact boundary, over-limit, retry, and sparse-large-file tests |
 | Parser/injection abuse | versioned Pydantic envelopes with `extra="forbid"`; schema allowlists; UI escapes/sanitizes content | unknown fields/types fail closed; HTML/ANSI/terminal data never renders raw |

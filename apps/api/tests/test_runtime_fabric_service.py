@@ -86,6 +86,7 @@ def _command(
     producer_epoch: str = EPOCH_1,
     provider_runtime_ref: str = "provider-runtime-1",
     worker_id: str = "worker-1",
+    open_idempotency_key: str = "open-1",
     previous_runtime_id: str | None = None,
     previous_generation: int | None = None,
 ) -> RuntimeOpenCommand:
@@ -102,7 +103,7 @@ def _command(
         adapter_version="1",
         protocol_version="1",
         mode="attach",
-        open_idempotency_key="open-1",
+        open_idempotency_key=open_idempotency_key,
         previous_runtime_id=previous_runtime_id,
         previous_generation=previous_generation,
     )
@@ -267,6 +268,34 @@ def test_same_open_idempotency_key_replay_does_not_rotate_the_live_lease(
     assert replay.lease_revision == first.lease_revision
     assert len(leases) == 1
     assert leases[0].revoked_at is None
+
+
+def test_lost_renewal_response_replays_the_current_lease_from_the_same_open_key(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = RuntimeFabricService(
+            db,
+            clock=lambda: NOW,
+            token_deriver=lambda material: hashlib.sha256(
+                f"test-secret:{material}".encode("utf-8")
+            ).hexdigest(),
+        )
+        first = service.open(_command())
+        renewed = service.open(_command(), previous_lease_token=first.lease_token)
+
+        replay = service.open(_command(), previous_lease_token=first.lease_token)
+
+        leases = db.scalars(
+            select(RuntimeWriterLease)
+            .where(RuntimeWriterLease.runtime_id == first.runtime_id)
+            .order_by(RuntimeWriterLease.lease_revision)
+        ).all()
+
+    assert replay.runtime_id == renewed.runtime_id
+    assert replay.lease_token == renewed.lease_token
+    assert replay.lease_revision == renewed.lease_revision
+    assert len(leases) == 2
 
 
 def test_new_producer_epoch_reattaches_only_with_the_current_lease(
@@ -1131,6 +1160,160 @@ def test_provider_terminal_event_closes_runtime_and_revokes_writer_lease(
     assert lease.revocation_reason == "runtime_terminal"
 
 
+def test_terminal_runtime_open_proof_issues_only_a_revoked_replay_lease(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    next_epoch = "22222222-2222-4222-8222-222222222222"
+    with runtime_session_factory() as db:
+        service = RuntimeFabricService(
+            db,
+            clock=lambda: NOW,
+            token_deriver=lambda material: hashlib.sha256(
+                f"test-secret:{material}".encode("utf-8")
+            ).hexdigest(),
+        )
+        opened = service.open(_command())
+        terminal_batch = _batch(opened, _event(1, "succeeded"))
+        service.accept_events(terminal_batch, lease_token=opened.lease_token)
+
+        replay_open = service.open(
+            _command(
+                producer_epoch=next_epoch,
+                previous_runtime_id=opened.runtime_id,
+                previous_generation=opened.generation,
+            ),
+            previous_lease_token=opened.lease_token,
+        )
+        assert replay_open.runtime_id == opened.runtime_id
+        assert replay_open.generation == opened.generation
+        assert replay_open.reattached is True
+        committed = db.scalar(
+            select(RuntimeEventRecord).where(
+                RuntimeEventRecord.runtime_id == opened.runtime_id,
+                RuntimeEventRecord.producer_event_id == "producer-event-1",
+            )
+        )
+        assert committed is not None
+        assert committed.fold_status == "folded"
+        replay_event = _event(1, "succeeded")
+        replay_payload = json.dumps(
+            replay_event.payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        assert service._same_event(
+            committed,
+            replay_event,
+            hashlib.sha256(replay_payload.encode("utf-8")).hexdigest(),
+            require_producer_id=True,
+        )
+        replay = service.accept_events(
+            _batch(
+                replay_open,
+                replay_event,
+                producer_epoch=next_epoch,
+            ),
+            lease_token=replay_open.lease_token,
+        )
+        replay_lease = db.scalar(
+            select(RuntimeWriterLease).where(
+                RuntimeWriterLease.token_hash == hash_token(replay_open.lease_token)
+            )
+        )
+        runtimes = db.scalars(select(RuntimeInstance)).all()
+
+    assert replay_open.runtime_id == opened.runtime_id
+    assert replay_open.generation == opened.generation
+    assert replay_open.reattached is True
+    assert replay.status == "duplicate"
+    assert replay.acked_through == 1
+    assert replay_lease is not None
+    assert replay_lease.revoked_at == NOW
+    assert replay_lease.revocation_reason == "terminal_replay"
+    assert len(runtimes) == 1
+
+
+def test_historical_terminal_replay_does_not_fence_a_newer_active_generation(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    replay_epoch = "33333333-3333-4333-8333-333333333333"
+    with runtime_session_factory() as db:
+        service = RuntimeFabricService(
+            db,
+            clock=lambda: NOW,
+            token_deriver=lambda material: hashlib.sha256(
+                f"test-secret:{material}".encode("utf-8")
+            ).hexdigest(),
+        )
+        first = service.open(_command())
+        service.accept_events(
+            _batch(first, _event(1, "succeeded")),
+            lease_token=first.lease_token,
+        )
+        second = service.open(
+            _command(
+                provider_runtime_ref="provider-runtime-2",
+                open_idempotency_key="open-2",
+            )
+        )
+        assert second.generation == 2
+
+        replay_open = service.open(
+            _command(
+                producer_epoch=replay_epoch,
+                previous_runtime_id=first.runtime_id,
+                previous_generation=first.generation,
+            ),
+            previous_lease_token=first.lease_token,
+        )
+        replay = service.accept_events(
+            _batch(
+                replay_open,
+                _event(1, "succeeded"),
+                producer_epoch=replay_epoch,
+            ),
+            lease_token=replay_open.lease_token,
+        )
+        conversation = db.get(RuntimeConversation, first.conversation_id)
+        first_runtime = db.get(RuntimeInstance, first.runtime_id)
+        second_runtime = db.get(RuntimeInstance, second.runtime_id)
+        runtimes = db.scalars(
+            select(RuntimeInstance).order_by(RuntimeInstance.generation)
+        ).all()
+
+    assert replay_open.runtime_id == first.runtime_id
+    assert replay_open.generation == 1
+    assert replay_open.reattached is True
+    assert replay.status == "duplicate"
+    assert conversation is not None and conversation.active_generation == 2
+    assert first_runtime is not None and first_runtime.lifecycle_state == "terminal"
+    assert second_runtime is not None and second_runtime.lifecycle_state == "active"
+    assert len(runtimes) == 2
+
+
+def test_terminal_batch_replay_after_ack_loss_returns_the_committed_ack(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        terminal_batch = _batch(opened, _event(1, "succeeded"))
+        accepted = service.accept_events(terminal_batch, lease_token=opened.lease_token)
+
+        replay = service.accept_events(terminal_batch, lease_token=opened.lease_token)
+
+        rows = db.scalars(select(RuntimeEventRecord)).all()
+        runtime = db.get(RuntimeInstance, opened.runtime_id)
+
+    assert accepted.status == "accepted"
+    assert replay.status == "duplicate"
+    assert replay.acked_through == 1
+    assert replay.duplicate_sequences == (1,)
+    assert len(rows) == 1
+    assert runtime is not None and runtime.lifecycle_state == "terminal"
+
+
 def test_second_batch_cannot_resume_a_terminal_generation(
     runtime_session_factory: sessionmaker[Session],
 ) -> None:
@@ -1177,6 +1360,34 @@ def test_worker_clock_skew_is_provenance_only_and_cannot_extend_server_ttl(
     assert row.provider_at == NOW + clock_skew
     assert row.observed_at == NOW + clock_skew
     assert row.received_at == NOW
+    assert row.expires_at == NOW + timedelta(seconds=90)
+    assert row.clock_skewed is False
+    assert projection is not None
+    assert projection.execution_valid_until == NOW + timedelta(seconds=90)
+
+
+@pytest.mark.parametrize("clock_skew", [timedelta(days=-2), timedelta(days=2)])
+def test_unreasonable_worker_clock_skew_is_retained_with_a_diagnostic(
+    runtime_session_factory: sessionmaker[Session],
+    clock_skew: timedelta,
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        event = RuntimeEventInput(
+            **{
+                **_event(1, "running").__dict__,
+                "provider_at": NOW + clock_skew,
+                "observed_at": NOW + clock_skew,
+            }
+        )
+        service.accept_events(_batch(opened, event), lease_token=opened.lease_token)
+        row = db.scalar(select(RuntimeEventRecord))
+        projection = db.get(RuntimeProjectionRecord, opened.conversation_id)
+
+    assert row is not None and row.clock_skewed is True
+    assert row.provider_at == NOW + clock_skew
+    assert row.observed_at == NOW + clock_skew
     assert row.expires_at == NOW + timedelta(seconds=90)
     assert projection is not None
     assert projection.execution_valid_until == NOW + timedelta(seconds=90)
@@ -1261,6 +1472,61 @@ def test_registered_state_schemas_fold_through_the_same_transaction(
     if column == "attention_kind_state":
         assert projection.attention_ack_state == "unseen"
         assert projection.attention_request_id == "request-1"
+
+
+def test_concurrent_server_attention_ack_converges_idempotently(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        service.accept_events(
+            _batch(
+                opened,
+                _schema_event(
+                    1,
+                    event_type="attention.changed",
+                    source="provider_structured",
+                    payload_schema="attention.changed.v1",
+                    payload={"attention_kind": "permission", "request_id": "request-1"},
+                ),
+            ),
+            lease_token=opened.lease_token,
+        )
+
+    start = Barrier(2)
+
+    def acknowledge(actor_id: str) -> bool:
+        with runtime_session_factory() as db:
+            start.wait()
+            changed = RuntimeFabricService(db, clock=lambda: NOW).record_server_state(
+                space_id="spc-runtime",
+                compat_session_id="legacy-session",
+                actor_id=actor_id,
+                field="attention_ack",
+                value="seen",
+                source="human_ack",
+                request_id="request-1",
+            )
+            db.commit()
+            return changed
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(acknowledge, ("user-1", "user-2")))
+
+    with runtime_session_factory() as db:
+        projection = db.get(RuntimeProjectionRecord, opened.conversation_id)
+        server_rows = db.scalars(
+            select(RuntimeEventRecord).where(
+                RuntimeEventRecord.payload_schema == "server.attention_ack.v1"
+            )
+        ).all()
+
+    assert len(outcomes) == 2
+    assert projection is not None
+    assert projection.attention_ack_state == "seen"
+    assert projection.revision == 2
+    assert len(server_rows) == 1
 
 
 def test_matching_attention_resolution_changes_only_the_active_request(

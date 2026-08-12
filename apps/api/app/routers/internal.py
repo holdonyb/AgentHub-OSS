@@ -117,6 +117,7 @@ def _runtime_limits(request: Request) -> RuntimeFabricLimits:
         max_pending_bytes=settings.runtime_fabric_max_pending_bytes,
         state_ttl_seconds=settings.runtime_fabric_state_ttl_seconds,
         capability_ttl_seconds=settings.runtime_fabric_capability_ttl_seconds,
+        provenance_skew_seconds=settings.runtime_fabric_provenance_skew_seconds,
         lease_renew_seconds=settings.runtime_fabric_lease_renew_seconds,
         lease_ttl_seconds=settings.runtime_fabric_lease_ttl_seconds,
     )

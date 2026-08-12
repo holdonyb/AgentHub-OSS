@@ -7,6 +7,10 @@ Create Date: 2026-08-12
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+
 from alembic import op
 import sqlalchemy as sa
 
@@ -119,6 +123,7 @@ REQUIRED_SCHEMA = {
             "payload_json",
             "payload_sha256",
             "payload_bytes",
+            "clock_skewed",
             "fold_status",
             "projection_revision_applied",
         },
@@ -227,11 +232,71 @@ REQUIRED_SCHEMA = {
     ),
 }
 
+# Immutable fingerprints of the schema declared by this migration. These are
+# deliberately migration-local: a later ORM change must not silently redefine
+# what an already-published 0009 adoption accepts.
+EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
+    "sqlite": {
+        "runtime_capabilities": "0f554d465038c22105cf647a0446efeea36f2788d20b744fde0ce2236fa1af26",
+        "runtime_conversations": "ade635724180285d1cb368a1a8e65c409af5380375bd0095de8c2a7f591951b5",
+        "runtime_events": "34514527c77fb5beda5faf21c938a7997dcc59575c21b246bf8ce0b7eaf423f7",
+        "runtime_instances": "693f19e4194f97ef45698b0ba97f9700b146da38125dfc7694c2c3a3787e7c50",
+        "runtime_projections": "1d3fa31b5f6abd9a0668267530b11aba7ca1a4c52320dd62e9de969d13e6d507",
+        "runtime_stream_cursors": "be163cc994cbd16a4b494c47e1ada7eeb3d5c10484fba66b3c05d95aa82a3f64",
+        "runtime_writer_leases": "7064ebe1177e5d715ddafef593ec634e4fbc0f37dd935f23b13cce4bd893315f",
+    },
+    "postgresql": {
+        "runtime_capabilities": "730d3f9693907d8cc003eea9df7fc15d418c0fd07213dc54129069f5606aa1e9",
+        "runtime_conversations": "fc988e2f00640d7151be71dce3b7b44c21d1f5fd463f64b35d45ea83e76569f2",
+        "runtime_events": "1e70e07dcd417a83da1c28db9fd2c6dda825002bdd2764320ae5d0eac939da75",
+        "runtime_instances": "bcc3374a26174f38e8518ba834f57f7427ff598b36b139763dba4b99c5fdede0",
+        "runtime_projections": "f0c2a2c2c00eb974cf5320abc121b6bd6d1559d709dba6a5254ed80cad27d30d",
+        "runtime_stream_cursors": "6677221f94c8ff80d3a4623e906c0600f584e8617567e41d6b865d9f8dc8b02d",
+        "runtime_writer_leases": "115cfe81a36b6b293c417eb03518d3dec61b57f601e40073bb39c03ab1232309",
+    },
+}
+
 
 def _normalized_sql(value: object | None) -> str | None:
     if value is None:
         return None
-    return "".join(str(value).lower().replace('"', "").split())
+    normalized = str(value).lower().replace('"', "")
+    normalized = re.sub(
+        r"::(?:character varying|timestamp without time zone|text|integer)",
+        "",
+        normalized,
+    )
+    normalized = "".join(normalized.split())
+    normalized = re.sub(r"\(([a-z_][a-z0-9_.]*)\)", r"\1", normalized)
+    while normalized.startswith("(") and normalized.endswith(")"):
+        depth = 0
+        encloses_all = True
+        for index, character in enumerate(normalized):
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth == 0 and index != len(normalized) - 1:
+                    encloses_all = False
+                    break
+        if not encloses_all or depth != 0:
+            break
+        normalized = normalized[1:-1]
+    return normalized
+
+
+def _shape_digest(shape: dict[str, object]) -> str:
+    def freeze(value: object) -> object:
+        if isinstance(value, dict):
+            return [[str(key), freeze(item)] for key, item in sorted(value.items())]
+        if isinstance(value, (set, frozenset)):
+            return sorted((freeze(item) for item in value), key=repr)
+        if isinstance(value, (tuple, list)):
+            return [freeze(item) for item in value]
+        return value
+
+    payload = json.dumps(freeze(shape), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def _schema_shape(inspector: sa.Inspector, table_name: str) -> dict[str, object]:
@@ -274,49 +339,6 @@ def _schema_shape(inspector: sa.Inspector, table_name: str) -> dict[str, object]
     }
 
 
-def _model_shape(table_name: str) -> dict[str, object]:
-    from app.core.database import Base
-    import app.models  # noqa: F401 - registers the normative tables
-
-    dialect = op.get_bind().dialect
-    table = Base.metadata.tables[table_name]
-    columns = {
-        column.name: (
-            str(column.type.compile(dialect=dialect)).lower(),
-            bool(column.nullable),
-        )
-        for column in table.columns
-    }
-    foreign_keys = {
-        (
-            tuple(element.parent.name for element in constraint.elements),
-            next(iter(constraint.elements)).column.table.name,
-            tuple(element.column.name for element in constraint.elements),
-        )
-        for constraint in table.foreign_key_constraints
-    }
-    checks = {
-        (constraint.name, _normalized_sql(constraint.sqltext))
-        for constraint in table.constraints
-        if isinstance(constraint, sa.CheckConstraint)
-    }
-    indexes: dict[str, tuple[tuple[str, ...], bool, str | None]] = {}
-    for index in table.indexes:
-        predicate = index.dialect_options[dialect.name].get("where")
-        indexes[index.name] = (
-            tuple(column.name for column in index.columns),
-            bool(index.unique),
-            _normalized_sql(predicate),
-        )
-    return {
-        "columns": columns,
-        "primary_key": tuple(column.name for column in table.primary_key.columns),
-        "foreign_keys": foreign_keys,
-        "checks": checks,
-        "indexes": indexes,
-    }
-
-
 def _compatibility_bootstrap_already_created_schema() -> bool:
     inspector = sa.inspect(op.get_bind())
     existing = set(inspector.get_table_names())
@@ -341,7 +363,13 @@ def _compatibility_bootstrap_already_created_schema() -> bool:
             raise RuntimeError(
                 f"incompatible Runtime Fabric schema for {table_name}; missing {details}"
             )
-        if _schema_shape(inspector, table_name) != _model_shape(table_name):
+        dialect_name = op.get_bind().dialect.name
+        expected_digest = EXPECTED_SHAPE_DIGESTS.get(dialect_name, {}).get(table_name)
+        if expected_digest is None:
+            raise RuntimeError(
+                f"Runtime Fabric schema adoption is unsupported for {dialect_name}"
+            )
+        if _shape_digest(_schema_shape(inspector, table_name)) != expected_digest:
             raise RuntimeError(
                 f"incompatible Runtime Fabric schema shape for {table_name}"
             )
@@ -505,6 +533,7 @@ def upgrade() -> None:
         sa.Column("payload_json", sa.Text(), nullable=False),
         sa.Column("payload_sha256", sa.String(length=64), nullable=False),
         sa.Column("payload_bytes", sa.Integer(), nullable=False),
+        sa.Column("clock_skewed", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("fold_status", sa.String(length=32), nullable=False),
         sa.Column("projection_revision_applied", sa.Integer(), nullable=True),
         sa.CheckConstraint(

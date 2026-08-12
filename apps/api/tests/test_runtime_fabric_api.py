@@ -578,6 +578,49 @@ def test_runtime_api_rate_limit_returns_retry_after(tmp_path: Path) -> None:
         app.state.db_engine.dispose()
 
 
+def test_runtime_rate_limit_ignores_client_prepended_xff_through_a_trusted_proxy(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / 'runtime-trusted-proxy-rate-limit.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=True,
+        runtime_fabric_enabled=True,
+        runtime_fabric_rate_limit_count=1,
+        runtime_fabric_rate_limit_window_seconds=60,
+        trusted_proxy_ips=["testclient"],
+        file_transfer_dir=str(tmp_path / "transfers-trusted-proxy-rate-limit"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as client:
+            worker_id, headers = _prepare_worker(client)
+            first = client.post(
+                "/api/internal/runtime/v1/open",
+                headers={
+                    **headers,
+                    "X-Forwarded-For": "198.51.100.200, 203.0.113.10",
+                },
+                json=_open_payload(worker_id),
+            )
+            assert first.status_code == 200, first.text
+            limited = client.post(
+                "/api/internal/runtime/v1/open",
+                headers={
+                    **headers,
+                    "X-Forwarded-For": "192.0.2.55, 203.0.113.10",
+                },
+                json=_open_payload(worker_id),
+            )
+            assert limited.status_code == 429
+            assert limited.json()["detail"]["code"] == "RUNTIME_RATE_LIMITED"
+    finally:
+        app.state.db_engine.dispose()
+
+
 @pytest.mark.parametrize("prefix", ROUTE_PREFIXES)
 def test_runtime_api_rotates_lease_on_proven_new_epoch_reattach(
     runtime_api_client: TestClient,
@@ -772,6 +815,46 @@ def test_existing_user_actions_write_canonical_ack_and_cancel_intent(
     assert after_seen["attention_kind"]["state"] == "permission"
     assert after_seen["attention_ack"]["state"] == "seen"
     assert after_seen["attention_ack"]["request_id"] == "request-1"
+
+    resolved_payload = _event_payload(opened, worker_id)
+    resolved_payload["batch_id"] = "batch-attention-resolved"
+    resolved_payload["first_seq"] = 3
+    resolved_payload["last_seq"] = 3
+    resolved_payload["events"] = [
+        {
+            "seq": 3,
+            "event_id": "producer-attention-resolved",
+            "provider_event_id": "provider-attention-resolved",
+            "event_type": "attention.changed",
+            "source": "provider_structured",
+            "payload_schema": "attention.changed.v1",
+            "provider_at": "2026-08-12T01:00:01Z",
+            "observed_at": "2026-08-12T01:00:01Z",
+            "payload": {"attention_kind": "none", "request_id": "request-1"},
+        }
+    ]
+    resolved = runtime_api_client.post(
+        "/api/internal/runtime/v1/events",
+        headers={**headers, "X-AgentHub-Runtime-Lease": opened["lease_token"]},
+        json=resolved_payload,
+    )
+    assert resolved.status_code == 200, resolved.text
+    after_resolved = runtime_api_client.get(
+        "/api/sessions/legacy-session/runtime-projection/v1"
+    ).json()["projection"]
+    assert after_resolved["attention_kind"]["state"] == "none"
+    assert after_resolved["attention_ack"]["state"] == "resolved"
+
+    late_seen = runtime_api_client.post(
+        "/api/sessions/legacy-session/attention/seen",
+        headers=user_headers,
+    )
+    assert late_seen.status_code == 200, late_seen.text
+    after_late_seen = runtime_api_client.get(
+        "/api/sessions/legacy-session/runtime-projection/v1"
+    ).json()["projection"]
+    assert after_late_seen["attention_ack"]["state"] == "resolved"
+    assert after_late_seen["revision"] == after_resolved["revision"]
 
     terminated = runtime_api_client.post(
         "/api/sessions/legacy-session/terminate",
