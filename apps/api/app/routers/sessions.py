@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from sqlalchemy import case
+from sqlalchemy import case, select
 from sqlalchemy.orm import load_only
 
 from app.core.audit import write_event
@@ -46,6 +46,7 @@ from app.schemas import (
     SessionRenameIn,
     SessionStartIn,
 )
+from app.runtime_fabric_service import RuntimeFabricService
 from app.services import (
     EMPTY_ACTIVITY_SUMMARIES,
     SESSION_STATES,
@@ -797,6 +798,11 @@ def get_runtime_projection(
                 "code": "RUNTIME_PROJECTION_UNAVAILABLE",
             },
         )
+    RuntimeFabricService(db).expire_due(
+        space_id=actor.space_id,
+        conversation_id=conversation.conversation_id,
+        limit=1,
+    )
     projection = (
         db.query(RuntimeProjectionRecord)
         .filter(
@@ -863,11 +869,35 @@ def get_runtime_projection(
 @router.post("/api/sessions/{session_id}/attention/seen")
 def mark_attention_seen(
     session_id: str,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     session = _require_session(db, actor.space_id, session_id)
     mark_session_attention_seen(session)
+    if request.app.state.settings.runtime_fabric_enabled:
+        projection = db.scalar(
+            select(RuntimeProjectionRecord).where(
+                RuntimeProjectionRecord.space_id == actor.space_id,
+                RuntimeProjectionRecord.conversation_id
+                == select(RuntimeConversation.conversation_id)
+                .where(
+                    RuntimeConversation.space_id == actor.space_id,
+                    RuntimeConversation.compat_session_id == session_id,
+                )
+                .scalar_subquery(),
+            )
+        )
+        if projection is not None and projection.attention_request_id:
+            RuntimeFabricService(db).record_server_state(
+                space_id=actor.space_id,
+                compat_session_id=session_id,
+                actor_id=actor.actor_id,
+                field="attention_ack",
+                value="seen",
+                source="human_ack",
+                request_id=projection.attention_request_id,
+            )
     db.commit()
     return {"session": session_out(session)}
 
@@ -1642,12 +1672,22 @@ def unarchive_session(
 @router.post("/api/sessions/{session_id}/terminate")
 def terminate_session(
     session_id: str,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("admin")),
 ):
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    if request.app.state.settings.runtime_fabric_enabled:
+        RuntimeFabricService(db).record_server_state(
+            space_id=actor.space_id,
+            compat_session_id=session_id,
+            actor_id=actor.actor_id,
+            field="control",
+            value="cancel_requested",
+            source="human_control",
+        )
     set_session_status(session, "terminated", source="user")
     session.updated_at = utcnow()
     write_event(

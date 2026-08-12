@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import hashlib
+import hmac
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -89,12 +91,47 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def _runtime_identity(job: dict[str, Any]) -> RuntimeConversationIdentity:
+def _runtime_identity_salt(state_root: Path) -> bytes:
+    state_root.mkdir(parents=True, exist_ok=True)
+    try:
+        state_root.chmod(0o700)
+    except OSError:
+        pass
+    salt_path = state_root / "provider-identity-salt-v1"
+    try:
+        salt = salt_path.read_bytes()
+    except FileNotFoundError:
+        candidate = secrets.token_bytes(32)
+        try:
+            descriptor = os.open(salt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            salt = salt_path.read_bytes()
+        else:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(candidate)
+                stream.flush()
+                os.fsync(stream.fileno())
+            salt = candidate
+    if len(salt) != 32:
+        raise ValueError("Codex Runtime identity salt is invalid")
+    return salt
+
+
+def _runtime_identity(
+    job: dict[str, Any],
+    *,
+    state_root: Path | None,
+) -> RuntimeConversationIdentity:
     compat_session_id = _session_id(job)
-    provider_ref = _runtime_session_ref(job) or compat_session_id
-    conversation_key = "codex:" + hashlib.sha256(
-        f"default\0{provider_ref}".encode("utf-8")
-    ).hexdigest()
+    local_provider_ref = _runtime_session_ref(job) or compat_session_id
+    identity_material = f"codex\0default\0{local_provider_ref}".encode("utf-8")
+    digest = (
+        hmac.new(_runtime_identity_salt(state_root), identity_material, hashlib.sha256).hexdigest()
+        if state_root is not None
+        else hashlib.sha256(identity_material).hexdigest()
+    )
+    provider_ref = f"codex_ref_{digest}"
+    conversation_key = f"codex:{digest}"
     return RuntimeConversationIdentity(
         conversation_key=conversation_key,
         provider="codex",
@@ -155,7 +192,11 @@ class CodexRuntimeEventAdapter:
     def __init__(self, job: dict[str, Any], *, client: PermissionClient | None) -> None:
         self.job = job
         self.client = client
-        self.identity = _runtime_identity(job)
+        state_root_value = getattr(client, "runtime_event_state_dir", None) if client is not None else None
+        self.identity = _runtime_identity(
+            job,
+            state_root=Path(state_root_value) if state_root_value is not None else None,
+        )
 
     @property
     def enabled(self) -> bool:

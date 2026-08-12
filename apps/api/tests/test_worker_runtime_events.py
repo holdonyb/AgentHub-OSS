@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
+import time
 from uuid import UUID
 
 import pytest
@@ -205,6 +208,47 @@ def test_outbox_has_single_process_writer_lock(tmp_path: Path) -> None:
     first.close()
 
 
+def test_outbox_serializes_concurrent_thread_mutations_without_losing_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outbox = RuntimeEventOutbox(tmp_path / "runtime-events")
+    original_persist_candidate = outbox._persist_candidate
+    start = Barrier(8)
+    guard = Lock()
+    active = 0
+    concurrent_entries = 0
+
+    def guarded_persist(candidate: dict[str, object]) -> None:
+        nonlocal active, concurrent_entries
+        with guard:
+            active += 1
+            concurrent_entries = max(concurrent_entries, active)
+        time.sleep(0.01)
+        try:
+            original_persist_candidate(candidate)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(outbox, "_persist_candidate", guarded_persist)
+
+    def enqueue(index: int) -> None:
+        start.wait()
+        outbox.enqueue("conversation-1", "provider-events", _event(f"event-{index}"))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(enqueue, range(8)))
+
+    persisted = json.loads(outbox.state_path.read_text(encoding="utf-8"))
+    assert concurrent_entries == 1
+    assert outbox.pending_count == 8
+    assert {entry["event"]["event_id"] for entry in persisted["entries"]} == {
+        f"event-{index}" for index in range(8)
+    }
+    outbox.close()
+
+
 def test_publisher_retains_identical_batch_across_5xx_and_ack_loss(tmp_path: Path) -> None:
     class Client:
         def __init__(self) -> None:
@@ -333,9 +377,16 @@ def test_unproven_new_generation_preserves_pending_events_and_degrades(tmp_path:
 
     with pytest.raises(RuntimeOutboxError, match="cannot cross"):
         publisher.flush(_identity(), _advertisement())
+    with pytest.raises(RuntimeOutboxError, match="quarantined"):
+        publisher.flush(_identity(), _advertisement())
 
     assert second.pending_count == 1
     assert second.health()["status"] == "degraded"
+    binding = second.runtime_binding("conversation-1")
+    assert binding is not None
+    assert binding["runtime_id"] == "rtm-2"
+    assert binding["generation"] == 2
+    assert binding["quarantined"] is True
     second.close()
 
 

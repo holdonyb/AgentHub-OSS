@@ -103,9 +103,19 @@ def test_codex_adapter_emits_versioned_lifecycle_and_preserves_provider_ids(tmp_
     identity = client.events[0][0]
     assert getattr(identity, "provider") == "codex"
     assert getattr(identity, "provider_scope_ref") == "default"
-    assert getattr(identity, "provider_conversation_ref") == str(tmp_path / "rollout.jsonl")
+    assert getattr(identity, "provider_conversation_ref").startswith("codex_ref_")
+    assert getattr(identity, "provider_runtime_ref") == getattr(identity, "provider_conversation_ref")
     assert getattr(identity, "compat_session_id") == "compat-session-1"
     assert "continue" not in getattr(identity, "conversation_key")
+    assert str(tmp_path) not in json.dumps(identity.to_dict())
+
+    same_worker = CodexRuntimeEventAdapter(_job(tmp_path), client=client)
+    other_worker = CodexRuntimeEventAdapter(
+        _job(tmp_path),
+        client=RecordingRuntimeClient(tmp_path / "other-runtime-state"),
+    )
+    assert same_worker.identity.provider_conversation_ref == identity.provider_conversation_ref
+    assert other_worker.identity.provider_conversation_ref != identity.provider_conversation_ref
 
 
 def test_codex_adapter_permission_resolution_only_closes_matching_request(tmp_path: Path) -> None:

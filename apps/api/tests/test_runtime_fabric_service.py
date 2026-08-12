@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event as sqlalchemy_event, select
@@ -213,13 +216,13 @@ def test_open_creates_generation_projection_and_hashed_writer_lease(
         assert lease.expires_at == NOW + timedelta(minutes=5)
 
 
-def test_same_epoch_open_retry_keeps_generation_and_rotates_unknown_response_token(
+def test_same_epoch_open_with_current_token_renews_the_lease(
     runtime_session_factory: sessionmaker[Session],
 ) -> None:
     with runtime_session_factory() as db:
         service = _service(db)
         first = service.open(_command())
-        retry = service.open(_command())
+        retry = service.open(_command(), previous_lease_token=first.lease_token)
 
         leases = db.scalars(
             select(RuntimeWriterLease)
@@ -233,8 +236,37 @@ def test_same_epoch_open_retry_keeps_generation_and_rotates_unknown_response_tok
     assert retry.lease_token == "rwl_second-token"
     assert [lease.lease_revision for lease in leases] == [1, 2]
     assert leases[0].revoked_at == NOW
-    assert leases[0].revocation_reason == "idempotent_retry"
+    assert leases[0].revocation_reason == "lease_renewal"
     assert leases[1].revoked_at is None
+
+
+def test_same_open_idempotency_key_replay_does_not_rotate_the_live_lease(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = RuntimeFabricService(
+            db,
+            clock=lambda: NOW,
+            token_deriver=lambda material: hashlib.sha256(
+                f"test-secret:{material}".encode("utf-8")
+            ).hexdigest(),
+        )
+        first = service.open(_command())
+        replay = service.open(_command())
+
+        leases = db.scalars(
+            select(RuntimeWriterLease)
+            .where(RuntimeWriterLease.runtime_id == first.runtime_id)
+            .order_by(RuntimeWriterLease.lease_revision)
+        ).all()
+
+    assert replay.runtime_id == first.runtime_id
+    assert replay.generation == first.generation
+    assert replay.reattached is True
+    assert replay.lease_token == first.lease_token
+    assert replay.lease_revision == first.lease_revision
+    assert len(leases) == 1
+    assert leases[0].revoked_at is None
 
 
 def test_new_producer_epoch_reattaches_only_with_the_current_lease(
@@ -485,6 +517,29 @@ def test_event_fences_reject_before_canonical_insertion_and_audit_without_payloa
         assert opened.lease_token not in audit.payload_json
 
 
+def test_repeated_rejections_are_aggregated_by_bounded_fingerprint(
+    runtime_session_factory: sessionmaker[Session],
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        batch = _batch(opened, _event(1, "running"), generation=2)
+
+        for _ in range(2):
+            with pytest.raises(RuntimeFabricError) as exc_info:
+                service.accept_events(batch, lease_token=opened.lease_token)
+            assert exc_info.value.code == "RUNTIME_GENERATION_FENCED"
+
+        audits = db.scalars(
+            select(Event).where(Event.event_type == "runtime.events.rejected")
+        ).all()
+
+    assert len(audits) == 1
+    payload = json.loads(audits[0].payload_json)
+    assert payload["reason"] == "RUNTIME_GENERATION_FENCED"
+    assert payload["rejection_count"] == 2
+
+
 @pytest.mark.parametrize(
     ("source", "payload_schema", "code"),
     [
@@ -624,6 +679,45 @@ def test_structured_timeline_revision_cannot_be_downgraded_by_transcript_backfil
     assert second.projection_revision == 1
     assert third.projection_revision == 2
     assert [row.fold_status for row in rows] == ["folded", "no_projection_change", "folded"]
+
+
+def test_timeline_batch_loads_all_historical_winners_once(
+    runtime_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        calls: list[frozenset[str]] = []
+        original = service._load_timeline_winners
+
+        def tracked(runtime: RuntimeInstance, provider_item_ids: set[str]):
+            calls.append(frozenset(provider_item_ids))
+            return original(runtime, provider_item_ids)
+
+        monkeypatch.setattr(service, "_load_timeline_winners", tracked)
+        first = _schema_event(
+            1,
+            event_type="timeline.item",
+            source="provider_structured",
+            payload_schema="timeline.item.v1",
+            payload={"provider_item_id": "item-1", "provider_revision": 1, "text": "one"},
+        )
+        second = _schema_event(
+            2,
+            event_type="timeline.item",
+            source="provider_structured",
+            payload_schema="timeline.item.v1",
+            payload={"provider_item_id": "item-2", "provider_revision": 1, "text": "two"},
+        )
+
+        accepted = service.accept_events(
+            _batch(opened, first, second),
+            lease_token=opened.lease_token,
+        )
+
+    assert accepted.projection_revision == 2
+    assert calls == [frozenset({"item-1", "item-2"})]
 
 
 def test_structured_timeline_winner_survives_proven_producer_epoch_reattach(
@@ -766,6 +860,38 @@ def test_expiry_materializes_unknown_once_with_a_new_projection_revision(
     assert len(ledger_rows) == 1
     assert len(audits) == 1
     assert "running" not in audits[0].payload_json
+
+
+def test_expiry_retries_projection_cas_conflict_without_split_revision(
+    runtime_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with runtime_session_factory() as db:
+        service = _service(db)
+        opened = service.open(_command())
+        service.accept_events(
+            _batch(opened, _event(1, "running")),
+            lease_token=opened.lease_token,
+        )
+        real_execute = db.execute
+        conflicted = False
+
+        def conflict_once(statement, *args, **kwargs):
+            nonlocal conflicted
+            if not conflicted and getattr(getattr(statement, "table", None), "name", None) == "runtime_projections":
+                conflicted = True
+                return SimpleNamespace(rowcount=0)
+            return real_execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", conflict_once)
+        expired = service.expire_due(now=NOW + timedelta(seconds=91))
+        projection = db.get(RuntimeProjectionRecord, opened.conversation_id)
+        conversation = db.get(RuntimeConversation, opened.conversation_id)
+
+    assert conflicted is True
+    assert expired == 1
+    assert projection is not None and projection.revision == 2
+    assert conversation is not None and conversation.projection_revision == 2
 
 
 def test_terminal_execution_is_not_expired(

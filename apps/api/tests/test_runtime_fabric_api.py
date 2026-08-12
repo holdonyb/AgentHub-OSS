@@ -20,7 +20,7 @@ from app.models import (
     Space,
     Worker,
 )
-from conftest import bootstrap_owner, create_worker
+from conftest import auth_headers, bootstrap_owner, create_worker, login
 
 
 ROUTE_PREFIXES = ("/api/internal", "/api/worker")
@@ -297,6 +297,24 @@ def test_runtime_api_rejects_unsupported_encoding_and_declared_oversize(
     assert actual_oversized.status_code == 413
     assert actual_oversized.json()["detail"]["code"] == "RUNTIME_BATCH_TOO_LARGE"
 
+    def chunked_body():
+        yield b'{"padding":"'
+        yield b"x" * 150_000
+        yield b"y" * 150_000
+        yield b'"}'
+
+    chunked = runtime_api_client.post(
+        f"{prefix}/runtime/v1/open",
+        headers={
+            **headers,
+            "Content-Type": "application/json",
+            "Transfer-Encoding": "chunked",
+        },
+        content=chunked_body(),
+    )
+    assert chunked.status_code == 413
+    assert chunked.json()["detail"]["code"] == "RUNTIME_BATCH_TOO_LARGE"
+
 
 @pytest.mark.parametrize("prefix", ROUTE_PREFIXES)
 def test_runtime_events_require_lease_header_without_echoing_request_data(
@@ -544,13 +562,13 @@ def test_runtime_api_rate_limit_returns_retry_after(tmp_path: Path) -> None:
             worker_id, headers = _prepare_worker(client)
             first = client.post(
                 "/api/internal/runtime/v1/open",
-                headers=headers,
+                headers={**headers, "X-Forwarded-For": "198.51.100.10"},
                 json=_open_payload(worker_id),
             )
             assert first.status_code == 200, first.text
             limited = client.post(
                 "/api/internal/runtime/v1/open",
-                headers=headers,
+                headers={**headers, "X-Forwarded-For": "203.0.113.20"},
                 json=_open_payload(worker_id),
             )
             assert limited.status_code == 429
@@ -685,6 +703,87 @@ def test_runtime_projection_read_is_additive_tenant_scoped_and_provenanced(
     assert projection["execution"]["valid_until"] is not None
     assert "lease_token" not in response.text
     assert "producer_epoch" not in response.text
+
+
+def test_runtime_projection_read_lazily_materializes_expired_authority(
+    runtime_api_client: TestClient,
+) -> None:
+    worker_id, headers = _prepare_worker(runtime_api_client)
+    opened = _open(runtime_api_client, "/api/internal", worker_id, headers)
+    accepted = runtime_api_client.post(
+        "/api/internal/runtime/v1/events",
+        headers={**headers, "X-AgentHub-Runtime-Lease": opened["lease_token"]},
+        json=_event_payload(opened, worker_id),
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    expired_at = datetime(2000, 1, 1)
+    with runtime_api_client.app.state.SessionLocal() as db:
+        projection = db.get(RuntimeProjectionRecord, opened["conversation_id"])
+        assert projection is not None
+        projection.execution_valid_until = expired_at
+        projection.next_expiry_at = expired_at
+        db.commit()
+
+    response = runtime_api_client.get("/api/sessions/legacy-session/runtime-projection/v1")
+
+    assert response.status_code == 200, response.text
+    projection = response.json()["projection"]
+    assert projection["execution"]["state"] == "unknown"
+    assert projection["revision"] == 2
+
+
+def test_existing_user_actions_write_canonical_ack_and_cancel_intent(
+    runtime_api_client: TestClient,
+) -> None:
+    worker_id, headers = _prepare_worker(runtime_api_client)
+    opened = _open(runtime_api_client, "/api/internal", worker_id, headers)
+    events = _event_payload(opened, worker_id)
+    events["last_seq"] = 2
+    events["events"].append(
+        {
+            "seq": 2,
+            "event_id": "producer-attention-1",
+            "provider_event_id": "provider-attention-1",
+            "event_type": "attention.changed",
+            "source": "provider_structured",
+            "payload_schema": "attention.changed.v1",
+            "provider_at": "2026-08-12T01:00:00Z",
+            "observed_at": "2026-08-12T01:00:00Z",
+            "payload": {"attention_kind": "permission", "request_id": "request-1"},
+        }
+    )
+    accepted = runtime_api_client.post(
+        "/api/internal/runtime/v1/events",
+        headers={**headers, "X-AgentHub-Runtime-Lease": opened["lease_token"]},
+        json=events,
+    )
+    assert accepted.status_code == 200, accepted.text
+    user_headers = auth_headers(login(runtime_api_client))
+
+    seen = runtime_api_client.post(
+        "/api/sessions/legacy-session/attention/seen",
+        headers=user_headers,
+    )
+    assert seen.status_code == 200, seen.text
+    after_seen = runtime_api_client.get(
+        "/api/sessions/legacy-session/runtime-projection/v1"
+    ).json()["projection"]
+    assert after_seen["attention_kind"]["state"] == "permission"
+    assert after_seen["attention_ack"]["state"] == "seen"
+    assert after_seen["attention_ack"]["request_id"] == "request-1"
+
+    terminated = runtime_api_client.post(
+        "/api/sessions/legacy-session/terminate",
+        headers=user_headers,
+    )
+    assert terminated.status_code == 200, terminated.text
+    after_terminate = runtime_api_client.get(
+        "/api/sessions/legacy-session/runtime-projection/v1"
+    ).json()["projection"]
+    assert after_terminate["control"]["state"] == "cancel_requested"
+    assert after_terminate["control"]["source"] == "human_control"
+    assert after_terminate["execution"]["state"] == "running"
 
 
 def test_runtime_projection_read_falls_back_without_changing_session_response(

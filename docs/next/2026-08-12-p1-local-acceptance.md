@@ -25,15 +25,15 @@ deployment/rehearsal phase.
 
 | Contract area | Direct local evidence | Result |
 | --- | --- | --- |
-| Identity, open, reattach, generation, leases | `test_runtime_fabric_service.py`, `test_runtime_fabric_api.py`, `test_runtime_fabric_e2e.py` | Tenant-scoped uniqueness, deterministic legacy identity, safe same-worker legacy-shadow promotion, idempotent reattach, uncertain-continuity generation advance, lease hashing/rotation, and stale-writer fencing pass. Unsafe collisions still fail closed. |
-| Ordering, idempotency, concurrency | Reducer/service/API tests | Duplicate batch/provider IDs are stable; gaps remain pending and fold once; bounded resync, sequence reuse rejection, commit rollback, projection CAS retry, and concurrent SQLite open/batch convergence pass. PostgreSQL DDL/locking assumptions are covered without treating SQLite as row-locking. |
-| Field semantics and expiry | Table-driven reducer and service tests | Independent control, execution, attention, connectivity, health, capability, cancellation, permission request identity, terminal protection, source precedence, clock-skew, and expiry rules pass with winning provenance/revision assertions. |
-| Timeline authority | Reducer/service/compat/Codex/E2E tests | Structured revisions beat transcript and legacy observations, transcript fills only missing items, historical winners survive producer-epoch reattach, and multiple same-batch items use the in-transaction winner. |
-| Ingestion/security bounds | Migration/service/API tests | 64 KiB event, 256 KiB batch, count/gap/text/schema/source limits, authenticated tenant/worker binding, payload-free rejection audit, hashed lease storage, and response/log redaction pass. |
-| Durable worker path | `test_worker_runtime_events.py`, `test_worker_runtime.py` | Negotiation, atomic single-writer outbox, event/disk bounds, `5xx`, acknowledgement loss, crash/restart, new producer epoch, proven reattach, retained uncertain-generation events, degraded health, and 404/426 cooldown pass. |
-| Codex adapter and large transcript | `test_codex_runtime_events.py` | Structured lifecycle/execution/permission/timeline/terminal mapping and provider IDs/revisions pass. Backfill is explicit and lower-authority; its cursor persists file identity/offset/hash. A sparse 2 GiB fixture proves bounded reads without whole-file scanning. |
+| Identity, open, reattach, generation, leases | `test_runtime_fabric_service.py`, `test_runtime_fabric_api.py`, `test_runtime_fabric_e2e.py` | Tenant-scoped uniqueness, deterministic legacy identity, safe same-worker legacy-shadow promotion, idempotent open/reattach, uncertain-continuity generation advance, lease hashing/rotation, and stale-writer fencing pass. An unproven generation is persistently quarantined until explicit recovery; unsafe collisions still fail closed. |
+| Ordering, idempotency, concurrency | Reducer/service/API/PostgreSQL tests | Duplicate batch/provider IDs are stable; gaps remain pending and fold once; bounded resync, sequence reuse rejection, commit rollback, projection CAS retry, and concurrent open/batch convergence pass. A disposable PostgreSQL 16 instance directly proves row-locking convergence, single active runtime, and duplicate-batch idempotency. |
+| Field semantics and expiry | Table-driven reducer, service, API, and E2E tests | Independent control, execution, attention, connectivity, health, capability, cancellation, permission request identity, terminal protection, source precedence, clock-skew, and expiry rules pass with winning provenance/revision assertions. Canonical reads lazily materialize due expiry under CAS; existing seen/terminate routes emit server-owned attention/control evidence. |
+| Timeline authority | Reducer/service/compat/Codex/E2E tests | Structured revisions beat transcript and legacy observations, transcript fills only missing items, historical winners keep their own producer epoch across reattach, and multiple same-batch items use the in-transaction winner. Projection reads batch-load timeline history once. |
+| Ingestion/security bounds | Migration/service/API tests | 64 KiB event, 256 KiB batch, count/gap/text/schema/source limits, streamed enforcement without relying on `Content-Length`, authenticated tenant/worker binding, trusted-proxy-aware rate limiting, bounded payload-free rejection aggregation, hashed lease storage, and response/log redaction pass. |
+| Durable worker path | `test_worker_runtime_events.py`, `test_worker_runtime.py` | Negotiation, lock-serialized atomic outbox operations, event/disk bounds, `5xx`, acknowledgement loss, crash/restart, new producer epoch, proven reattach, persistent quarantine after an unproven generation, degraded health, and 404/426 cooldown pass. |
+| Codex adapter and large transcript | `test_codex_runtime_events.py` | Structured lifecycle/execution/permission/timeline/terminal mapping and provider IDs/revisions pass. Provider references are worker-salted opaque HMAC identifiers, so local transcript paths never cross the worker boundary. Backfill is explicit and lower-authority; its cursor persists file identity/offset/hash locally. A sparse 2 GiB fixture proves bounded reads without whole-file scanning. |
 | Mixed versions and rollback | API/compat/client-core/E2E tests | Feature-off old/new workers stay on 1.0 paths; private/relay parity passes; old client payloads are unchanged; new clients fall back on 404/426; shadow is non-owning; disabling canonical reads/writes leaves legacy access usable and retains the ledger. |
-| Migration and retention posture | `test_runtime_fabric_migration.py` plus configuration review | Fresh and `0008 -> 0009 -> 0008` disposable migrations, adoption validation, SQLite 3.22-compatible DDL, PostgreSQL DDL, constraints, and indexes pass. Compaction/retention jobs do not exist and are therefore disabled for initial rollout. |
+| Migration and retention posture | `test_runtime_fabric_migration.py` plus configuration review | Fresh and `0008 -> 0009 -> 0008` disposable migrations, full model-shape adoption validation (types, nullability, PK/FK/CHECK, index order/uniqueness/predicates), SQLite 3.22-compatible DDL, PostgreSQL DDL, constraints, and indexes pass. Compaction/retention jobs do not exist and are therefore disabled for initial rollout. |
 | Scope containment | Branch diff and version checks | No P2 Work Graph or P3 scheduler behavior was added; all package/release versions remain `1.0.10`. |
 
 ## Mixed-version holistic scenario
@@ -74,9 +74,12 @@ compaction policy remain canary/rehearsal evidence; no compaction is enabled in 
 
 ## Verification record
 
-All JavaScript verification below used Node `22.22.1`:
+Python verification used the project virtual environment; all Node verification used
+Node `22.22.1`:
 
-- API: `732 passed, 4 skipped`
+- Runtime Fabric focused API suite: `237 passed, 2 skipped`
+- Full API: `742 passed, 6 skipped`
+- Disposable PostgreSQL 16 concurrency suite: `2 passed`
 - Web: `226 passed`; production build passed
 - Capacitor/WebView mobile: `16 passed`
 - React Native: `221 passed`; TypeScript typecheck passed
@@ -86,10 +89,10 @@ All JavaScript verification below used Node `22.22.1`:
 - Release version check: `1.0.10`
 - `git diff --check`: passed
 
-One React Native test exceeded its 5-second timeout while the full API suite was
-running concurrently. The exact test then passed three isolated runs in 571–629 ms,
-and the complete native suite passed in an exclusive rerun. No timeout or product
-code was changed in response.
+The PostgreSQL tests are opt-in and skipped unless a disposable test DSN is supplied;
+the recorded two-test run used a local throwaway PostgreSQL 16 container. Its random
+loopback port was closed and the container was removed after the run. No remote or
+production database was contacted.
 
 ## Remaining release gates
 

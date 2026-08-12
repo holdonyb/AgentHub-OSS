@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -71,8 +72,8 @@ def _identity() -> RuntimeConversationIdentity:
         conversation_key="codex:e2e",
         provider="codex",
         provider_scope_ref="default",
-        provider_conversation_ref="provider-e2e-conversation",
-        provider_runtime_ref="provider-e2e-runtime",
+        provider_conversation_ref="codex_ref_e2e_conversation",
+        provider_runtime_ref="codex_ref_e2e_runtime",
         compat_session_id="runtime-e2e-session",
         adapter_name="codex-app-server",
         adapter_version="1",
@@ -358,3 +359,64 @@ def test_feature_off_preserves_old_and_new_worker_legacy_paths(
                 assert db.scalar(select(RuntimeProjectionRecord)) is None
     finally:
         app.state.db_engine.dispose()
+
+
+def test_unproven_provider_restart_quarantines_pending_events_across_retries(
+    runtime_e2e_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    worker_id, headers = _prepare(runtime_e2e_client)
+    identity = _identity()
+    root = tmp_path / "quarantine-state"
+    bridge = _ApiBridge(runtime_e2e_client, headers)
+
+    first_outbox = RuntimeEventOutbox(root)
+    first_publisher = RuntimeEventPublisher(bridge, first_outbox, worker_id=worker_id)
+    first_publisher.enqueue(
+        identity,
+        "provider-events",
+        _event(
+            "quarantine-initial",
+            event_type="execution.changed",
+            source="provider_structured",
+            payload_schema="execution.changed.v1",
+            payload={"execution": "running"},
+        ),
+    )
+    assert first_publisher.flush(identity, _advertisement()) == 1
+    first_publisher.enqueue(
+        identity,
+        "provider-events",
+        _event(
+            "quarantine-pending",
+            event_type="execution.changed",
+            source="provider_structured",
+            payload_schema="execution.changed.v1",
+            payload={"execution": "failed"},
+        ),
+    )
+    first_outbox.close()
+
+    restarted_outbox = RuntimeEventOutbox(root)
+    restarted = RuntimeEventPublisher(bridge, restarted_outbox, worker_id=worker_id)
+    unproven_identity = replace(identity, provider_runtime_ref="provider-e2e-runtime-replaced")
+
+    with pytest.raises(RuntimeError, match="cannot cross"):
+        restarted.flush(unproven_identity, _advertisement())
+    with pytest.raises(RuntimeError, match="quarantined"):
+        restarted.flush(unproven_identity, _advertisement())
+
+    binding = restarted_outbox.runtime_binding(identity.conversation_key)
+    assert binding is not None
+    assert binding["quarantined"] is True
+    assert restarted_outbox.pending_count == 1
+    with runtime_e2e_client.app.state.SessionLocal() as db:
+        projection = db.scalar(select(RuntimeProjectionRecord))
+        assert projection is not None
+        assert projection.generation == 3
+        assert db.scalars(
+            select(RuntimeEventRecord).where(
+                RuntimeEventRecord.runtime_id == projection.runtime_id
+            )
+        ).all() == []
+    restarted_outbox.close()

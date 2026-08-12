@@ -3,11 +3,13 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
+from threading import RLock
 from typing import Any
 from uuid import uuid4
 
@@ -89,8 +91,18 @@ def _canonical_bytes(value: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _synchronized(method: Any) -> Any:
+    @wraps(method)
+    def guarded(self: "RuntimeEventOutbox", *args: Any, **kwargs: Any) -> Any:
+        with self._state_lock:
+            return method(self, *args, **kwargs)
+
+    return guarded
+
+
 class RuntimeEventOutbox:
     def __init__(self, root: Path, *, bounds: RuntimeOutboxBounds = RuntimeOutboxBounds()) -> None:
+        self._state_lock = RLock()
         self.root = Path(root)
         self.bounds = bounds
         self.state_path = self.root / "outbox-v1.json"
@@ -134,9 +146,11 @@ class RuntimeEventOutbox:
         self._persist(self._state)
 
     @property
+    @_synchronized
     def pending_count(self) -> int:
         return len(self._state["entries"])
 
+    @_synchronized
     def enqueue(
         self,
         conversation_key: str,
@@ -167,6 +181,7 @@ class RuntimeEventOutbox:
         )
         self._persist_candidate(candidate)
 
+    @_synchronized
     def prepare_batch(
         self,
         conversation_key: str,
@@ -240,6 +255,7 @@ class RuntimeEventOutbox:
             "events": events,
         }
 
+    @_synchronized
     def acknowledge(
         self,
         conversation_key: str,
@@ -265,6 +281,7 @@ class RuntimeEventOutbox:
         ]
         self._persist_candidate(candidate)
 
+    @_synchronized
     def pending_streams(self) -> list[tuple[str, str]]:
         return sorted(
             {
@@ -273,6 +290,7 @@ class RuntimeEventOutbox:
             }
         )
 
+    @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
         self._ensure_writable()
         required = {"runtime_id", "generation", "lease_token", "provider_runtime_ref"}
@@ -282,16 +300,19 @@ class RuntimeEventOutbox:
         candidate["bindings"][conversation_key] = deepcopy(binding)
         self._persist_candidate(candidate)
 
+    @_synchronized
     def runtime_binding(self, conversation_key: str) -> dict[str, Any] | None:
         binding = self._state["bindings"].get(conversation_key)
         return deepcopy(binding) if isinstance(binding, dict) else None
 
+    @_synchronized
     def set_conversation_identity(self, identity: RuntimeConversationIdentity) -> None:
         self._ensure_writable()
         candidate = deepcopy(self._state)
         candidate["identities"][identity.conversation_key] = identity.to_dict()
         self._persist_candidate(candidate)
 
+    @_synchronized
     def pending_identities(self) -> list[RuntimeConversationIdentity]:
         keys = {str(entry["conversation_key"]) for entry in self._state["entries"]}
         identities: list[RuntimeConversationIdentity] = []
@@ -306,6 +327,7 @@ class RuntimeEventOutbox:
                 self.mark_degraded("invalid_conversation_identity")
         return identities
 
+    @_synchronized
     def health(self) -> dict[str, Any]:
         serialized_bytes = len(_canonical_bytes(self._state))
         return {
@@ -317,6 +339,7 @@ class RuntimeEventOutbox:
             "max_disk_bytes": self.bounds.max_disk_bytes,
         }
 
+    @_synchronized
     def mark_degraded(self, reason: str) -> None:
         self._degraded_reason = reason[:64]
         if self._read_only:
@@ -329,6 +352,7 @@ class RuntimeEventOutbox:
             return
         self._state = candidate
 
+    @_synchronized
     def close(self) -> None:
         if self._closed:
             return
@@ -577,6 +601,11 @@ class RuntimeEventPublisher:
 
     def _ensure_open(self, identity: RuntimeConversationIdentity) -> dict[str, Any]:
         previous = self.outbox.runtime_binding(identity.conversation_key)
+        if previous is not None and previous.get("quarantined") is True:
+            self.outbox.mark_degraded("generation_continuity_unproven")
+            raise RuntimeOutboxError(
+                "Pending Runtime events are quarantined after an unproven generation change"
+            )
         if (
             previous is not None
             and previous.get("producer_epoch") == self.outbox.producer_epoch
@@ -622,9 +651,6 @@ class RuntimeEventPublisher:
         if opened.get("producer_epoch") != self.outbox.producer_epoch:
             self.outbox.mark_degraded("producer_epoch_mismatch")
             raise RuntimeOutboxError("Runtime server returned a different producer epoch")
-        if previous is not None and opened.get("reattached") is not True:
-            self.outbox.mark_degraded("generation_changed_with_pending_events")
-            raise RuntimeOutboxError("Pending Runtime events cannot cross an unproven generation")
         binding = {
             "runtime_id": str(opened["runtime_id"]),
             "generation": int(opened["generation"]),
@@ -634,6 +660,12 @@ class RuntimeEventPublisher:
             "lease_renew_by": opened.get("lease_renew_by"),
             "lease_expires_at": opened.get("lease_expires_at"),
         }
+        if previous is not None and opened.get("reattached") is not True:
+            binding["quarantined"] = True
+            binding["quarantine_reason"] = "generation_continuity_unproven"
+            self.outbox.set_runtime_binding(identity.conversation_key, binding)
+            self.outbox.mark_degraded("generation_changed_with_pending_events")
+            raise RuntimeOutboxError("Pending Runtime events cannot cross an unproven generation")
         self.outbox.set_runtime_binding(identity.conversation_key, binding)
         return binding
 

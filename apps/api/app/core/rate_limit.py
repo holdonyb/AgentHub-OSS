@@ -59,9 +59,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     def _client_ip(self, request: Request) -> str:
         forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
+        peer = request.client.host if request.client else "unknown"
+        if forwarded and peer in self.settings.trusted_proxy_ips:
             return forwarded.split(",", 1)[0].strip()
-        return request.client.host if request.client else "unknown"
+        return peer
 
     def _limit_for(self, request: Request) -> tuple[int, int] | None:
         path = request.url.path

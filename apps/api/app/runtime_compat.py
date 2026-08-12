@@ -233,7 +233,6 @@ class RuntimeCompatibilityService:
         conversation = by_compat or by_provider
         if conversation is not None and (
             conversation.provider != provider
-            or conversation.provider_conversation_ref != provider_ref
             or conversation.compat_session_id != session.session_id
         ):
             raise RuntimeCompatibilityError("legacy compatibility identity conflict")
@@ -288,6 +287,11 @@ class RuntimeCompatibilityService:
         )
         if runtime is None:
             raise RuntimeCompatibilityError("legacy observation cannot reopen a closed generation")
+        if (
+            runtime.adapter_name == LEGACY_ADAPTER
+            and conversation.provider_conversation_ref != provider_ref
+        ):
+            raise RuntimeCompatibilityError("legacy compatibility identity conflict")
         if runtime.owner_worker_id != session.worker_id:
             raise RuntimeCompatibilityError("legacy observation worker does not own the active generation")
         projection = self.db.get(RuntimeProjectionRecord, conversation.conversation_id)
@@ -548,7 +552,10 @@ class RuntimeCompatibilityService:
                     observed_at=row.observed_at,
                 ),
                 generation=target.runtime.generation,
-                writer_producer_epoch=target.writer_producer_epoch,
+                # Historical rows were accepted while their own producer epoch
+                # held the lease. A proven restart must not erase that authority
+                # when compatibility observations replay the ledger later.
+                writer_producer_epoch=row.producer_epoch,
             )
             current = result.item
         return current

@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     worker_registration_token: str | None = None
     cookie_secure: bool = True
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:43073"])
+    trusted_proxy_ips: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"]
+    )
     rate_limit_enabled: bool = True
     login_rate_limit_count: Annotated[int, Field(ge=1)] = 5
     login_rate_limit_window_seconds: Annotated[int, Field(ge=1)] = 300
@@ -102,6 +105,15 @@ class Settings(BaseSettings):
     @field_validator("cors_origins", mode="before")
     @classmethod
     def normalize_cors_origins(cls, value: object) -> list[str] | object:
+        return cls._normalize_string_list(value)
+
+    @field_validator("trusted_proxy_ips", mode="before")
+    @classmethod
+    def normalize_trusted_proxy_ips(cls, value: object) -> list[str] | object:
+        return cls._normalize_string_list(value)
+
+    @staticmethod
+    def _normalize_string_list(value: object) -> list[str] | object:
         if isinstance(value, list):
             return value
         if not isinstance(value, str):

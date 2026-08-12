@@ -262,6 +262,7 @@ def test_sqlite_constraints_enforce_lease_event_and_cursor_bounds(tmp_path: Path
                 owner_worker_id="worker-1",
                 owner_producer_epoch="epoch-1",
                 lease_revision=1,
+                open_idempotency_key_hash="1" * 64,
                 token_hash="a" * 64,
                 issued_at=now,
                 renew_by=now + timedelta(minutes=1),
@@ -279,6 +280,7 @@ def test_sqlite_constraints_enforce_lease_event_and_cursor_bounds(tmp_path: Path
                     owner_worker_id="worker-1",
                     owner_producer_epoch="epoch-1",
                     lease_revision=2,
+                    open_idempotency_key_hash="2" * 64,
                     token_hash="b" * 64,
                     issued_at=now,
                     renew_by=now + timedelta(minutes=1),
@@ -303,6 +305,7 @@ def test_sqlite_constraints_enforce_lease_event_and_cursor_bounds(tmp_path: Path
                 owner_worker_id="worker-1",
                 owner_producer_epoch="epoch-1",
                 lease_revision=2,
+                open_idempotency_key_hash="2" * 64,
                 token_hash="b" * 64,
                 issued_at=now,
                 renew_by=now + timedelta(minutes=1),
@@ -323,6 +326,7 @@ def test_sqlite_constraints_enforce_lease_event_and_cursor_bounds(tmp_path: Path
                     owner_worker_id="worker-1",
                     owner_producer_epoch="epoch-1",
                     lease_revision=3,
+                    open_idempotency_key_hash="3" * 64,
                     token_hash="a" * 64,
                     issued_at=now,
                     renew_by=now + timedelta(minutes=1),
@@ -676,6 +680,29 @@ def test_migration_rejects_complete_but_incompatible_compatibility_bootstrap(
     command.stamp(config, "0008_file_transfers")
 
     with pytest.raises(RuntimeError, match="incompatible Runtime Fabric schema"):
+        command.upgrade(config, "head")
+
+
+def test_migration_rejects_named_index_with_wrong_shape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url = _sqlite_url(tmp_path / "wrong-index-bootstrap.db")
+    engine = create_db_engine(database_url)
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX uq_runtime_events_stream_sequence"))
+        connection.execute(
+            text(
+                "CREATE INDEX uq_runtime_events_stream_sequence "
+                "ON runtime_events (space_id, runtime_id)"
+            )
+        )
+    engine.dispose()
+    config = _alembic_config(database_url, monkeypatch)
+    command.stamp(config, "0008_file_transfers")
+
+    with pytest.raises(RuntimeError, match="incompatible Runtime Fabric schema shape"):
         command.upgrade(config, "head")
 
 

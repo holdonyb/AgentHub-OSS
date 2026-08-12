@@ -134,17 +134,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         }
                     },
                 )
-            body = await request.body()
-            if len(body) > settings.runtime_fabric_max_batch_bytes:
-                return JSONResponse(
-                    status_code=413,
-                    content={
-                        "detail": {
-                            "message": "Runtime Fabric request body exceeds the configured bound",
-                            "code": "RUNTIME_BATCH_TOO_LARGE",
-                        }
-                    },
-                )
+            chunks: list[bytes] = []
+            body_bytes = 0
+            async for chunk in request.stream():
+                body_bytes += len(chunk)
+                if body_bytes > settings.runtime_fabric_max_batch_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": {
+                                "message": "Runtime Fabric request body exceeds the configured bound",
+                                "code": "RUNTIME_BATCH_TOO_LARGE",
+                            }
+                        },
+                    )
+                chunks.append(chunk)
+            # Starlette's downstream request consumes the same receive channel.
+            # Cache only the already-bounded bytes so validation can read it once.
+            request._body = b"".join(chunks)
         return await call_next(request)
 
     app.include_router(auth.router)

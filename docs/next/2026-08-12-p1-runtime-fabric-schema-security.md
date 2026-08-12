@@ -90,6 +90,7 @@ is handled as a concurrency result, never as a 500 response.
 | `space_id`, `conversation_id`, `runtime_id`, `generation` | fenced target |
 | `owner_worker_id`, `owner_producer_epoch` | authenticated producer |
 | `lease_revision` | positive monotonic integer |
+| `open_idempotency_key_hash` | SHA-256 of the client open key; permits response-loss replay without persisting the key |
 | `token_hash` | unique SHA-256 of a high-entropy `generate_token("rwl")` value |
 | `issued_at`, `renew_by`, `expires_at`, `revoked_at` | server UTC timestamps |
 | `revocation_reason` | bounded stable code |

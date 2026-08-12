@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_worker
 from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_running_jobs
 from app.core.json import dumps_json, loads_json
+from app.core.secrets import secret_value_hash
 from app.core.session_state import set_session_status
 from app.models import AgentPermission, AgentSession, AgentTimeline, Job, Schedule, Worker, utcnow
 from app.routers.sessions import upsert_session
@@ -119,6 +120,11 @@ def _runtime_limits(request: Request) -> RuntimeFabricLimits:
         lease_renew_seconds=settings.runtime_fabric_lease_renew_seconds,
         lease_ttl_seconds=settings.runtime_fabric_lease_ttl_seconds,
     )
+
+
+def _runtime_lease_token_deriver(request: Request):
+    settings = request.app.state.settings
+    return lambda material: f"rwl_{secret_value_hash(material, settings)}"
 
 
 def _runtime_fabric_advertisement(request: Request) -> dict[str, object]:
@@ -701,7 +707,11 @@ def runtime_open(
     )
     limits = _runtime_limits(request)
     try:
-        opened = RuntimeFabricService(db, limits=limits).open(
+        opened = RuntimeFabricService(
+            db,
+            limits=limits,
+            token_deriver=_runtime_lease_token_deriver(request),
+        ).open(
             command,
             previous_lease_token=runtime_lease,
         )

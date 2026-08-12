@@ -24,6 +24,16 @@ def test_settings_accept_operator_friendly_cors_origin_values(
     assert settings.cors_origins == expected
 
 
+def test_settings_accept_operator_friendly_trusted_proxy_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTHUB_TRUSTED_PROXY_IPS", "[\"10.0.0.2\",\"::1\"]")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.trusted_proxy_ips == ["10.0.0.2", "::1"]
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

@@ -29,6 +29,7 @@ from app.core.runtime_fabric import (
 from app.core.security import constant_time_equal, generate_token, hash_token
 from app.models import (
     AgentSession,
+    Event,
     RuntimeCapability,
     RuntimeConversation,
     RuntimeEventRecord,
@@ -60,6 +61,8 @@ STATE_SCHEMAS = {
 }
 CAPABILITY_SCHEMA = "capability.changed.v1"
 TIMELINE_SCHEMA = "timeline.item.v1"
+SERVER_CONTROL_SCHEMA = "server.control.v1"
+SERVER_ATTENTION_ACK_SCHEMA = "server.attention_ack.v1"
 CAPABILITY_REGISTRY = {
     "permission_events": "boolean",
     "runtime_heartbeat": "boolean",
@@ -166,11 +169,13 @@ class RuntimeFabricService:
         *,
         clock: Callable[[], datetime] = utcnow,
         token_factory: Callable[[str], str] = generate_token,
+        token_deriver: Callable[[str], str] | None = None,
         limits: RuntimeFabricLimits = RuntimeFabricLimits(),
     ) -> None:
         self.db = db
         self.clock = clock
         self.token_factory = token_factory
+        self.token_deriver = token_deriver
         self.limits = limits
 
     def open(
@@ -239,8 +244,6 @@ class RuntimeFabricService:
                 )
                 can_adopt_legacy_shadow = (
                     compat_conversation.provider == provider
-                    and compat_conversation.provider_conversation_ref
-                    == command.provider_conversation_ref
                     and legacy_runtime is not None
                     and legacy_runtime.adapter_name == "legacy-compat"
                     and legacy_runtime.owner_worker_id == command.worker_id
@@ -253,10 +256,14 @@ class RuntimeFabricService:
                     )
                 conversation = compat_conversation
                 # The synthetic legacy scope is deliberately conservative. Once
-                # the same authenticated worker proves the same provider ref via
-                # a structured adapter, promote the canonical identity in place;
+                # the same authenticated worker proves the same compatibility
+                # session through a structured adapter, promote the canonical
+                # identity in place. The structured ref can intentionally be an
+                # opaque worker-local digest while legacy discovery still holds a
+                # local path;
                 # the legacy runtime is fenced below and its ledger stays intact.
                 conversation.provider_scope_ref = command.provider_scope_ref
+                conversation.provider_conversation_ref = command.provider_conversation_ref
             now = self.clock()
             if conversation is None:
                 conversation = RuntimeConversation(
@@ -303,6 +310,20 @@ class RuntimeFabricService:
                 and active_lease.owner_producer_epoch == command.producer_epoch
                 and active_lease.expires_at > now
             )
+            open_key_hash = hash_token(command.open_idempotency_key)
+            same_open_request = (
+                same_epoch
+                and active_lease is not None
+                and constant_time_equal(
+                    active_lease.open_idempotency_key_hash,
+                    open_key_hash,
+                )
+            )
+            current_token_proven = (
+                active_lease is not None
+                and previous_lease_token is not None
+                and constant_time_equal(active_lease.token_hash, hash_token(previous_lease_token))
+            )
             proven_reattach = (
                 same_runtime_evidence
                 and active_lease is not None
@@ -313,13 +334,50 @@ class RuntimeFabricService:
                 and active_lease.expires_at > now
             )
 
-            if same_epoch or proven_reattach:
+            if same_open_request and previous_lease_token is None:
+                assert active_runtime is not None
+                assert active_lease is not None
+                lease_token = self._derive_lease_token(
+                    command,
+                    active_runtime,
+                    active_lease.lease_revision,
+                )
+                if lease_token is None or not constant_time_equal(
+                    active_lease.token_hash,
+                    hash_token(lease_token),
+                ):
+                    self._reject_open(
+                        command,
+                        "RUNTIME_OPEN_REPLAY_UNAVAILABLE",
+                        "Runtime open replay cannot recover the active writer lease",
+                    )
+                active_runtime.last_seen_at = now
+                self.db.commit()
+                projection = self.db.get(RuntimeProjectionRecord, conversation.conversation_id)
+                assert projection is not None
+                return self._open_result(
+                    conversation,
+                    active_runtime,
+                    active_lease,
+                    lease_token,
+                    projection,
+                    reattached=True,
+                )
+
+            if same_epoch and not current_token_proven:
+                self._reject_open(
+                    command,
+                    "RUNTIME_LEASE_INVALID",
+                    "The current writer lease is required to renew this runtime",
+                )
+
+            if (same_epoch and current_token_proven) or proven_reattach:
                 assert active_runtime is not None
                 assert active_lease is not None
                 active_runtime.last_seen_at = now
                 active_lease.revoked_at = now
                 active_lease.revocation_reason = (
-                    "idempotent_retry" if same_epoch else "producer_reattach"
+                    "lease_renewal" if same_epoch else "producer_reattach"
                 )
                 lease, lease_token = self._issue_lease(
                     command,
@@ -571,19 +629,23 @@ class RuntimeFabricService:
                 )
 
             domain_projection = self._load_domain_projection(projection, lease.owner_producer_epoch)
-            timeline_winners: dict[str, TimelineItemState | None] = {}
-            for row in contiguous_rows:
-                domain_event = self._domain_event(row)
+            domain_rows = [(row, self._domain_event(row)) for row in contiguous_rows]
+            timeline_item_ids = {
+                event.provider_item_id
+                for _, event in domain_rows
+                if isinstance(event, TimelineItemEvent)
+            }
+            timeline_winners = (
+                self._load_timeline_winners(runtime, timeline_item_ids)
+                if timeline_item_ids
+                else {}
+            )
+            for row, domain_event in domain_rows:
                 if isinstance(domain_event, CapabilityEvent):
                     reduction = reduce_capability(domain_projection, domain_event, now=received_at)
                 elif isinstance(domain_event, TimelineItemEvent):
-                    if domain_event.provider_item_id not in timeline_winners:
-                        timeline_winners[domain_event.provider_item_id] = self._load_timeline_winner(
-                            runtime,
-                            domain_event.provider_item_id,
-                        )
                     timeline_reduction = reduce_timeline_item(
-                        timeline_winners[domain_event.provider_item_id],
+                        timeline_winners.get(domain_event.provider_item_id),
                         domain_event,
                         generation=runtime.generation,
                         writer_producer_epoch=lease.owner_producer_epoch,
@@ -776,17 +838,202 @@ class RuntimeFabricService:
             self.db.rollback()
             raise
 
-    def expire_due(self, *, now: datetime | None = None, limit: int = 100) -> int:
+    def record_server_state(
+        self,
+        *,
+        space_id: str,
+        compat_session_id: str,
+        actor_id: str,
+        field: str,
+        value: str,
+        source: str,
+        request_id: str | None = None,
+    ) -> bool:
+        if (field, source) not in {
+            ("control", "human_control"),
+            ("attention_ack", "human_ack"),
+        }:
+            raise ValueError("Unsupported server-owned Runtime state mutation")
+        try:
+            conversation = self.db.scalar(
+                select(RuntimeConversation).where(
+                    RuntimeConversation.space_id == space_id,
+                    RuntimeConversation.compat_session_id == compat_session_id,
+                )
+            )
+            if conversation is None:
+                return False
+            projection = self.db.scalar(
+                select(RuntimeProjectionRecord).where(
+                    RuntimeProjectionRecord.space_id == space_id,
+                    RuntimeProjectionRecord.conversation_id == conversation.conversation_id,
+                )
+            )
+            if projection is None:
+                return False
+            runtime = self.db.scalar(
+                select(RuntimeInstance).where(
+                    RuntimeInstance.space_id == space_id,
+                    RuntimeInstance.runtime_id == projection.runtime_id,
+                    RuntimeInstance.generation == projection.generation,
+                    RuntimeInstance.lifecycle_state == "active",
+                )
+            )
+            if runtime is None:
+                return False
+            lease = self.db.scalar(
+                select(RuntimeWriterLease).where(
+                    RuntimeWriterLease.space_id == space_id,
+                    RuntimeWriterLease.runtime_id == runtime.runtime_id,
+                    RuntimeWriterLease.revoked_at.is_(None),
+                )
+            )
+            writer_epoch = lease.owner_producer_epoch if lease is not None else "server"
+            now = self.clock()
+            stream_id = f"server-{field}"
+            sequence = (
+                self.db.scalar(
+                    select(func.max(RuntimeEventRecord.producer_seq)).where(
+                        RuntimeEventRecord.space_id == space_id,
+                        RuntimeEventRecord.runtime_id == runtime.runtime_id,
+                        RuntimeEventRecord.producer_epoch == "server",
+                        RuntimeEventRecord.stream_id == stream_id,
+                    )
+                )
+                or 0
+            ) + 1
+            event_id = new_id("rte")
+            domain_event = RuntimeEvent(
+                event_id=event_id,
+                generation=runtime.generation,
+                producer_epoch="server",
+                stream_id=stream_id,
+                producer_seq=sequence,
+                field=field,
+                value=value,
+                source=source,
+                received_at=now,
+                observed_at=now,
+                valid_until=now + timedelta(seconds=self.limits.state_ttl_seconds),
+                request_id=request_id,
+            )
+            domain_projection = self._load_domain_projection(projection, writer_epoch)
+            reduction = reduce_event(domain_projection, domain_event, now=now)
+            if reduction.decision != "applied":
+                raise RuntimeFabricError(
+                    "RUNTIME_SERVER_STATE_REJECTED",
+                    f"Server-owned state mutation was rejected: {reduction.decision}",
+                )
+            payload = {field: value}
+            if request_id is not None:
+                payload["request_id"] = request_id
+            payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            self.db.add(
+                RuntimeEventRecord(
+                    runtime_event_id=event_id,
+                    producer_event_id=f"server-{new_id('evt')}",
+                    space_id=space_id,
+                    conversation_id=conversation.conversation_id,
+                    runtime_id=runtime.runtime_id,
+                    generation=runtime.generation,
+                    producer_epoch="server",
+                    stream_id=stream_id,
+                    producer_seq=sequence,
+                    provider_event_id=None,
+                    event_type=f"{field}.changed",
+                    source=source,
+                    payload_schema=(
+                        SERVER_CONTROL_SCHEMA
+                        if field == "control"
+                        else SERVER_ATTENTION_ACK_SCHEMA
+                    ),
+                    provider_at=None,
+                    observed_at=now,
+                    received_at=now,
+                    expires_at=domain_event.valid_until,
+                    payload_json=payload_json,
+                    payload_sha256=hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                    payload_bytes=len(payload_json.encode("utf-8")),
+                    fold_status="folded",
+                    projection_revision_applied=reduction.projection.revision,
+                )
+            )
+            old_revision = projection.revision
+            projection_update = self.db.execute(
+                update(RuntimeProjectionRecord)
+                .where(
+                    RuntimeProjectionRecord.space_id == space_id,
+                    RuntimeProjectionRecord.conversation_id == conversation.conversation_id,
+                    RuntimeProjectionRecord.revision == old_revision,
+                )
+                .values(**self._projection_values(reduction.projection, now))
+                .execution_options(synchronize_session=False)
+            )
+            conversation_update = self.db.execute(
+                update(RuntimeConversation)
+                .where(
+                    RuntimeConversation.space_id == space_id,
+                    RuntimeConversation.conversation_id == conversation.conversation_id,
+                    RuntimeConversation.projection_revision == old_revision,
+                )
+                .values(
+                    projection_revision=reduction.projection.revision,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if projection_update.rowcount != 1 or conversation_update.rowcount != 1:
+                raise RuntimeFabricError(
+                    "RUNTIME_PROJECTION_CONFLICT",
+                    "Projection changed during server-owned mutation",
+                )
+            write_event(
+                self.db,
+                space_id=space_id,
+                actor_type="user",
+                actor_id=actor_id,
+                source_type="runtime",
+                source_id=conversation.conversation_id,
+                event_type="runtime.server_state.changed",
+                payload={
+                    "runtime_id": runtime.runtime_id,
+                    "generation": runtime.generation,
+                    "field": field,
+                    "value": value,
+                    "request_id": request_id,
+                },
+            )
+            self.db.flush()
+            return True
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def expire_due(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+        space_id: str | None = None,
+        conversation_id: str | None = None,
+        _attempt: int = 0,
+    ) -> int:
         effective_now = now or self.clock()
         if limit < 1 or limit > 1000:
             raise ValueError("expiry limit must be between 1 and 1000")
         try:
-            projections = self.db.scalars(
-                select(RuntimeProjectionRecord)
-                .where(
-                    RuntimeProjectionRecord.next_expiry_at.is_not(None),
-                    RuntimeProjectionRecord.next_expiry_at <= effective_now,
+            query = select(RuntimeProjectionRecord).where(
+                RuntimeProjectionRecord.next_expiry_at.is_not(None),
+                RuntimeProjectionRecord.next_expiry_at <= effective_now,
+            )
+            if space_id is not None:
+                query = query.where(RuntimeProjectionRecord.space_id == space_id)
+            if conversation_id is not None:
+                query = query.where(
+                    RuntimeProjectionRecord.conversation_id == conversation_id
                 )
+            projections = self.db.scalars(
+                query
                 .order_by(
                     RuntimeProjectionRecord.next_expiry_at,
                     RuntimeProjectionRecord.conversation_id,
@@ -823,7 +1070,7 @@ class RuntimeFabricService:
                         "RUNTIME_PROJECTION_CONFLICT",
                         "Projection revision changed during expiry",
                     )
-                self.db.execute(
+                conversation_result = self.db.execute(
                     update(RuntimeConversation)
                     .where(
                         RuntimeConversation.space_id == projection.space_id,
@@ -836,6 +1083,11 @@ class RuntimeFabricService:
                     )
                     .execution_options(synchronize_session=False)
                 )
+                if conversation_result.rowcount != 1:
+                    raise RuntimeFabricError(
+                        "RUNTIME_PROJECTION_CONFLICT",
+                        "Conversation revision changed during expiry",
+                    )
                 self._sync_capabilities(
                     reduction.projection,
                     space_id=projection.space_id,
@@ -863,6 +1115,18 @@ class RuntimeFabricService:
             self.db.commit()
             self.db.expire_all()
             return changed
+        except RuntimeFabricError as exc:
+            self.db.rollback()
+            self.db.expire_all()
+            if exc.code == "RUNTIME_PROJECTION_CONFLICT" and _attempt < 2:
+                return self.expire_due(
+                    now=effective_now,
+                    limit=limit,
+                    space_id=space_id,
+                    conversation_id=conversation_id,
+                    _attempt=_attempt + 1,
+                )
+            raise
         except Exception:
             self.db.rollback()
             raise
@@ -1296,12 +1560,14 @@ class RuntimeFabricService:
             request_id=payload.get("request_id"),
         )
 
-    def _load_timeline_winner(
+    def _load_timeline_winners(
         self,
         runtime: RuntimeInstance,
-        provider_item_id: str,
-    ) -> TimelineItemState | None:
-        current: TimelineItemState | None = None
+        provider_item_ids: set[str],
+    ) -> dict[str, TimelineItemState | None]:
+        winners: dict[str, TimelineItemState | None] = {
+            provider_item_id: None for provider_item_id in provider_item_ids
+        }
         rows = self.db.scalars(
             select(RuntimeEventRecord)
             .where(
@@ -1315,10 +1581,11 @@ class RuntimeFabricService:
         ).all()
         for row in rows:
             payload = json.loads(row.payload_json)
-            if payload.get("provider_item_id") != provider_item_id:
+            provider_item_id = payload.get("provider_item_id")
+            if provider_item_id not in winners:
                 continue
             reduction = reduce_timeline_item(
-                current,
+                winners[provider_item_id],
                 TimelineItemEvent(
                     event_id=row.runtime_event_id,
                     generation=row.generation,
@@ -1338,8 +1605,15 @@ class RuntimeFabricService:
                 # because a proven restart rotated the current producer epoch.
                 writer_producer_epoch=row.producer_epoch,
             )
-            current = reduction.item
-        return current
+            winners[provider_item_id] = reduction.item
+        return winners
+
+    def _load_timeline_winner(
+        self,
+        runtime: RuntimeInstance,
+        provider_item_id: str,
+    ) -> TimelineItemState | None:
+        return self._load_timeline_winners(runtime, {provider_item_id})[provider_item_id]
 
     @staticmethod
     def _projection_values(
@@ -1463,15 +1737,12 @@ class RuntimeFabricService:
         except (TypeError, ValueError):
             payload_material = b""
         self.db.rollback()
-        write_event(
-            self.db,
+        self._record_rejection_audit(
             space_id=batch.space_id or None,
             actor_type="worker",
             actor_id=batch.worker_id or "unknown",
-            source_type="runtime",
             source_id=batch.runtime_id or "events",
             event_type="runtime.events.rejected",
-            level="warning",
             payload={
                 "reason": code,
                 "runtime_id": batch.runtime_id[:64],
@@ -1514,15 +1785,12 @@ class RuntimeFabricService:
 
     def _reject_open(self, command: RuntimeOpenCommand, code: str, message: str) -> None:
         self.db.rollback()
-        write_event(
-            self.db,
+        self._record_rejection_audit(
             space_id=command.space_id or None,
             actor_type="worker",
             actor_id=command.worker_id or "unknown",
-            source_type="runtime",
             source_id="open",
             event_type="runtime.open.rejected",
-            level="warning",
             payload={
                 "reason": code,
                 "provider": command.provider.strip().lower()[:32],
@@ -1531,6 +1799,73 @@ class RuntimeFabricService:
         )
         self.db.commit()
         raise RuntimeFabricError(code, message, status_code=404 if code.endswith("NOT_FOUND") else 409)
+
+    def _record_rejection_audit(
+        self,
+        *,
+        space_id: str | None,
+        actor_type: str,
+        actor_id: str,
+        source_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> Event:
+        now = self.clock()
+        reason = str(payload.get("reason") or "unknown")[:120]
+        fingerprint = hashlib.sha256(
+            f"{event_type}\0{actor_id}\0{source_id}\0{reason}".encode("utf-8")
+        ).hexdigest()[:16]
+        aggregate_source_id = f"{source_id[:150]}:{fingerprint}"
+        existing = self.db.scalar(
+            select(Event)
+            .where(
+                Event.space_id == space_id,
+                Event.actor_type == actor_type,
+                Event.actor_id == actor_id,
+                Event.source_type == "runtime",
+                Event.source_id == aggregate_source_id,
+                Event.event_type == event_type,
+                Event.created_at >= now - timedelta(seconds=60),
+            )
+            .order_by(Event.created_at.desc(), Event.event_id.desc())
+        )
+        if existing is not None:
+            try:
+                aggregate_payload = json.loads(existing.payload_json)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                aggregate_payload = {}
+            aggregate_payload["rejection_count"] = int(
+                aggregate_payload.get("rejection_count") or 1
+            ) + 1
+            aggregate_payload["last_rejected_at"] = now.isoformat()
+            existing.payload_json = json.dumps(
+                aggregate_payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            return existing
+        audit_payload = dict(payload)
+        audit_payload.update(
+            {
+                "rejection_count": 1,
+                "first_rejected_at": now.isoformat(),
+                "last_rejected_at": now.isoformat(),
+            }
+        )
+        event = write_event(
+            self.db,
+            space_id=space_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            source_type="runtime",
+            source_id=aggregate_source_id,
+            event_type=event_type,
+            level="warning",
+            payload=audit_payload,
+        )
+        event.created_at = now
+        return event
 
     def _issue_lease(
         self,
@@ -1548,7 +1883,7 @@ class RuntimeFabricService:
             )
             or 0
         ) + 1
-        token = self.token_factory("rwl")
+        token = self._derive_lease_token(command, runtime, lease_revision) or self.token_factory("rwl")
         lease = RuntimeWriterLease(
             lease_id=new_id("rwl"),
             space_id=command.space_id,
@@ -1558,6 +1893,7 @@ class RuntimeFabricService:
             owner_worker_id=command.worker_id,
             owner_producer_epoch=command.producer_epoch,
             lease_revision=lease_revision,
+            open_idempotency_key_hash=hash_token(command.open_idempotency_key),
             token_hash=hash_token(token),
             issued_at=now,
             renew_by=now + timedelta(seconds=self.limits.lease_renew_seconds),
@@ -1565,6 +1901,27 @@ class RuntimeFabricService:
         )
         self.db.add(lease)
         return lease, token
+
+    def _derive_lease_token(
+        self,
+        command: RuntimeOpenCommand,
+        runtime: RuntimeInstance,
+        lease_revision: int,
+    ) -> str | None:
+        if self.token_deriver is None:
+            return None
+        material = "\0".join(
+            (
+                command.space_id,
+                runtime.runtime_id,
+                str(runtime.generation),
+                command.producer_epoch,
+                command.open_idempotency_key,
+                str(lease_revision),
+            )
+        )
+        derived = self.token_deriver(material)
+        return derived if derived.startswith("rwl_") else f"rwl_{derived}"
 
     @staticmethod
     def _reset_projection(

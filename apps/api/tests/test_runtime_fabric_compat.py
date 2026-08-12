@@ -311,7 +311,7 @@ def test_legacy_timeline_is_append_only_shadow_and_cannot_replace_structured_win
             conversation_id=legacy.conversation_id,
             runtime_id=legacy.runtime_id,
             generation=legacy.generation,
-            producer_epoch=legacy.producer_epoch,
+            producer_epoch="44444444-4444-4444-8444-444444444444",
             stream_id="structured-timeline",
             producer_seq=1,
             provider_event_id="provider-item-1-r3",

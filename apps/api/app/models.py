@@ -607,6 +607,7 @@ class RuntimeWriterLease(Base):
     owner_worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
     owner_producer_epoch: Mapped[str] = mapped_column(String(64), nullable=False)
     lease_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    open_idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     issued_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     renew_by: Mapped[datetime] = mapped_column(DateTime, nullable=False)

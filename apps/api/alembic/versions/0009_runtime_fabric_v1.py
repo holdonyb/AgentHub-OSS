@@ -82,6 +82,7 @@ REQUIRED_SCHEMA = {
             "owner_worker_id",
             "owner_producer_epoch",
             "lease_revision",
+            "open_idempotency_key_hash",
             "token_hash",
             "issued_at",
             "renew_by",
@@ -227,6 +228,95 @@ REQUIRED_SCHEMA = {
 }
 
 
+def _normalized_sql(value: object | None) -> str | None:
+    if value is None:
+        return None
+    return "".join(str(value).lower().replace('"', "").split())
+
+
+def _schema_shape(inspector: sa.Inspector, table_name: str) -> dict[str, object]:
+    dialect = op.get_bind().dialect
+    columns = {
+        column["name"]: (
+            str(column["type"].compile(dialect=dialect)).lower(),
+            bool(column["nullable"]),
+        )
+        for column in inspector.get_columns(table_name)
+    }
+    foreign_keys = {
+        (
+            tuple(foreign_key["constrained_columns"]),
+            foreign_key["referred_table"],
+            tuple(foreign_key["referred_columns"]),
+        )
+        for foreign_key in inspector.get_foreign_keys(table_name)
+    }
+    checks = {
+        (constraint.get("name"), _normalized_sql(constraint.get("sqltext")))
+        for constraint in inspector.get_check_constraints(table_name)
+    }
+    indexes = {
+        index["name"]: (
+            tuple(index["column_names"]),
+            bool(index["unique"]),
+            _normalized_sql(
+                (index.get("dialect_options") or {}).get(f"{dialect.name}_where")
+            ),
+        )
+        for index in inspector.get_indexes(table_name)
+    }
+    return {
+        "columns": columns,
+        "primary_key": tuple(inspector.get_pk_constraint(table_name)["constrained_columns"]),
+        "foreign_keys": foreign_keys,
+        "checks": checks,
+        "indexes": indexes,
+    }
+
+
+def _model_shape(table_name: str) -> dict[str, object]:
+    from app.core.database import Base
+    import app.models  # noqa: F401 - registers the normative tables
+
+    dialect = op.get_bind().dialect
+    table = Base.metadata.tables[table_name]
+    columns = {
+        column.name: (
+            str(column.type.compile(dialect=dialect)).lower(),
+            bool(column.nullable),
+        )
+        for column in table.columns
+    }
+    foreign_keys = {
+        (
+            tuple(element.parent.name for element in constraint.elements),
+            next(iter(constraint.elements)).column.table.name,
+            tuple(element.column.name for element in constraint.elements),
+        )
+        for constraint in table.foreign_key_constraints
+    }
+    checks = {
+        (constraint.name, _normalized_sql(constraint.sqltext))
+        for constraint in table.constraints
+        if isinstance(constraint, sa.CheckConstraint)
+    }
+    indexes: dict[str, tuple[tuple[str, ...], bool, str | None]] = {}
+    for index in table.indexes:
+        predicate = index.dialect_options[dialect.name].get("where")
+        indexes[index.name] = (
+            tuple(column.name for column in index.columns),
+            bool(index.unique),
+            _normalized_sql(predicate),
+        )
+    return {
+        "columns": columns,
+        "primary_key": tuple(column.name for column in table.primary_key.columns),
+        "foreign_keys": foreign_keys,
+        "checks": checks,
+        "indexes": indexes,
+    }
+
+
 def _compatibility_bootstrap_already_created_schema() -> bool:
     inspector = sa.inspect(op.get_bind())
     existing = set(inspector.get_table_names())
@@ -250,6 +340,10 @@ def _compatibility_bootstrap_already_created_schema() -> bool:
             )
             raise RuntimeError(
                 f"incompatible Runtime Fabric schema for {table_name}; missing {details}"
+            )
+        if _schema_shape(inspector, table_name) != _model_shape(table_name):
+            raise RuntimeError(
+                f"incompatible Runtime Fabric schema shape for {table_name}"
             )
     return True
 
@@ -354,6 +448,7 @@ def upgrade() -> None:
         sa.Column("owner_worker_id", sa.String(length=160), nullable=False),
         sa.Column("owner_producer_epoch", sa.String(length=64), nullable=False),
         sa.Column("lease_revision", sa.Integer(), nullable=False),
+        sa.Column("open_idempotency_key_hash", sa.String(length=64), nullable=False),
         sa.Column("token_hash", sa.String(length=64), nullable=False),
         sa.Column("issued_at", sa.DateTime(), nullable=False),
         sa.Column("renew_by", sa.DateTime(), nullable=False),

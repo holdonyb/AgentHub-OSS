@@ -166,6 +166,18 @@ the same batch from replacing the structured winner. The detailed local evidence
 remaining production gates are recorded in
 [the P1 local acceptance report](docs/next/2026-08-12-p1-local-acceptance.md).
 
+An independent pre-landing review then found two critical and six important safety
+gaps in the first acceptance candidate. The follow-up hardening makes open requests
+truly idempotent, persistently quarantines workers after an unproven generation,
+serializes every durable-outbox state transition, replaces Codex transcript paths
+with worker-salted opaque references, materializes due expiry on canonical reads,
+connects existing seen/terminate actions to server-owned evidence, validates the
+complete adopted-schema shape, enforces body limits while streaming, and replays
+historical timeline rows against their own producer epochs. It also batches timeline
+history reads and binds forwarded-address rate limiting to configured trusted proxies.
+Focused regression tests and a disposable PostgreSQL 16 concurrency run cover these
+corrections; production remains untouched and the release gates below remain open.
+
 Old feature branches were evaluated at capability level. Workbench, Remote
 Workspace, notification/attention, Runtime Cockpit, per-device push, native parity,
 desktop, and macOS worker capabilities are already represented or superseded on
@@ -190,7 +202,9 @@ The P1 JavaScript verification repeated the complete local matrix under supporte
 Node `22.22.1`: Web `226 passed` plus build; Capacitor/WebView `16 passed`; React
 Native `221 passed` plus typecheck; Desktop `34 passed` plus build; Worker CLI/macOS
 asset flow `21 passed`; client core `9 passed`; and version check `1.0.10`. The full
-API suite passed `732 passed, 4 skipped`. These are local implementation results,
+API suite passed `742 passed, 6 skipped`; the focused Runtime Fabric suite passed
+`237 passed, 2 skipped`, and its opt-in disposable PostgreSQL 16 suite passed
+`2 passed`. These are local implementation results,
 not substitutes for restored-production, canary, signed-artifact, or real-device
 evidence.
 
