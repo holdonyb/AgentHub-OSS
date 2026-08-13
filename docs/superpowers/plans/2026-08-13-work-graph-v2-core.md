@@ -383,8 +383,9 @@ Receipt replay is actor-bound: it returns only when tenant, actor class, actor I
 operation, and canonical request hash all match. Commands use explicit versioned
 canonical request serializers (excluding transport-only mutation ID) and bounded,
 allowlisted receipt-result codecs; raw dataclasses/Pydantic/ORM dictionaries are never
-hashed or persisted. Freeze adoption `selection_json` as a bounded bytewise-sorted
-snapshot of legacy task IDs at start; batches cannot include later rows and quarantine
+hashed or persisted. Freeze adoption `selection_json` as a bounded canonical selection
+document containing a bytewise-sorted legacy task-ID snapshot and per-source canonical
+digests at start; batches cannot include later rows and quarantine
 changed/unknown/null-tenant sources. Derive imported project ID from tenant with the
 fixed import namespace, never by name. Map legacy task text/status using the exact
 criterion schema v1 and lifecycle mapping in the design. Task 3 must not alter legacy

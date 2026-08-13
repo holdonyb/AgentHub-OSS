@@ -604,11 +604,12 @@ or an enabled tenant:
 6. quarantine unknown or contradictory rows for operator classification;
 7. commit in bounded batches with a resumable cursor.
 
-At adoption start, the server resolves selection into a bounded canonical snapshot:
-an ordered JSON array of tenant-scoped legacy `task_id`s sorted bytewise, with its
-digest recorded in `selection_sha256`. Batches consume only that frozen array after
+At adoption start, the server resolves selection into a bounded canonical selection
+document: a bytewise-sorted array of tenant-scoped legacy `task_id`s plus the exact
+canonical source digest keyed by each selected ID, with the document digest recorded
+in `selection_sha256`. Batches consume only that frozen task-ID array after
 `cursor_after_task_id`; a newly inserted matching legacy task is not silently included.
-Before creating an item the service rereads the source and compares its canonical
+Before creating an item the service rereads the source and compares its stored canonical
 source digest; a changed source is quarantined rather than overwritten. A source with
 null `AgentTask.space_id` is not tenant-adoptable and is excluded/rejected without
 cross-tenant inference.
