@@ -207,6 +207,7 @@ def _build_metadata() -> sa.MetaData:
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_steps_run"),
     )
     sa.Index("uq_work_steps_space_step", steps.c.space_id, steps.c.step_id, unique=True)
+    sa.Index("uq_work_steps_run_step", steps.c.space_id, steps.c.run_id, steps.c.step_id, unique=True)
     sa.Index("uq_work_steps_run_key", steps.c.space_id, steps.c.run_id, steps.c.key, unique=True)
     sa.Index("ix_work_steps_run_sequence", steps.c.space_id, steps.c.run_id, steps.c.sequence_hint)
 
@@ -219,8 +220,16 @@ def _build_metadata() -> sa.MetaData:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.CheckConstraint("prerequisite_step_id <> dependent_step_id", name="ck_work_step_dependencies_not_self"),
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_step_dependencies_run"),
-        _tenant_fk("prerequisite_step_id", "work_steps", "step_id", "fk_work_step_dependencies_prerequisite"),
-        _tenant_fk("dependent_step_id", "work_steps", "step_id", "fk_work_step_dependencies_dependent"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "prerequisite_step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_step_dependencies_prerequisite",
+        ),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "dependent_step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_step_dependencies_dependent",
+        ),
     )
     sa.Index("uq_work_step_dependencies_space_dependency", dependencies.c.space_id, dependencies.c.step_dependency_id, unique=True)
     sa.Index("uq_work_step_dependencies_edge", dependencies.c.space_id, dependencies.c.run_id, dependencies.c.prerequisite_step_id, dependencies.c.dependent_step_id, unique=True)
@@ -571,8 +580,8 @@ EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
         "work_review_decisions": "9d39608bae2bf8dcc9bb165d79f35d3437c919ed0a8ae933ea533e9b80d0d0dd",
         "work_runs": "85d722f36e7308fd3f53f2341f824506025f31f83a7be3219a424221c0bd41e5",
         "work_shadow_comparisons": "2b05e16cc50d7c641aabd21bfd3b8c90a1e28615a50a5b30735ee5be45713e14",
-        "work_step_dependencies": "21b801040d30c1c103e4b25b5f907f8b64649caa4b25f25808f68f27aace52d6",
-        "work_steps": "a9f0c15486965dbe44b788bf89428af65b8a4fb2ea21bc8901c713e9bf5e9052",
+        "work_step_dependencies": "7c1f0ff81b2a824613aba212fc4e5c00f3d204b5aa69c825238a3a5736c0286f",
+        "work_steps": "1f6da3f4f1acd14f7ba50ab9883d7e7d000be9754519db7c9eebbbb24dc26cf4",
         "work_task_heads": "d39ccc746aed73a88b2d27e4f50169569d2e448ea5de6f27bb9a34d1922f571e",
         "work_task_relations": "725788cce411b7791a2c6847ef6d011534a0ffe31ddacccde5cb6c80b44b56b1",
         "work_task_revisions": "aad4158ff519d0270b972acfe0b95388d481befbd8d119915849024417e9e218",
@@ -591,8 +600,8 @@ EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
         "work_review_decisions": "a9a109605347fe7521445c0e0b32ff65b1d49f24a62dfb26aeabcec9d3ca3f2e",
         "work_runs": "09454ddae9649fb73c5b1051d3e2aa636fdae4907623f1cc463a4d9fb2ddb4d6",
         "work_shadow_comparisons": "3370a99561286a9be44998810a0321893df65f0cdb4d5d45810c56a80f6156da",
-        "work_step_dependencies": "ad66859c08243abd3124bf118409493f5768100c3c1ee8578b6d797831e362b9",
-        "work_steps": "691d3df3e851b7f2a59e85fbb211168de4b4494acef8e35caf9bffc3ed75f9b5",
+        "work_step_dependencies": "d52c8ba6859733f2f3c42311c6188407c60d6bd5537f27653ecbf8bfcad9de9d",
+        "work_steps": "9eba15cd4b7328e632dfa6cdfe17a701cc43b25e73f86ed6eaab86e03b47e7c8",
         "work_task_heads": "352195223b221f1eab966554b328d5b01601fd247fab9b9e5112c9bee1c0f4ff",
         "work_task_relations": "0aeac6f59bf9180b045d90fa7ed763e1921858059966e9eaeef7bd9a25020cbb",
         "work_task_revisions": "bd9416fd83a981c60a36e8778780834b51f302d9f7a3a2d974223641b5080a92",
@@ -715,6 +724,18 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    populated_tables = []
+    for table_name in sorted(WORK_GRAPH_TABLES & set(inspector.get_table_names())):
+        table = MIGRATION_METADATA.tables[table_name]
+        if bind.execute(sa.select(sa.literal(1)).select_from(table).limit(1)).first() is not None:
+            populated_tables.append(table_name)
+    if populated_tables:
+        raise RuntimeError(
+            "refuses to downgrade non-empty Work Graph V2 schema; populated tables: "
+            + ", ".join(populated_tables)
+        )
+    # SQLAlchemy's schema dropper reverses dependency order for this complete table set.
     MIGRATION_METADATA.drop_all(
         bind=bind,
         tables=[MIGRATION_METADATA.tables[name] for name in sorted(WORK_GRAPH_TABLES)],

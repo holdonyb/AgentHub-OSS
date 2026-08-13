@@ -232,8 +232,8 @@ def test_new_graph_references_use_tenant_composite_foreign_keys() -> None:
         },
         "work_step_dependencies": {
             (("space_id", "run_id"), "work_runs", ("space_id", "run_id")),
-            (("space_id", "prerequisite_step_id"), "work_steps", ("space_id", "step_id")),
-            (("space_id", "dependent_step_id"), "work_steps", ("space_id", "step_id")),
+            (("space_id", "run_id", "prerequisite_step_id"), "work_steps", ("space_id", "run_id", "step_id")),
+            (("space_id", "run_id", "dependent_step_id"), "work_steps", ("space_id", "run_id", "step_id")),
         },
         "work_artifact_verifications": {
             (("space_id", "artifact_evidence_id"), "work_artifact_evidence", ("space_id", "artifact_evidence_id")),
@@ -259,6 +259,7 @@ def test_stable_uniques_partial_indexes_and_checks_are_declared() -> None:
     assert "uq_work_task_relations_parent" in _index_names("work_task_relations")
     assert "uq_work_runs_active_task" in _index_names("work_runs")
     assert "uq_work_steps_run_key" in _index_names("work_steps")
+    assert "uq_work_steps_run_step" in _index_names("work_steps")
     assert "uq_work_step_dependencies_edge" in _index_names("work_step_dependencies")
     assert "uq_work_execution_links_step_attempt" in _index_names("work_execution_links")
     assert "uq_work_execution_links_execution_attempt" in _index_names("work_execution_links")
@@ -376,6 +377,61 @@ def test_sqlite_rejects_cross_tenant_new_table_links_and_duplicate_active_run(tm
         engine.dispose()
 
 
+def _insert_step(session: Session, *, step_id: str, run_id: str, key: str) -> None:
+    now = datetime(2026, 8, 13, 0, 0, 0)
+    session.execute(
+        Base.metadata.tables["work_steps"].insert().values(
+            step_id=step_id, space_id="space-a", run_id=run_id, key=key,
+            kind="implement", title="Implement", objective_markdown="", version=1,
+            sequence_hint=0, execution_state="not_started", required_capabilities_json="[]",
+            authority_policy_json="{}", created_at=now, updated_at=now,
+        )
+    )
+
+
+def test_sqlite_rejects_dependency_steps_from_a_different_run(tmp_path: Path) -> None:
+    engine = create_db_engine(_sqlite_url(tmp_path / "dependency-run-scope.db"))
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            _seed_run(session)
+            now = datetime(2026, 8, 13, 0, 0, 0)
+            session.execute(
+                Base.metadata.tables["work_runs"].insert().values(
+                    run_id="run-b", space_id="space-a", project_id="project-a", task_head_id="head-a",
+                    task_id="task-a", based_on_task_version=1, task_revision_id="revision-a",
+                    task_revision_digest="b" * 64, criterion_snapshot_digest="a" * 64, revision=2,
+                    predecessor_run_id="run-a", version=1, topology_revision=0, state="draft",
+                    created_at=now, updated_at=now,
+                )
+            )
+            _insert_step(session, step_id="step-b-prerequisite", run_id="run-b", key="prerequisite")
+            _insert_step(session, step_id="step-b-dependent", run_id="run-b", key="dependent")
+            session.commit()
+
+            with pytest.raises(IntegrityError):
+                session.execute(
+                    Base.metadata.tables["work_step_dependencies"].insert().values(
+                        step_dependency_id="dependency-cross-run", space_id="space-a", run_id="run-a",
+                        prerequisite_step_id="step-b-prerequisite", dependent_step_id="step-b-dependent",
+                        created_at=now,
+                    )
+                )
+                session.commit()
+            session.rollback()
+
+            session.execute(
+                Base.metadata.tables["work_step_dependencies"].insert().values(
+                    step_dependency_id="dependency-same-run", space_id="space-a", run_id="run-b",
+                    prerequisite_step_id="step-b-prerequisite", dependent_step_id="step-b-dependent",
+                    created_at=now,
+                )
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+
+
 def test_postgresql_ddl_compiles_all_tables_and_partial_indexes() -> None:
     dialect = postgresql.dialect()
     for table_name in WORK_GRAPH_TABLES:
@@ -461,6 +517,36 @@ def test_migration_upgrades_0009_to_0010_and_back(tmp_path: Path, monkeypatch: p
     engine = create_db_engine(database_url)
     try:
         assert not (WORK_GRAPH_TABLES & set(inspect(engine).get_table_names()))
+    finally:
+        engine.dispose()
+
+
+def test_migration_downgrade_refuses_nonempty_work_graph_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "nonempty-downgrade.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        now = datetime(2026, 8, 13, 0, 0, 0)
+        with engine.begin() as connection:
+            connection.execute(
+                Base.metadata.tables["spaces"].insert().values(space_id="space-downgrade", name="D", slug="d")
+            )
+            connection.execute(
+                Base.metadata.tables["work_projects"].insert().values(
+                    project_id="project-downgrade", space_id="space-downgrade", name="Project",
+                    description_markdown="", graph_version=1, created_by="operator",
+                    created_at=now, updated_at=now,
+                )
+            )
+        with pytest.raises(RuntimeError, match="refuses to downgrade non-empty Work Graph V2 schema"):
+            command.downgrade(config, "0009_runtime_fabric_v1")
+        inspector = inspect(engine)
+        assert WORK_GRAPH_TABLES.issubset(inspector.get_table_names())
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
     finally:
         engine.dispose()
 

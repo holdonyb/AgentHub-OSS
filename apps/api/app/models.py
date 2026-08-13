@@ -1138,6 +1138,7 @@ class WorkStep(Base):
         CheckConstraint("execution_state IN ('not_started', 'queued', 'running', 'blocked', 'succeeded', 'failed', 'cancelled')", name="ck_work_steps_execution"),
         ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_steps_run"),
         Index("uq_work_steps_space_step", "space_id", "step_id", unique=True),
+        Index("uq_work_steps_run_step", "space_id", "run_id", "step_id", unique=True),
         Index("uq_work_steps_run_key", "space_id", "run_id", "key", unique=True),
         Index("ix_work_steps_run_sequence", "space_id", "run_id", "sequence_hint"),
     )
@@ -1165,8 +1166,8 @@ class WorkStepDependency(Base):
     __table_args__ = (
         CheckConstraint("prerequisite_step_id <> dependent_step_id", name="ck_work_step_dependencies_not_self"),
         ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_step_dependencies_run"),
-        ForeignKeyConstraint(["space_id", "prerequisite_step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_step_dependencies_prerequisite"),
-        ForeignKeyConstraint(["space_id", "dependent_step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_step_dependencies_dependent"),
+        ForeignKeyConstraint(["space_id", "run_id", "prerequisite_step_id"], ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"], name="fk_work_step_dependencies_prerequisite"),
+        ForeignKeyConstraint(["space_id", "run_id", "dependent_step_id"], ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"], name="fk_work_step_dependencies_dependent"),
         Index("uq_work_step_dependencies_space_dependency", "space_id", "step_dependency_id", unique=True),
         Index("uq_work_step_dependencies_edge", "space_id", "run_id", "prerequisite_step_id", "dependent_step_id", unique=True),
     )
