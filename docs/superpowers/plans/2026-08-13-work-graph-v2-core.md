@@ -265,6 +265,24 @@ git commit -m "feat(work-graph): add additive graph schema"
 
 ## Task 3: Service Foundation, Receipts, Projects, And Task Adoption
 
+### Task 2.1 prerequisite: Freeze `0010` and add `0011_work_graph_v2_compat`
+
+The schema hardening discovered after `0010` could have been stamped must not rewrite
+that revision again. Before Task 3 writes canonical rows, add immutable
+`0011_work_graph_v2_compat` with `down_revision = "0010_work_graph_v2"`. It vendors
+historical empty-`0010` recognizers and final target metadata/fingerprints. For a
+complete recognized empty historical shape, it holds the dialect maintenance fence and
+rebuilds only the additive P2A tables to the final target; it rejects populated,
+partial, unknown, and semantic-index-drifted shapes before any drop. It must add the
+database `DEFAULT 1` for `work_projects.version`; ORM uses both client and server
+default. Tests simulate each known historical `0010` form, fresh `0009 -> head`,
+`0010 -> 0011`, repeat, empty downgrade/re-upgrade, populated refusal with retained
+version/tables, and SQLite/PostgreSQL paths. Never claim data-preserving conversion for
+an old non-empty pre-release schema without a separately reviewed migration.
+
+`0010` is frozen after this prerequisite. All future P2A schema changes require a new
+revision and a historical-upgrade test; no task may edit its DDL or fingerprints.
+
 **Files:**
 - Create: `apps/api/app/work_graph_service.py`
 - Create: `apps/api/tests/test_work_graph_service.py`

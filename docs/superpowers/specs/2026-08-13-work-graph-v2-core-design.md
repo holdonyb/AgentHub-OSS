@@ -577,7 +577,20 @@ not weaken tenant, version, cycle, or payload-schema validation.
 Alembic revision `0010_work_graph_v2` creates only new tables, constraints, and indexes.
 It does not rewrite `agent_tasks`, `agent_task_executions`, `agent_artifacts`, jobs,
 sessions, or Runtime Fabric rows. Its expected schema shape is frozen inside the
-migration and tested on SQLite 3.22-compatible DDL and PostgreSQL.
+migration and tested on SQLite 3.22-compatible DDL and PostgreSQL. Once a revision can
+be stamped, it is immutable: later corrective constraints/defaults belong in a new
+revision, never a rewritten `0010`.
+
+`0011_work_graph_v2_compat` is the explicit compatibility successor for the pre-release
+historical `0010` shapes created while P2A was still write-disabled. It vendors the
+known historical fingerprints and the final target metadata inside the migration; it
+does not import live ORM metadata. It accepts only a complete, recognized, **empty**
+P2A schema, obtains the dialect maintenance fence, and rebuilds the additive P2A tables
+to the final target (including database-owned defaults and hardened constraints). It
+rejects populated, partial, unknown, or semantically drifted historical shapes before
+any P2A drop. A populated historical schema needs a separately reviewed,
+data-preserving conversion/recovery plan; P2A has no supported product write path
+before Task 3, but manual/experimental data is never silently discarded.
 
 Historical adoption is a separate, idempotent service operation run only in rehearsal
 or an enabled tenant:
