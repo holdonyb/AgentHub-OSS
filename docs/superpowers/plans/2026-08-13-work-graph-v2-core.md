@@ -350,7 +350,9 @@ def _with_receipt(self, operation: str, command: object, actor: WorkActor, mutat
     return result
 ```
 
-Implement create/update/archive project, deterministic imported-project creation,
+Amend `WorkProject` / frozen 0010 schema first with a separate `version >= 1` for
+content/archive CAS. Keep `graph_version` exclusively for topology. Then implement
+create/update/archive project with expected project version, deterministic imported-project creation,
 `WorkAdoptionRun`/`WorkAdoptionItem`, bounded single-task and batch adoption, durable
 selection/classifier digest and stable cursor, explicit quarantine/reconciliation,
 task-head CAS, append-only `WorkTaskRevision` creation for each adopted/edited canonical
@@ -358,6 +360,18 @@ brief, tenant checks, success/failure audit writes, and safe serializers. Use on
 commit per successful command/batch; cursor advancement, item classification, graph
 changes, success audit, and receipt commit atomically. Rejections first roll back and
 then use the isolated failure-audit path without a receipt.
+
+Receipt replay is actor-bound: it returns only when tenant, actor class, actor ID,
+operation, and canonical request hash all match. Commands use explicit versioned
+canonical request serializers (excluding transport-only mutation ID) and bounded,
+allowlisted receipt-result codecs; raw dataclasses/Pydantic/ORM dictionaries are never
+hashed or persisted. Freeze adoption `selection_json` as a bounded bytewise-sorted
+snapshot of legacy task IDs at start; batches cannot include later rows and quarantine
+changed/unknown/null-tenant sources. Derive imported project ID from tenant with the
+fixed import namespace, never by name. Map legacy task text/status using the exact
+criterion schema v1 and lifecycle mapping in the design. Task 3 must not alter legacy
+`AgentTask`, legacy routers/lifecycle, feature flags, relation/run/step/evidence tables,
+or 1.0 compatibility projection; those are later tasks.
 
 - [ ] **Step 4: Run focused tests and existing Workbench regression**
 

@@ -142,11 +142,16 @@ Required fields:
 - `project_id`, `space_id`, `name`, `description_markdown`;
 - `graph_version`, starting at 1 and increasing once for every membership or task
   relation mutation;
+- `version`, starting at 1 and increasing once for every mutable project-content or
+  archive/restore mutation;
 - `created_by`, `created_at`, `updated_at`, `archived_at`.
 
-Graph mutations acquire the project revision before validating and writing topology.
-That single revision serializes relation writers and makes concurrent cycle checks
-sound on SQLite and PostgreSQL.
+Graph mutations acquire `graph_version` before validating and writing topology. That
+single revision serializes relation writers and makes concurrent cycle checks sound on
+SQLite and PostgreSQL. Project-content and archive/restore mutations CAS `version`;
+they never consume or falsely conflict with topology revision. An archived project
+cannot receive new adoption, task membership, or relations until an explicit CAS
+restore.
 
 ### WorkTaskHead And WorkTaskRevision
 
@@ -418,7 +423,8 @@ into session runtime fields; Runtime Fabric remains their authority.
 
 Mutable targets have independent versions:
 
-- project `graph_version` for membership and task relations;
+- project `graph_version` for membership and task relations, and project `version`
+  for editable content/archive lifecycle;
 - task head `version` for content/review mutations;
 - run `version` and `topology_revision` for draft topology and run lifecycle;
 - step `version` for step lifecycle.
@@ -448,7 +454,9 @@ The mutation sequence is:
 
 1. authenticate actor and resolve tenant from credentials;
 2. validate bounded protocol envelope and operation authorization;
-3. canonicalize request and check `WorkMutationReceipt`;
+3. canonicalize a versioned, allowlisted request envelope and check
+   `WorkMutationReceipt` for the same tenant, actor class, actor ID, operation, and
+   request SHA-256;
 4. load and CAS/lock the target version;
 5. validate tenant references, state transition, topology, and frozen-run rules;
 6. write immutable evidence and mutable aggregate changes;
@@ -468,6 +476,15 @@ safe target digest, error classification, observed safe version, and timestamp. 
 does not create a mutation receipt or reveal whether a cross-tenant public ID exists.
 If failure-audit persistence itself fails, the original mutation remains rolled back
 and the request fails closed with an internal audit-unavailable classification.
+
+Every command exposes an explicit, versioned `to_canonical_request()` whose envelope
+includes its semantics and target versions but never transport-only `mutation_id`.
+Every replayable result uses an allowlisted `to_receipt_response()` /
+`from_receipt_response()` codec capped at the receipt limit. Receipt responses and
+audits exclude title/brief/criteria text, artifact or handoff bodies, paths, tokens,
+lease material, arbitrary ORM fields, and raw exceptions. A receipt with the same
+mutation ID but a different actor, operation, or request hash is rejected without
+disclosing the target or previous actor.
 
 ## API Contract
 
@@ -573,6 +590,35 @@ or an enabled tenant:
 5. compare the projected 1.0 status with the stored status;
 6. quarantine unknown or contradictory rows for operator classification;
 7. commit in bounded batches with a resumable cursor.
+
+At adoption start, the server resolves selection into a bounded canonical snapshot:
+an ordered JSON array of tenant-scoped legacy `task_id`s sorted bytewise, with its
+digest recorded in `selection_sha256`. Batches consume only that frozen array after
+`cursor_after_task_id`; a newly inserted matching legacy task is not silently included.
+Before creating an item the service rereads the source and compares its canonical
+source digest; a changed source is quarantined rather than overwritten. A source with
+null `AgentTask.space_id` is not tenant-adoptable and is excluded/rejected without
+cross-tenant inference.
+
+The imported project is deterministic and opaque: its `project_id` is derived from the
+tenant identity using the fixed `work-graph-import-v1` namespace. Create-or-reuse uses
+that exact `(space_id, project_id)` unique key, handles a uniqueness race by reload,
+and never chooses a project by name.
+
+Legacy adoption uses criterion schema v1. It maps a non-empty
+`success_criteria_markdown` to one criterion object with stable key
+`legacy-success-criteria`, exact text, and `manual_review` verification contract;
+blank criteria maps to an empty ordered criterion list. Revision title and brief are
+copied exactly. `archived_at` or legacy `archived` maps to archived lifecycle;
+`draft`, `queued`, `working`, `blocked`, `ready_to_review`, `accepted`, `rejected`,
+`failed`, `cancelled`, and `needs_approval` map deterministically to the documented
+canonical dimensions. Unknown or contradictory legacy lifecycle/status evidence is
+quarantined and never guessed.
+
+Task 3 adoption writes only canonical `work_*` rows, success/failure audit, and
+receipt. It records source timestamps on the head but does not update `AgentTask`, its
+status, timestamps, router, lifecycle adapter, or feature flags; transactional 1.0
+projection routing is intentionally Task 6.
 
 The cursor and each source outcome live in `WorkAdoptionRun` and `WorkAdoptionItem`;
 they are not inferred from task-head existence or transient process memory. A batch
