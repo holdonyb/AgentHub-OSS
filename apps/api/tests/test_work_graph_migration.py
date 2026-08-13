@@ -166,6 +166,66 @@ def _sqlite_url(path: Path) -> str:
     return f"sqlite+pysqlite:///{path.as_posix()}"
 
 
+def test_sqlite_version_apply_commit_is_limited_to_0011_downgrade_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "version-apply-boundary.db")
+    config = _alembic_config(database_url, monkeypatch)
+    observed: list[tuple[str, tuple[str, ...], bool, bool]] = []
+    config.attributes["work_graph_version_apply_probe"] = observed.append
+
+    command.upgrade(config, "head")
+    command.downgrade(config, "0008_file_transfers")
+    command.upgrade(config, "head")
+
+    assert (
+        "0011_work_graph_v2_compat", ("0010_work_graph_v2",), False, True
+    ) in observed
+    assert (
+        "0011_work_graph_v2_compat", ("0010_work_graph_v2",), True, False
+    ) in observed
+    assert any(up_revision == "0009_runtime_fabric_v1" for up_revision, _, _, _ in observed)
+    assert not [
+        event for event in observed
+        if event[0] == "0009_runtime_fabric_v1" and event[3]
+    ]
+
+
+def test_non_0011_migration_failure_does_not_trigger_sqlite_version_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "non-0011-failure-boundary.db")
+    config = _alembic_config(database_url, monkeypatch)
+    observed: list[tuple[str, tuple[str, ...], bool, bool]] = []
+    config.attributes["work_graph_version_apply_probe"] = observed.append
+    command.upgrade(config, "head")
+    command.downgrade(config, "0008_file_transfers")
+    observed.clear()
+    failed = False
+
+    def fail_runtime_conversations(_connection, _cursor, statement, _parameters, _context, _executemany):
+        nonlocal failed
+        if not failed and "create table runtime_conversations" in statement.lower():
+            failed = True
+            raise RuntimeError("injected runtime fabric create failure")
+
+    sa.event.listen(sa.engine.Engine, "before_cursor_execute", fail_runtime_conversations)
+    try:
+        with pytest.raises(RuntimeError, match="injected runtime fabric create failure"):
+            command.upgrade(config, "0009_runtime_fabric_v1")
+    finally:
+        sa.event.remove(sa.engine.Engine, "before_cursor_execute", fail_runtime_conversations)
+
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0008_file_transfers"
+        assert "runtime_conversations" not in set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+    assert not observed
+
+
 HISTORICAL_0010_REVISIONS = {
     "dc94": "dc94af9",
     "5762": "5762fe7",
