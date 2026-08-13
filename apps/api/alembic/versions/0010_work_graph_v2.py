@@ -253,13 +253,17 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("execution_id IS NOT NULL OR job_id IS NOT NULL", name="ck_work_execution_links_identity"),
         sa.CheckConstraint("(runtime_id IS NULL AND runtime_generation IS NULL) OR (runtime_id IS NOT NULL AND runtime_generation >= 1)", name="ck_work_execution_links_runtime_identity"),
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_execution_links_run"),
-        _tenant_fk("step_id", "work_steps", "step_id", "fk_work_execution_links_step"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_execution_links_step",
+        ),
         _tenant_fk("predecessor_execution_link_id", "work_execution_links", "execution_link_id", "fk_work_execution_links_predecessor"),
     )
     sa.Index("uq_work_execution_links_space_link", execution_links.c.space_id, execution_links.c.execution_link_id, unique=True)
     sa.Index("uq_work_execution_links_step_attempt", execution_links.c.space_id, execution_links.c.step_id, execution_links.c.attempt_number, unique=True)
     sa.Index("uq_work_execution_links_execution_attempt", execution_links.c.space_id, execution_links.c.execution_id, unique=True, sqlite_where=sa.text("execution_id IS NOT NULL"), postgresql_where=sa.text("execution_id IS NOT NULL"))
-    sa.Index("uq_work_execution_links_job_attempt", execution_links.c.space_id, execution_links.c.job_id, execution_links.c.attempt_number, unique=True, sqlite_where=sa.text("job_id IS NOT NULL"), postgresql_where=sa.text("job_id IS NOT NULL"))
+    sa.Index("uq_work_execution_links_job", execution_links.c.space_id, execution_links.c.job_id, unique=True, sqlite_where=sa.text("job_id IS NOT NULL"), postgresql_where=sa.text("job_id IS NOT NULL"))
 
     checkpoints = sa.Table(
         "work_checkpoints", metadata,
@@ -286,7 +290,11 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("length(envelope_sha256) = 64", name="ck_work_checkpoints_envelope_sha256"),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_checkpoints_head"),
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_checkpoints_run"),
-        _tenant_fk("step_id", "work_steps", "step_id", "fk_work_checkpoints_step"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_checkpoints_step",
+        ),
         _tenant_fk("predecessor_checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_checkpoints_predecessor"),
         _tenant_fk("execution_link_id", "work_execution_links", "execution_link_id", "fk_work_checkpoints_execution_link"),
     )
@@ -328,7 +336,11 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("length(envelope_sha256) = 64", name="ck_work_handoffs_envelope_sha256"),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_handoffs_head"),
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_handoffs_run"),
-        _tenant_fk("step_id", "work_steps", "step_id", "fk_work_handoffs_step"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_handoffs_step",
+        ),
         _tenant_fk("source_checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_handoffs_checkpoint"),
         _tenant_fk("execution_link_id", "work_execution_links", "execution_link_id", "fk_work_handoffs_execution_link"),
     )
@@ -418,7 +430,11 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("(runtime_id IS NULL AND runtime_generation IS NULL) OR (runtime_id IS NOT NULL AND runtime_generation >= 1)", name="ck_work_artifact_evidence_runtime_identity"),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_artifact_evidence_head"),
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_artifact_evidence_run"),
-        _tenant_fk("step_id", "work_steps", "step_id", "fk_work_artifact_evidence_step"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_artifact_evidence_step",
+        ),
         _tenant_fk("checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_artifact_evidence_checkpoint"),
         _tenant_fk("execution_link_id", "work_execution_links", "execution_link_id", "fk_work_artifact_evidence_execution_link"),
     )
@@ -567,44 +583,44 @@ MIGRATION_METADATA = _build_metadata()
 # are intentionally literal rather than derived from application metadata.
 EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
     "sqlite": {
-        "work_adoption_items": "aad9424959e1ea29c3c65af0fefc55811ff2685150f5779a1a81b234fb6ceaed",
-        "work_adoption_runs": "e1ce7f2de27d5dd456a25e29e1cf4e9c0ca91bb1a25f91e986287f201fb51a52",
-        "work_artifact_evidence": "c00fe964adc107352f4ba8e9fed9cc6534ee36faae1cdd29262bae621f88f427",
-        "work_artifact_verifications": "3d71594e6f8d6d5f910be904aa81d46dad7ff952fc1297f02a0066534a39cd99",
-        "work_checkpoints": "e9d9c30eaad6b4355a62ddb2417f1ae84bdc6c1f9d26e82363e4f5598e9901ba",
-        "work_execution_links": "f6a497fa4f571df3aac96c967f17bb913c037d45f88b26ade851e3f55f9c5b23",
-        "work_handoff_receipts": "06ceed0f52b53e3be4b6e45b061a32dd2eb1c83d2091076642826d9663e19d46",
-        "work_handoffs": "3e0317b4377359b4e0ac149de572f1a61990d7318067d7babce25aa46d684e2f",
-        "work_mutation_receipts": "32fcf198be976b6a526bbcb2fcbd90edfe1610a0f10388ae7f8133807bbfbff0",
-        "work_projects": "8269f1f6299ab5702c622aeebe6b83d1069da06e093c4b0bf7c41492c739b5d4",
-        "work_review_decisions": "9d39608bae2bf8dcc9bb165d79f35d3437c919ed0a8ae933ea533e9b80d0d0dd",
-        "work_runs": "85d722f36e7308fd3f53f2341f824506025f31f83a7be3219a424221c0bd41e5",
-        "work_shadow_comparisons": "2b05e16cc50d7c641aabd21bfd3b8c90a1e28615a50a5b30735ee5be45713e14",
-        "work_step_dependencies": "7c1f0ff81b2a824613aba212fc4e5c00f3d204b5aa69c825238a3a5736c0286f",
-        "work_steps": "1f6da3f4f1acd14f7ba50ab9883d7e7d000be9754519db7c9eebbbb24dc26cf4",
-        "work_task_heads": "d39ccc746aed73a88b2d27e4f50169569d2e448ea5de6f27bb9a34d1922f571e",
-        "work_task_relations": "725788cce411b7791a2c6847ef6d011534a0ffe31ddacccde5cb6c80b44b56b1",
-        "work_task_revisions": "aad4158ff519d0270b972acfe0b95388d481befbd8d119915849024417e9e218",
+        "work_adoption_items": "8def986a61ac471d324a79f3c888503b5dd92c34f68b91287fc38395c4037e22",
+        "work_adoption_runs": "80ce3fe5cbbeea651763ab9624042c680e271294ec6f1b8473299694e3c0f730",
+        "work_artifact_evidence": "b9c2117559e9a26fb7ca9c6990d67f4026ff131fc3716572dfd2d9600dd652ed",
+        "work_artifact_verifications": "f778058b80f09c169d74e48b4c6b5a69783213a8d48f552a2fc3dc2d7f4cf7b0",
+        "work_checkpoints": "ef63465c2944aebeae1c8ba4336ae294431494fb24a973fbe3ffa5b1f8371d18",
+        "work_execution_links": "3cdb50b578c8ed199971252184bec6c1c1dd6888bc97aa7f2810f7a6acacf7d9",
+        "work_handoff_receipts": "2a5bfc763e20b3be642a94b0db51cb107057b7075d7ec1b6d409f067216defa4",
+        "work_handoffs": "d90fee2c14a14035ba47c839936ac7520301c9cfce3fa478af95bbdc3f9de401",
+        "work_mutation_receipts": "c156d4d8ef9368c9681c2415052c2cd9dc1ef9bc0dc03dced79f3abe617ba0b6",
+        "work_projects": "74195d28eb669ad5596ef15e5c8e4ab694343b3106e9ff93117e350ef76fc2b0",
+        "work_review_decisions": "207f6e684ad3d99e77504c79206302160a107073c43dfecdde048c6c1ecea8e9",
+        "work_runs": "c0c9de5277b95b366b759352f560d833291e2c1ead92e6e5dbed243bd8a4dcf0",
+        "work_shadow_comparisons": "4539ee7133c61a300781afa0ce7e5fb0438a9a30610bd54aec486dd2ad832899",
+        "work_step_dependencies": "fd745a846c460c4c9a16cd0a910bda628899c0d104ae0c9439f9bf9578b51b8b",
+        "work_steps": "7929619d4dc01073d262be5ede614ae727588ba9de92809d9567d766862ee812",
+        "work_task_heads": "6f4831ed91b226bcaf42106b79127531b39416ba9dc13627758a6bea3ff4f853",
+        "work_task_relations": "ed0fe370520018499daf71dff7c8aeae67be6bae2afd1c4b8cf2fe30ed2bf51f",
+        "work_task_revisions": "25f726d984a896a355a3b19181695f2d023f2b561c66850a6f8c85af3f50db33",
     },
     "postgresql": {
-        "work_adoption_items": "aa8d4341716f5cd1130fa39dafe0b8df705bb822eb3c707379da46e072b201a3",
-        "work_adoption_runs": "4c0b49f6e52dba4e71b37ef4435e295a195174a444750ec641861648baedf9b3",
-        "work_artifact_evidence": "c91853f95361ad45058cd4cd67e9c57160552cc90e003b5facda9110fd5d938e",
-        "work_artifact_verifications": "4e5eb882d5d7ef60da09254c1cc9c22f4a36c1a6a18bea58e2917dcaaddbc10e",
-        "work_checkpoints": "85c047fc5e8d34721754c563380683e4a4ba6b243b6a3ad9a8da487d782e20a8",
-        "work_execution_links": "38bd0dba1ce6e75d9af35bc757c89050baef5743506785760d56e5ab634c25f8",
-        "work_handoff_receipts": "b127164d1f81b090eaa6d7115129af4bbe81b03b85976c926d9f1b89c08f65d6",
-        "work_handoffs": "2e51a72836fb3a7acd94949e783d22739677bc371aca12082e5e43c0ec707016",
-        "work_mutation_receipts": "f7ee46bde6cebffd40e028962d91d1188a17ef1d8bd9fd86e25aa52c230fe434",
-        "work_projects": "cc0d2b49d8e36f525b70370d125cd4728831e59808a41a59737e4d8c0fb11ec9",
-        "work_review_decisions": "a9a109605347fe7521445c0e0b32ff65b1d49f24a62dfb26aeabcec9d3ca3f2e",
-        "work_runs": "09454ddae9649fb73c5b1051d3e2aa636fdae4907623f1cc463a4d9fb2ddb4d6",
-        "work_shadow_comparisons": "3370a99561286a9be44998810a0321893df65f0cdb4d5d45810c56a80f6156da",
-        "work_step_dependencies": "d52c8ba6859733f2f3c42311c6188407c60d6bd5537f27653ecbf8bfcad9de9d",
-        "work_steps": "9eba15cd4b7328e632dfa6cdfe17a701cc43b25e73f86ed6eaab86e03b47e7c8",
-        "work_task_heads": "352195223b221f1eab966554b328d5b01601fd247fab9b9e5112c9bee1c0f4ff",
-        "work_task_relations": "0aeac6f59bf9180b045d90fa7ed763e1921858059966e9eaeef7bd9a25020cbb",
-        "work_task_revisions": "bd9416fd83a981c60a36e8778780834b51f302d9f7a3a2d974223641b5080a92",
+        "work_adoption_items": "a68e5cc9069aba77ef725d181c2e2b70145120319bc8e62e746e86a7e142dec9",
+        "work_adoption_runs": "b68de638b897d2f8b609c1a8a775efc5c62e879a748c33f8f24cd8154a0e2a1f",
+        "work_artifact_evidence": "191279f71b61196c5af254de76ea6f9c4dd683b4d6bd5e4843d151000746ceb1",
+        "work_artifact_verifications": "0210a96f032dc353ec88b77d38b22f9f6f815ccd37cd970a508b303e9b1155a7",
+        "work_checkpoints": "6ba7318a0c61e30f070165a61c3636fd68e45d6c0a38d5143fafae0d0ad4cf59",
+        "work_execution_links": "1bbc9133c3707480b9c62008a456808f1f2b548dbd5a4af245a97acff4224e43",
+        "work_handoff_receipts": "f998b3af2f1a6f990931f333e1d93e52a60d6aa1c98140652e8ada6a37f0228f",
+        "work_handoffs": "58df65f8775ed65ba6ffe4ea80b3ba78020d345c86c423122a47a6a0e9824543",
+        "work_mutation_receipts": "2cc396012c257be13a0eaa26328efb8e42a3d4c38882df2c8653527b06f28abb",
+        "work_projects": "76b733e59ebd1cf0bb755b0fbd697148aad3cc1b35a95cc418e6860c38e67f42",
+        "work_review_decisions": "7c7c17788292ac0f2e999de8f2f27ac9fdb42ef82e8406c31f11af1bc32290bd",
+        "work_runs": "7c9fe492b3c5253e343dd4cb5d80e648d8348b454538d2aa525cac61e49755b3",
+        "work_shadow_comparisons": "ffc8ff1dc925efe0a6a958c20db69f005662d3fd1d84fb917c762daf58587286",
+        "work_step_dependencies": "d00c712d5ea00292636cc7373b27451d5602a508e15c13e336481b46fbeba133",
+        "work_steps": "4007cbe57b39203a6261b66336b5cc6f7b0e5c67360a1947ce1fd8d29a19442e",
+        "work_task_heads": "c4895470936f4fb5e3253303ebec367d9d425e0c67aac2bc01d5cb3b9a8208e7",
+        "work_task_relations": "b024f9d8ff2dd1a5abab54e37fccfaaf39039685f5d81321081098a2187933a9",
+        "work_task_revisions": "bc5792376979f0199e8094cea053d073da1b4a2efc2aa0ba4024f10f3b653014",
     },
 }
 
@@ -629,6 +645,20 @@ def _normalized_sql(value: object | None) -> str | None:
             break
         normalized = normalized[1:-1]
     return normalized
+
+
+def _canonical_index_sql(value: object | None) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).lower().replace('"', '')
+    # Keep the indexed expression, collation/opclass, ordering, and predicate,
+    # while discarding dialect-specific CREATE INDEX boilerplate and schema name.
+    body = re.sub(
+        r"^create\s+(?:unique\s+)?index\s+\S+\s+on\s+(?:\S+\.)?\S+\s+(?:using\s+\S+\s+)?",
+        "",
+        raw,
+    )
+    return _normalized_sql(body)
 
 
 def _shape_digest(shape: dict[str, object]) -> str:
@@ -658,6 +688,7 @@ def _declared_shape(table: sa.Table, dialect: sa.Dialect) -> dict[str, object]:
         index.name: (
             tuple(column.name for column in index.columns), bool(index.unique),
             _normalized_sql(index.dialect_options[dialect.name].get("where")),
+            _canonical_index_sql(str(sa.schema.CreateIndex(index).compile(dialect=dialect))),
         )
         for index in table.indexes
     }
@@ -668,7 +699,39 @@ def _declared_shape(table: sa.Table, dialect: sa.Dialect) -> dict[str, object]:
     }
 
 
+def _database_index_sql(inspector: sa.Inspector, table_name: str, dialect: sa.Dialect) -> dict[str, str | None]:
+    bind = inspector.bind
+    connection = bind if isinstance(bind, sa.Connection) else bind.connect()
+    if dialect.name == "sqlite":
+        try:
+            rows = connection.execute(
+                sa.text("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = :table_name"),
+                {"table_name": table_name},
+            )
+            return {name: _canonical_index_sql(sql) for name, sql in rows if sql is not None}
+        finally:
+            if connection is not bind:
+                connection.close()
+    if dialect.name == "postgresql":
+        try:
+            rows = connection.execute(
+                sa.text(
+                    "SELECT indexname, indexdef FROM pg_indexes "
+                    "WHERE schemaname = current_schema() AND tablename = :table_name"
+                ),
+                {"table_name": table_name},
+            )
+            return {name: _canonical_index_sql(sql) for name, sql in rows}
+        finally:
+            if connection is not bind:
+                connection.close()
+    if connection is not bind:
+        connection.close()
+    return {}
+
+
 def _database_shape(inspector: sa.Inspector, table_name: str, dialect: sa.Dialect) -> dict[str, object]:
+    index_sql = _database_index_sql(inspector, table_name, dialect)
     return {
         "columns": {column["name"]: (str(column["type"].compile(dialect=dialect)).lower(), bool(column["nullable"])) for column in inspector.get_columns(table_name)},
         "primary_key": tuple(inspector.get_pk_constraint(table_name)["constrained_columns"]),
@@ -681,6 +744,7 @@ def _database_shape(inspector: sa.Inspector, table_name: str, dialect: sa.Dialec
             index["name"]: (
                 tuple(index["column_names"]), bool(index["unique"]),
                 _normalized_sql((index.get("dialect_options") or {}).get(f"{dialect.name}_where")),
+                index_sql.get(index["name"]),
             )
             for index in inspector.get_indexes(table_name)
         },
@@ -715,29 +779,68 @@ def upgrade() -> None:
     if _compatibility_bootstrap_already_created_schema():
         return
     bind = op.get_bind()
-    MIGRATION_METADATA.create_all(
-        bind=bind,
-        tables=[MIGRATION_METADATA.tables[name] for name in sorted(WORK_GRAPH_TABLES)],
-        checkfirst=False,
-    )
+    tables = [MIGRATION_METADATA.tables[name] for name in sorted(WORK_GRAPH_TABLES)]
+    if bind.dialect.name != "sqlite":
+        MIGRATION_METADATA.create_all(bind=bind, tables=tables, checkfirst=False)
+        return
+    created_before = set(sa.inspect(bind).get_table_names()) & WORK_GRAPH_TABLES
+    try:
+        MIGRATION_METADATA.create_all(bind=bind, tables=tables, checkfirst=False)
+    except Exception:
+        if bind.in_transaction():
+            bind.rollback()
+        created_after = set(sa.inspect(bind).get_table_names()) & WORK_GRAPH_TABLES
+        created_here = created_after - created_before
+        if created_here:
+            MIGRATION_METADATA.drop_all(
+                bind=bind,
+                tables=[MIGRATION_METADATA.tables[name] for name in sorted(created_here)],
+                checkfirst=True,
+            )
+        raise
 
 
 def downgrade() -> None:
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
-    populated_tables = []
-    for table_name in sorted(WORK_GRAPH_TABLES & set(inspector.get_table_names())):
-        table = MIGRATION_METADATA.tables[table_name]
-        if bind.execute(sa.select(sa.literal(1)).select_from(table).limit(1)).first() is not None:
-            populated_tables.append(table_name)
-    if populated_tables:
-        raise RuntimeError(
-            "refuses to downgrade non-empty Work Graph V2 schema; populated tables: "
-            + ", ".join(populated_tables)
-        )
-    # SQLAlchemy's schema dropper reverses dependency order for this complete table set.
-    MIGRATION_METADATA.drop_all(
-        bind=bind,
-        tables=[MIGRATION_METADATA.tables[name] for name in sorted(WORK_GRAPH_TABLES)],
-        checkfirst=True,
-    )
+    tables = [MIGRATION_METADATA.tables[name] for name in sorted(WORK_GRAPH_TABLES)]
+
+    def refuse_populated() -> None:
+        existing = set(sa.inspect(bind).get_table_names())
+        present = existing & WORK_GRAPH_TABLES
+        if present != WORK_GRAPH_TABLES:
+            raise RuntimeError("refuses to downgrade partial Work Graph V2 schema")
+        populated_tables = [
+            table_name for table_name in sorted(present)
+            if bind.execute(sa.select(sa.literal(1)).select_from(MIGRATION_METADATA.tables[table_name]).limit(1)).first() is not None
+        ]
+        if populated_tables:
+            raise RuntimeError(
+                "refuses to downgrade non-empty Work Graph V2 schema; populated tables: "
+                + ", ".join(populated_tables)
+            )
+
+    if bind.dialect.name != "sqlite":
+        refuse_populated()
+        MIGRATION_METADATA.drop_all(bind=bind, tables=tables, checkfirst=True)
+        return
+    try:
+        bind.exec_driver_sql("BEGIN EXCLUSIVE")
+    except Exception as exc:
+        raise RuntimeError("refuses to downgrade without SQLite exclusive maintenance lock") from exc
+    try:
+        refuse_populated()
+        # SQLAlchemy's schema dropper reverses dependency order for this complete table set.
+        MIGRATION_METADATA.drop_all(bind=bind, tables=tables, checkfirst=True)
+        bind.exec_driver_sql("COMMIT")
+    except Exception as exc:
+        if bind.in_transaction():
+            bind.rollback()
+        # SQLite DDL can outlive a failed Alembic transaction. Recreate every missing
+        # P2A table before returning so the old version remains fail-closed and retryable.
+        try:
+            MIGRATION_METADATA.create_all(bind=bind, tables=tables, checkfirst=True)
+        except Exception as repair_exc:
+            raise RuntimeError("downgrade failed and Work Graph V2 schema repair failed; manual recovery required") from repair_exc
+        if isinstance(exc, RuntimeError) and str(exc).startswith("refuses to downgrade"):
+            raise
+        raise RuntimeError("downgrade failed; empty schema restored and retry is safe") from exc

@@ -10,7 +10,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, inspect, text
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateIndex, CreateTable
 
@@ -239,6 +239,18 @@ def test_new_graph_references_use_tenant_composite_foreign_keys() -> None:
             (("space_id", "artifact_evidence_id"), "work_artifact_evidence", ("space_id", "artifact_evidence_id")),
             (("space_id", "predecessor_artifact_verification_id"), "work_artifact_verifications", ("space_id", "artifact_verification_id")),
         },
+        "work_execution_links": {
+            (("space_id", "run_id", "step_id"), "work_steps", ("space_id", "run_id", "step_id")),
+        },
+        "work_checkpoints": {
+            (("space_id", "run_id", "step_id"), "work_steps", ("space_id", "run_id", "step_id")),
+        },
+        "work_handoffs": {
+            (("space_id", "run_id", "step_id"), "work_steps", ("space_id", "run_id", "step_id")),
+        },
+        "work_artifact_evidence": {
+            (("space_id", "run_id", "step_id"), "work_steps", ("space_id", "run_id", "step_id")),
+        },
     }
     for table_name, required in expected.items():
         assert required.issubset(_fk_shapes(table_name))
@@ -267,8 +279,8 @@ def test_stable_uniques_partial_indexes_and_checks_are_declared() -> None:
         "work_execution_links", "uq_work_execution_links_execution_attempt"
     ) == ("space_id", "execution_id")
     assert _index_columns(
-        "work_execution_links", "uq_work_execution_links_job_attempt"
-    ) == ("space_id", "job_id", "attempt_number")
+        "work_execution_links", "uq_work_execution_links_job"
+    ) == ("space_id", "job_id")
     assert "uq_work_artifact_evidence_artifact" in _index_names("work_artifact_evidence")
     assert "uq_work_mutation_receipts_space_mutation" in _index_names("work_mutation_receipts")
 
@@ -432,6 +444,115 @@ def test_sqlite_rejects_dependency_steps_from_a_different_run(tmp_path: Path) ->
         engine.dispose()
 
 
+def _insert_execution_link(
+    session: Session, *, execution_link_id: str, run_id: str, step_id: str,
+    attempt_number: int, execution_id: str | None = None, job_id: str | None = None,
+) -> None:
+    now = datetime(2026, 8, 13, 0, 0, 0)
+    session.execute(
+        Base.metadata.tables["work_execution_links"].insert().values(
+            execution_link_id=execution_link_id, space_id="space-a", run_id=run_id,
+            step_id=step_id, attempt_number=attempt_number, execution_id=execution_id,
+            job_id=job_id, linked_at=now, link_reason="test",
+        )
+    )
+
+
+def test_sqlite_rejects_cross_run_step_provenance_and_duplicate_job_link(tmp_path: Path) -> None:
+    engine = create_db_engine(_sqlite_url(tmp_path / "run-step-provenance.db"))
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            _seed_run(session)
+            now = datetime(2026, 8, 13, 0, 0, 0)
+            session.execute(
+                Base.metadata.tables["work_runs"].insert().values(
+                    run_id="run-b", space_id="space-a", project_id="project-a", task_head_id="head-a",
+                    task_id="task-a", based_on_task_version=1, task_revision_id="revision-a",
+                    task_revision_digest="b" * 64, criterion_snapshot_digest="a" * 64, revision=2,
+                    predecessor_run_id="run-a", version=1, topology_revision=0, state="draft",
+                    created_at=now, updated_at=now,
+                )
+            )
+            _insert_step(session, step_id="step-a", run_id="run-a", key="implement-a")
+            _insert_step(session, step_id="step-b", run_id="run-b", key="implement-b")
+            _insert_execution_link(
+                session, execution_link_id="link-a", run_id="run-a", step_id="step-a",
+                attempt_number=1, execution_id="execution-a",
+            )
+            _insert_execution_link(
+                session, execution_link_id="link-b", run_id="run-b", step_id="step-b",
+                attempt_number=1, execution_id="execution-b",
+            )
+            session.execute(
+                Base.metadata.tables["work_checkpoints"].insert().values(
+                    checkpoint_id="checkpoint-a", space_id="space-a", task_head_id="head-a", run_id="run-a",
+                    step_id="step-a", task_version=1, run_version=1, step_version=1,
+                    execution_link_id="link-a", summary_markdown="", state_json="{}", payload_schema="v1",
+                    envelope_sha256="c" * 64, created_at=now,
+                )
+            )
+            session.commit()
+
+            for table_name, values in (
+                ("work_execution_links", {
+                    "execution_link_id": "link-cross", "attempt_number": 2, "execution_id": "execution-cross",
+                    "linked_at": now, "link_reason": "test",
+                }),
+                ("work_checkpoints", {
+                    "checkpoint_id": "checkpoint-cross", "task_head_id": "head-a", "task_version": 1,
+                    "run_version": 1, "step_version": 1, "execution_link_id": "link-a",
+                    "summary_markdown": "", "state_json": "{}", "payload_schema": "v1",
+                    "envelope_sha256": "d" * 64, "created_at": now,
+                }),
+                ("work_handoffs", {
+                    "handoff_id": "handoff-cross", "task_head_id": "head-a", "task_version": 1,
+                    "run_version": 1, "step_version": 1, "source_checkpoint_id": "checkpoint-a",
+                    "execution_link_id": "link-a", "objective_markdown": "", "constraints_json": "{}",
+                    "acceptance_criteria_json": "[]", "unresolved_risks_json": "[]", "artifact_refs_json": "[]",
+                    "checkpoint_refs_json": "[]", "workspace_context_json": "{}", "requested_role": "worker",
+                    "authority_policy_json": "{}", "required_capabilities_json": "[]", "envelope_schema": "v1",
+                    "envelope_sha256": "e" * 64, "created_at": now,
+                }),
+                ("work_artifact_evidence", {
+                    "artifact_evidence_id": "evidence-cross", "artifact_id": "artifact-cross", "task_head_id": "head-a",
+                    "execution_link_id": "link-a", "content_kind": "report", "source_kind": "worker",
+                    "mime_type": "text/plain", "byte_size": 0, "sha256": "f" * 64, "captured_at": now,
+                    "hash_verified_at_creation": True, "criterion_snapshot_digest": "a" * 64,
+                    "criterion_keys_json": "[]", "created_at": now,
+                }),
+            ):
+                with pytest.raises(IntegrityError):
+                    session.execute(
+                        Base.metadata.tables[table_name].insert().values(
+                            space_id="space-a", run_id="run-a", step_id="step-b", **values
+                        )
+                    )
+                    session.commit()
+                session.rollback()
+
+            _insert_execution_link(
+                session, execution_link_id="link-job-a", run_id="run-a", step_id="step-a",
+                attempt_number=2, job_id="job-shared",
+            )
+            session.commit()
+            with pytest.raises(IntegrityError):
+                _insert_execution_link(
+                    session, execution_link_id="link-job-b", run_id="run-b", step_id="step-b",
+                    attempt_number=2, job_id="job-shared",
+                )
+                session.commit()
+            session.rollback()
+
+            _insert_execution_link(
+                session, execution_link_id="link-b-second", run_id="run-b", step_id="step-b",
+                attempt_number=2, execution_id="execution-b-second",
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+
+
 def test_postgresql_ddl_compiles_all_tables_and_partial_indexes() -> None:
     dialect = postgresql.dialect()
     for table_name in WORK_GRAPH_TABLES:
@@ -444,7 +565,7 @@ def test_postgresql_ddl_compiles_all_tables_and_partial_indexes() -> None:
     assert "WHERE state = 'active'" in indexes["uq_work_runs_active_task"]
     assert "WHERE kind = 'parent'" in indexes["uq_work_task_relations_parent"]
     assert "WHERE execution_id IS NOT NULL" in indexes["uq_work_execution_links_execution_attempt"]
-    assert "WHERE job_id IS NOT NULL" in indexes["uq_work_execution_links_job_attempt"]
+    assert "WHERE job_id IS NOT NULL" in indexes["uq_work_execution_links_job"]
 
 
 def test_sqlite_ddl_uses_only_322_compatible_constructs(tmp_path: Path) -> None:
@@ -549,6 +670,128 @@ def test_migration_downgrade_refuses_nonempty_work_graph_schema(
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
     finally:
         engine.dispose()
+
+
+def test_migration_sqlite_upgrade_create_failure_compensates_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "upgrade-create-failure.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0009_runtime_fabric_v1")
+    failed = False
+
+    def fail_work_steps(_connection, _cursor, statement, _parameters, _context, _executemany):
+        nonlocal failed
+        if not failed and "create table work_steps" in statement.lower():
+            failed = True
+            raise RuntimeError("injected create work_steps failure")
+
+    sa.event.listen(sa.engine.Engine, "before_cursor_execute", fail_work_steps)
+    try:
+        with pytest.raises(RuntimeError, match="injected create work_steps failure"):
+            command.upgrade(config, "0010_work_graph_v2")
+    finally:
+        sa.event.remove(sa.engine.Engine, "before_cursor_execute", fail_work_steps)
+
+    engine = create_db_engine(database_url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert not (tables & WORK_GRAPH_TABLES)
+        assert {"spaces", "runtime_conversations"}.issubset(tables)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0009_runtime_fabric_v1"
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0010_work_graph_v2")
+    engine = create_db_engine(database_url)
+    try:
+        assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+
+def test_migration_rejects_sqlite_index_collation_fingerprint_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "collation-fingerprint.db")
+    engine = create_db_engine(database_url)
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX uq_work_task_heads_space_task"))
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX uq_work_task_heads_space_task "
+                "ON work_task_heads (space_id, task_id COLLATE NOCASE)"
+            )
+        )
+    engine.dispose()
+    config = _alembic_config(database_url, monkeypatch)
+    command.stamp(config, "0009_runtime_fabric_v1")
+    with pytest.raises(RuntimeError, match="incompatible Work Graph V2 schema shape"):
+        command.upgrade(config, "0010_work_graph_v2")
+
+
+def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "downgrade-fence.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(Base.metadata.tables["spaces"].insert().values(space_id="space-fence", name="F", slug="f"))
+    engine.dispose()
+    write_outcomes: list[str] = []
+    attempted_write = False
+    failed_drop = False
+
+    def race_and_fail(_connection, _cursor, statement, _parameters, _context, _executemany):
+        nonlocal attempted_write, failed_drop
+        if "drop table" not in statement.lower():
+            return
+        if not attempted_write:
+            attempted_write = True
+            competitor = sa.create_engine(database_url, connect_args={"timeout": 0.05})
+            try:
+                with competitor.connect() as connection:
+                    transaction = connection.begin()
+                    try:
+                        connection.execute(
+                            Base.metadata.tables["work_projects"].insert().values(
+                                project_id="project-race", space_id="space-fence", name="Race",
+                                description_markdown="", graph_version=1, created_by="operator",
+                                created_at=datetime(2026, 8, 13), updated_at=datetime(2026, 8, 13),
+                            )
+                        )
+                    except OperationalError:
+                        write_outcomes.append("blocked")
+                    else:
+                        write_outcomes.append("accepted")
+                    finally:
+                        transaction.rollback()
+            finally:
+                competitor.dispose()
+        if not failed_drop and "drop table work_steps" in statement.lower():
+            failed_drop = True
+            raise RuntimeError("injected drop work_steps failure")
+
+    sa.event.listen(sa.engine.Engine, "before_cursor_execute", race_and_fail)
+    try:
+        with pytest.raises(RuntimeError, match="downgrade failed; empty schema restored and retry is safe"):
+            command.downgrade(config, "0009_runtime_fabric_v1")
+    finally:
+        sa.event.remove(sa.engine.Engine, "before_cursor_execute", race_and_fail)
+    assert write_outcomes == ["blocked"]
+    engine = create_db_engine(database_url)
+    try:
+        assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+    finally:
+        engine.dispose()
+    command.downgrade(config, "0009_runtime_fabric_v1")
 
 
 def test_migration_adopts_exact_orm_bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
