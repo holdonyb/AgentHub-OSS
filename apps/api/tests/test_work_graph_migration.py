@@ -44,7 +44,7 @@ WORK_GRAPH_TABLES = {
 
 EXPECTED_COLUMNS = {
     "work_projects": {
-        "project_id", "space_id", "name", "description_markdown", "graph_version",
+        "project_id", "space_id", "name", "description_markdown", "version", "graph_version",
         "created_by", "created_at", "updated_at", "archived_at",
     },
     "work_task_heads": {
@@ -286,6 +286,7 @@ def test_stable_uniques_partial_indexes_and_checks_are_declared() -> None:
     assert "uq_work_mutation_receipts_space_mutation" in _index_names("work_mutation_receipts")
 
     assert "graph_version >= 1" in _check_sql("work_projects")
+    assert "version >= 1" in _check_sql("work_projects")
     assert "version >= 1" in _check_sql("work_task_heads")
     assert "projection_revision >= 1" in _check_sql("work_task_heads")
     assert "kind IN ('parent', 'blocks', 'related')" in _check_sql("work_task_relations")
@@ -302,6 +303,54 @@ def test_stable_uniques_partial_indexes_and_checks_are_declared() -> None:
     assert "response_bytes <= 65536" in _check_sql("work_mutation_receipts")
     assert "outcome IN ('adopted', 'no_op', 'reconciled', 'quarantined')" in _check_sql("work_adoption_items")
     assert "classification IN ('match', 'expected_divergence', 'unknown', 'contradiction')" in _check_sql("work_shadow_comparisons")
+
+
+@pytest.mark.parametrize("path", ["fresh", "upgrade", "bootstrap"])
+def test_project_content_version_is_independent_and_defaults_to_one_across_migration_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    database_url = _sqlite_url(tmp_path / f"project-content-version-{path}.db")
+    config = _alembic_config(database_url, monkeypatch)
+    if path == "fresh":
+        command.upgrade(config, "head")
+    elif path == "upgrade":
+        command.upgrade(config, "0009_runtime_fabric_v1")
+        command.upgrade(config, "0010_work_graph_v2")
+    else:
+        engine = create_db_engine(database_url)
+        Base.metadata.create_all(engine)
+        engine.dispose()
+        command.stamp(config, "0009_runtime_fabric_v1")
+        command.upgrade(config, "0010_work_graph_v2")
+
+    project = Base.metadata.tables["work_projects"]
+    assert project.c.version.nullable is False
+    assert project.c.version.default.arg == 1
+    assert "ck_work_projects_version" in {
+        constraint.name for constraint in project.constraints if isinstance(constraint, CheckConstraint)
+    }
+
+    engine = create_db_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                Base.metadata.tables["spaces"].insert().values(
+                    space_id="space-content-version", name="Content version", slug=f"content-version-{path}"
+                )
+            )
+            connection.execute(
+                project.insert().values(
+                    project_id="project-content-version", space_id="space-content-version",
+                    name="Content version", description_markdown="", graph_version=1,
+                    created_by="operator", created_at=datetime(2026, 8, 13), updated_at=datetime(2026, 8, 13),
+                )
+            )
+        with engine.connect() as connection:
+            assert connection.execute(
+                sa.select(project.c.version).where(project.c.project_id == "project-content-version")
+            ).scalar_one() == 1
+    finally:
+        engine.dispose()
 
 
 def test_shadow_comparison_is_payload_free() -> None:

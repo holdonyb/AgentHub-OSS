@@ -940,6 +940,7 @@ class Schedule(Base):
 class WorkProject(Base):
     __tablename__ = "work_projects"
     __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_work_projects_version"),
         CheckConstraint("graph_version >= 1", name="ck_work_projects_graph_version"),
         Index("uq_work_projects_space_project", "space_id", "project_id", unique=True),
     )
@@ -948,6 +949,7 @@ class WorkProject(Base):
     space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(240), nullable=False)
     description_markdown: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     graph_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_by: Mapped[str] = mapped_column(String(160), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
