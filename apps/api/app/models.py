@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -934,3 +935,620 @@ class Schedule(Base):
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkProject(Base):
+    __tablename__ = "work_projects"
+    __table_args__ = (
+        CheckConstraint("graph_version >= 1", name="ck_work_projects_graph_version"),
+        Index("uq_work_projects_space_project", "space_id", "project_id", unique=True),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wpr"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(240), nullable=False)
+    description_markdown: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    graph_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class WorkTaskHead(Base):
+    __tablename__ = "work_task_heads"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_work_task_heads_version"),
+        CheckConstraint("projection_revision >= 1", name="ck_work_task_heads_projection_revision"),
+        CheckConstraint("lifecycle_state IN ('active', 'archived')", name="ck_work_task_heads_lifecycle"),
+        CheckConstraint(
+            "execution_state IN ('not_started', 'queued', 'running', 'blocked', 'succeeded', 'failed', 'cancelled')",
+            name="ck_work_task_heads_execution",
+        ),
+        CheckConstraint(
+            "review_state IN ('not_requested', 'pending', 'changes_requested', 'accepted', 'rejected')",
+            name="ck_work_task_heads_review",
+        ),
+        CheckConstraint(
+            "attention_state IN ('none', 'blocked', 'approval_required', 'review_required')",
+            name="ck_work_task_heads_attention",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id"], ["work_projects.space_id", "work_projects.project_id"],
+            name="fk_work_task_heads_project",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "current_task_revision_id"],
+            ["work_task_revisions.space_id", "work_task_revisions.task_revision_id"],
+            name="fk_work_task_heads_current_revision",
+            use_alter=True,
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "current_run_id"], ["work_runs.space_id", "work_runs.run_id"],
+            name="fk_work_task_heads_current_run", use_alter=True,
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "latest_review_decision_id"],
+            ["work_review_decisions.space_id", "work_review_decisions.review_decision_id"],
+            name="fk_work_task_heads_latest_review", use_alter=True,
+        ),
+        Index("uq_work_task_heads_space_head", "space_id", "task_head_id", unique=True),
+        Index("uq_work_task_heads_space_task", "space_id", "task_id", unique=True),
+        Index("ix_work_task_heads_project", "space_id", "project_id"),
+    )
+
+    task_head_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wth"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    projection_revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    lifecycle_state: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
+    execution_state: Mapped[str] = mapped_column(String(24), default="not_started", nullable=False)
+    review_state: Mapped[str] = mapped_column(String(24), default="not_requested", nullable=False)
+    attention_state: Mapped[str] = mapped_column(String(24), default="none", nullable=False)
+    current_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    latest_review_decision_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    current_task_revision_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    compat_source_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    compat_projected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkTaskRevision(Base):
+    __tablename__ = "work_task_revisions"
+    __table_args__ = (
+        CheckConstraint("revision_number >= 1", name="ck_work_task_revisions_number"),
+        CheckConstraint("criterion_schema_version >= 1", name="ck_work_task_revisions_criterion_schema"),
+        CheckConstraint("length(criterion_digest) = 64", name="ck_work_task_revisions_criterion_digest"),
+        CheckConstraint("length(envelope_sha256) = 64", name="ck_work_task_revisions_envelope_sha256"),
+        CheckConstraint(
+            "source_classification IN ('created', 'adopted', 'edited', 'reconciled')",
+            name="ck_work_task_revisions_source",
+        ),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_task_revisions_head"),
+        ForeignKeyConstraint(["space_id", "project_id"], ["work_projects.space_id", "work_projects.project_id"], name="fk_work_task_revisions_project"),
+        ForeignKeyConstraint(
+            ["space_id", "predecessor_task_revision_id"],
+            ["work_task_revisions.space_id", "work_task_revisions.task_revision_id"],
+            name="fk_work_task_revisions_predecessor",
+        ),
+        Index("uq_work_task_revisions_space_revision", "space_id", "task_revision_id", unique=True),
+        Index("uq_work_task_revisions_head_number", "space_id", "task_head_id", "revision_number", unique=True),
+    )
+
+    task_revision_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wtr"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    predecessor_task_revision_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    canonical_title: Mapped[str] = mapped_column(String(240), nullable=False)
+    canonical_brief_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    acceptance_criteria_json: Mapped[str] = mapped_column(Text, nullable=False)
+    criterion_schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    criterion_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    envelope_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by_actor_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkTaskRelation(Base):
+    __tablename__ = "work_task_relations"
+    __table_args__ = (
+        CheckConstraint("kind IN ('parent', 'blocks', 'related')", name="ck_work_task_relations_kind"),
+        CheckConstraint("source_task_head_id <> target_task_head_id", name="ck_work_task_relations_not_self"),
+        ForeignKeyConstraint(["space_id", "project_id"], ["work_projects.space_id", "work_projects.project_id"], name="fk_work_task_relations_project"),
+        ForeignKeyConstraint(["space_id", "source_task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_task_relations_source"),
+        ForeignKeyConstraint(["space_id", "target_task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_task_relations_target"),
+        Index("uq_work_task_relations_space_relation", "space_id", "relation_id", unique=True),
+        Index("uq_work_task_relations_logical", "space_id", "project_id", "kind", "source_task_head_id", "target_task_head_id", unique=True),
+        Index(
+            "uq_work_task_relations_parent", "space_id", "project_id", "target_task_head_id",
+            unique=True, sqlite_where=text("kind = 'parent'"), postgresql_where=text("kind = 'parent'"),
+        ),
+    )
+
+    relation_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wrl"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkRun(Base):
+    __tablename__ = "work_runs"
+    __table_args__ = (
+        CheckConstraint("based_on_task_version >= 1", name="ck_work_runs_task_version"),
+        CheckConstraint("revision >= 1", name="ck_work_runs_revision"),
+        CheckConstraint("version >= 1", name="ck_work_runs_version"),
+        CheckConstraint("topology_revision >= 0", name="ck_work_runs_topology_revision"),
+        CheckConstraint("length(task_revision_digest) = 64", name="ck_work_runs_task_revision_digest"),
+        CheckConstraint("length(criterion_snapshot_digest) = 64", name="ck_work_runs_criterion_digest"),
+        CheckConstraint("state IN ('draft', 'active', 'succeeded', 'failed', 'cancelled', 'superseded')", name="ck_work_runs_state"),
+        ForeignKeyConstraint(["space_id", "project_id"], ["work_projects.space_id", "work_projects.project_id"], name="fk_work_runs_project"),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_runs_head"),
+        ForeignKeyConstraint(["space_id", "task_revision_id"], ["work_task_revisions.space_id", "work_task_revisions.task_revision_id"], name="fk_work_runs_task_revision"),
+        ForeignKeyConstraint(["space_id", "predecessor_run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_runs_predecessor"),
+        Index("uq_work_runs_space_run", "space_id", "run_id", unique=True),
+        Index("uq_work_runs_task_revision", "space_id", "task_head_id", "revision", unique=True),
+        Index(
+            "uq_work_runs_active_task", "space_id", "task_head_id", unique=True,
+            sqlite_where=text("state = 'active'"), postgresql_where=text("state = 'active'"),
+        ),
+    )
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wrn"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    based_on_task_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    task_revision_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_revision_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    criterion_snapshot_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    predecessor_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    topology_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    state: Mapped[str] = mapped_column(String(24), default="draft", nullable=False)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    terminal_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkStep(Base):
+    __tablename__ = "work_steps"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_work_steps_version"),
+        CheckConstraint("sequence_hint >= 0", name="ck_work_steps_sequence_hint"),
+        CheckConstraint("kind IN ('plan', 'research', 'implement', 'test', 'review', 'release', 'custom')", name="ck_work_steps_kind"),
+        CheckConstraint("(kind = 'custom' AND custom_subtype IS NOT NULL) OR (kind <> 'custom' AND custom_subtype IS NULL)", name="ck_work_steps_custom_subtype"),
+        CheckConstraint("execution_state IN ('not_started', 'queued', 'running', 'blocked', 'succeeded', 'failed', 'cancelled')", name="ck_work_steps_execution"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_steps_run"),
+        Index("uq_work_steps_space_step", "space_id", "step_id", unique=True),
+        Index("uq_work_steps_run_key", "space_id", "run_id", "key", unique=True),
+        Index("ix_work_steps_run_sequence", "space_id", "run_id", "sequence_hint"),
+    )
+
+    step_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wst"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    key: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    custom_subtype: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    objective_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    sequence_hint: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    execution_state: Mapped[str] = mapped_column(String(24), default="not_started", nullable=False)
+    terminal_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    required_capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
+    authority_policy_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkStepDependency(Base):
+    __tablename__ = "work_step_dependencies"
+    __table_args__ = (
+        CheckConstraint("prerequisite_step_id <> dependent_step_id", name="ck_work_step_dependencies_not_self"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_step_dependencies_run"),
+        ForeignKeyConstraint(["space_id", "prerequisite_step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_step_dependencies_prerequisite"),
+        ForeignKeyConstraint(["space_id", "dependent_step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_step_dependencies_dependent"),
+        Index("uq_work_step_dependencies_space_dependency", "space_id", "step_dependency_id", unique=True),
+        Index("uq_work_step_dependencies_edge", "space_id", "run_id", "prerequisite_step_id", "dependent_step_id", unique=True),
+    )
+
+    step_dependency_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wsd"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    prerequisite_step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    dependent_step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkExecutionLink(Base):
+    __tablename__ = "work_execution_links"
+    __table_args__ = (
+        CheckConstraint("attempt_number >= 1", name="ck_work_execution_links_attempt"),
+        CheckConstraint("execution_id IS NOT NULL OR job_id IS NOT NULL", name="ck_work_execution_links_identity"),
+        CheckConstraint("(runtime_id IS NULL AND runtime_generation IS NULL) OR (runtime_id IS NOT NULL AND runtime_generation >= 1)", name="ck_work_execution_links_runtime_identity"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_execution_links_run"),
+        ForeignKeyConstraint(["space_id", "step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_execution_links_step"),
+        ForeignKeyConstraint(["space_id", "predecessor_execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_execution_links_predecessor"),
+        Index("uq_work_execution_links_space_link", "space_id", "execution_link_id", unique=True),
+        Index("uq_work_execution_links_step_attempt", "space_id", "step_id", "attempt_number", unique=True),
+        Index(
+            "uq_work_execution_links_execution_attempt", "space_id", "execution_id",
+            unique=True, sqlite_where=text("execution_id IS NOT NULL"), postgresql_where=text("execution_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_work_execution_links_job_attempt", "space_id", "job_id", "attempt_number",
+            unique=True, sqlite_where=text("job_id IS NOT NULL"), postgresql_where=text("job_id IS NOT NULL"),
+        ),
+    )
+
+    execution_link_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wel"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    execution_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    runtime_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    predecessor_execution_link_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    supersession_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    linked_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    link_reason: Mapped[str] = mapped_column(String(120), nullable=False)
+
+
+class WorkCheckpoint(Base):
+    __tablename__ = "work_checkpoints"
+    __table_args__ = (
+        CheckConstraint("task_version >= 1 AND run_version >= 1 AND step_version >= 1", name="ck_work_checkpoints_versions"),
+        CheckConstraint("execution_link_id IS NOT NULL OR execution_id IS NOT NULL OR runtime_id IS NOT NULL", name="ck_work_checkpoints_producer_identity"),
+        CheckConstraint("(runtime_id IS NULL AND runtime_generation IS NULL) OR (runtime_id IS NOT NULL AND runtime_generation >= 1)", name="ck_work_checkpoints_runtime_identity"),
+        CheckConstraint("length(envelope_sha256) = 64", name="ck_work_checkpoints_envelope_sha256"),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_checkpoints_head"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_checkpoints_run"),
+        ForeignKeyConstraint(["space_id", "step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_checkpoints_step"),
+        ForeignKeyConstraint(["space_id", "predecessor_checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.checkpoint_id"], name="fk_work_checkpoints_predecessor"),
+        ForeignKeyConstraint(["space_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_checkpoints_execution_link"),
+        Index("uq_work_checkpoints_space_checkpoint", "space_id", "checkpoint_id", unique=True),
+        Index("ix_work_checkpoints_step_created", "space_id", "step_id", "created_at"),
+    )
+
+    checkpoint_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wcp"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    predecessor_checkpoint_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_link_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    summary_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_schema: Mapped[str] = mapped_column(String(120), nullable=False)
+    envelope_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkHandoff(Base):
+    __tablename__ = "work_handoffs"
+    __table_args__ = (
+        CheckConstraint("task_version >= 1 AND run_version >= 1 AND step_version >= 1", name="ck_work_handoffs_versions"),
+        CheckConstraint("execution_link_id IS NOT NULL OR runtime_id IS NOT NULL", name="ck_work_handoffs_producer_identity"),
+        CheckConstraint("(runtime_id IS NULL AND runtime_generation IS NULL) OR (runtime_id IS NOT NULL AND runtime_generation >= 1)", name="ck_work_handoffs_runtime_identity"),
+        CheckConstraint("length(envelope_sha256) = 64", name="ck_work_handoffs_envelope_sha256"),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_handoffs_head"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_handoffs_run"),
+        ForeignKeyConstraint(["space_id", "step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_handoffs_step"),
+        ForeignKeyConstraint(["space_id", "source_checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.checkpoint_id"], name="fk_work_handoffs_checkpoint"),
+        ForeignKeyConstraint(["space_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_handoffs_execution_link"),
+        Index("uq_work_handoffs_space_handoff", "space_id", "handoff_id", unique=True),
+        Index("ix_work_handoffs_step_created", "space_id", "step_id", "created_at"),
+    )
+
+    handoff_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("who"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_checkpoint_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    execution_link_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    objective_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    constraints_json: Mapped[str] = mapped_column(Text, nullable=False)
+    acceptance_criteria_json: Mapped[str] = mapped_column(Text, nullable=False)
+    unresolved_risks_json: Mapped[str] = mapped_column(Text, nullable=False)
+    artifact_refs_json: Mapped[str] = mapped_column(Text, nullable=False)
+    checkpoint_refs_json: Mapped[str] = mapped_column(Text, nullable=False)
+    workspace_context_json: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_role: Mapped[str] = mapped_column(String(120), nullable=False)
+    authority_policy_json: Mapped[str] = mapped_column(Text, nullable=False)
+    required_capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
+    receiver_worker_selector: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    receiver_provider_selector: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    receiver_runtime_selector: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    envelope_schema: Mapped[str] = mapped_column(String(120), nullable=False)
+    envelope_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkHandoffReceipt(Base):
+    __tablename__ = "work_handoff_receipts"
+    __table_args__ = (
+        CheckConstraint("receiver_runtime_generation IS NULL OR receiver_runtime_generation >= 1", name="ck_work_handoff_receipts_runtime_generation"),
+        CheckConstraint("length(observed_envelope_sha256) = 64", name="ck_work_handoff_receipts_envelope_sha256"),
+        CheckConstraint("decision IN ('accepted', 'rejected')", name="ck_work_handoff_receipts_decision"),
+        ForeignKeyConstraint(["space_id", "handoff_id"], ["work_handoffs.space_id", "work_handoffs.handoff_id"], name="fk_work_handoff_receipts_handoff"),
+        Index("uq_work_handoff_receipts_space_receipt", "space_id", "handoff_receipt_id", unique=True),
+        Index("uq_work_handoff_receipts_receiver_mutation", "space_id", "handoff_id", "receiver_worker_id", "mutation_id", unique=True),
+    )
+
+    handoff_receipt_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("whr"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    handoff_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    receiver_worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    receiver_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    receiver_runtime_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    receiver_runtime_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mutation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    observed_envelope_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason_classification: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkReviewDecision(Base):
+    __tablename__ = "work_review_decisions"
+    __table_args__ = (
+        CheckConstraint("decision IN ('propose_completion', 'request_changes', 'accept', 'reject')", name="ck_work_review_decisions_decision"),
+        CheckConstraint("task_version >= 1 AND run_revision >= 1", name="ck_work_review_decisions_versions"),
+        CheckConstraint("length(task_revision_digest) = 64", name="ck_work_review_decisions_task_digest"),
+        CheckConstraint("length(criterion_snapshot_digest) = 64", name="ck_work_review_decisions_criterion_digest"),
+        CheckConstraint("length(artifact_set_digest) = 64", name="ck_work_review_decisions_artifact_digest"),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_review_decisions_head"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_review_decisions_run"),
+        ForeignKeyConstraint(["space_id", "proposal_id"], ["work_review_decisions.space_id", "work_review_decisions.review_decision_id"], name="fk_work_review_decisions_proposal"),
+        ForeignKeyConstraint(["space_id", "predecessor_review_decision_id"], ["work_review_decisions.space_id", "work_review_decisions.review_decision_id"], name="fk_work_review_decisions_predecessor"),
+        ForeignKeyConstraint(["space_id", "task_revision_id"], ["work_task_revisions.space_id", "work_task_revisions.task_revision_id"], name="fk_work_review_decisions_task_revision"),
+        Index("uq_work_review_decisions_space_decision", "space_id", "review_decision_id", unique=True),
+        Index("ix_work_review_decisions_task_created", "space_id", "task_head_id", "created_at"),
+    )
+
+    review_decision_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wrd"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    proposal_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    predecessor_review_decision_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    task_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    task_revision_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_revision_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    criterion_snapshot_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    artifact_evidence_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
+    artifact_set_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    note_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    reviewer_actor_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewer_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkArtifactEvidence(Base):
+    __tablename__ = "work_artifact_evidence"
+    __table_args__ = (
+        CheckConstraint("byte_size >= 0", name="ck_work_artifact_evidence_byte_size"),
+        CheckConstraint("length(sha256) = 64", name="ck_work_artifact_evidence_sha256"),
+        CheckConstraint("length(criterion_snapshot_digest) = 64", name="ck_work_artifact_evidence_criterion_digest"),
+        CheckConstraint("execution_link_id IS NOT NULL OR execution_id IS NOT NULL OR runtime_id IS NOT NULL", name="ck_work_artifact_evidence_producer_identity"),
+        CheckConstraint("(runtime_id IS NULL AND runtime_generation IS NULL) OR (runtime_id IS NOT NULL AND runtime_generation >= 1)", name="ck_work_artifact_evidence_runtime_identity"),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_artifact_evidence_head"),
+        ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_artifact_evidence_run"),
+        ForeignKeyConstraint(["space_id", "step_id"], ["work_steps.space_id", "work_steps.step_id"], name="fk_work_artifact_evidence_step"),
+        ForeignKeyConstraint(["space_id", "checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.checkpoint_id"], name="fk_work_artifact_evidence_checkpoint"),
+        ForeignKeyConstraint(["space_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_artifact_evidence_execution_link"),
+        Index("uq_work_artifact_evidence_space_evidence", "space_id", "artifact_evidence_id", unique=True),
+        Index("uq_work_artifact_evidence_artifact", "space_id", "artifact_id", unique=True),
+        Index("ix_work_artifact_evidence_run_created", "space_id", "run_id", "created_at"),
+    )
+
+    artifact_evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wae"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    artifact_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_head_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    checkpoint_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_link_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runtime_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    content_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(160), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    hash_verified_at_creation: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    criterion_snapshot_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    criterion_keys_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkArtifactVerification(Base):
+    __tablename__ = "work_artifact_verifications"
+    __table_args__ = (
+        CheckConstraint("sequence >= 1", name="ck_work_artifact_verifications_sequence"),
+        CheckConstraint("length(artifact_sha256) = 64", name="ck_work_artifact_verifications_artifact_sha256"),
+        CheckConstraint("length(criterion_snapshot_digest) = 64", name="ck_work_artifact_verifications_criterion_digest"),
+        CheckConstraint("decision IN ('criterion_verified', 'rejected')", name="ck_work_artifact_verifications_decision"),
+        ForeignKeyConstraint(["space_id", "artifact_evidence_id"], ["work_artifact_evidence.space_id", "work_artifact_evidence.artifact_evidence_id"], name="fk_work_artifact_verifications_evidence"),
+        ForeignKeyConstraint(["space_id", "predecessor_artifact_verification_id"], ["work_artifact_verifications.space_id", "work_artifact_verifications.artifact_verification_id"], name="fk_work_artifact_verifications_predecessor"),
+        Index("uq_work_artifact_verifications_space_verification", "space_id", "artifact_verification_id", unique=True),
+        Index("uq_work_artifact_verifications_sequence", "space_id", "artifact_evidence_id", "criterion_key", "sequence", unique=True),
+    )
+
+    artifact_verification_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wav"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    artifact_evidence_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    criterion_snapshot_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    criterion_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    predecessor_artifact_verification_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    verifier_actor_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    verifier_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    reason_classification: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkMutationReceipt(Base):
+    __tablename__ = "work_mutation_receipts"
+    __table_args__ = (
+        CheckConstraint("length(request_sha256) = 64", name="ck_work_mutation_receipts_request_sha256"),
+        CheckConstraint("response_bytes >= 0 AND response_bytes <= 65536", name="ck_work_mutation_receipts_response_bytes"),
+        CheckConstraint("http_status >= 100 AND http_status <= 599", name="ck_work_mutation_receipts_http_status"),
+        CheckConstraint("target_version IS NULL OR target_version >= 0", name="ck_work_mutation_receipts_target_version"),
+        Index("uq_work_mutation_receipts_space_receipt", "space_id", "receipt_id", unique=True),
+        Index("uq_work_mutation_receipts_space_mutation", "space_id", "mutation_id", unique=True),
+        Index("ix_work_mutation_receipts_target", "space_id", "target_type", "target_id"),
+    )
+
+    receipt_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wmr"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    mutation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    actor_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    operation: Mapped[str] = mapped_column(String(120), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_json: Mapped[str] = mapped_column(Text, nullable=False)
+    response_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    http_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    target_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkAdoptionRun(Base):
+    __tablename__ = "work_adoption_runs"
+    __table_args__ = (
+        CheckConstraint("selection_schema_version >= 1", name="ck_work_adoption_runs_selection_schema"),
+        CheckConstraint("classifier_version >= 1", name="ck_work_adoption_runs_classifier_version"),
+        CheckConstraint("version >= 1", name="ck_work_adoption_runs_version"),
+        CheckConstraint("length(selection_sha256) = 64", name="ck_work_adoption_runs_selection_sha256"),
+        CheckConstraint("length(classifier_sha256) = 64", name="ck_work_adoption_runs_classifier_sha256"),
+        CheckConstraint("state IN ('pending', 'running', 'completed', 'failed', 'cancelled')", name="ck_work_adoption_runs_state"),
+        CheckConstraint(
+            "selected_count >= 0 AND processed_count >= 0 AND adopted_count >= 0 AND no_op_count >= 0 AND reconciled_count >= 0 AND quarantined_count >= 0",
+            name="ck_work_adoption_runs_counters",
+        ),
+        ForeignKeyConstraint(["space_id", "project_id"], ["work_projects.space_id", "work_projects.project_id"], name="fk_work_adoption_runs_project"),
+        Index("uq_work_adoption_runs_space_run", "space_id", "adoption_run_id", unique=True),
+        Index("ix_work_adoption_runs_state", "space_id", "state", "updated_at"),
+    )
+
+    adoption_run_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("war"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    selection_schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    selection_json: Mapped[str] = mapped_column(Text, nullable=False)
+    selection_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    classifier_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    classifier_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    classifier_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    cursor_after_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    selected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    adopted_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    no_op_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reconciled_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    quarantined_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class WorkAdoptionItem(Base):
+    __tablename__ = "work_adoption_items"
+    __table_args__ = (
+        CheckConstraint("adoption_revision >= 1", name="ck_work_adoption_items_revision"),
+        CheckConstraint("length(source_sha256) = 64", name="ck_work_adoption_items_source_sha256"),
+        CheckConstraint("outcome IN ('adopted', 'no_op', 'reconciled', 'quarantined')", name="ck_work_adoption_items_outcome"),
+        ForeignKeyConstraint(["space_id", "adoption_run_id"], ["work_adoption_runs.space_id", "work_adoption_runs.adoption_run_id"], name="fk_work_adoption_items_run"),
+        ForeignKeyConstraint(["space_id", "predecessor_adoption_item_id"], ["work_adoption_items.space_id", "work_adoption_items.adoption_item_id"], name="fk_work_adoption_items_predecessor"),
+        ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_adoption_items_head"),
+        Index("uq_work_adoption_items_space_item", "space_id", "adoption_item_id", unique=True),
+        Index("uq_work_adoption_items_source_revision", "space_id", "adoption_run_id", "source_task_id", "adoption_revision", unique=True),
+    )
+
+    adoption_item_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wai"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    adoption_run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    adoption_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    predecessor_adoption_item_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    task_head_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    classification_code: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkShadowComparison(Base):
+    __tablename__ = "work_shadow_comparisons"
+    __table_args__ = (
+        CheckConstraint("classifier_version >= 1", name="ck_work_shadow_comparisons_classifier_version"),
+        CheckConstraint("length(source_sha256) = 64", name="ck_work_shadow_comparisons_source_sha256"),
+        CheckConstraint("length(canonical_sha256) = 64", name="ck_work_shadow_comparisons_canonical_sha256"),
+        CheckConstraint("source_mutation_id IS NOT NULL OR source_audit_id IS NOT NULL", name="ck_work_shadow_comparisons_source_identity"),
+        CheckConstraint("classification IN ('match', 'expected_divergence', 'unknown', 'contradiction')", name="ck_work_shadow_comparisons_classification"),
+        Index("uq_work_shadow_comparisons_space_comparison", "space_id", "shadow_comparison_id", unique=True),
+        Index("uq_work_shadow_comparisons_observation", "space_id", "source_mutation_id", "source_audit_id", "task_id", "classifier_version", unique=True),
+        Index("ix_work_shadow_comparisons_task_created", "space_id", "task_id", "created_at"),
+    )
+
+    shadow_comparison_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wsc"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    source_mutation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_audit_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    classifier_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    classifier_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    canonical_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)

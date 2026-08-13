@@ -1,0 +1,576 @@
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint, inspect, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from app import models
+from app.core.database import Base, create_db_engine
+
+
+ROOT = Path(__file__).resolve().parents[3]
+API_ROOT = ROOT / "apps" / "api"
+WORK_GRAPH_TABLES = {
+    "work_projects",
+    "work_task_heads",
+    "work_task_revisions",
+    "work_task_relations",
+    "work_runs",
+    "work_steps",
+    "work_step_dependencies",
+    "work_execution_links",
+    "work_checkpoints",
+    "work_handoffs",
+    "work_handoff_receipts",
+    "work_review_decisions",
+    "work_artifact_evidence",
+    "work_artifact_verifications",
+    "work_mutation_receipts",
+    "work_adoption_runs",
+    "work_adoption_items",
+    "work_shadow_comparisons",
+}
+
+EXPECTED_COLUMNS = {
+    "work_projects": {
+        "project_id", "space_id", "name", "description_markdown", "graph_version",
+        "created_by", "created_at", "updated_at", "archived_at",
+    },
+    "work_task_heads": {
+        "task_head_id", "space_id", "project_id", "task_id", "version",
+        "projection_revision", "lifecycle_state", "execution_state", "review_state",
+        "attention_state", "current_run_id", "latest_review_decision_id",
+        "current_task_revision_id", "compat_source_updated_at", "compat_projected_at",
+        "created_at", "updated_at",
+    },
+    "work_task_revisions": {
+        "task_revision_id", "space_id", "task_head_id", "project_id", "task_id",
+        "revision_number", "predecessor_task_revision_id", "canonical_title",
+        "canonical_brief_markdown", "acceptance_criteria_json", "criterion_schema_version",
+        "criterion_digest", "envelope_sha256", "source_classification",
+        "created_by_actor_class", "created_by_actor_id", "created_at",
+    },
+    "work_task_relations": {
+        "relation_id", "space_id", "project_id", "source_task_head_id",
+        "target_task_head_id", "kind", "created_by", "created_at",
+    },
+    "work_runs": {
+        "run_id", "space_id", "project_id", "task_head_id", "task_id",
+        "based_on_task_version", "task_revision_id", "task_revision_digest",
+        "criterion_snapshot_digest", "revision", "predecessor_run_id", "version",
+        "topology_revision", "state", "activated_at", "terminal_at", "terminal_reason",
+        "created_at", "updated_at",
+    },
+    "work_steps": {
+        "step_id", "space_id", "run_id", "key", "kind", "custom_subtype", "title",
+        "objective_markdown", "version", "sequence_hint", "execution_state",
+        "terminal_reason", "required_capabilities_json", "authority_policy_json",
+        "created_at", "updated_at",
+    },
+    "work_step_dependencies": {
+        "step_dependency_id", "space_id", "run_id", "prerequisite_step_id",
+        "dependent_step_id", "created_at",
+    },
+    "work_execution_links": {
+        "execution_link_id", "space_id", "run_id", "step_id", "attempt_number",
+        "execution_id", "job_id", "session_id", "runtime_id", "runtime_generation",
+        "predecessor_execution_link_id", "supersession_reason", "linked_at", "link_reason",
+    },
+    "work_checkpoints": {
+        "checkpoint_id", "space_id", "task_head_id", "run_id", "step_id", "task_version",
+        "run_version", "step_version", "predecessor_checkpoint_id", "execution_link_id",
+        "execution_id", "runtime_id", "runtime_generation", "summary_markdown", "state_json",
+        "payload_schema", "envelope_sha256", "created_at",
+    },
+    "work_handoffs": {
+        "handoff_id", "space_id", "task_head_id", "run_id", "step_id", "task_version",
+        "run_version", "step_version", "source_checkpoint_id", "execution_link_id",
+        "runtime_id", "runtime_generation", "objective_markdown", "constraints_json",
+        "acceptance_criteria_json", "unresolved_risks_json", "artifact_refs_json",
+        "checkpoint_refs_json", "workspace_context_json", "requested_role",
+        "authority_policy_json", "required_capabilities_json", "receiver_worker_selector",
+        "receiver_provider_selector", "receiver_runtime_selector", "envelope_schema",
+        "envelope_sha256", "created_at",
+    },
+    "work_handoff_receipts": {
+        "handoff_receipt_id", "space_id", "handoff_id", "receiver_worker_id",
+        "receiver_provider", "receiver_runtime_id", "receiver_runtime_generation",
+        "mutation_id", "observed_envelope_sha256", "decision", "reason_classification",
+        "created_at",
+    },
+    "work_review_decisions": {
+        "review_decision_id", "space_id", "task_head_id", "run_id", "proposal_id",
+        "predecessor_review_decision_id", "decision", "task_version", "run_revision",
+        "task_revision_id", "task_revision_digest", "criterion_snapshot_digest",
+        "artifact_evidence_ids_json", "artifact_set_digest", "note_markdown",
+        "reviewer_actor_class", "reviewer_actor_id", "created_at",
+    },
+    "work_artifact_evidence": {
+        "artifact_evidence_id", "space_id", "artifact_id", "task_head_id", "run_id",
+        "step_id", "checkpoint_id", "execution_link_id", "execution_id", "runtime_id",
+        "runtime_generation", "content_kind", "source_kind", "mime_type", "byte_size",
+        "sha256", "captured_at", "hash_verified_at_creation", "criterion_snapshot_digest",
+        "criterion_keys_json", "created_at",
+    },
+    "work_artifact_verifications": {
+        "artifact_verification_id", "space_id", "artifact_evidence_id", "artifact_sha256",
+        "criterion_snapshot_digest", "criterion_key", "predecessor_artifact_verification_id",
+        "sequence", "decision", "verifier_actor_class", "verifier_actor_id",
+        "reason_classification", "created_at",
+    },
+    "work_mutation_receipts": {
+        "receipt_id", "space_id", "mutation_id", "actor_class", "actor_id", "operation",
+        "request_sha256", "response_json", "response_bytes", "http_status", "target_type",
+        "target_id", "target_version", "created_at", "updated_at",
+    },
+    "work_adoption_runs": {
+        "adoption_run_id", "space_id", "project_id", "selection_schema_version",
+        "selection_json", "selection_sha256", "classifier_name", "classifier_version",
+        "classifier_sha256", "state", "cursor_after_task_id", "selected_count",
+        "processed_count", "adopted_count", "no_op_count", "reconciled_count",
+        "quarantined_count", "version", "started_at", "updated_at", "completed_at",
+    },
+    "work_adoption_items": {
+        "adoption_item_id", "space_id", "adoption_run_id", "source_task_id",
+        "source_updated_at", "source_sha256", "adoption_revision",
+        "predecessor_adoption_item_id", "task_head_id", "outcome", "classification_code",
+        "created_at",
+    },
+    "work_shadow_comparisons": {
+        "shadow_comparison_id", "space_id", "source_mutation_id", "source_audit_id",
+        "task_id", "classifier_name", "classifier_version", "source_status",
+        "canonical_status", "source_sha256", "canonical_sha256", "classification",
+        "created_at",
+    },
+}
+
+
+def _alembic_config(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Config:
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", database_url)
+    return Config(str(API_ROOT / "alembic.ini"))
+
+
+def _sqlite_url(path: Path) -> str:
+    return f"sqlite+pysqlite:///{path.as_posix()}"
+
+
+def _fk_shapes(table_name: str) -> set[tuple[tuple[str, ...], str, tuple[str, ...]]]:
+    table = Base.metadata.tables[table_name]
+    return {
+        (
+            tuple(constraint.column_keys),
+            constraint.referred_table.name,
+            tuple(element.target_fullname.rsplit(".", 1)[1] for element in constraint.elements),
+        )
+        for constraint in table.constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+    }
+
+
+def _index_names(table_name: str) -> set[str]:
+    return {index.name for index in Base.metadata.tables[table_name].indexes}
+
+
+def _index_columns(table_name: str, index_name: str) -> tuple[str, ...]:
+    index = next(index for index in Base.metadata.tables[table_name].indexes if index.name == index_name)
+    return tuple(column.name for column in index.columns)
+
+
+def _check_sql(table_name: str) -> str:
+    table = Base.metadata.tables[table_name]
+    return "\n".join(
+        str(constraint.sqltext)
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint)
+    )
+
+
+def test_work_graph_models_are_exact_additive_tenant_tables() -> None:
+    assert {name for name in Base.metadata.tables if name.startswith("work_")} == WORK_GRAPH_TABLES
+    for table_name in WORK_GRAPH_TABLES:
+        table = Base.metadata.tables[table_name]
+        assert set(table.c.keys()) == EXPECTED_COLUMNS[table_name]
+        assert table.c.space_id.nullable is False
+        assert "spaces.space_id" in {
+            foreign_key.target_fullname for foreign_key in table.c.space_id.foreign_keys
+        }
+        public_id = next(column.name for column in table.primary_key.columns)
+        assert any(
+            index.unique and tuple(column.name for column in index.columns) == (
+                "space_id", public_id
+            )
+            for index in table.indexes
+        )
+
+
+def test_new_graph_references_use_tenant_composite_foreign_keys() -> None:
+    expected = {
+        "work_task_heads": {
+            (("space_id", "project_id"), "work_projects", ("space_id", "project_id")),
+            (("space_id", "current_task_revision_id"), "work_task_revisions", ("space_id", "task_revision_id")),
+            (("space_id", "current_run_id"), "work_runs", ("space_id", "run_id")),
+            (("space_id", "latest_review_decision_id"), "work_review_decisions", ("space_id", "review_decision_id")),
+        },
+        "work_runs": {
+            (("space_id", "project_id"), "work_projects", ("space_id", "project_id")),
+            (("space_id", "task_head_id"), "work_task_heads", ("space_id", "task_head_id")),
+            (("space_id", "task_revision_id"), "work_task_revisions", ("space_id", "task_revision_id")),
+            (("space_id", "predecessor_run_id"), "work_runs", ("space_id", "run_id")),
+        },
+        "work_steps": {
+            (("space_id", "run_id"), "work_runs", ("space_id", "run_id")),
+        },
+        "work_step_dependencies": {
+            (("space_id", "run_id"), "work_runs", ("space_id", "run_id")),
+            (("space_id", "prerequisite_step_id"), "work_steps", ("space_id", "step_id")),
+            (("space_id", "dependent_step_id"), "work_steps", ("space_id", "step_id")),
+        },
+        "work_artifact_verifications": {
+            (("space_id", "artifact_evidence_id"), "work_artifact_evidence", ("space_id", "artifact_evidence_id")),
+            (("space_id", "predecessor_artifact_verification_id"), "work_artifact_verifications", ("space_id", "artifact_verification_id")),
+        },
+    }
+    for table_name, required in expected.items():
+        assert required.issubset(_fk_shapes(table_name))
+
+    for table_name in WORK_GRAPH_TABLES:
+        for constrained, referred_table, _referred in _fk_shapes(table_name):
+            if referred_table in WORK_GRAPH_TABLES:
+                assert constrained[0] == "space_id"
+                assert len(constrained) >= 2
+
+    assert Base.metadata.tables["work_task_heads"].c.current_task_revision_id.nullable is False
+    assert Base.metadata.tables["work_handoffs"].c.source_checkpoint_id.nullable is False
+
+
+def test_stable_uniques_partial_indexes_and_checks_are_declared() -> None:
+    assert "uq_work_task_heads_space_task" in _index_names("work_task_heads")
+    assert "uq_work_task_relations_logical" in _index_names("work_task_relations")
+    assert "uq_work_task_relations_parent" in _index_names("work_task_relations")
+    assert "uq_work_runs_active_task" in _index_names("work_runs")
+    assert "uq_work_steps_run_key" in _index_names("work_steps")
+    assert "uq_work_step_dependencies_edge" in _index_names("work_step_dependencies")
+    assert "uq_work_execution_links_step_attempt" in _index_names("work_execution_links")
+    assert "uq_work_execution_links_execution_attempt" in _index_names("work_execution_links")
+    assert _index_columns(
+        "work_execution_links", "uq_work_execution_links_execution_attempt"
+    ) == ("space_id", "execution_id")
+    assert _index_columns(
+        "work_execution_links", "uq_work_execution_links_job_attempt"
+    ) == ("space_id", "job_id", "attempt_number")
+    assert "uq_work_artifact_evidence_artifact" in _index_names("work_artifact_evidence")
+    assert "uq_work_mutation_receipts_space_mutation" in _index_names("work_mutation_receipts")
+
+    assert "graph_version >= 1" in _check_sql("work_projects")
+    assert "version >= 1" in _check_sql("work_task_heads")
+    assert "projection_revision >= 1" in _check_sql("work_task_heads")
+    assert "kind IN ('parent', 'blocks', 'related')" in _check_sql("work_task_relations")
+    assert "source_task_head_id <> target_task_head_id" in _check_sql("work_task_relations")
+    assert "state IN ('draft', 'active', 'succeeded', 'failed', 'cancelled', 'superseded')" in _check_sql("work_runs")
+    assert "kind IN ('plan', 'research', 'implement', 'test', 'review', 'release', 'custom')" in _check_sql("work_steps")
+    assert "prerequisite_step_id <> dependent_step_id" in _check_sql("work_step_dependencies")
+    assert "execution_id IS NOT NULL OR job_id IS NOT NULL" in _check_sql("work_execution_links")
+    assert "runtime_id IS NULL AND runtime_generation IS NULL" in _check_sql("work_execution_links")
+    assert "length(envelope_sha256) = 64" in _check_sql("work_task_revisions")
+    assert "length(envelope_sha256) = 64" in _check_sql("work_checkpoints")
+    assert "length(envelope_sha256) = 64" in _check_sql("work_handoffs")
+    assert "length(sha256) = 64" in _check_sql("work_artifact_evidence")
+    assert "response_bytes <= 65536" in _check_sql("work_mutation_receipts")
+    assert "outcome IN ('adopted', 'no_op', 'reconciled', 'quarantined')" in _check_sql("work_adoption_items")
+    assert "classification IN ('match', 'expected_divergence', 'unknown', 'contradiction')" in _check_sql("work_shadow_comparisons")
+
+
+def test_shadow_comparison_is_payload_free() -> None:
+    forbidden_fragments = ("payload", "body", "content", "brief", "artifact", "path", "workspace")
+    columns = Base.metadata.tables["work_shadow_comparisons"].c.keys()
+    assert not [name for name in columns if any(fragment in name for fragment in forbidden_fragments)]
+
+
+def _seed_run(session: Session, *, state: str = "active", run_id: str = "run-a") -> None:
+    now = datetime(2026, 8, 13, 0, 0, 0)
+    session.add(models.Space(space_id="space-a", name="A", slug="a"))
+    session.add(models.Space(space_id="space-b", name="B", slug="b"))
+    session.flush()
+    session.execute(
+        Base.metadata.tables["work_projects"].insert().values(
+            project_id="project-a", space_id="space-a", name="Project", description_markdown="",
+            graph_version=1, created_by="operator", created_at=now, updated_at=now,
+        )
+    )
+    session.execute(
+        Base.metadata.tables["work_task_heads"].insert().values(
+            task_head_id="head-a", space_id="space-a", project_id="project-a", task_id="task-a",
+            version=1, projection_revision=1, lifecycle_state="active", execution_state="not_started",
+            review_state="not_requested", attention_state="none", current_task_revision_id="revision-a",
+            created_at=now, updated_at=now,
+        )
+    )
+    session.execute(
+        Base.metadata.tables["work_task_revisions"].insert().values(
+            task_revision_id="revision-a", space_id="space-a", task_head_id="head-a",
+            project_id="project-a", task_id="task-a", revision_number=1,
+            canonical_title="Task", canonical_brief_markdown="Brief", acceptance_criteria_json="[]",
+            criterion_schema_version=1, criterion_digest="a" * 64, envelope_sha256="b" * 64,
+            source_classification="created", created_by_actor_class="operator",
+            created_by_actor_id="user-a", created_at=now,
+        )
+    )
+    session.execute(
+        Base.metadata.tables["work_task_heads"].update().where(
+            Base.metadata.tables["work_task_heads"].c.task_head_id == "head-a"
+        ).values(current_task_revision_id="revision-a")
+    )
+    session.execute(
+        Base.metadata.tables["work_runs"].insert().values(
+            run_id=run_id, space_id="space-a", project_id="project-a", task_head_id="head-a",
+            task_id="task-a", based_on_task_version=1, task_revision_id="revision-a",
+            task_revision_digest="b" * 64, criterion_snapshot_digest="a" * 64, revision=1,
+            version=1, topology_revision=0, state=state, activated_at=now if state == "active" else None,
+            created_at=now, updated_at=now,
+        )
+    )
+    session.commit()
+
+
+def test_sqlite_rejects_cross_tenant_new_table_links_and_duplicate_active_run(tmp_path: Path) -> None:
+    engine = create_db_engine(_sqlite_url(tmp_path / "constraints.db"))
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            _seed_run(session)
+            now = datetime(2026, 8, 13, 0, 0, 0)
+            with pytest.raises(IntegrityError):
+                session.execute(
+                    Base.metadata.tables["work_steps"].insert().values(
+                        step_id="step-cross", space_id="space-b", run_id="run-a", key="implement",
+                        kind="implement", title="Implement", objective_markdown="", version=1,
+                        sequence_hint=0, execution_state="not_started", required_capabilities_json="[]",
+                        authority_policy_json="{}", created_at=now, updated_at=now,
+                    )
+                )
+                session.commit()
+            session.rollback()
+
+            with pytest.raises(IntegrityError):
+                session.execute(
+                    Base.metadata.tables["work_runs"].insert().values(
+                        run_id="run-b", space_id="space-a", project_id="project-a", task_head_id="head-a",
+                        task_id="task-a", based_on_task_version=1, task_revision_id="revision-a",
+                        task_revision_digest="b" * 64, criterion_snapshot_digest="a" * 64,
+                        revision=2, version=1, topology_revision=0, state="active",
+                        activated_at=now, created_at=now, updated_at=now,
+                    )
+                )
+                session.commit()
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_ddl_compiles_all_tables_and_partial_indexes() -> None:
+    dialect = postgresql.dialect()
+    for table_name in WORK_GRAPH_TABLES:
+        assert "CREATE TABLE" in str(CreateTable(Base.metadata.tables[table_name]).compile(dialect=dialect))
+    indexes = {
+        index.name: str(CreateIndex(index).compile(dialect=dialect))
+        for table_name in WORK_GRAPH_TABLES
+        for index in Base.metadata.tables[table_name].indexes
+    }
+    assert "WHERE state = 'active'" in indexes["uq_work_runs_active_task"]
+    assert "WHERE kind = 'parent'" in indexes["uq_work_task_relations_parent"]
+    assert "WHERE execution_id IS NOT NULL" in indexes["uq_work_execution_links_execution_attempt"]
+    assert "WHERE job_id IS NOT NULL" in indexes["uq_work_execution_links_job_attempt"]
+
+
+def test_sqlite_ddl_uses_only_322_compatible_constructs(tmp_path: Path) -> None:
+    engine = create_db_engine(_sqlite_url(tmp_path / "sqlite-322.db"))
+    emitted: list[str] = []
+    sa.event.listen(engine, "before_cursor_execute", lambda _c, _u, statement, _p, _x, _m: emitted.append(statement))
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    ddl = "\n".join(statement for statement in emitted if "work_" in statement.lower()).upper()
+    assert "CREATE TABLE" in ddl
+    for unsupported in (" RETURNING ", " GENERATED ", " NULLS NOT DISTINCT ", " STRICT "):
+        assert unsupported not in ddl
+
+
+def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "fresh.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        inspector = inspect(engine)
+        assert WORK_GRAPH_TABLES.issubset(inspector.get_table_names())
+        for table_name in WORK_GRAPH_TABLES:
+            model_table = Base.metadata.tables[table_name]
+            assert {column["name"] for column in inspector.get_columns(table_name)} == set(
+                model_table.c.keys()
+            )
+            assert tuple(inspector.get_pk_constraint(table_name)["constrained_columns"]) == tuple(
+                column.name for column in model_table.primary_key.columns
+            )
+            assert {
+                (tuple(fk["constrained_columns"]), fk["referred_table"], tuple(fk["referred_columns"]))
+                for fk in inspector.get_foreign_keys(table_name)
+            } == _fk_shapes(table_name)
+            assert {check["name"] for check in inspector.get_check_constraints(table_name)} == {
+                constraint.name
+                for constraint in model_table.constraints
+                if isinstance(constraint, CheckConstraint)
+            }
+            assert {index["name"] for index in inspector.get_indexes(table_name)} == _index_names(
+                table_name
+            )
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0009_runtime_fabric_v1")
+    engine = create_db_engine(database_url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert not (tables & WORK_GRAPH_TABLES)
+        assert {"spaces", "agent_tasks", "runtime_conversations"}.issubset(tables)
+    finally:
+        engine.dispose()
+
+
+def test_migration_upgrades_0009_to_0010_and_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    database_url = _sqlite_url(tmp_path / "versioned.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0009_runtime_fabric_v1")
+    command.upgrade(config, "0010_work_graph_v2")
+    command.downgrade(config, "0009_runtime_fabric_v1")
+    engine = create_db_engine(database_url)
+    try:
+        assert not (WORK_GRAPH_TABLES & set(inspect(engine).get_table_names()))
+    finally:
+        engine.dispose()
+
+
+def test_migration_adopts_exact_orm_bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    database_url = _sqlite_url(tmp_path / "bootstrap.db")
+    engine = create_db_engine(database_url)
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    config = _alembic_config(database_url, monkeypatch)
+    command.stamp(config, "0009_runtime_fabric_v1")
+    command.upgrade(config, "0010_work_graph_v2")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+    finally:
+        engine.dispose()
+
+
+def test_migration_rejects_partial_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    database_url = _sqlite_url(tmp_path / "partial.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0009_runtime_fabric_v1")
+    engine = create_db_engine(database_url)
+    Base.metadata.tables["work_projects"].create(engine)
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="partial Work Graph V2 schema"):
+        command.upgrade(config, "0010_work_graph_v2")
+
+
+@pytest.mark.parametrize("mutation", ["extra_column", "wrong_index", "unknown_table"])
+def test_migration_rejects_unknown_or_incompatible_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    database_url = _sqlite_url(tmp_path / f"bad-{mutation}.db")
+    engine = create_db_engine(database_url)
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        if mutation == "extra_column":
+            connection.execute(text("ALTER TABLE work_projects ADD COLUMN unexpected TEXT"))
+        elif mutation == "wrong_index":
+            connection.execute(text("DROP INDEX uq_work_task_heads_space_task"))
+            connection.execute(text("CREATE INDEX uq_work_task_heads_space_task ON work_task_heads (space_id)"))
+        else:
+            connection.execute(text("CREATE TABLE work_unknown_shape (id INTEGER PRIMARY KEY)"))
+    engine.dispose()
+    config = _alembic_config(database_url, monkeypatch)
+    command.stamp(config, "0009_runtime_fabric_v1")
+    with pytest.raises(RuntimeError, match="(?:unknown|incompatible) Work Graph V2 schema"):
+        command.upgrade(config, "0010_work_graph_v2")
+
+
+@pytest.mark.skipif(not os.getenv("AGENTHUB_TEST_POSTGRES_URL"), reason="AGENTHUB_TEST_POSTGRES_URL is not set")
+def test_postgresql_real_migration_matrix_requires_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url = os.environ["AGENTHUB_TEST_POSTGRES_URL"]
+    assert database_url.startswith("postgresql")
+    engine = create_db_engine(database_url)
+    config = _alembic_config(database_url, monkeypatch)
+
+    def clean() -> None:
+        Base.metadata.drop_all(engine)
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
+            connection.execute(text("DROP TABLE IF EXISTS p2a_migration_marker"))
+
+    try:
+        # A harmless marker bypasses env.py's empty-database create_all shortcut so
+        # the complete real Alembic chain executes on a fresh disposable database.
+        clean()
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE p2a_migration_marker (id INTEGER PRIMARY KEY)"))
+        command.upgrade(config, "head")
+        assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
+        command.downgrade(config, "0009_runtime_fabric_v1")
+        command.upgrade(config, "0010_work_graph_v2")
+        command.upgrade(config, "0010_work_graph_v2")
+        command.downgrade(config, "0009_runtime_fabric_v1")
+        assert not (WORK_GRAPH_TABLES & set(inspect(engine).get_table_names()))
+
+        clean()
+        Base.metadata.create_all(engine)
+        command.stamp(config, "0009_runtime_fabric_v1")
+        command.upgrade(config, "0010_work_graph_v2")
+        assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
+
+        command.downgrade(config, "0009_runtime_fabric_v1")
+        Base.metadata.tables["work_projects"].create(engine)
+        with pytest.raises(RuntimeError, match="partial Work Graph V2 schema"):
+            command.upgrade(config, "0010_work_graph_v2")
+
+        clean()
+        Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE work_projects ADD COLUMN unexpected TEXT"))
+        command.stamp(config, "0009_runtime_fabric_v1")
+        with pytest.raises(RuntimeError, match="incompatible Work Graph V2 schema shape"):
+            command.upgrade(config, "0010_work_graph_v2")
+
+        clean()
+        Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            connection.execute(text("DROP INDEX uq_work_task_heads_space_task"))
+            connection.execute(text("CREATE INDEX uq_work_task_heads_space_task ON work_task_heads (space_id)"))
+        command.stamp(config, "0009_runtime_fabric_v1")
+        with pytest.raises(RuntimeError, match="incompatible Work Graph V2 schema shape"):
+            command.upgrade(config, "0010_work_graph_v2")
+    finally:
+        clean()
+        engine.dispose()
