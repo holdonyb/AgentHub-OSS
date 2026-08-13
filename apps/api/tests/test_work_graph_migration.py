@@ -554,6 +554,113 @@ def test_sqlite_rejects_cross_run_step_provenance_and_duplicate_job_link(tmp_pat
         engine.dispose()
 
 
+def test_sqlite_binds_evidence_references_to_the_same_run_and_step(tmp_path: Path) -> None:
+    engine = create_db_engine(_sqlite_url(tmp_path / "evidence-reference-provenance.db"))
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            _seed_run(session)
+            now = datetime(2026, 8, 13)
+            session.execute(Base.metadata.tables["work_runs"].insert().values(
+                run_id="run-b", space_id="space-a", project_id="project-a", task_head_id="head-a",
+                task_id="task-a", based_on_task_version=1, task_revision_id="revision-a",
+                task_revision_digest="b" * 64, criterion_snapshot_digest="a" * 64, revision=2,
+                predecessor_run_id="run-a", version=1, topology_revision=0, state="draft",
+                created_at=now, updated_at=now,
+            ))
+            _insert_step(session, step_id="step-a", run_id="run-a", key="a")
+            _insert_step(session, step_id="step-b", run_id="run-b", key="b")
+            _insert_execution_link(session, execution_link_id="link-a", run_id="run-a", step_id="step-a", attempt_number=1, execution_id="execution-a")
+            _insert_execution_link(session, execution_link_id="link-b", run_id="run-b", step_id="step-b", attempt_number=1, execution_id="execution-b")
+            for checkpoint_id, run_id, step_id, link_id in (
+                ("checkpoint-a", "run-a", "step-a", "link-a"),
+                ("checkpoint-b", "run-b", "step-b", "link-b"),
+            ):
+                session.execute(Base.metadata.tables["work_checkpoints"].insert().values(
+                    checkpoint_id=checkpoint_id, space_id="space-a", task_head_id="head-a", run_id=run_id,
+                    step_id=step_id, task_version=1, run_version=1, step_version=1, execution_link_id=link_id,
+                    summary_markdown="", state_json="{}", payload_schema="v1", envelope_sha256="c" * 64,
+                    created_at=now,
+                ))
+            session.commit()
+
+            with pytest.raises(IntegrityError):
+                session.execute(Base.metadata.tables["work_checkpoints"].insert().values(
+                    checkpoint_id="checkpoint-cross-link", space_id="space-a", task_head_id="head-a", run_id="run-a",
+                    step_id="step-a", task_version=1, run_version=1, step_version=1, execution_link_id="link-b",
+                    summary_markdown="", state_json="{}", payload_schema="v1", envelope_sha256="d" * 64,
+                    created_at=now,
+                ))
+                session.commit()
+            session.rollback()
+
+            handoff_values = {
+                "handoff_id": "handoff", "space_id": "space-a", "task_head_id": "head-a", "run_id": "run-a", "step_id": "step-a",
+                "task_version": 1, "run_version": 1, "step_version": 1, "objective_markdown": "", "constraints_json": "{}",
+                "acceptance_criteria_json": "[]", "unresolved_risks_json": "[]", "artifact_refs_json": "[]", "checkpoint_refs_json": "[]",
+                "workspace_context_json": "{}", "requested_role": "worker", "authority_policy_json": "{}", "required_capabilities_json": "[]",
+                "envelope_schema": "v1", "envelope_sha256": "e" * 64, "created_at": now,
+            }
+            session.execute(Base.metadata.tables["work_handoffs"].insert().values(
+                **handoff_values, source_checkpoint_id="checkpoint-a", execution_link_id="link-a"
+            ))
+            evidence_values = {
+                "artifact_evidence_id": "evidence", "artifact_id": "artifact", "space_id": "space-a", "task_head_id": "head-a",
+                "run_id": "run-a", "step_id": "step-a", "content_kind": "report", "source_kind": "worker", "mime_type": "text/plain",
+                "byte_size": 0, "sha256": "f" * 64, "captured_at": now, "hash_verified_at_creation": True,
+                "criterion_snapshot_digest": "a" * 64, "criterion_keys_json": "[]", "created_at": now,
+            }
+            session.execute(Base.metadata.tables["work_artifact_evidence"].insert().values(
+                **evidence_values, checkpoint_id="checkpoint-a", execution_link_id="link-a"
+            ))
+            session.commit()
+            for table_name, values in (
+                ("work_handoffs", {**handoff_values, "handoff_id": "handoff-cross", "source_checkpoint_id": "checkpoint-b", "execution_link_id": "link-b"}),
+                ("work_artifact_evidence", {**evidence_values, "artifact_evidence_id": "evidence-cross", "artifact_id": "artifact-cross", "checkpoint_id": "checkpoint-b", "execution_link_id": "link-b"}),
+            ):
+                with pytest.raises(IntegrityError):
+                    session.execute(Base.metadata.tables[table_name].insert().values(**values))
+                    session.commit()
+                session.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_enforces_shadow_identity_xor_and_nullable_idempotency(tmp_path: Path) -> None:
+    engine = create_db_engine(_sqlite_url(tmp_path / "shadow-idempotency.db"))
+    table = Base.metadata.tables["work_shadow_comparisons"]
+    now = datetime(2026, 8, 13)
+
+    def values(identifier: str, **source: str | None) -> dict[str, object]:
+        return {
+            "shadow_comparison_id": identifier, "space_id": "space-a", "task_id": "task-a",
+            "classifier_name": "shadow", "classifier_version": 1, "source_status": "queued",
+            "canonical_status": "queued", "source_sha256": "a" * 64, "canonical_sha256": "b" * 64,
+            "classification": "match", "created_at": now, **source,
+        }
+
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            session.add(models.Space(space_id="space-a", name="A", slug="a"))
+            session.commit()
+            session.execute(table.insert().values(**values("mutation-ok", source_mutation_id="mutation-a", source_audit_id=None)))
+            session.execute(table.insert().values(**values("audit-ok", source_mutation_id=None, source_audit_id="audit-a")))
+            session.commit()
+            for invalid in (
+                values("mutation-duplicate", source_mutation_id="mutation-a", source_audit_id=None),
+                values("audit-duplicate", source_mutation_id=None, source_audit_id="audit-a"),
+                values("neither", source_mutation_id=None, source_audit_id=None),
+                values("both", source_mutation_id="mutation-b", source_audit_id="audit-b"),
+            ):
+                with pytest.raises(IntegrityError):
+                    session.execute(table.insert().values(**invalid))
+                    session.commit()
+                session.rollback()
+    finally:
+        engine.dispose()
+
+
 def test_postgresql_ddl_compiles_all_tables_and_partial_indexes() -> None:
     dialect = postgresql.dialect()
     for table_name in WORK_GRAPH_TABLES:

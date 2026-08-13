@@ -1190,6 +1190,7 @@ class WorkExecutionLink(Base):
         ForeignKeyConstraint(["space_id", "run_id", "step_id"], ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"], name="fk_work_execution_links_step"),
         ForeignKeyConstraint(["space_id", "predecessor_execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_execution_links_predecessor"),
         Index("uq_work_execution_links_space_link", "space_id", "execution_link_id", unique=True),
+        Index("uq_work_execution_links_run_step_link", "space_id", "run_id", "step_id", "execution_link_id", unique=True),
         Index("uq_work_execution_links_step_attempt", "space_id", "step_id", "attempt_number", unique=True),
         Index(
             "uq_work_execution_links_execution_attempt", "space_id", "execution_id",
@@ -1228,8 +1229,9 @@ class WorkCheckpoint(Base):
         ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_checkpoints_run"),
         ForeignKeyConstraint(["space_id", "run_id", "step_id"], ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"], name="fk_work_checkpoints_step"),
         ForeignKeyConstraint(["space_id", "predecessor_checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.checkpoint_id"], name="fk_work_checkpoints_predecessor"),
-        ForeignKeyConstraint(["space_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_checkpoints_execution_link"),
+        ForeignKeyConstraint(["space_id", "run_id", "step_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"], name="fk_work_checkpoints_execution_link"),
         Index("uq_work_checkpoints_space_checkpoint", "space_id", "checkpoint_id", unique=True),
+        Index("uq_work_checkpoints_run_step_checkpoint", "space_id", "run_id", "step_id", "checkpoint_id", unique=True),
         Index("ix_work_checkpoints_step_created", "space_id", "step_id", "created_at"),
     )
 
@@ -1263,8 +1265,8 @@ class WorkHandoff(Base):
         ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_handoffs_head"),
         ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_handoffs_run"),
         ForeignKeyConstraint(["space_id", "run_id", "step_id"], ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"], name="fk_work_handoffs_step"),
-        ForeignKeyConstraint(["space_id", "source_checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.checkpoint_id"], name="fk_work_handoffs_checkpoint"),
-        ForeignKeyConstraint(["space_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_handoffs_execution_link"),
+        ForeignKeyConstraint(["space_id", "run_id", "step_id", "source_checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.run_id", "work_checkpoints.step_id", "work_checkpoints.checkpoint_id"], name="fk_work_handoffs_checkpoint"),
+        ForeignKeyConstraint(["space_id", "run_id", "step_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"], name="fk_work_handoffs_execution_link"),
         Index("uq_work_handoffs_space_handoff", "space_id", "handoff_id", unique=True),
         Index("ix_work_handoffs_step_created", "space_id", "step_id", "created_at"),
     )
@@ -1372,8 +1374,8 @@ class WorkArtifactEvidence(Base):
         ForeignKeyConstraint(["space_id", "task_head_id"], ["work_task_heads.space_id", "work_task_heads.task_head_id"], name="fk_work_artifact_evidence_head"),
         ForeignKeyConstraint(["space_id", "run_id"], ["work_runs.space_id", "work_runs.run_id"], name="fk_work_artifact_evidence_run"),
         ForeignKeyConstraint(["space_id", "run_id", "step_id"], ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"], name="fk_work_artifact_evidence_step"),
-        ForeignKeyConstraint(["space_id", "checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.checkpoint_id"], name="fk_work_artifact_evidence_checkpoint"),
-        ForeignKeyConstraint(["space_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.execution_link_id"], name="fk_work_artifact_evidence_execution_link"),
+        ForeignKeyConstraint(["space_id", "run_id", "step_id", "checkpoint_id"], ["work_checkpoints.space_id", "work_checkpoints.run_id", "work_checkpoints.step_id", "work_checkpoints.checkpoint_id"], name="fk_work_artifact_evidence_checkpoint"),
+        ForeignKeyConstraint(["space_id", "run_id", "step_id", "execution_link_id"], ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"], name="fk_work_artifact_evidence_execution_link"),
         Index("uq_work_artifact_evidence_space_evidence", "space_id", "artifact_evidence_id", unique=True),
         Index("uq_work_artifact_evidence_artifact", "space_id", "artifact_id", unique=True),
         Index("ix_work_artifact_evidence_run_created", "space_id", "run_id", "created_at"),
@@ -1533,10 +1535,11 @@ class WorkShadowComparison(Base):
         CheckConstraint("classifier_version >= 1", name="ck_work_shadow_comparisons_classifier_version"),
         CheckConstraint("length(source_sha256) = 64", name="ck_work_shadow_comparisons_source_sha256"),
         CheckConstraint("length(canonical_sha256) = 64", name="ck_work_shadow_comparisons_canonical_sha256"),
-        CheckConstraint("source_mutation_id IS NOT NULL OR source_audit_id IS NOT NULL", name="ck_work_shadow_comparisons_source_identity"),
+        CheckConstraint("(source_mutation_id IS NOT NULL AND source_audit_id IS NULL) OR (source_mutation_id IS NULL AND source_audit_id IS NOT NULL)", name="ck_work_shadow_comparisons_source_identity"),
         CheckConstraint("classification IN ('match', 'expected_divergence', 'unknown', 'contradiction')", name="ck_work_shadow_comparisons_classification"),
         Index("uq_work_shadow_comparisons_space_comparison", "space_id", "shadow_comparison_id", unique=True),
-        Index("uq_work_shadow_comparisons_observation", "space_id", "source_mutation_id", "source_audit_id", "task_id", "classifier_version", unique=True),
+        Index("uq_work_shadow_comparisons_mutation_observation", "space_id", "source_mutation_id", "task_id", "classifier_version", unique=True, sqlite_where=text("source_mutation_id IS NOT NULL"), postgresql_where=text("source_mutation_id IS NOT NULL")),
+        Index("uq_work_shadow_comparisons_audit_observation", "space_id", "source_audit_id", "task_id", "classifier_version", unique=True, sqlite_where=text("source_audit_id IS NOT NULL"), postgresql_where=text("source_audit_id IS NOT NULL")),
         Index("ix_work_shadow_comparisons_task_created", "space_id", "task_id", "created_at"),
     )
 

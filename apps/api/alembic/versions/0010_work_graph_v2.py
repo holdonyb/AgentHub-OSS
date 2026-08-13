@@ -261,6 +261,7 @@ def _build_metadata() -> sa.MetaData:
         _tenant_fk("predecessor_execution_link_id", "work_execution_links", "execution_link_id", "fk_work_execution_links_predecessor"),
     )
     sa.Index("uq_work_execution_links_space_link", execution_links.c.space_id, execution_links.c.execution_link_id, unique=True)
+    sa.Index("uq_work_execution_links_run_step_link", execution_links.c.space_id, execution_links.c.run_id, execution_links.c.step_id, execution_links.c.execution_link_id, unique=True)
     sa.Index("uq_work_execution_links_step_attempt", execution_links.c.space_id, execution_links.c.step_id, execution_links.c.attempt_number, unique=True)
     sa.Index("uq_work_execution_links_execution_attempt", execution_links.c.space_id, execution_links.c.execution_id, unique=True, sqlite_where=sa.text("execution_id IS NOT NULL"), postgresql_where=sa.text("execution_id IS NOT NULL"))
     sa.Index("uq_work_execution_links_job", execution_links.c.space_id, execution_links.c.job_id, unique=True, sqlite_where=sa.text("job_id IS NOT NULL"), postgresql_where=sa.text("job_id IS NOT NULL"))
@@ -296,9 +297,14 @@ def _build_metadata() -> sa.MetaData:
             name="fk_work_checkpoints_step",
         ),
         _tenant_fk("predecessor_checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_checkpoints_predecessor"),
-        _tenant_fk("execution_link_id", "work_execution_links", "execution_link_id", "fk_work_checkpoints_execution_link"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id", "execution_link_id"],
+            ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"],
+            name="fk_work_checkpoints_execution_link",
+        ),
     )
     sa.Index("uq_work_checkpoints_space_checkpoint", checkpoints.c.space_id, checkpoints.c.checkpoint_id, unique=True)
+    sa.Index("uq_work_checkpoints_run_step_checkpoint", checkpoints.c.space_id, checkpoints.c.run_id, checkpoints.c.step_id, checkpoints.c.checkpoint_id, unique=True)
     sa.Index("ix_work_checkpoints_step_created", checkpoints.c.space_id, checkpoints.c.step_id, checkpoints.c.created_at)
 
     handoffs = sa.Table(
@@ -341,8 +347,16 @@ def _build_metadata() -> sa.MetaData:
             ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
             name="fk_work_handoffs_step",
         ),
-        _tenant_fk("source_checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_handoffs_checkpoint"),
-        _tenant_fk("execution_link_id", "work_execution_links", "execution_link_id", "fk_work_handoffs_execution_link"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id", "source_checkpoint_id"],
+            ["work_checkpoints.space_id", "work_checkpoints.run_id", "work_checkpoints.step_id", "work_checkpoints.checkpoint_id"],
+            name="fk_work_handoffs_checkpoint",
+        ),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id", "execution_link_id"],
+            ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"],
+            name="fk_work_handoffs_execution_link",
+        ),
     )
     sa.Index("uq_work_handoffs_space_handoff", handoffs.c.space_id, handoffs.c.handoff_id, unique=True)
     sa.Index("ix_work_handoffs_step_created", handoffs.c.space_id, handoffs.c.step_id, handoffs.c.created_at)
@@ -435,8 +449,16 @@ def _build_metadata() -> sa.MetaData:
             ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
             name="fk_work_artifact_evidence_step",
         ),
-        _tenant_fk("checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_artifact_evidence_checkpoint"),
-        _tenant_fk("execution_link_id", "work_execution_links", "execution_link_id", "fk_work_artifact_evidence_execution_link"),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id", "checkpoint_id"],
+            ["work_checkpoints.space_id", "work_checkpoints.run_id", "work_checkpoints.step_id", "work_checkpoints.checkpoint_id"],
+            name="fk_work_artifact_evidence_checkpoint",
+        ),
+        sa.ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id", "execution_link_id"],
+            ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"],
+            name="fk_work_artifact_evidence_execution_link",
+        ),
     )
     sa.Index("uq_work_artifact_evidence_space_evidence", artifact_evidence.c.space_id, artifact_evidence.c.artifact_evidence_id, unique=True)
     sa.Index("uq_work_artifact_evidence_artifact", artifact_evidence.c.space_id, artifact_evidence.c.artifact_id, unique=True)
@@ -565,11 +587,12 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("classifier_version >= 1", name="ck_work_shadow_comparisons_classifier_version"),
         sa.CheckConstraint("length(source_sha256) = 64", name="ck_work_shadow_comparisons_source_sha256"),
         sa.CheckConstraint("length(canonical_sha256) = 64", name="ck_work_shadow_comparisons_canonical_sha256"),
-        sa.CheckConstraint("source_mutation_id IS NOT NULL OR source_audit_id IS NOT NULL", name="ck_work_shadow_comparisons_source_identity"),
+        sa.CheckConstraint("(source_mutation_id IS NOT NULL AND source_audit_id IS NULL) OR (source_mutation_id IS NULL AND source_audit_id IS NOT NULL)", name="ck_work_shadow_comparisons_source_identity"),
         sa.CheckConstraint("classification IN ('match', 'expected_divergence', 'unknown', 'contradiction')", name="ck_work_shadow_comparisons_classification"),
     )
     sa.Index("uq_work_shadow_comparisons_space_comparison", shadow.c.space_id, shadow.c.shadow_comparison_id, unique=True)
-    sa.Index("uq_work_shadow_comparisons_observation", shadow.c.space_id, shadow.c.source_mutation_id, shadow.c.source_audit_id, shadow.c.task_id, shadow.c.classifier_version, unique=True)
+    sa.Index("uq_work_shadow_comparisons_mutation_observation", shadow.c.space_id, shadow.c.source_mutation_id, shadow.c.task_id, shadow.c.classifier_version, unique=True, sqlite_where=sa.text("source_mutation_id IS NOT NULL"), postgresql_where=sa.text("source_mutation_id IS NOT NULL"))
+    sa.Index("uq_work_shadow_comparisons_audit_observation", shadow.c.space_id, shadow.c.source_audit_id, shadow.c.task_id, shadow.c.classifier_version, unique=True, sqlite_where=sa.text("source_audit_id IS NOT NULL"), postgresql_where=sa.text("source_audit_id IS NOT NULL"))
     sa.Index("ix_work_shadow_comparisons_task_created", shadow.c.space_id, shadow.c.task_id, shadow.c.created_at)
 
     return metadata
@@ -585,17 +608,17 @@ EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
     "sqlite": {
         "work_adoption_items": "8def986a61ac471d324a79f3c888503b5dd92c34f68b91287fc38395c4037e22",
         "work_adoption_runs": "80ce3fe5cbbeea651763ab9624042c680e271294ec6f1b8473299694e3c0f730",
-        "work_artifact_evidence": "b9c2117559e9a26fb7ca9c6990d67f4026ff131fc3716572dfd2d9600dd652ed",
+        "work_artifact_evidence": "f74247cf182d153d6f5bd3d8c45f7d4a1fe3310b303114fdf74dbb5887777a88",
         "work_artifact_verifications": "f778058b80f09c169d74e48b4c6b5a69783213a8d48f552a2fc3dc2d7f4cf7b0",
-        "work_checkpoints": "ef63465c2944aebeae1c8ba4336ae294431494fb24a973fbe3ffa5b1f8371d18",
-        "work_execution_links": "3cdb50b578c8ed199971252184bec6c1c1dd6888bc97aa7f2810f7a6acacf7d9",
+        "work_checkpoints": "8ce88d7209576bd6d28a6b577c4e2558755d398ff6d6c8fbf4231ee33b010366",
+        "work_execution_links": "40e6890cf4e33389aeece5c138653cf1a4192a89a6977a4d825abd04039c2d58",
         "work_handoff_receipts": "2a5bfc763e20b3be642a94b0db51cb107057b7075d7ec1b6d409f067216defa4",
-        "work_handoffs": "d90fee2c14a14035ba47c839936ac7520301c9cfce3fa478af95bbdc3f9de401",
+        "work_handoffs": "faea97d2d034d4db744dff561fe552c597b0f5fd38a9600c44ba725b7bde0815",
         "work_mutation_receipts": "c156d4d8ef9368c9681c2415052c2cd9dc1ef9bc0dc03dced79f3abe617ba0b6",
         "work_projects": "74195d28eb669ad5596ef15e5c8e4ab694343b3106e9ff93117e350ef76fc2b0",
         "work_review_decisions": "207f6e684ad3d99e77504c79206302160a107073c43dfecdde048c6c1ecea8e9",
         "work_runs": "c0c9de5277b95b366b759352f560d833291e2c1ead92e6e5dbed243bd8a4dcf0",
-        "work_shadow_comparisons": "4539ee7133c61a300781afa0ce7e5fb0438a9a30610bd54aec486dd2ad832899",
+        "work_shadow_comparisons": "f18422708a80e9580a8016a3f0a54ecf6a2dc50d89b85b8f0b67db8277c42ea1",
         "work_step_dependencies": "fd745a846c460c4c9a16cd0a910bda628899c0d104ae0c9439f9bf9578b51b8b",
         "work_steps": "7929619d4dc01073d262be5ede614ae727588ba9de92809d9567d766862ee812",
         "work_task_heads": "6f4831ed91b226bcaf42106b79127531b39416ba9dc13627758a6bea3ff4f853",
@@ -605,17 +628,17 @@ EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
     "postgresql": {
         "work_adoption_items": "a68e5cc9069aba77ef725d181c2e2b70145120319bc8e62e746e86a7e142dec9",
         "work_adoption_runs": "b68de638b897d2f8b609c1a8a775efc5c62e879a748c33f8f24cd8154a0e2a1f",
-        "work_artifact_evidence": "191279f71b61196c5af254de76ea6f9c4dd683b4d6bd5e4843d151000746ceb1",
+        "work_artifact_evidence": "c818a0bcacfb06ed2697ccca375eb1030116a68662a87683a24710282ace0044",
         "work_artifact_verifications": "0210a96f032dc353ec88b77d38b22f9f6f815ccd37cd970a508b303e9b1155a7",
-        "work_checkpoints": "6ba7318a0c61e30f070165a61c3636fd68e45d6c0a38d5143fafae0d0ad4cf59",
-        "work_execution_links": "1bbc9133c3707480b9c62008a456808f1f2b548dbd5a4af245a97acff4224e43",
+        "work_checkpoints": "77c218b6fd18a4f756968431ca090f4e2f1c65dcc0599df53a5f32ccb472d2c5",
+        "work_execution_links": "428c0700157a968769be3b5abdd3d17a0559bc27f019ca394153f812f4e1606d",
         "work_handoff_receipts": "f998b3af2f1a6f990931f333e1d93e52a60d6aa1c98140652e8ada6a37f0228f",
-        "work_handoffs": "58df65f8775ed65ba6ffe4ea80b3ba78020d345c86c423122a47a6a0e9824543",
+        "work_handoffs": "86194f14e610b10102f7a9d2e9b2d61fae18b3a70acf28eaea8f6941644dcd75",
         "work_mutation_receipts": "2cc396012c257be13a0eaa26328efb8e42a3d4c38882df2c8653527b06f28abb",
         "work_projects": "76b733e59ebd1cf0bb755b0fbd697148aad3cc1b35a95cc418e6860c38e67f42",
         "work_review_decisions": "7c7c17788292ac0f2e999de8f2f27ac9fdb42ef82e8406c31f11af1bc32290bd",
         "work_runs": "7c9fe492b3c5253e343dd4cb5d80e648d8348b454538d2aa525cac61e49755b3",
-        "work_shadow_comparisons": "ffc8ff1dc925efe0a6a958c20db69f005662d3fd1d84fb917c762daf58587286",
+        "work_shadow_comparisons": "866fe3fbfd318ca9ea68bb70349252e37875c51ea107c17e3e85dddf786c32f8",
         "work_step_dependencies": "d00c712d5ea00292636cc7373b27451d5602a508e15c13e336481b46fbeba133",
         "work_steps": "4007cbe57b39203a6261b66336b5cc6f7b0e5c67360a1947ce1fd8d29a19442e",
         "work_task_heads": "c4895470936f4fb5e3253303ebec367d9d425e0c67aac2bc01d5cb3b9a8208e7",
