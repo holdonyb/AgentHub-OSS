@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import os
 import subprocess
 import threading
+import lzma
 from datetime import datetime
 from pathlib import Path
 
@@ -226,29 +230,159 @@ def test_non_0011_migration_failure_does_not_trigger_sqlite_version_commit(
     assert not observed
 
 
-HISTORICAL_0010_REVISIONS = {
-    "dc94": "dc94af9",
-    "5762": "5762fe7",
-    "c5_fd44": "c5dd44b",
-    "b655": "b655f0d",
-    "d57": "d57a710",
-}
+# Immutable fixtures captured from the audited pre-release 0010 revisions.  They
+# deliberately execute no live migration/ORM module and require no Git history.
+# The source digests catch accidental fixture edits before any schema is created.
+_HISTORICAL_0010_FIXTURE_ARCHIVE = (
+    "{Wp48S^xk9=GL@E0stWa8~^|S5YJf5<YC$_LR|noh>B*zsMbQVreV?`P&%1R4nvEivyrlsSZ?73wByQXR<V_MtNtT`q7NOorzDfNoy0=^QBq;T22N;mDIWU^"
+    "<DBA!_x!$U{i6LF$%<TbLFmj^S67v<9igp9>&<1H%l<BX8H^-Wyxob>%03a36sQ0j*=@-!=l<Mut3}(L$_DN3aTtiXwxK@pn%Z_<zS~;?*(H_afpezskFxA{"
+    "vOAy2lW_RL6T-JDdqSz9zolfVRxH0i^h8%z7s2OnSlJUIwNZBl6TMatp|Ok&|EZgaL)N~=f#cNz<%QRi@}@4QtuWkZ&qvut)ClhyF{s^WY!IVbqxceZ>U4O)"
+    "9}SfOCVBh07rbRhj>Lx35o!D-rXK+7Wdv2@fcOS;k0)pUAg2rL?XqhhbGLG$HV~jEcWWBM%qnJBR7_zCk^rIuBa=2+t`%+PPNv_N-^VbUX{T#sTiaw3>+XrA"
+    "0d%~P@7ekd#b9AkY7IDGUA`Gss$1VMc(0NOY$IqnRKZ;~OGn&R5h=C;!@8Uz3KInaZ~LES4bk~!YbtR+13GOSIIXo_P)soBAX*ume##X5xBmwo3}UoMvTqd^"
+    "9Rm7DRZ-rsBF04r9L3>00vde_I&$vdFN82>LvsV7k8k#N6TU;3u8-77y6_5jzF#6g7SkYxvExok|CrGR4_BZ%4g&gH$agnQXz}voW-$y`5i*V*c-hJPupVsA"
+    "`cUR`yD{b%xBAh-x6NM5;y-ms#(qf6+}p<<vW#_yRflPOz!9;#-~5i`cg0o0l-F!TM|{KANFIB82x52ss!CaQk2x~TMqvn95K)^0P(ob0HDwMLFW|1HCv=-_"
+    "RZM)7DyyPzdJ^XZ{g;$hF%EYZG@-33(8hejNg*8&+QH@%)`q*|cD3}%6StNS)novdJ?jwdcZyws`#C1rEhjT+#`jF_wEX24udZriF-&{qU8n9<9!8aHkVs2I"
+    ";TYfcPaeExJ$wuy-C{nskrYSI&U-LGYUhEyn6?!go5Hzk*PW!}c~rSXa)v(OWj7{uA@t(O508K9z(tqK8+^H;>Sq@JU1~izb=6xIb)5Ktu>g#iGG~w#OyM-|"
+    "4Z8p~xUCgpg4;lLD4V7DWBOQa#yoi}XtRQ5QEc0DlW`CVD(iyCR>BaA`Y>7G;cbAOl?lzz>;Nl!kyqV)j6;%P<z0*!<u6bb?hNeDoa5@Q3(j>G>#))x?xwI&"
+    "he-$Jl7wMfHz10)hRs)_uo<)CypPraue^B4BUXscla_wSAj01KC(;)Lm81zJR^o2#QA_3wfvR%p>o!iG;J^>te(5s(-r8l2ROHgAEoraN*Skwb+L9}UJ^U$&"
+    "ySGE;^`#xbpHXO_&PuKHDb3gXmctb9Zen71M4m!DFe)^kEk4ikrtgp74ZlVtVnb_3LN;j!Iz;b_m}&eCCzjA6sRYxS9<MO&yklYV$iIz9O8sU+6Z;I5x?QRv"
+    ";%g+n4&;G0NOl2meHg-AWA~N|Cl&>g>?nE&U8zvwdCo?xE-5aLETZ#zfjVhn$99epV0>z{25a+fE~y`n60UKP5UmCL-n1?(kn{Kmr+)TXj0{LKO4LWP#HP6X"
+    "978`md&--p@wfhv=udhFOor#=@uH;_)QN}jKwnKU1-%WnF)27WQY!0n2tgNBfRVtsdUUD&UU*?r4dI11YcF!!PwNipONih&q&h%8L7J|s@i;9BG@&aDj`7g)"
+    "i~L-%f$||8=?nQG`WY5VGQYexs$m-X_l>!8=Ck2!;_H*-x7dNCNL~Mz)h}B~93kNuSg(k^)F4PAN1-&*Kq&gI=?#}t53s<oQ`44`N?OJ0f9;VRRZMDAX3Hro"
+    "H!uN1d>0@}1S(OLGsg>1_E2tbha&=gJn=~G{|G+}QtiIYjCii@brE^HCEfuXX#xDGFY*);=*^_<ui?cvevMnKe?XchAcl=VBAe1I_W9v8jB5cZbYrP`s-%@C"
+    "laxA+RWS7ByuUT$_t<9auTvy$qMW7*8SL?hUD1-w5{)CQTk>-e<*YG4E#K%m<;f7F8pLWow<s<urYtcz<e@5J^nxX{$px2?&XbqpNC@Y5DUZ^VB8RzwgMh45"
+    "d6^4mZ*8j9|LM@z#{_8FCt6lrrl1*v{N+T~(G^)#>Bb|6d-dE@U6dpu>S}_*U<w*uVq4?VnH9qPO0}tZ)tLw!tDQ&ca#`J<`rEeh`8gMqVcYDwQbFS%ECRo5"
+    "!-6`j<5vFW>JTQ{roA;rZD2`g#FabD#s61e#Om9e^Kf?>>3r$j_@O$rAvMbk>VyRp`#gs40k&YoX0puG4kitgl&K!jSc$Q64^{!hPUnV9^Ha$-5Mc^8QfOF+"
+    "R${xcYcmmJ(fz7E@!Qnknrx1yc1qGr8Sn^26%m!pNoq!1un15m!%Ws9u>8f=EP~JN+Qa>j7P0*()rpdgkrRWduU7<KW8MZCnWpW6mfo)k*i16$Z{Zt<4Ut^1"
+    "Ad}aQB?AD@1$<M_A{wbU*YyXR8#gc^-BQNjwm0*yN6o6N#d~7&ZN&hk*B7WQ?jipqw_vNLrR&#%vG#$XT>@2cqTw@I@m#Z~<MP;WC1bh#>rwJ0Mq?qjfxyO~"
+    "6KreA_F*cEBi%<*IGN44pb8@0x8@pM!kJY7RK_t2t(ZRTvWBvfzXzJoJCfpUd*<<z{{i<jIMegaq!lgZjp0*}KO=?TA_k`sw1rcTC%bpWrw2;Ji-7*<)Te}y"
+    "py&h0p1gW(0$*m>45{tPwNnJ=X@<xG?O+PUhb7VlzwhnE=o>Yk%~=Nbe*|!8HWOOGlUm{VPSzD4QEK>VehLeW$OyiO-sk#dv;OeV)Fh<l55SFht7FDWg7aB;"
+    "R)xT9V1QQve!&C|Aakj=GUSUWS^%nu*l;<;tX{Plw$A~opnWw;Jx#u$^4&61IbjZnvVX<kFQ5sG63$?D&T$)P&WDyJ%hGHuywv$gTj`1J8En~~bH`Cf@yWG_"
+    "qjmd)Qd&b1a2HF=sGG6KuyniTP3kJU&uV4lCN=f8x_u62Ja^{t8*wLG%G0mrnuPNkPV^2)oLk~I(rG5`(ULBERf{oGur@u)hp2tK1B%}Bf;=eo>&9uPua%PC"
+    "oK1N7LkhEnslz!EE0ON23LzIr%pV}p+qbAR7hs8Mntv7kDS4DdnHQzJV^V~F(<aOx&d3)DEP2fPc(1<uH}K9uNIT6J!P={iB9B;7&8k`Uc#SEA>bI~FD%tsG"
+    "4Pn)P(1a@uH~Q=lZ>|g8lrxaE##PIw$uW=WXC^%$q5@uhRf~86m64v=Xq47FFfF@@wOmYWYMJZi2AQ_>4E&&VvyT`!@`g_4D=0w-Xcy0tS)Yd)GA^BFxht+l"
+    "6q|i0{<GBZB8F+S1#<$EoWRt{$*-ZdJqI^b&I|071rZ*>PCTtWOoAo2(DjdZMAFb2TX=iQTcW`qjsqavZ4NQa1}6xrlar0hRz?F#OIA4aQZ*fnEbXuX99wu;"
+    "8u8BHHQeugcWE5MY2+R&pWD+MB-`XSG%B8XUojmw4o8lfPjo-<<6p$U1_XZ;1$qPNq&A9aqmKtQkdH%8-vk~QkAAjAnq~z}CYM;%f{s<EZ~Vu39Aze!`4ABN"
+    "0s80QyTRUp0tQhqhZNtSR9zmek+D3vlymo6H?xaWqi&<zc7x~dG+(>ui}w*ei-)JfuMg)qES;)mn%FyGYrj=V&*KTN`an)OZFQZejfCbDFK}P--uwW!%&aH5"
+    "@QeAdlpj(k`_4?(b6`uxr6?wu)*5q3%ph&k%14{dS}=1Q2u7ilc$)ImVcUNL%sVShgQWfCcH?C9VwEMof)G#{0TcU!5kH(xn7<@A1LAy8&5`t594&WMdWw>G"
+    "%;8_F2kH2(8pRQ(_`&~pDgO0z+j2<nUMm*m+9F<eNBA)xNkd1_&S*75c)uq=bY3C%Vz=7gZW5*tukd|MV<ci7YNw_*+-8BhA(h|)%{ws*WPO{fr^LJMBgu7F"
+    "4-R-Z)+~pnppa)mi^Q>cP;|jpzb)-8xXPA~WuqB|*gxS?{pUdguUo!L>ySpv3P7-Ir1bPI;HNVQ&@E@&K^q-8{wz>knU5|lSoehVk>-=7Ya6>X&pn4Ox)|3A"
+    "T757pSI-&xu&=+2icM|7VIz%DR*l?X;L%~o(K<tYrl_NZDWOt}0~<vM9XNgE@v0hST-p>r<M#2s)K#IzNcPiWoMzIpfZ<h~^a;inFnT(@Ne~MK2{<Mg@IZ3X"
+    "%Nc@d2jmPuBt}DL^R6LuWKJdf;q#`rtnqk-c~hZ_dAQg3U_A5DR>LvN%wu6;Yzi#pOEy7H)j43$P<gaVqjNJ{D7gEm%lMyOYIa3*N53&_yU@|*?Ves-LMgov"
+    "vVGX;DPww4V#49s)sz-|$iv@{%;C20VhMviMUz1r9;q>jxC>w=TTnfw4n?O9l9ek5T0sR>a~r=CkB-u3Ye|>;jNIMjNn|$N0P1JP1K(OGA8auL@^V5IFdM=r"
+    "!w=SC1efVe<E0NS=7JP=%pD(VhpEH>NUoiVn^KneM-Wp`h5mrL%l0snEdn$PKsFI$D5`^r6Vsk(kki2>csTJhU(1{-wF@LbVAg^b%0|f7lsWb=jS}yQ$ofSi"
+    "75;OGY|-vNCk98ie^+XyMEQ-irxP=eN}V|Bm+2EV!7x^|+ohe-Iq5TR$yoWM;MfqQuSOrH2t!U1N%pH05I-o$7v0nQU(?|euk|;3F7Y;_CIys28)Jnpgme=g"
+    "`B2XckU^My(}%4+qdJFqT#8nW(bV5eKaZ!`7Q|$Yn+e-;t!po~EZ<8`vlo0Tp}xofq4<<(!OR=0Xc?<H_gA_lMG;|T_iO!4m}tm&Z=DA4JYjH%Kp36qMS6<p"
+    "-)C!xQ`Y^~pY))%)%o>f>*r8{(`*6IGgsb0%W-ZtZ^~7PG&%a3t^Y89OP@3#k5NN{IZ7f)v0&Q8>cneoUYJXPJW}wHpeja>xjW%-#B;Z?2JAK8dQ1LI5upc#"
+    "{NUQ*$>(%;51YH{%)?T85cI6(6?>*6LiVxh_7vSFmVQOQuP;IB?GJy_#@4?W!uR^~_ZpS~+sPc#kcykzY4!g}E^!O1Y?z}r2p-gLLE5}a8<NR>IVknKC$83s"
+    "v1bzdU7{?!B>uGyP&YlRke)W=Q2ij{lFBKy0B1x(?jJ4AS$8x6_%zDW^aRgi^`4g1KI8f-O6bD<So`cy;<p#U)V9KL1iU1*^yGZC5GqSt%a<O=q-^F7picX$"
+    "p7@#}dq#bS@2x${<o2gq&_aNyb@Xwlsq0Xi5`+D3Zk`mQyrRkeWEt0SxDXu9?)e#h@zw*ryK1%Dz@OUYJNfP`<35<~HGyv$r~SoMZj5CcYw&EiQRJ+UGO^=*"
+    "15M&(J-f`OV&UNmWzd&&t4o(qHkA7!x~M(Aa}LdWENWZyD~a11h}`;gO@u1}BDZW2jrrmOu1dWgpb5BQB(snTv!65L+n^t%nOvpoQ24fg5iO;&)j>|gDW~@^"
+    "e97U8TQ6YS>58KHe1tC5e#0~`v#XV3$BSWMHxRcNqYm2E(H0@kFTKEnGqN+J<U;{;_>Wqg^&;p;Xxjdzc}qHBJjBB4G%u1*KQ9a}#__C>>~-aI5z)yn)DIcy"
+    "I(Z89>QuY{2XCMBeEbZ;)TBjFf82ZF+Zv*vN?sBlIwuRSpDx|WBAcBfYZz24X)sq!4fRH)cmhNme%bKxWKi)&oCX5!+X1^F%76U~DRONwyOYu`+dcS`v~IZM"
+    "Hf8JVI3k(K)>yRQfkt4g$oWDY(eSJ#Vh8s;D6(3i^8JYiMs6j@<S6m%wswSP4E`-6Xz%S$!X&b%j;eqjg3W4cUe6-)o+@QG5re(^?kLs3k|&OEW1O^!hJ=n7"
+    "NYfQJO+Q>R7^P|=g-I>LHb7C6vjYg@=X*=|vYs{9_ahYc#L)H0Toh961J{zT4IFD5oDb@s8eW=2LgMj<981s@NI{e$Y?g!~6BVTM2X@}nM3ON+ANVga$c3-*"
+    "o?R`uY@ns^oFN)NXXamjm6)%^7ERjNAll+AZnB5Y<u;kvvmUg-5Ji$27ca{B?i)rX=Y3v`Bln9zgT9?p2p42{$%mZ)El%ovT<Qb+3d}`kauNS06_BphyN6`O"
+    ";ZA*snob(XdH_<&3osc(^Jm-*KR?30Y@TU>D2CJJfK<I3tvBl{LZn&v6KrD}ICsN#^7parw;pb|Gwm7aL|w2($<0P3FMvR@aj^DMe7#G6$vPx&8k|0XW|-PP"
+    "am>U$XL5DC7jXbEiDnG%RL>q|hB16)%A43-q7XnRl8ECqe%sN3)QT@tS>6y_4=VuijC>Ns9+Upz?|v~^(;MoXCW6pcEXS2(sCV$B&G&w{>uE@=^WS0jhUG5K"
+    "2!ip!9Byc3pF)nuGpdqZ>@eo`5&qSK#MMJePsO+$_Q`0>$j!bXe}ugenSgw1wsr5;E3?IT!&2Jjb_cu1UHjKdqVcZ|$=G|8quf=*UAyVfO}^wxq^9^H-q^N`"
+    "H~Y;zdySKO9!Hoc3+ijgP*EbF$Fh+=VwPjp==6%8ss!@+RzK1#h`4Um^MM8;ja{bM02@P*@&b?vU#6Qpp*rOH_zA+nZ0K{xsbfvM;^@_NfPm;Dh4k~M-jl7~"
+    "5R8ttyEllKnF_<Euk*4*YY1k~P?EwEhxrQ5ZrWV^(g8JOjR~oxY_Y7&f%~S@l3ZaJ_<5EzdxLRY$iwtnLE2m9q>*%rZN4%ADBezNs@Iq3!pgN^{KK8qu{5!_"
+    "pj}8qr{SNVgj8_=qP&rKoR{A9N>pT3nLQN6hZ;Z~6{PhWAogTvf>v`xE;Ugb6<Nc-Rvy^iGD$Q6v>pJ;u&1xjHL*%eJEv;z+O#)y54wh*i!QaLr)O@L4B48q"
+    "MpvN%S)hS^>{c~4hYn&yhZRuT^2)AYi(0%Q7{7jP)<tRbwobdOH$sExXAO23ZgI#Tv$$mGX&ddfajqgJ#j}rv!tVE2TGRdok&t@dP57xt%HqwS9^s{BK?r_E"
+    "kTc6x{g}4tQlp$pRG??#(nj+<zdeGc`xX;mR~AY?YlbPO#%9i*$F1?9m8?UYw@=s>=t}q(;8h1M5a`2>c<Ua1wD)Z_AhPCCtxJ+6ru{{4!N})&)`z11I$s0N"
+    "AnO8LiWj44L7!?~cC?B`erlMR5DxWIt(WUZ>+J{m%giI2SL_SN|GBA`cV2Apvwbqv@^6is&tJ^1Bw5Z&>`6`*?TbyLEDzALtmIyb8IR+B$xplx)2N(|sQYRx"
+    "F;Qdo_g&%9W5$HmT>%0ddh&sz?R$pk3@XEXc3<cl^(Ag`YE1dCy1tjT@fZxdM8fQ8t~~?)>UFZUln})Uzdbq<00&gWByzyqoshnQnViW#o%n;N?wx+Y4AU|Y"
+    "-G{hmz6q@qa7O$KxNr720RY|UAWn&4pXH&*T=z=4v04${_i&3af*!imW&>Hco49PoN4v+js;FQ15Z|};%dhh}F>CoQQ0HqCp_5^LXo0-*83al$^MussX3Vah"
+    "jpup+1{*a8q%9C2B$!ETB-K=K&I$fmQ%&oTdqDN*FTbNH%bGM;4*w=TK!BsOGR<dbtdL7`Nw=r)VAkKGAv&KqYqGd=zV2{~qi@4OJwE)nPVo*jnkf8=Xv7gj"
+    "p8$4i6czZZi#CgcupNLAJLm+Nt!7{h#pJkp$rE}2$CD@41jR6Z1FS%qcvC&YtZ{Sl^fbGL`-(15f#<MG7GqUW87TF6mCwm63&|x`mxwy^6hB89I4<mzG3AbD"
+    "F?}9Dhop2rA<(#T3Y`;ju~$Y!`0Myoit1YV>Y?W^?d@N@O5>?$xQdVbK?^9yfvt|S@N^B$04G&N)67^iP%ND;pN*vxm$<yY7#3}OH`K_g%49ZF+8OkISdSgB"
+    "{RIT8SuM#FtanB@`L==P5BM!rt5*5_g${BE<+x;;$I|wF0>fdAwCEcpXhfCm;l-(ay6=J>9-JGU<M|nLof%7#_!`Ep{I2lCJ1F~Fx;UgP8)O1N;=a_!|4#5V"
+    "ueBpw0FOw>DRS{LpizkU=fg*<Q^|gVN&G`2I`WsGcPdhKrrA<AKRO%v__F6Bjso2|u+IDo7f)z8;$|{F52p}ZQ#_k_G;doV3qsvBUv-bO*`}8A=rbN^2;U_l"
+    ">$p~W$M6E2{&w&iDa3^0H<&%K!Go$m^sTcVW4w|7-Hk|-Z8NK9aOYU9BzQMGfS2*v&o#m2r<2+oK3GVb_I->%ZGAmQX2KI|^JjieEyd;d(es&vUIAiF+IApd"
+    "ScRya3ofKm22%h}u8`r(Osg49{Pnm5*+*$G(+bH__iB(cS%`<@l9H7$?Yn3P&$&y0$#N$Ki@&TH&rB=5nKwr=^b9r%s8b4zAlkjp{-)bcp<n^jAHegSz7R8m"
+    "h8X57eXU%Yt=0=3dcsP9Ex5zyqy<M9d!zFY?LFx-Ljl9l5!d`SMr=g@8O>RK@Uau6`CqB8FDCL%o)IKm9R0GHn@=%?@;OcL)T#7#7XBx5+L#S8i*sVneq;1c"
+    "k~<Bf)9`xMJw4uAdiw8F8ZR4~&9E5FYo(X0mLkZFcY5MxF3p+PY*5<_cAU8Ts<0T=s1|KEke*A}z5S@k8dt9GYWAW74nwJui+TFIA-#(&-C}An^t|pkK)m&s"
+    "C;{VO&>Sdge~yMnIf_48rR~CwiO*zo1bmfCUq0UmbE7QZYKZ4vyZ`iRhY+o&(X+k4OU?*}naEi1H<grg5xCrA?X5P9HPCb4<Cmpjk#&&DAd8}G>hvv&t+n?6"
+    "7vV6aN;8P#TCA2qh&VKtqM;b}B6({!@pu=m3%D0R@Ez_H3n0wi`*AAn_h;^rduEVj9jG{3KCy&qR9bT{%J(h=Ub=Z|QTYsBPMe<6n!y9+61Sel;`d>-D-beE"
+    "soI;!6{iOaVmGQplFGSex7al=@KY{jke9;#1O}sdsdEi7HzKduZ!$MysLIt+kRhCP>U)pjFjubULEYA+J&d9`E%7#XqsBJ(*4*$0!hD`XR7z`IXK17%gn$-v"
+    "d6Z=ymZevzH{D{0Ps?*cWY_<%k-+Pk23zImw+OeJ>7ze>Vl1#;KlF(Reg@!$2*cd9O|#%}>)(PVw))Fk2#H+(&L_O<TkB}TH8eCuM6b(*D5Vg@6N$8mLQZU^"
+    "2F)~<0J5sET>4qA2FIWaJtuJB*P>E&;iZWKI37~KVb65|?)o$*>uiAA?h}Cvxb5<|qoc1IdFElP<?jXaUpS9xZg0sxFOpkObc?_a57ryxV|!*BXaT2%I`$>-"
+    "%2J}JyBh@mKnphtx8Hzl(G%`k-3~)?s}H+8wNg&eMj4hcf{*|$u;0b5rSy(c82IJY2*Z=Ee{hI*{xa&Yf6$Loy;7qpPd;}HnY%bH*0#N1(f2m5VQIe7AoK02"
+    "l8Ox`@oTg3<gk_h5orm&hCG}{?iH`Ws%Dl6%}CRxOU}|h7jE#$|D$*h9PbSKDnene*|(u@jBgxOfkr^RYKH2~XHT2{FnDs^3k@EUf*cQAd9y-jS^-K1F(A-Y"
+    "*N)3Pi_JN7<tn3XOidUUZ=;&KYeAD$Ezs$?fyreU4DgjjM25q>TB$T;fpWntD4jRKdNbo09sV#46T8<<?CIg#anY`KVs(QOx&$rMk!sB0;6fWy;b3{}fJzaq"
+    "^9e-3M0E+^<KtsM;gpMYQoQh6@l(wPe*U4qHF)aEtto4Y8@ML=>M>odLS|<LpLj25ZllLls}>Z`q)1sUBTX=OEXSAtx8cJl*;8unkz8r)87L%!*`SshNhou-"
+    "3UrV%w|D8|MbAVw!^!=(SaerK96@|k>Atp<OR!C%)pxb!K+0Meaa+{MaHB^NEgM*D&Y;UyL_UQXiH`!|Fxg<TwUQ)Kxzhg~)SIEt+(XMleZH>lo3TT+JLWp}"
+    "Rf<?w?MGdpKzCSAa6|jmFi5Kc|FI;<L2l#4noTu`Pup=-aTJB;d9O-R<}7*J_we}V+Hr)=Sq*`!#F)ChkRwttrswiw`2XzanyPDnlgCQf^~TO-1-&lc5r!)="
+    "%_sph>@<rSF_1g0QY6TUvIN-}bRx6i7w<iNoPqwzw?JrRDEGvG<1CC963A{>PoyxX#<rwikl%-uGjPZh(eR(cZ1pPGx-GXJa=SrCdQ4IJN@*~pN>bC*lr=;{"
+    "x(XbkBPp3$e$CUL*CF(RBEW<X8Bykg7S|aPAoM!n9aG|gX1uN{!L!97y|Mg+H#+2P^A#&2MLGpf`ufI|W}I6?0Us;NR`mc@f&b-hWhn6?w@p6TzOPt9c<x5w"
+    "mLY=T0N+NQFf~A{Db2UkXT>brwsnGn9(h{?l!UjE%Y76(e^BjH3vY&Y&!kHGEX>(X!m$@}D|@Bk)xqlTaxX0e*D-YX#VPH}(GPIGG}s|Ryxi(k`0~|83~gb)"
+    "<mT;kF;0D0@qw$D!3JU5X^I1*$*LtXzNE(cutug8u;7GD^@W22wwr$UBpeU+z;%q?X5LbwjXG!C>QC(y>?gk9D4UU!-h3U-YPeDFR{_GcwEqIA5L_xWS+w%r"
+    "PZ{2`xmFxrXZqTw^UZ8!q(_K(fx`s+m9|+~2DQ^CUQd2y_a6+qfuPT9R=wdy=<>eggHnMRw0A7-i)Eq3e}I{Hal18igvCi}PSWvlwOX@*Ol5`zNX9)|@YHmy"
+    "ZGmYc&#6d#8|^yhyW8Zb2FmSR+`_H-OP(>hE}cI-PG>LB-5;E_5Ri<mm93j2%^x9wfwGX(HK4sF+ScpklFjEZCWjlK(P}skk?erQJS0V>2_?oY!y~lN(DE-*"
+    "Dx4zdaKqaI_b$H3FwQj9`_W%q#DU8+fH)2rM$K1CITueP%JN7Wg;P?03W4;Tf~;p&s0^!4I>b}nx>jVx{7-n)P5?H!<rSE+mZuo}PqKbq{vSBWRbN70|5>)3"
+    "4iFfpdqF>XpC>02YwoeWK4RGdYTQnM{1QSc;g{{8D`)O!-w6N;kBA+jYAh?FuM(QFo+9bhYC`|W1=MWsNxlG!Q0&4%J5Y6yU#}Y{y*Hvf5^JHA!Lb0A<G+C1"
+    "!7y#f;K0|nbMN32zipf~d`^U~raRzy*M!~$Iv1J;z@P<ZSzf3jkM)t-{hz?>pj{4T!mag)+w<ITk%ZhLlJ%y9r@1A93}R;`NRpR3W{#4IB;@=v1>ZEb*RE0}"
+    "M!JVXj#snd0D!iGL6zvDusQ7{-v`Qbjs?3Y@&b-l+<yti%vD5;ikO3&omxB!<BdMXmu&WIcnr9_c5%vt71o9=?ClBTA7hKJJ4}hP-g6`lnhyV#N;0E&tH_aj"
+    "qcUizpg7K8J>qGZ+I~sZz&lPLVlq3%IhZOpB%f9HkW;Z$FWemOtBeo|#x{`8w7|pyW%A*HnyY=5s@|7Y82w8z=PosyrH{=CQD0Qtd5Q$wiR<XxS64`f;%*b$"
+    "*Ba2qWGy<;zbWx#*`EU-{2WBSz=(}`#ZsdeyTN^8&D`OjB&(ev-FHsV&C%p6DM%mSO|ho6N%u<Xu!Ij|l$M~$JDsTIadoFftm!~Y|BEe-W2QL@!eJ$`H^eEZ"
+    ";sq~!C-bi&U;J%lZ@{-u;&K;whp{UUhV-!eIV)(S-l>vrF7x73MwR;VYnCUMO@t~W#L1IGe8>{<UgPoKNo*yd-Wic-bf=$23jFLyxB$)8uD<w23zwFjt;3Hf"
+    "kkWJQHkeBT&_|R0st55A%$=*m=asyb$bMU9oIf4g1$Oze?wR_D?0)bT!6preD?>W#r)6IzKqu6eE@xYc2z;I&(N>%|Tmv){k|*urQv$bimPD^oa+SyT75IYl"
+    "fnb|t++W_1pEC@V^9#60s?51<PPU|}Y1EbE+U0x+k#c(X4duVq9f`4#PVKHw#&}&9$2>ebWJXR1_WR1@`db_*;>il@_EY(~-0noDcQxF>|JF~#SR&w@>X^||"
+    "H}<o4di*GA(tzL-wGS!hG6G1x7c}J>EbGY9g6JJW$H)Gcs~VxMr-qJe1xh!N61fAlAp)f)4LTL^!mD$rQ|~4+m_N+6@Kth*F{-s{Tz4`A^kJ!s!B&H5dOf3g"
+    "yDugjqp%9F{%3hpVj}nw(<h<U+nkwQdTsEwOiKAoW49Jj{BN3082B_HyW5AT8f3?@`ZFrMZ6!f$T%{H@;~xsJR|LRVzX3+p2OfJ69?WZ>s)Lg?#6waMTy@`d"
+    "-&d8hgsjAfrQ9%Gbp7+oyYyk`j@9PgUXA3M=pF7c{D3nYLs`mo!Fkb|a$57-D8p#YkmPXdC`u!fTulu;O`jLV36S!k%FWog1rK4dLZZypBp?6yVmMz#*`FZ;"
+    "(}J^uWUQg~{k(wMwU)lsp;gSbgi%_C)2&*BhT|nyft&0-jLgm``&j5goLmznq3HvcJv+l;i!)~hirG*5S28Pr|L;$k4s*k|FcyU4|Aq{xGbED5sJ_3-V3@<_"
+    "izC>q9Up!%`HH#gSEXcZvDtA8*%7-A8dFI3`WKW>W8JVXZgtcLl;jc%DD<<RD{6a<R!ei|_#d9Oasxwh;O1MAONO)3SFe-wdn3Zq)#mOQnzQ3xCp~~w?}LTy"
+    "nyx)pZiU+wL(1MOkQPW~sJBh=6+0x99OiXJ(A@l2xrkdi&VNCaIe|^9;E~NyW0%E;WYn|RiS?KN5M*1ip(&+QN7SC*Va+N<RPsle6up#D(#%MGt5D}FdPq47"
+    "DvV2C?pH=lQ6Ou07(S(mNKh_9(QVji^hB)1hH+^Io&jy9CO$N)%8#NUijWV9j9KIqt>QXjpal=QK`c^oLk7iNO*S9^6%PNLsRl045(3pr{?Wh6ru)bUH}6H4"
+    "Y~uyoi4*QfzAPHfLqeG!<>?y`(+<ZpqF>}zXGiTtChV2PV!5)~!_lSXD6MO0SJbLW1HCzW8)U{hhbHUoo}pV?Kc(3?6Xe$a4_Uz7=|{2(@cMU46cOSO2iAoR"
+    "yGNDzUK(#<69xLht&}E%u-#UCE&&)u{E*q=F^%Cb>%N#&c;Y%~2nUg#uLxaetbzb*j&4SL7@Ql!uBMDpOxd)_hAbmEI91Vt(>H)`TS2U6EYyWD#wdS5`IE}j"
+    "H(CNLZQ=GlQfe!DwLN}AREwoa&!fY)uKCeQuP&23Ghf`4`$r}1Z|9WeN%cEdITf+do-gjH8FT+iOyKje3G86yNX)y=-z<|Py@C|@4O%Z%BPD4-Bk&`RQ$5rd"
+    "@-<@t^GT^4fz)4PF2dz_h)qZNzcaHk|G|i<-$ucbVjZTyFaWS2$Ge@*(tBNzCL40~frn`U?y_5aZi(XKa1>ihgUexIsTs$h)mYZhKu!gL`BVbbN?AeRfwRw#"
+    "mr6Q|u^3RYL#sgA*z$g*nYm?qUU1;ZuA$B%1sy+03&6IM<;bybPyW5dV*Y++a+AuuC&A-T70E?EhzuVbC>?R6UhR4L>s)F5_mk#Jg@%9EGq+eh@4JPlwX2MG"
+    "W<tAqXY^5}$#q?>Q~ln8+g#D^UST<so0GkTFjq&?eOL(krp}eKkK+=<+#u0nc(v3&BXmDTwFW+<71I~LeuOYa`)l1$t)DTBeJf)pWyNJ!;FRjiZ+R|ydD$0P"
+    "JDk?w4(mxWdS&ZImjuMpHfY4xshW30c1^vu-yk_6nY<y0SqPye&2<X9=0L=sHt{!N4wwKQb8C~8Pf&{hMgD>04^6k9(yE64$W@ND@emz#yOgG4bR=7p2?u#u"
+    "R?JUoM_m{KOlUi5Hl_sr!u1gWPT4#Hb4L_GF@$kHtxe%4PmICdhy2clEk0(rsxsSnXrfn&tZJpMNT{K{VO;8g07rW*Q2Dv2o3|y3$o{^^I$(YNDcC^7omWt2"
+    "L{AAPfQIcg#ho6t>a{gzHXHdxktsJyEf}NYy?1id3n%ko|0cCY#5!2`IvENeC*l?KnE?TQLoqs-)3}TzyZE6h{W*OG35hig+KXN+v4hRC)$V~n1nH0Zu^>2("
+    "p1cx%j1&bdLRA29Xg~YNd;Z1YE138w8w;4GPG&>&EHlSwxyH`q6)3(T76@J&C%;w6Wx?qTpHK)A0+NoyTmY^Dh;uvSvZpZ<{U1S<E09$UUZCg>91#Hey8L9a"
+    "C<-MAyR@g%&pq`ei5*x@{9JE+I|t@$kNm}3)M*$Aue3G*3^2D|@L{HivLFZDQ?Fnm@?-e2te#Pkt>=!OsLuX#+#aPZtTE*@$?qc0Kx?1qF9=l{2O*RW<ZnNL"
+    "t>sV#cPp&0AL-ki9Gw0K_abk%$%ZB(j)q-H=*%A_ZjEMK{za~PNUX6C<|UML_b2lhNdw7X5FW}j%;_HWc&pj&>;NF!QV|O!+_Jq{??}+cB!tHWOL6W&pWSm*"
+    "C*ApTutvF}zu!RY{OZT@6OLNFwPDJ>KibpEjY{-)FRXjCjN=({xXzK3$J`jmFzPKS7ABi@wN<(24+B-)a8LjbNM<L65uQ`aHwu)*%QQ>VPRAE!;gRU1`Kh+E"
+    "QfF@%WQ;`7$zOzBiV=H_S$a**jW3HU!xSj^ygqpn5Y(NmAy2BP$7$cU2W1n6DmCb6(V0d+JI*e=9x~g};u3_vTtK&rMUa9J<}pR#j&_t#T~k6}dbn~B23gWh"
+    "Xc6fgQkm9gVy5uj=Y5>5f$U;_WkFH>mJ^u;Z3hnS`Bq984gN~J3dE7`$}mSt<`$1naIfC2L?ZY1|F|SD;aYZrW%ST!%_}S(gQyQedN}+u-e4t^P_0rKfD~ki"
+    "K0;OCOi}L;3KFGQnW@DL9})ELbDd^gAo}L&L(6?>d|b>dr*9Fyv+VeMw0Zz!fKh5!#gS1;I%+ZXH)mQ`<leC+0ySn~9F2u`9<K&Q8ia~GMXxcxPV)mQ-cM`T"
+    "yl1o`Cq=x&A(DDiQvKd``TOZHfII@(#ID(mHhzJ^3OA;4E4<&eZX3RRfWg^!jeFVv6tces8(wf;Uls&J^Ct1gVHW{gx6=-Wde?A^Tp`A>kHQ6%9W!yrpwX_O"
+    "lwzJQDW|o#vY@j}(*#%jJ+IicPQsNS8PIyaMvC6%JV;qL>o7&)?vccnU({E4)$mTfPpn>e@g+!<b&j3ihrGb}o7dra2>f{qO^(Ju73qXe(SNjCdktyeqMjO}"
+    "6N(Dr)ilmkIk?&i)L)TT=V)`HmrfK=y=9`zLdNi~DCv$I+EZH5B_ULK)NK<^`%}J7DncBA+}hlLZ(AcUkZvX<7Wy}6j=}Cm^Th`_SH7f!_$atG$Sa96O&hpH"
+    "L3%3sx+aYxUn`g<v(aC(OQo$n#D@~HVI8q_p=^F1TXhx==m>U^wF^r>jL+uM$KPN>n|?;8yhtn2Mr%HHyo#EuB%gq0c?mie@A!0N(TIBF`P4OcjdC;um9ch0"
+    "=YT{~8Zc@8>f>g-gD^+>7gPIB8}b@W8dwASy`2S_?J~Lt10$eTB(AmZXXh=b|Ma;(cm@>sqC7HPp$J5<^x;oL<x!!<qA;Fe%jZURChR)J@WkcAhQmss@2HyJ"
+    ";K@!p&2cwgxdgHrj97{1ngWSmT@T-*jO+8kVW5^l-DELr8?0+m)L~*-FRY<8YjmBH7)snU-a{M`lS_laMF0Q*d~0znz}M$B00G`y+rtq6*}mr|vBYQl0ssI2"
+    "00dcD"
+)
+_HISTORICAL_0010_FIXTURES = json.loads(
+    lzma.decompress(base64.b85decode(_HISTORICAL_0010_FIXTURE_ARCHIVE)).decode("utf-8")
+)
+HISTORICAL_0010_REVISIONS = frozenset(_HISTORICAL_0010_FIXTURES["sources"])
 
 
-def _create_historical_0010_fixture(engine: sa.Engine, historical_revision: str) -> None:
+def _create_historical_0010_fixture(
+    engine: sa.Engine, historical_revision: str, *, project_version_server_default: str | None = None
+) -> None:
     """Create an exact, empty historical 0010 shape without importing live ORM metadata."""
-    source = subprocess.check_output(
-        [
-            "git", "show",
-            f"{HISTORICAL_0010_REVISIONS[historical_revision]}:apps/api/alembic/versions/0010_work_graph_v2.py",
-        ],
-        cwd=ROOT,
-        text=True,
+    source = _HISTORICAL_0010_FIXTURES["sources"][historical_revision]
+    assert (
+        hashlib.sha256(source.encode("utf-8")).hexdigest()
+        == _HISTORICAL_0010_FIXTURES["sha256"][historical_revision]
     )
     namespace: dict[str, object] = {"__name__": f"historical_0010_{historical_revision}"}
     exec(compile(source, f"historical_0010_{historical_revision}.py", "exec"), namespace)
     metadata = namespace["MIGRATION_METADATA"]
     assert isinstance(metadata, sa.MetaData)
+    if project_version_server_default is not None:
+        metadata.tables["work_projects"].c.version.server_default = sa.DefaultClause(
+            sa.text(project_version_server_default)
+        )
     metadata.create_all(bind=engine, tables=[metadata.tables[name] for name in sorted(WORK_GRAPH_TABLES)])
 
 
@@ -444,6 +578,11 @@ def test_project_content_version_is_independent_and_defaults_to_one_across_migra
 def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical_revision: str
 ) -> None:
+    def no_subprocess(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("historical 0010 fixtures must not invoke subprocess or git")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "check_output", no_subprocess)
     database_url = _sqlite_url(tmp_path / f"historical-{historical_revision}.db")
     config = _alembic_config(database_url, monkeypatch)
     command.upgrade(config, "head")
@@ -497,6 +636,31 @@ def test_0011_fresh_path_has_database_project_version_default_for_raw_sql(
             )
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version FROM work_projects WHERE project_id = 'project-default'")) .scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+def test_0011_rejects_empty_historical_project_version_default_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "0011-project-default-drift.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0010_work_graph_v2")
+    engine = create_db_engine(database_url)
+    try:
+        Base.metadata.drop_all(engine, tables=[Base.metadata.tables[name] for name in WORK_GRAPH_TABLES])
+        _create_historical_0010_fixture(engine, "d57", project_version_server_default="0")
+    finally:
+        engine.dispose()
+    with pytest.raises(RuntimeError, match="incompatible Work Graph V2 schema"):
+        command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+            ddl = connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one()
+            assert "DEFAULT 0" in ddl.upper()
     finally:
         engine.dispose()
 

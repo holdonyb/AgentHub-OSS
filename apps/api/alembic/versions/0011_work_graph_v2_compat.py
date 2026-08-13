@@ -609,6 +609,51 @@ def _build_metadata(*, project_version_server_default: bool) -> sa.MetaData:
 MIGRATION_METADATA = _build_metadata(project_version_server_default=True)
 PRE_0011_METADATA = _build_metadata(project_version_server_default=False)
 
+# Structural schema and server-default fingerprints are deliberately separate:
+# PostgreSQL reflection adds casts around defaults, while the structural
+# fingerprints remain identical to the audited 0010 forms.  Both are required
+# for recognition; neither is derived from live application metadata.
+HISTORICAL_SCHEMA_DIGESTS = {
+    "sqlite": {
+        "dc94": "51a22f0d8a9676457d9f3c2cbacfa2c9abb7dc732d956e6929ff8f441247fd8c",
+        "5762": "66040753b04df4ff4ec47c6e416a8d71b7981c77067a71d0e91659c676d981ab",
+        "c5_fd44": "32cf8fdd316a9c80995c94158f5828e5b293a106c2b8904b619b175d74961783",
+        "b655": "c887af34318b2436382d372510b1678f280fdb19cc45a8bfa99fa00e260ab929",
+        "d57": "5a14b9d9c9e8d51e1444a4d4c14e79a6257759d8736780d848b8d2efef39320b",
+    },
+    "postgresql": {
+        "dc94": "af46a26c29f7e60f98ec041557783956a81de4b5026da706f42f256a5eaaf476",
+        "5762": "b6cf145cea3aaab3e9a9da7ff4874481479cedd19aa061811755e0177dbcb832",
+        "c5_fd44": "6b8e75fe98e8a34b2ff50a902079a14398f997c9248e1263555f5335cfcf7c91",
+        "b655": "3aca88eae80f40b8f5233b3943803523944a50498f2c26e17590d521d9dd1b23",
+        "d57": "86cdc266871be1aa9139e8c4c1852e3df44ba6e4e04ee10ad25c217faeb95d09",
+    },
+}
+HISTORICAL_DEFAULT_DIGESTS = {
+    "sqlite": {
+        "dc94": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "5762": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "c5_fd44": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "b655": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "d57": "60fc3e26cbd6a740aebab2d385e4b17d9a99968e332db934616fd1570e41cf96",
+    },
+    "postgresql": {
+        "dc94": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "5762": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "c5_fd44": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "b655": "616f4f71d8167fa839ba1c108ac36d5e810519b3dc6267b5718c96c08d825d84",
+        "d57": "60fc3e26cbd6a740aebab2d385e4b17d9a99968e332db934616fd1570e41cf96",
+    },
+}
+TARGET_SCHEMA_DIGESTS = {
+    "sqlite": "5a14b9d9c9e8d51e1444a4d4c14e79a6257759d8736780d848b8d2efef39320b",
+    "postgresql": "86cdc266871be1aa9139e8c4c1852e3df44ba6e4e04ee10ad25c217faeb95d09",
+}
+TARGET_DEFAULT_DIGESTS = {
+    "sqlite": "cb58d9aa63ff4e186875f03f7f6308aab16b3b503b89eaa4433048e49d8f0e4f",
+    "postgresql": "cb58d9aa63ff4e186875f03f7f6308aab16b3b503b89eaa4433048e49d8f0e4f",
+}
+
 # Immutable per-dialect digests of the exact schema declared above. These values
 # are intentionally literal rather than derived from application metadata.
 EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
@@ -677,6 +722,18 @@ def _normalized_sql(value: object | None) -> str | None:
     return normalized
 
 
+def _normalized_default_sql(value: object | None) -> str | None:
+    """Normalize reflected/default-clause SQL without erasing its value."""
+    if value is None:
+        return None
+    normalized = _normalized_sql(value)
+    if normalized is None:
+        return None
+    # PostgreSQL may expose simple literals as nested parenthesized casts.
+    normalized = re.sub(r"::(?:integer|bigint|smallint|numeric|boolean|text|character varying)", "", normalized)
+    return _normalized_sql(normalized)
+
+
 def _canonical_index_sql(value: object | None) -> str | None:
     if value is None:
         return None
@@ -723,7 +780,13 @@ def _declared_shape(table: sa.Table, dialect: sa.Dialect) -> dict[str, object]:
         for index in table.indexes
     }
     return {
-        "columns": {column.name: (str(column.type.compile(dialect=dialect)).lower(), bool(column.nullable)) for column in table.columns},
+        "columns": {
+            column.name: (
+                str(column.type.compile(dialect=dialect)).lower(), bool(column.nullable),
+                _normalized_default_sql(column.server_default.arg if column.server_default is not None else None),
+            )
+            for column in table.columns
+        },
         "primary_key": tuple(column.name for column in table.primary_key.columns),
         "foreign_keys": foreign_keys, "checks": checks, "indexes": indexes,
     }
@@ -763,7 +826,13 @@ def _database_index_sql(inspector: sa.Inspector, table_name: str, dialect: sa.Di
 def _database_shape(inspector: sa.Inspector, table_name: str, dialect: sa.Dialect) -> dict[str, object]:
     index_sql = _database_index_sql(inspector, table_name, dialect)
     return {
-        "columns": {column["name"]: (str(column["type"].compile(dialect=dialect)).lower(), bool(column["nullable"])) for column in inspector.get_columns(table_name)},
+        "columns": {
+            column["name"]: (
+                str(column["type"].compile(dialect=dialect)).lower(), bool(column["nullable"]),
+                _normalized_default_sql(column.get("default")),
+            )
+            for column in inspector.get_columns(table_name)
+        },
         "primary_key": tuple(inspector.get_pk_constraint(table_name)["constrained_columns"]),
         "foreign_keys": {
             (tuple(fk["constrained_columns"]), fk["referred_table"], tuple(fk["referred_columns"]))
@@ -779,6 +848,27 @@ def _database_shape(inspector: sa.Inspector, table_name: str, dialect: sa.Dialec
             for index in inspector.get_indexes(table_name)
         },
     }
+
+
+def _structural_shape(shape: dict[str, object]) -> dict[str, object]:
+    """Exclude defaults only after they have been captured in the full shape."""
+    return {
+        **shape,
+        "columns": {
+            name: (column[0], column[1])
+            for name, column in shape["columns"].items()  # type: ignore[union-attr]
+        },
+    }
+
+
+def _database_default_digest(inspector: sa.Inspector, dialect: sa.Dialect) -> str:
+    return _shape_digest({
+        name: {
+            column["name"]: _normalized_default_sql(column.get("default"))
+            for column in inspector.get_columns(name)
+        }
+        for name in sorted(WORK_GRAPH_TABLES)
+    })
 
 
 def _legacy_0010_upgrade_should_never_run_here() -> bool:
@@ -800,9 +890,17 @@ def _legacy_0010_upgrade_should_never_run_here() -> bool:
     for table_name in sorted(WORK_GRAPH_TABLES):
         actual = _database_shape(inspector, table_name, dialect)
         expected_digest = EXPECTED_SHAPE_DIGESTS.get(dialect.name, {}).get(table_name)
-        if expected_digest is None or _shape_digest(actual) != expected_digest:
+        if expected_digest is None or _shape_digest(_structural_shape(actual)) != expected_digest:
             raise RuntimeError(f"incompatible Work Graph V2 schema shape: {table_name}")
     return True
+
+
+def _database_schema_digest(bind: sa.Connection) -> str:
+    inspector = sa.inspect(bind)
+    return _shape_digest({
+        name: _shape_digest(_structural_shape(_database_shape(inspector, name, bind.dialect)))
+        for name in sorted(WORK_GRAPH_TABLES)
+    })
 
 
 def upgrade() -> None:
@@ -818,25 +916,35 @@ def upgrade() -> None:
     # Recognize only audited historical 0010 forms.  The table fingerprint itself
     # detects every semantic hardening, including run-scoped provenance and partial
     # unique indexes.  The only 0011 delta is the work_projects server default.
-    actual = {name: _shape_digest(_database_shape(inspector, name, bind.dialect)) for name in sorted(WORK_GRAPH_TABLES)}
-    historical = {
-        "dc94": "51a22f0d8a9676457d9f3c2cbacfa2c9abb7dc732d956e6929ff8f441247fd8c",
-        "5762": "66040753b04df4ff4ec47c6e416a8d71b7981c77067a71d0e91659c676d981ab",
-        "c5_fd44": "32cf8fdd316a9c80995c94158f5828e5b293a106c2b8904b619b175d74961783",
-        "b655": "c887af34318b2436382d372510b1678f280fdb19cc45a8bfa99fa00e260ab929",
-        "d57": "5a14b9d9c9e8d51e1444a4d4c14e79a6257759d8736780d848b8d2efef39320b",
+    actual = {
+        name: _shape_digest(_structural_shape(_database_shape(inspector, name, bind.dialect)))
+        for name in sorted(WORK_GRAPH_TABLES)
     }
-    digest = _shape_digest(actual)
-    if bind.dialect.name == "postgresql":
-        historical = {
-            "dc94": "af46a26c29f7e60f98ec041557783956a81de4b5026da706f42f256a5eaaf476",
-            "5762": "b6cf145cea3aaab3e9a9da7ff4874481479cedd19aa061811755e0177dbcb832",
-            "c5_fd44": "6b8e75fe98e8a34b2ff50a902079a14398f997c9248e1263555f5335cfcf7c91",
-            "b655": "3aca88eae80f40b8f5233b3943803523944a50498f2c26e17590d521d9dd1b23",
-            "d57": "86cdc266871be1aa9139e8c4c1852e3df44ba6e4e04ee10ad25c217faeb95d09",
-        }
-    if digest not in historical.values():
-        raise RuntimeError(f"incompatible Work Graph V2 schema shape: {digest}")
+    structural_digest = _shape_digest(actual)
+    default_digest = _database_default_digest(inspector, bind.dialect)
+    historical = HISTORICAL_SCHEMA_DIGESTS.get(bind.dialect.name, {})
+    historical_defaults = HISTORICAL_DEFAULT_DIGESTS.get(bind.dialect.name, {})
+    current_final_0010_default = TARGET_DEFAULT_DIGESTS.get(bind.dialect.name)
+    if (
+        not any(
+            structural_digest == schema_digest
+            and default_digest == historical_defaults.get(historical_name)
+            for historical_name, schema_digest in historical.items()
+        )
+        # A complete empty schema can also have been created through the live
+        # ORM bootstrap before 0011 ran.  Its audited b655/d57 structural forms
+        # already carry DEFAULT 1; accept only that exact post-0011 default,
+        # never an arbitrary altered default.
+        and not any(
+            structural_digest == historical.get(historical_name)
+            and default_digest == current_final_0010_default
+            for historical_name in ("b655", "d57")
+        )
+    ):
+        raise RuntimeError(
+            f"incompatible Work Graph V2 schema shape: "
+            f"structural={structural_digest}, defaults={default_digest}"
+        )
     # SQLite schema inspection starts an implicit read transaction. Commit it before
     # taking the exclusive maintenance transaction; no DDL has happened yet.
     if bind.dialect.name == "sqlite" and bind.in_transaction():
@@ -848,8 +956,14 @@ def upgrade() -> None:
         bind.exec_driver_sql("BEGIN EXCLUSIVE")
     try:
         inspector = sa.inspect(bind)
-        actual = {name: _shape_digest(_database_shape(inspector, name, bind.dialect)) for name in sorted(WORK_GRAPH_TABLES)}
-        if _shape_digest(actual) != digest:
+        actual = {
+            name: _shape_digest(_structural_shape(_database_shape(inspector, name, bind.dialect)))
+            for name in sorted(WORK_GRAPH_TABLES)
+        }
+        if (
+            _shape_digest(actual) != structural_digest
+            or _database_default_digest(inspector, bind.dialect) != default_digest
+        ):
             raise RuntimeError("incompatible Work Graph V2 schema shape changed during maintenance fence")
         populated = [name for name in sorted(WORK_GRAPH_TABLES) if bind.execute(sa.select(sa.literal(1)).select_from(PRE_0011_METADATA.tables[name]).limit(1)).first() is not None]
         if populated:
@@ -865,6 +979,17 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     tables = [MIGRATION_METADATA.tables[name] for name in sorted(WORK_GRAPH_TABLES)]
+
+    inspector = sa.inspect(bind)
+    target_digest = TARGET_SCHEMA_DIGESTS.get(bind.dialect.name)
+    target_default_digest = TARGET_DEFAULT_DIGESTS.get(bind.dialect.name)
+    if (
+        target_digest is None
+        or target_default_digest is None
+        or _database_schema_digest(bind) != target_digest
+        or _database_default_digest(inspector, bind.dialect) != target_default_digest
+    ):
+        raise RuntimeError("incompatible post-0011 Work Graph V2 schema shape")
 
     def refuse_populated() -> None:
         existing = set(sa.inspect(bind).get_table_names())
