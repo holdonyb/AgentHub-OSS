@@ -819,6 +819,15 @@ def downgrade() -> None:
                 + ", ".join(populated_tables)
             )
 
+    if bind.dialect.name == "postgresql":
+        # These transaction-scoped locks fence writers before the final emptiness
+        # check. They are acquired in a deterministic order and retained until
+        # Alembic commits or rolls back this migration transaction.
+        for table_name in sorted(WORK_GRAPH_TABLES):
+            bind.exec_driver_sql(f'LOCK TABLE "{table_name}" IN ACCESS EXCLUSIVE MODE')
+        refuse_populated()
+        MIGRATION_METADATA.drop_all(bind=bind, tables=tables, checkfirst=True)
+        return
     if bind.dialect.name != "sqlite":
         refuse_populated()
         MIGRATION_METADATA.drop_all(bind=bind, tables=tables, checkfirst=True)

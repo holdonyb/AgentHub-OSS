@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -842,6 +843,82 @@ def test_migration_rejects_unknown_or_incompatible_fingerprint(
     command.stamp(config, "0009_runtime_fabric_v1")
     with pytest.raises(RuntimeError, match="(?:unknown|incompatible) Work Graph V2 schema"):
         command.upgrade(config, "0010_work_graph_v2")
+
+
+@pytest.mark.skipif(not os.getenv("AGENTHUB_TEST_POSTGRES_URL"), reason="AGENTHUB_TEST_POSTGRES_URL is not set")
+def test_postgresql_downgrade_locks_before_final_empty_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url = os.environ["AGENTHUB_TEST_POSTGRES_URL"]
+    engine = create_db_engine(database_url)
+    config = _alembic_config(database_url, monkeypatch)
+    worker_start = threading.Event()
+    worker_attempted = threading.Event()
+    worker_done = threading.Event()
+    worker_outcomes: list[str] = []
+    locked_tables: list[str] = []
+
+    def clean() -> None:
+        Base.metadata.drop_all(engine)
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
+
+    def writer() -> None:
+        worker_start.wait(timeout=10)
+        writer_engine = create_db_engine(database_url)
+        try:
+            with writer_engine.connect() as connection:
+                transaction = connection.begin()
+                try:
+                    worker_attempted.set()
+                    connection.execute(
+                        Base.metadata.tables["work_projects"].insert().values(
+                            project_id="project-postgres-race", space_id="space-postgres-fence",
+                            name="Race", description_markdown="", graph_version=1,
+                            created_by="operator", created_at=datetime(2026, 8, 13),
+                            updated_at=datetime(2026, 8, 13),
+                        )
+                    )
+                    transaction.commit()
+                    worker_outcomes.append("committed")
+                except Exception as exc:
+                    transaction.rollback()
+                    worker_outcomes.append(type(exc).__name__)
+        finally:
+            writer_engine.dispose()
+            worker_done.set()
+
+    def after_lock(connection, _cursor, statement, _parameters, _context, _executemany):
+        if connection.dialect.name != "postgresql" or "LOCK TABLE" not in statement.upper():
+            return
+        locked_tables.append(statement)
+        if len(locked_tables) == len(WORK_GRAPH_TABLES):
+            worker_start.set()
+            assert worker_attempted.wait(timeout=5), "writer did not attempt after the final maintenance lock"
+
+    worker = threading.Thread(target=writer, daemon=True)
+    sa.event.listen(sa.engine.Engine, "after_cursor_execute", after_lock)
+    try:
+        clean()
+        Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                Base.metadata.tables["spaces"].insert().values(
+                    space_id="space-postgres-fence", name="F", slug="postgres-fence"
+                )
+            )
+        command.stamp(config, "0010_work_graph_v2")
+        worker.start()
+        command.downgrade(config, "0009_runtime_fabric_v1")
+        assert worker_done.wait(timeout=10), "writer did not release after downgrade"
+        assert worker_outcomes != ["committed"]
+        assert not (WORK_GRAPH_TABLES & set(inspect(engine).get_table_names()))
+    finally:
+        sa.event.remove(sa.engine.Engine, "after_cursor_execute", after_lock)
+        worker_start.set()
+        worker.join(timeout=10)
+        clean()
+        engine.dispose()
 
 
 @pytest.mark.skipif(not os.getenv("AGENTHUB_TEST_POSTGRES_URL"), reason="AGENTHUB_TEST_POSTGRES_URL is not set")
