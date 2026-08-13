@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -163,6 +164,32 @@ def _alembic_config(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Confi
 
 def _sqlite_url(path: Path) -> str:
     return f"sqlite+pysqlite:///{path.as_posix()}"
+
+
+HISTORICAL_0010_REVISIONS = {
+    "dc94": "dc94af9",
+    "5762": "5762fe7",
+    "c5_fd44": "c5dd44b",
+    "b655": "b655f0d",
+    "d57": "d57a710",
+}
+
+
+def _create_historical_0010_fixture(engine: sa.Engine, historical_revision: str) -> None:
+    """Create an exact, empty historical 0010 shape without importing live ORM metadata."""
+    source = subprocess.check_output(
+        [
+            "git", "show",
+            f"{HISTORICAL_0010_REVISIONS[historical_revision]}:apps/api/alembic/versions/0010_work_graph_v2.py",
+        ],
+        cwd=ROOT,
+        text=True,
+    )
+    namespace: dict[str, object] = {"__name__": f"historical_0010_{historical_revision}"}
+    exec(compile(source, f"historical_0010_{historical_revision}.py", "exec"), namespace)
+    metadata = namespace["MIGRATION_METADATA"]
+    assert isinstance(metadata, sa.MetaData)
+    metadata.create_all(bind=engine, tables=[metadata.tables[name] for name in sorted(WORK_GRAPH_TABLES)])
 
 
 def _fk_shapes(table_name: str) -> set[tuple[tuple[str, ...], str, tuple[str, ...]]]:
@@ -349,6 +376,155 @@ def test_project_content_version_is_independent_and_defaults_to_one_across_migra
             assert connection.execute(
                 sa.select(project.c.version).where(project.c.project_id == "project-content-version")
             ).scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("historical_revision", sorted(HISTORICAL_0010_REVISIONS))
+def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical_revision: str
+) -> None:
+    database_url = _sqlite_url(tmp_path / f"historical-{historical_revision}.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0010_work_graph_v2")
+    bootstrap = create_db_engine(database_url)
+    try:
+        Base.metadata.drop_all(bootstrap, tables=[Base.metadata.tables[name] for name in WORK_GRAPH_TABLES])
+    finally:
+        bootstrap.dispose()
+    command.stamp(config, "0009_runtime_fabric_v1")
+    engine = create_db_engine(database_url)
+    try:
+        _create_historical_0010_fixture(engine, historical_revision)
+    finally:
+        engine.dispose()
+    command.stamp(config, "0010_work_graph_v2")
+
+    command.upgrade(config, "head")
+
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
+            assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
+    finally:
+        engine.dispose()
+
+
+def test_0011_fresh_path_has_database_project_version_default_for_raw_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "raw-sql-default.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        now = datetime(2026, 8, 13)
+        with engine.begin() as connection:
+            connection.execute(
+                Base.metadata.tables["spaces"].insert().values(
+                    space_id="space-default", name="Default", slug="default", mode="private"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO work_projects "
+                    "(project_id, space_id, name, description_markdown, graph_version, created_by, created_at, updated_at) "
+                    "VALUES ('project-default', 'space-default', 'Default', '', 1, 'operator', :now, :now)"
+                ),
+                {"now": now},
+            )
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version FROM work_projects WHERE project_id = 'project-default'")) .scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "0011-empty-downgrade.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0010_work_graph_v2")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+            ddl = connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one()
+            assert "DEFAULT 1" not in ddl.upper()
+    finally:
+        engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
+    finally:
+        engine.dispose()
+
+
+def test_0011_populated_downgrade_refuses_without_schema_or_version_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = _sqlite_url(tmp_path / "0011-populated-refusal.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(Base.metadata.tables["spaces"].insert().values(space_id="space-refusal", name="Refusal", slug="refusal", mode="private"))
+            connection.execute(
+                Base.metadata.tables["work_projects"].insert().values(
+                    project_id="project-refusal", space_id="space-refusal", name="Refusal",
+                    description_markdown="", graph_version=1, created_by="operator",
+                    created_at=datetime(2026, 8, 13), updated_at=datetime(2026, 8, 13),
+                )
+            )
+        with pytest.raises(RuntimeError, match="refuses to downgrade non-empty Work Graph V2 schema"):
+            command.downgrade(config, "0010_work_graph_v2")
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
+            assert connection.execute(text("SELECT count(*) FROM work_projects")).scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mutation", ["partial", "unknown", "collation_index"])
+def test_0011_rejects_drift_without_dropping_historical_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    database_url = _sqlite_url(tmp_path / f"0011-drift-{mutation}.db")
+    config = _alembic_config(database_url, monkeypatch)
+    command.upgrade(config, "head")
+    command.downgrade(config, "0010_work_graph_v2")
+    engine = create_db_engine(database_url)
+    try:
+        if mutation == "partial":
+            Base.metadata.tables["work_steps"].drop(engine)
+        elif mutation == "unknown":
+            with engine.begin() as connection:
+                connection.execute(text("CREATE TABLE work_manual_shape (id INTEGER PRIMARY KEY)"))
+        else:
+            with engine.begin() as connection:
+                connection.execute(text("DROP INDEX uq_work_task_heads_space_task"))
+                connection.execute(text("CREATE UNIQUE INDEX uq_work_task_heads_space_task ON work_task_heads (space_id, task_id COLLATE NOCASE)"))
+    finally:
+        engine.dispose()
+    with pytest.raises(RuntimeError, match="(?:partial|unknown|incompatible) Work Graph V2 schema"):
+        command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+        if mutation == "partial":
+            assert "work_steps" not in tables
+        elif mutation == "unknown":
+            assert "work_manual_shape" in tables
+        else:
+            assert "work_task_heads" in tables
     finally:
         engine.dispose()
 
@@ -771,7 +947,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
     finally:
         engine.dispose()
 
@@ -824,7 +1000,7 @@ def test_migration_downgrade_refuses_nonempty_work_graph_schema(
         inspector = inspect(engine)
         assert WORK_GRAPH_TABLES.issubset(inspector.get_table_names())
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
     finally:
         engine.dispose()
 
@@ -945,7 +1121,7 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
     try:
         assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0010_work_graph_v2"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
     finally:
         engine.dispose()
     command.downgrade(config, "0009_runtime_fabric_v1")

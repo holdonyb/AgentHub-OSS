@@ -27,6 +27,11 @@ if database_url:
 target_metadata = Base.metadata
 
 
+def _commit_sqlite_after_version_apply(*, ctx, step, heads, run_args) -> None:
+    if ctx.connection.dialect.name == "sqlite" and ctx.connection.in_transaction():
+        ctx.connection.commit()
+
+
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")
     context.configure(url=url, target_metadata=target_metadata, literal_binds=True)
@@ -46,7 +51,10 @@ def run_migrations_online() -> None:
             MigrationContext.configure(connection).stamp(ScriptDirectory.from_config(config), "head")
             connection.commit()
             return
-        context.configure(connection=connection, target_metadata=target_metadata)
+        context.configure(
+            connection=connection, target_metadata=target_metadata,
+            on_version_apply=[_commit_sqlite_after_version_apply],
+        )
         with context.begin_transaction():
             context.run_migrations()
         connection.commit()
