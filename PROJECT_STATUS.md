@@ -272,7 +272,7 @@ the verified P1 base. Its pure contract, additive `0010`/`0011` migrations, ORM
 schema, Project CRUD, mutation receipts, and bounded historical adoption are now
 part of this integration branch.
 
-Six new TDD checkpoints complete the next graph layers:
+Seven new TDD checkpoints complete the next graph layers:
 
 - `ab04f93` adds tenant/project-scoped `parent`, `blocks`, and canonical `related`
   relations; project `graph_version` serializes topology writers before cycle
@@ -305,6 +305,13 @@ Six new TDD checkpoints complete the next graph layers:
   now creates immutable graph review decisions; compatible single-step rework creates,
   activates, dispatches, and binds a successor Run, while graph-inexpressible legacy
   actions fail closed. Unadopted and flag-off tasks retain the original 1.0 path.
+- the holistic acceptance checkpoint exercises the public/operator/Worker APIs without
+  directly seeding graph rows: two-task adoption, snapshot pagination fencing,
+  relation and review ACK-loss replay, a plan → parallel implement/test → review DAG,
+  versioned checkpoints, inline hash-bound Evidence, application restart, stale Step
+  and review rejection, old Runtime generation fencing, a replacement Attempt, human
+  acceptance, and behavior rollback to the accepted 1.0 projection. A new opt-in
+  PostgreSQL case drives two Step writers into one convergent task projection.
 
 Fresh Work Graph evidence:
 
@@ -323,14 +330,16 @@ Fresh Work Graph evidence:
 - shared protocol/legacy compatibility regression: `43 passed`; shared client core:
   `11 passed`; Web TypeScript/production build passed;
 - full API after the mixed-version checkpoint: `982 passed, 12 skipped`;
+- holistic SQLite restart/rollback E2E: `1 passed`; the combined E2E/PostgreSQL
+  selection reports `1 passed, 3 skipped` without a configured PostgreSQL DSN;
 - PostgreSQL relation and active-run concurrency tests are present and collected,
   and `psycopg` is now a production API dependency, but both real-PostgreSQL cases
   remain freshly unexecuted because the local Docker daemon is unavailable.
 
-The next implementation action is the holistic restart/stale-write/rollback E2E,
-followed by the P2B workspace/FileRef slice. V2 routes are registered but hidden
-unless both API and canonical-write flags are enabled; feature-off 1.0 behavior
-remains the deployment default.
+The next implementation action is the P2A local acceptance report and complete
+compatibility matrix, followed by the P2B workspace/FileRef slice. V2 routes are
+registered but hidden unless both API and canonical-write flags are enabled;
+feature-off 1.0 behavior remains the deployment default.
 
 UI/UX is an explicit Beta gate. Before Phase 3 implementation, the current Workbench
 must be audited and three visual directions must be evaluated; the selected direction

@@ -9,12 +9,23 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import Base, create_db_engine, create_session_local
 from app.core.work_graph import canonical_sha256
-from app.models import Space, WorkProject, WorkTaskHead, WorkTaskRelation, WorkTaskRevision
+from app.models import (
+    AgentTask,
+    AgentTaskExecution,
+    Job,
+    Space,
+    WorkProject,
+    WorkTaskHead,
+    WorkTaskRelation,
+    WorkTaskRevision,
+)
 from app.work_graph_service import (
     ActivateWorkRunCommand,
     AddWorkStepCommand,
+    BindExistingExecutionCommand,
     CreateWorkTaskRelationCommand,
     CreateWorkRunCommand,
+    TransitionLinkedStepCommand,
     WorkGraphActor,
     WorkGraphService,
     WorkGraphServiceError,
@@ -195,3 +206,125 @@ def test_two_postgres_drafts_cannot_both_become_active(
             )
         )
     assert sorted(outcomes) == ["OK", "WORK_GRAPH_ACTIVE_RUN_EXISTS"]
+
+
+def test_parallel_postgres_steps_converge_one_task_projection(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    actor = WorkGraphActor("spc-pg", "user", "usr-pg")
+    server = WorkGraphActor("spc-pg", "server", "projection-worker")
+    with postgres_session_factory() as db:
+        db.add(
+            AgentTask(
+                space_id="spc-pg", task_id="tsk-pg-a",
+                title="Parallel projection", status="draft",
+            )
+        )
+        db.flush()
+        service = WorkGraphService(db)
+        run = service.create_run(
+            actor, CreateWorkRunCommand("mut-pg-projection-run", "wth-pg-a", 1)
+        )
+        first = service.add_step(
+            actor,
+            AddWorkStepCommand(
+                "mut-pg-projection-first", run.run_id, run.version,
+                "implement", "implement", "Implement", "Implement", 0, "[]", "{}",
+            ),
+        )
+        second = service.add_step(
+            actor,
+            AddWorkStepCommand(
+                "mut-pg-projection-second", run.run_id, first.version,
+                "test", "test", "Test", "Test", 1, "[]", "{}",
+            ),
+        )
+        run = service.activate_run(
+            actor, ActivateWorkRunCommand("mut-pg-projection-activate", run.run_id, second.version)
+        )
+        jobs = (
+            Job(
+                space_id="spc-pg", job_id="job-pg-projection-first",
+                kind="task_execute", worker_id="worker-pg", status="queued",
+                payload_json='{"task_id":"tsk-pg-a"}',
+            ),
+            Job(
+                space_id="spc-pg", job_id="job-pg-projection-second",
+                kind="task_execute", worker_id="worker-pg", status="queued",
+                payload_json='{"task_id":"tsk-pg-a"}',
+            ),
+        )
+        executions = (
+            AgentTaskExecution(
+                space_id="spc-pg", execution_id="tex-pg-projection-first",
+                task_id="tsk-pg-a", job_id=jobs[0].job_id,
+                attempt_number=1, status="queued",
+            ),
+            AgentTaskExecution(
+                space_id="spc-pg", execution_id="tex-pg-projection-second",
+                task_id="tsk-pg-a", job_id=jobs[1].job_id,
+                attempt_number=2, status="queued",
+            ),
+        )
+        db.add_all((*jobs, *executions))
+        db.flush()
+        first_link = service.bind_existing_execution(
+            actor,
+            BindExistingExecutionCommand(
+                "mut-pg-projection-bind-first", run.run_id, first.step_id,
+                1, 1, executions[0].execution_id, jobs[0].job_id,
+                None, None, "operator_assignment",
+            ),
+        )
+        second_link = service.bind_existing_execution(
+            actor,
+            BindExistingExecutionCommand(
+                "mut-pg-projection-bind-second", run.run_id, second.step_id,
+                1, 1, executions[1].execution_id, jobs[1].job_id,
+                None, None, "operator_assignment",
+            ),
+        )
+        db.commit()
+
+    def finish(mutation_id: str, execution_id: str, step_version: int) -> str:
+        with postgres_session_factory() as db:
+            try:
+                WorkGraphService(db).transition_linked_step(
+                    server,
+                    TransitionLinkedStepCommand(
+                        mutation_id, execution_id, step_version,
+                        "succeeded", None, None,
+                    ),
+                )
+                db.commit()
+                return "OK"
+            except WorkGraphServiceError as exc:
+                db.rollback()
+                return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(
+            pool.map(
+                lambda args: finish(*args),
+                (
+                    (
+                        "mut-pg-projection-finish-first",
+                        executions[0].execution_id,
+                        first_link.step_version,
+                    ),
+                    (
+                        "mut-pg-projection-finish-second",
+                        executions[1].execution_id,
+                        second_link.step_version,
+                    ),
+                ),
+            )
+        )
+    assert outcomes == ["OK", "OK"]
+    with postgres_session_factory() as db:
+        head = db.scalar(
+            select(WorkTaskHead).where(WorkTaskHead.task_head_id == "wth-pg-a")
+        )
+        assert head is not None
+        assert head.execution_state == "succeeded"
+        assert head.projection_revision == 2
