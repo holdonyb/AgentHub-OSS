@@ -56,6 +56,36 @@ class WorkGraphStrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class RepositoryRefCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    remote_url: str = Field(min_length=1, max_length=2048)
+    base_commit: str = Field(min_length=40, max_length=64)
+
+
+class WorkspaceBindingCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    workspace_root: str = Field(min_length=1, max_length=4096)
+    observed_base_commit: str = Field(min_length=40, max_length=64)
+    dirty: bool
+
+
+class FileRefCaptureIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    workspace_binding_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    relative_path: str = Field(min_length=1, max_length=4096)
+    captured_base_commit: str = Field(min_length=40, max_length=64)
+    expected_sha256: str = Field(min_length=64, max_length=64)
+    observed_sha256: str = Field(min_length=64, max_length=64)
+    byte_size: int = Field(ge=0)
+    producer_kind: Literal["worker_capture", "attempt", "transfer"]
+    producer_id: str = Field(min_length=1, max_length=160)
+
+
 class WorkProjectCreateIn(WorkGraphStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=240)

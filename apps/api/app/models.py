@@ -957,6 +957,226 @@ class WorkProject(Base):
     archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class RepositoryRef(Base):
+    __tablename__ = "repository_refs"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_repository_refs_version"),
+        CheckConstraint("vcs_kind = 'git'", name="ck_repository_refs_vcs_kind"),
+        CheckConstraint(
+            "length(remote_fingerprint) = 64",
+            name="ck_repository_refs_remote_fingerprint",
+        ),
+        CheckConstraint(
+            "length(base_commit) IN (40, 64)",
+            name="ck_repository_refs_base_commit",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id"],
+            ["work_projects.space_id", "work_projects.project_id"],
+            name="fk_repository_refs_project",
+        ),
+        Index(
+            "uq_repository_refs_space_ref",
+            "space_id",
+            "repository_ref_id",
+            unique=True,
+        ),
+        Index(
+            "uq_repository_refs_space_project_ref",
+            "space_id",
+            "project_id",
+            "repository_ref_id",
+            unique=True,
+        ),
+        Index(
+            "uq_repository_refs_identity",
+            "space_id",
+            "project_id",
+            "remote_fingerprint",
+            "base_commit",
+            unique=True,
+        ),
+    )
+
+    repository_ref_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("rrf")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    vcs_kind: Mapped[str] = mapped_column(String(16), default="git", nullable=False)
+    remote_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    base_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_by_actor_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkspaceBinding(Base):
+    __tablename__ = "workspace_bindings"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_workspace_bindings_version"),
+        CheckConstraint(
+            "state IN ('active', 'disabled')", name="ck_workspace_bindings_state"
+        ),
+        CheckConstraint(
+            "length(remote_fingerprint) = 64",
+            name="ck_workspace_bindings_remote_fingerprint",
+        ),
+        CheckConstraint(
+            "length(workspace_root_key) = 64",
+            name="ck_workspace_bindings_root_key",
+        ),
+        CheckConstraint(
+            "length(observed_base_commit) IN (40, 64)",
+            name="ck_workspace_bindings_base_commit",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id"],
+            ["work_projects.space_id", "work_projects.project_id"],
+            name="fk_workspace_bindings_project",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id", "repository_ref_id"],
+            [
+                "repository_refs.space_id",
+                "repository_refs.project_id",
+                "repository_refs.repository_ref_id",
+            ],
+            name="fk_workspace_bindings_repository",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "worker_id"],
+            ["workers.space_id", "workers.worker_id"],
+            name="fk_workspace_bindings_worker",
+        ),
+        Index(
+            "uq_workspace_bindings_space_binding",
+            "space_id",
+            "workspace_binding_id",
+            unique=True,
+        ),
+        Index(
+            "uq_workspace_bindings_repository_binding",
+            "space_id",
+            "project_id",
+            "repository_ref_id",
+            "workspace_binding_id",
+            unique=True,
+        ),
+        Index(
+            "uq_workspace_bindings_worker_root",
+            "space_id",
+            "worker_id",
+            "workspace_root_key",
+            unique=True,
+        ),
+    )
+
+    workspace_binding_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("wbd")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    repository_ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    workspace_root: Mapped[str] = mapped_column(Text, nullable=False)
+    workspace_root_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    remote_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_base_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_by_actor_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class FileRef(Base):
+    __tablename__ = "file_refs"
+    __table_args__ = (
+        CheckConstraint("version = 1", name="ck_file_refs_immutable_version"),
+        CheckConstraint("byte_size >= 0", name="ck_file_refs_byte_size"),
+        CheckConstraint("length(sha256) = 64", name="ck_file_refs_sha256"),
+        CheckConstraint(
+            "length(relative_path_sha256) = 64", name="ck_file_refs_path_sha256"
+        ),
+        CheckConstraint(
+            "length(captured_base_commit) IN (40, 64)",
+            name="ck_file_refs_base_commit",
+        ),
+        CheckConstraint(
+            "producer_kind IN ('worker_capture', 'attempt', 'transfer')",
+            name="ck_file_refs_producer_kind",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id"],
+            ["work_projects.space_id", "work_projects.project_id"],
+            name="fk_file_refs_project",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id", "repository_ref_id"],
+            [
+                "repository_refs.space_id",
+                "repository_refs.project_id",
+                "repository_refs.repository_ref_id",
+            ],
+            name="fk_file_refs_repository",
+        ),
+        ForeignKeyConstraint(
+            [
+                "space_id",
+                "project_id",
+                "repository_ref_id",
+                "workspace_binding_id",
+            ],
+            [
+                "workspace_bindings.space_id",
+                "workspace_bindings.project_id",
+                "workspace_bindings.repository_ref_id",
+                "workspace_bindings.workspace_binding_id",
+            ],
+            name="fk_file_refs_workspace_binding",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "worker_id"],
+            ["workers.space_id", "workers.worker_id"],
+            name="fk_file_refs_worker",
+        ),
+        Index("uq_file_refs_space_ref", "space_id", "file_ref_id", unique=True),
+        Index(
+            "ix_file_refs_project_path",
+            "space_id",
+            "project_id",
+            "relative_path_sha256",
+        ),
+    )
+
+    file_ref_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("frf")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    repository_ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    workspace_binding_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    relative_path: Mapped[str] = mapped_column(Text, nullable=False)
+    relative_path_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    captured_base_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    producer_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    producer_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class WorkTaskHead(Base):
     __tablename__ = "work_task_heads"
     __table_args__ = (

@@ -342,6 +342,40 @@ export type WorkStepKind = 'plan' | 'research' | 'implement' | 'test' | 'review'
 
 export interface WorkGraphVersionedRef { id: string; version: number }
 
+export interface RepositoryRefV2 {
+  repository_ref_id: string;
+  project_id: string;
+  remote_fingerprint: string;
+  base_commit: string;
+  version: number;
+}
+
+export interface WorkspaceBindingV2 {
+  workspace_binding_id: string;
+  project_id: string;
+  repository_ref_id: string;
+  worker_id: string;
+  remote_fingerprint: string;
+  observed_base_commit: string;
+  state: 'active' | 'disabled';
+  version: number;
+}
+
+export interface FileRefV2 {
+  file_ref_id: string;
+  project_id: string;
+  repository_ref_id: string;
+  workspace_binding_id: string;
+  worker_id: string;
+  relative_path: string;
+  captured_base_commit: string;
+  sha256: string;
+  byte_size: number;
+  producer_kind: 'worker_capture' | 'attempt' | 'transfer';
+  producer_id: string;
+  version: number;
+}
+
 export interface WorkProjectV2 {
   project_id: string;
   name: string;

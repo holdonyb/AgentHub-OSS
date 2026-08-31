@@ -35,6 +35,7 @@ from app.routers import (
     timeline,
     voice,
     work_graph,
+    workspace_graph,
     worker_relay,
     workers,
     workspace_files,
@@ -222,6 +223,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(work_graph.router)
     app.include_router(work_graph.worker_router)
+    app.include_router(workspace_graph.router)
+    app.include_router(workspace_graph.worker_router)
     app.include_router(timeline.router)
     app.include_router(jobs.router)
     app.include_router(workspace_files.router)

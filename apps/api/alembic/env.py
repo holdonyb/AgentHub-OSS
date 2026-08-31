@@ -28,16 +28,24 @@ target_metadata = Base.metadata
 
 
 def _commit_sqlite_after_version_apply(*, ctx, step, heads, run_args) -> None:
-    commits_0011_downgrade = (
+    commits_maintenance_boundary = (
         ctx.connection.dialect.name == "sqlite"
         and not step.is_upgrade
-        and step.up_revision_id == "0011_work_graph_v2_compat"
-        and step.down_revision_ids == ("0010_work_graph_v2",)
+        and (
+            (
+                step.up_revision_id == "0012_workspace_graph_v1"
+                and step.down_revision_ids == ("0011_work_graph_v2_compat",)
+            )
+            or (
+                step.up_revision_id == "0011_work_graph_v2_compat"
+                and step.down_revision_ids == ("0010_work_graph_v2",)
+            )
+        )
     )
     probe = config.attributes.get("work_graph_version_apply_probe")
     if probe is not None:
-        probe((step.up_revision_id, step.down_revision_ids, step.is_upgrade, commits_0011_downgrade))
-    if commits_0011_downgrade and ctx.connection.in_transaction():
+        probe((step.up_revision_id, step.down_revision_ids, step.is_upgrade, commits_maintenance_boundary))
+    if commits_maintenance_boundary and ctx.connection.in_transaction():
         ctx.connection.commit()
 
 

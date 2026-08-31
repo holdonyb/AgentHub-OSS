@@ -250,6 +250,40 @@ class WorkGraphVersionedRef(BaseModel):
     version: int = Field(ge=1)
 
 
+class RepositoryRefV2(BaseModel):
+    repository_ref_id: str
+    project_id: str
+    remote_fingerprint: str = Field(min_length=64, max_length=64)
+    base_commit: str = Field(min_length=40, max_length=64)
+    version: int = Field(ge=1)
+
+
+class WorkspaceBindingV2(BaseModel):
+    workspace_binding_id: str
+    project_id: str
+    repository_ref_id: str
+    worker_id: str
+    remote_fingerprint: str = Field(min_length=64, max_length=64)
+    observed_base_commit: str = Field(min_length=40, max_length=64)
+    state: Literal["active", "disabled"]
+    version: int = Field(ge=1)
+
+
+class FileRefV2(BaseModel):
+    file_ref_id: str
+    project_id: str
+    repository_ref_id: str
+    workspace_binding_id: str
+    worker_id: str
+    relative_path: str
+    captured_base_commit: str = Field(min_length=40, max_length=64)
+    sha256: str = Field(min_length=64, max_length=64)
+    byte_size: int = Field(ge=0)
+    producer_kind: Literal["worker_capture", "attempt", "transfer"]
+    producer_id: str
+    version: int = Field(ge=1)
+
+
 class WorkProjectV2(BaseModel):
     project_id: str
     name: str

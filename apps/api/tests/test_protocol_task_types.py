@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from agenthub_protocol import (
+    FileRefV2,
+    RepositoryRefV2,
     TaskAuthorityBoundary,
     TaskWorkspaceConfig,
+    WorkspaceBindingV2,
     WorkProjectGraphV2,
     WorkTaskDetailV2,
 )
@@ -79,3 +82,41 @@ def test_protocol_exposes_versioned_work_graph_read_contract() -> None:
     assert graph.model_dump(by_alias=True)["schema"] == "work-graph.project-graph.v2"
     assert detail.task.review_state == "pending"
     assert detail.task.criterion_digest == "a" * 64
+
+
+def test_protocol_exposes_path_independent_workspace_identity() -> None:
+    repository = RepositoryRefV2(
+        repository_ref_id="rrf-1",
+        project_id="wpr-1",
+        remote_fingerprint="a" * 64,
+        base_commit="b" * 40,
+        version=1,
+    )
+    binding = WorkspaceBindingV2(
+        workspace_binding_id="wbd-1",
+        project_id="wpr-1",
+        repository_ref_id=repository.repository_ref_id,
+        worker_id="worker-1",
+        remote_fingerprint=repository.remote_fingerprint,
+        observed_base_commit=repository.base_commit,
+        state="active",
+        version=1,
+    )
+    file_ref = FileRefV2(
+        file_ref_id="frf-1",
+        project_id="wpr-1",
+        repository_ref_id=repository.repository_ref_id,
+        workspace_binding_id=binding.workspace_binding_id,
+        worker_id=binding.worker_id,
+        relative_path="reports/result.txt",
+        captured_base_commit=repository.base_commit,
+        sha256="c" * 64,
+        byte_size=42,
+        producer_kind="worker_capture",
+        producer_id=binding.worker_id,
+        version=1,
+    )
+
+    assert "workspace_root" not in RepositoryRefV2.model_fields
+    assert "workspace_root" not in WorkspaceBindingV2.model_fields
+    assert file_ref.relative_path == "reports/result.txt"

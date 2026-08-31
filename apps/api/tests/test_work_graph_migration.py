@@ -170,7 +170,7 @@ def _sqlite_url(path: Path) -> str:
     return f"sqlite+pysqlite:///{path.as_posix()}"
 
 
-def test_sqlite_version_apply_commit_is_limited_to_0011_downgrade_boundary(
+def test_sqlite_version_apply_commit_is_limited_to_maintenance_downgrade_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database_url = _sqlite_url(tmp_path / "version-apply-boundary.db")
@@ -182,6 +182,9 @@ def test_sqlite_version_apply_commit_is_limited_to_0011_downgrade_boundary(
     command.downgrade(config, "0008_file_transfers")
     command.upgrade(config, "head")
 
+    assert (
+        "0012_workspace_graph_v1", ("0011_work_graph_v2_compat",), False, True
+    ) in observed
     assert (
         "0011_work_graph_v2_compat", ("0010_work_graph_v2",), False, True
     ) in observed
@@ -627,7 +630,7 @@ def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_workspace_graph_v1"
             assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
     finally:
         engine.dispose()
@@ -706,7 +709,7 @@ def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_workspace_graph_v1"
     finally:
         engine.dispose()
 
@@ -1193,7 +1196,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0011_work_graph_v2_compat"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_workspace_graph_v1"
     finally:
         engine.dispose()
 
