@@ -327,3 +327,142 @@ export interface AgentArtifact {
   created_at: string;
   version: number;
 }
+
+export type WorkLifecycleState = 'active' | 'archived';
+export type WorkExecutionState =
+  | 'not_started' | 'queued' | 'running' | 'blocked'
+  | 'succeeded' | 'failed' | 'cancelled';
+export type WorkReviewState =
+  | 'not_requested' | 'pending' | 'changes_requested' | 'accepted' | 'rejected';
+export type WorkAttentionState =
+  | 'none' | 'blocked' | 'approval_required' | 'review_required';
+export type WorkRelationKind = 'parent' | 'blocks' | 'related';
+export type WorkRunState = 'draft' | 'active' | 'succeeded' | 'failed' | 'cancelled' | 'superseded';
+export type WorkStepKind = 'plan' | 'research' | 'implement' | 'test' | 'review' | 'release' | 'custom';
+
+export interface WorkGraphVersionedRef { id: string; version: number }
+
+export interface WorkProjectV2 {
+  project_id: string;
+  name: string;
+  description_markdown: string;
+  version: number;
+  graph_version: number;
+  archived: boolean;
+}
+
+export interface WorkTaskHeadV2 {
+  task_head_id: string;
+  task_id: string;
+  project_id: string;
+  version: number;
+  projection_revision: number;
+  lifecycle_state: WorkLifecycleState;
+  execution_state: WorkExecutionState;
+  review_state: WorkReviewState;
+  attention_state: WorkAttentionState;
+  current_run_id: string | null;
+  title: string;
+}
+
+export interface WorkTaskRelationV2 {
+  relation_id: string;
+  kind: WorkRelationKind;
+  source_task_head_id: string;
+  target_task_head_id: string;
+}
+
+export interface WorkRunV2 {
+  run_id: string;
+  revision: number;
+  version: number;
+  topology_revision: number;
+  state: WorkRunState;
+  predecessor_run_id: string | null;
+  criterion_snapshot_digest: string;
+}
+
+export interface WorkStepV2 {
+  step_id: string;
+  key: string;
+  kind: WorkStepKind;
+  title: string;
+  objective_markdown: string;
+  version: number;
+  sequence_hint: number;
+  execution_state: WorkExecutionState;
+}
+
+export interface WorkArtifactEvidenceV2 {
+  artifact_evidence_id: string;
+  artifact_id: string;
+  title: string;
+  content_kind: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  criterion_keys: string[];
+  verification_state: 'unverified' | 'hash_verified' | 'criterion_verified' | 'rejected';
+}
+
+export interface WorkProjectGraphV2 {
+  schema: 'work-graph.project-graph.v2';
+  project: WorkProjectV2;
+  graph_version: number;
+  items: WorkTaskHeadV2[];
+  relations: WorkTaskRelationV2[];
+  next_cursor: string | null;
+}
+
+export interface WorkTaskDetailHeadV2 extends WorkTaskHeadV2 {
+  brief_markdown: string;
+  acceptance_criteria: Array<Record<string, unknown>>;
+  criterion_digest: string;
+}
+
+export interface WorkStepDependencyV2 {
+  step_dependency_id: string;
+  prerequisite_step_id: string;
+  dependent_step_id: string;
+}
+
+export interface WorkCheckpointSummaryV2 {
+  checkpoint_id: string;
+  step_id: string;
+  predecessor_checkpoint_id: string | null;
+  summary_markdown: string;
+  envelope_sha256: string;
+  created_at: string;
+}
+
+export interface WorkHandoffSummaryV2 {
+  handoff_id: string;
+  step_id: string;
+  requested_role: string;
+  envelope_sha256: string;
+  receipt_decision: 'accepted' | 'rejected' | null;
+}
+
+export interface WorkReviewDecisionV2 {
+  review_decision_id: string;
+  proposal_id: string | null;
+  decision: 'propose_completion' | 'request_changes' | 'accept' | 'reject';
+  task_version: number;
+  run_revision: number;
+  artifact_set_digest: string;
+  note_markdown: string;
+  reviewer_actor_class: string;
+  created_at: string;
+}
+
+export interface WorkTaskDetailV2 {
+  schema: 'work-graph.task-detail.v2';
+  task: WorkTaskDetailHeadV2;
+  runs: WorkRunV2[];
+  steps: WorkStepV2[];
+  dependencies: WorkStepDependencyV2[];
+  checkpoints: WorkCheckpointSummaryV2[];
+  handoffs: WorkHandoffSummaryV2[];
+  evidence: WorkArtifactEvidenceV2[];
+  reviews: WorkReviewDecisionV2[];
+}

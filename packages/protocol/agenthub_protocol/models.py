@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 JobKind = Literal[
@@ -228,3 +228,154 @@ class AgentTaskExecution(BaseModel):
     status: str
     created_at: datetime
     updated_at: datetime
+
+
+WorkLifecycleState = Literal["active", "archived"]
+WorkExecutionState = Literal[
+    "not_started", "queued", "running", "blocked", "succeeded", "failed", "cancelled"
+]
+WorkReviewState = Literal[
+    "not_requested", "pending", "changes_requested", "accepted", "rejected"
+]
+WorkAttentionState = Literal[
+    "none", "blocked", "approval_required", "review_required"
+]
+WorkRelationKind = Literal["parent", "blocks", "related"]
+WorkRunState = Literal["draft", "active", "succeeded", "failed", "cancelled", "superseded"]
+WorkStepKind = Literal["plan", "research", "implement", "test", "review", "release", "custom"]
+
+
+class WorkGraphVersionedRef(BaseModel):
+    id: str
+    version: int = Field(ge=1)
+
+
+class WorkProjectV2(BaseModel):
+    project_id: str
+    name: str
+    description_markdown: str
+    version: int = Field(ge=1)
+    graph_version: int = Field(ge=1)
+    archived: bool
+
+
+class WorkTaskHeadV2(BaseModel):
+    task_head_id: str
+    task_id: str
+    project_id: str
+    version: int = Field(ge=1)
+    projection_revision: int = Field(ge=0)
+    lifecycle_state: WorkLifecycleState
+    execution_state: WorkExecutionState
+    review_state: WorkReviewState
+    attention_state: WorkAttentionState
+    current_run_id: str | None
+    title: str
+
+
+class WorkTaskDetailHeadV2(WorkTaskHeadV2):
+    brief_markdown: str
+    acceptance_criteria: list[dict[str, Any]] = Field(default_factory=list)
+    criterion_digest: str
+
+
+class WorkTaskRelationV2(BaseModel):
+    relation_id: str
+    kind: WorkRelationKind
+    source_task_head_id: str
+    target_task_head_id: str
+
+
+class WorkRunV2(BaseModel):
+    run_id: str
+    revision: int = Field(ge=1)
+    version: int = Field(ge=1)
+    topology_revision: int = Field(ge=0)
+    state: WorkRunState
+    predecessor_run_id: str | None
+    criterion_snapshot_digest: str
+
+
+class WorkStepV2(BaseModel):
+    step_id: str
+    key: str
+    kind: WorkStepKind
+    title: str
+    objective_markdown: str
+    version: int = Field(ge=1)
+    sequence_hint: int = Field(ge=0)
+    execution_state: WorkExecutionState
+
+
+class WorkStepDependencyV2(BaseModel):
+    step_dependency_id: str
+    prerequisite_step_id: str
+    dependent_step_id: str
+
+
+class WorkCheckpointSummaryV2(BaseModel):
+    checkpoint_id: str
+    step_id: str
+    predecessor_checkpoint_id: str | None
+    summary_markdown: str
+    envelope_sha256: str
+    created_at: datetime
+
+
+class WorkHandoffSummaryV2(BaseModel):
+    handoff_id: str
+    step_id: str
+    requested_role: str
+    envelope_sha256: str
+    receipt_decision: Literal["accepted", "rejected"] | None
+
+
+class WorkArtifactEvidenceV2(BaseModel):
+    artifact_evidence_id: str
+    artifact_id: str
+    title: str
+    content_kind: str
+    mime_type: str
+    byte_size: int = Field(ge=0)
+    sha256: str
+    criterion_keys: list[str] = Field(default_factory=list)
+    verification_state: Literal[
+        "unverified", "hash_verified", "criterion_verified", "rejected"
+    ]
+
+
+class WorkReviewDecisionV2(BaseModel):
+    review_decision_id: str
+    proposal_id: str | None
+    decision: Literal["propose_completion", "request_changes", "accept", "reject"]
+    task_version: int = Field(ge=1)
+    run_revision: int = Field(ge=1)
+    artifact_set_digest: str
+    note_markdown: str
+    reviewer_actor_class: str
+    created_at: datetime
+
+
+class WorkProjectGraphV2(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["work-graph.project-graph.v2"] = Field(alias="schema")
+    project: WorkProjectV2
+    graph_version: int = Field(ge=1)
+    items: list[WorkTaskHeadV2] = Field(default_factory=list)
+    relations: list[WorkTaskRelationV2] = Field(default_factory=list)
+    next_cursor: str | None
+
+
+class WorkTaskDetailV2(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["work-graph.task-detail.v2"] = Field(alias="schema")
+    task: WorkTaskDetailHeadV2
+    runs: list[WorkRunV2] = Field(default_factory=list)
+    steps: list[WorkStepV2] = Field(default_factory=list)
+    dependencies: list[WorkStepDependencyV2] = Field(default_factory=list)
+    checkpoints: list[WorkCheckpointSummaryV2] = Field(default_factory=list)
+    handoffs: list[WorkHandoffSummaryV2] = Field(default_factory=list)
+    evidence: list[WorkArtifactEvidenceV2] = Field(default_factory=list)
+    reviews: list[WorkReviewDecisionV2] = Field(default_factory=list)

@@ -52,6 +52,70 @@ export interface RuntimeProjectionV1 {
   capabilities: RuntimeCapabilityProjection[];
 }
 
+export type WorkLifecycleState = 'active' | 'archived';
+export type WorkExecutionState =
+  | 'not_started' | 'queued' | 'running' | 'blocked'
+  | 'succeeded' | 'failed' | 'cancelled';
+export type WorkReviewState =
+  | 'not_requested' | 'pending' | 'changes_requested' | 'accepted' | 'rejected';
+export type WorkAttentionState =
+  | 'none' | 'blocked' | 'approval_required' | 'review_required';
+
+export interface WorkProjectV2 {
+  project_id: string;
+  name: string;
+  description_markdown: string;
+  version: number;
+  graph_version: number;
+  archived: boolean;
+}
+
+export interface WorkTaskHeadV2 {
+  task_head_id: string;
+  task_id: string;
+  project_id: string;
+  version: number;
+  projection_revision: number;
+  lifecycle_state: WorkLifecycleState;
+  execution_state: WorkExecutionState;
+  review_state: WorkReviewState;
+  attention_state: WorkAttentionState;
+  current_run_id: string | null;
+  title: string;
+}
+
+export interface WorkTaskRelationV2 {
+  relation_id: string;
+  kind: 'parent' | 'blocks' | 'related';
+  source_task_head_id: string;
+  target_task_head_id: string;
+}
+
+export interface WorkProjectGraphV2 {
+  schema: 'work-graph.project-graph.v2';
+  project: WorkProjectV2;
+  graph_version: number;
+  items: WorkTaskHeadV2[];
+  relations: WorkTaskRelationV2[];
+  next_cursor: string | null;
+}
+
+export interface WorkTaskDetailV2 {
+  schema: 'work-graph.task-detail.v2';
+  task: WorkTaskHeadV2 & {
+    brief_markdown: string;
+    acceptance_criteria: Array<Record<string, unknown>>;
+    criterion_digest: string;
+  };
+  runs: Array<Record<string, unknown>>;
+  steps: Array<Record<string, unknown>>;
+  dependencies: Array<Record<string, unknown>>;
+  checkpoints: Array<Record<string, unknown>>;
+  handoffs: Array<Record<string, unknown>>;
+  evidence: Array<Record<string, unknown>>;
+  reviews: Array<Record<string, unknown>>;
+}
+
 export class AgentHubApiError extends Error {
   readonly status: number;
   readonly code: string | null;
@@ -166,6 +230,46 @@ export function createAgentHubClient(options: AgentHubClientOptions = {}) {
     }
   }
 
+  async function getWorkProjectGraph(
+    projectId: string,
+    requestOptions: RequestOptions = {},
+  ): Promise<WorkProjectGraphV2 | null> {
+    const encodedProjectId = encodeURIComponent(projectId);
+    try {
+      return await request<WorkProjectGraphV2>(
+        'GET',
+        `/api/work-graph/v2/projects/${encodedProjectId}/graph`,
+        undefined,
+        requestOptions,
+      );
+    } catch (error) {
+      if (error instanceof AgentHubApiError && (error.status === 404 || error.status === 426)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async function getWorkTaskDetail(
+    taskHeadId: string,
+    requestOptions: RequestOptions = {},
+  ): Promise<WorkTaskDetailV2 | null> {
+    const encodedTaskHeadId = encodeURIComponent(taskHeadId);
+    try {
+      return await request<WorkTaskDetailV2>(
+        'GET',
+        `/api/work-graph/v2/tasks/${encodedTaskHeadId}`,
+        undefined,
+        requestOptions,
+      );
+    } catch (error) {
+      if (error instanceof AgentHubApiError && (error.status === 404 || error.status === 426)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   return {
     get: <T>(path: string, requestOptions?: RequestOptions) => request<T>('GET', path, undefined, requestOptions),
     post: <T>(path: string, body: unknown, requestOptions?: RequestOptions) => request<T>('POST', path, body, requestOptions),
@@ -173,5 +277,7 @@ export function createAgentHubClient(options: AgentHubClientOptions = {}) {
     putRaw: <T>(path: string, body: BodyInit, requestOptions?: RequestOptions) => requestRaw<T>('PUT', path, body, requestOptions),
     delete: <T>(path: string, requestOptions?: RequestOptions) => request<T>('DELETE', path, undefined, requestOptions),
     getRuntimeProjection,
+    getWorkProjectGraph,
+    getWorkTaskDetail,
   };
 }
