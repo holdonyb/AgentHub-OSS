@@ -313,6 +313,19 @@ Seven new TDD checkpoints complete the next graph layers:
   acceptance, and behavior rollback to the accepted 1.0 projection. A new opt-in
   PostgreSQL case drives two Step writers into one convergent task projection.
 
+Pre-landing self-review then corrected two Evidence Pack defects: an artifact with
+multiple criteria no longer collapses its criterion decisions into one last-write
+state, and artifact-set/review validation now batch-loads verification history instead
+of issuing one query per artifact/criterion. The API exposes the ordered per-criterion
+decisions and derives the artifact-level summary deterministically.
+
+A fresh disposable PostgreSQL 16.15 run exposed and closed three additional gaps that
+SQLite could not reveal: self-referential composite foreign keys are added after their
+unique indexes exist; reflected `IN` checks and partial-index predicates are normalized
+without weakening frozen schema fingerprints; and the concurrent projection test now
+expects the correct initial revision plus two committed transitions. The final schema
+and constraints are unchanged by the DDL ordering correction.
+
 Fresh Work Graph evidence:
 
 - replayed contract/migration/service selection: `187 passed, 2 skipped`;
@@ -332,14 +345,22 @@ Fresh Work Graph evidence:
 - full API after the mixed-version checkpoint: `982 passed, 12 skipped`;
 - holistic SQLite restart/rollback E2E: `1 passed`; the combined E2E/PostgreSQL
   selection reports `1 passed, 3 skipped` without a configured PostgreSQL DSN;
-- PostgreSQL relation and active-run concurrency tests are present and collected,
-  and `psycopg` is now a production API dependency, but both real-PostgreSQL cases
-  remain freshly unexecuted because the local Docker daemon is unavailable.
+- final focused Work Graph/service/API/protocol suite: `219 passed, 5 skipped`;
+- final full API: `985 passed, 13 skipped`;
+- disposable PostgreSQL 16.15 migration and concurrency suite: `45 passed`, covering
+  fresh bootstrap, `0009 -> 0010 -> 0011 -> 0009`, repeated migration, maintenance
+  locking, cycle arbitration, one-active-run arbitration, and parallel Step projection;
+- final shared client core: `11 passed`; Web production build passed; the complete
+  client matrix remains Web `226`, Capacitor/WebView `16`, React Native `221` plus
+  typecheck, Desktop `34` plus build, and Worker CLI/macOS assets `21`.
 
-The next implementation action is the P2A local acceptance report and complete
-compatibility matrix, followed by the P2B workspace/FileRef slice. V2 routes are
-registered but hidden unless both API and canonical-write flags are enabled;
-feature-off 1.0 behavior remains the deployment default.
+The P2A local evidence is recorded in
+[the Work Graph P2A local acceptance report](docs/next/2026-08-13-p2a-local-acceptance.md).
+Its direct implementation/test contract is green; independent pre-landing review and
+all production rollout gates remain open. The next implementation slice is P2B
+workspace/FileRef. V2 routes are registered but hidden unless both API and
+canonical-write flags are enabled; feature-off 1.0 behavior remains the deployment
+default.
 
 UI/UX is an explicit Beta gate. Before Phase 3 implementation, the current Workbench
 must be audited and three visual directions must be evaluated; the selected direction
