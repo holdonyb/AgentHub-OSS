@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-12T05:27:28Z",
+  "generated_at": "2026-08-31T16:08:08Z",
   "project_root": ".",
   "git": {
     "available": true,
-    "branch": "feature/runtime-fabric-v1",
-    "head": "0261682a222ac14abbe95659b2d6af22af1a1b75",
+    "branch": "feature/agenthub-work-os-beta",
+    "head": "14b96783f6fb7cb64de4f6db49246fd99f2e90eb",
     "dirty_paths": []
   },
   "versions": {
@@ -31,11 +31,11 @@ Windows, Linux, and macOS workers discover local sessions and execute scoped wor
 
 ## Current Release Baseline
 
-- Repository main: `1910ee6a06f8bdfd07512ce68038ef7c29e3c883`
+- Repository main: `9aa8abc4d760247197ccbd4eab32eb67be54eeb3`
 - Latest public release: `v1.0.10` at commit
   `613e62a173790f876a03329b388c85eeae78de4c`
 - Repository/package version: `1.0.10`
-- Database migration head: `0009_runtime_fabric_v1` on the P1 feature branch;
+- Database migration head: `0009_runtime_fabric_v1` on the Work OS integration branch;
   production remains at its previously observed unversioned schema
 - P0 baseline date: 2026-08-12
 
@@ -76,8 +76,9 @@ product code or production state:
 - [P1 schema, concurrency, and security contract](docs/next/2026-08-12-p1-runtime-fabric-schema-security.md)
 - [approval-gated P1 implementation plan](docs/superpowers/plans/2026-08-12-runtime-fabric-p1.md)
 
-ADR-0001 Decisions 1–7 were accepted on 2026-08-12 and P1 implementation is active
-in the isolated `feature/runtime-fabric-v1` worktree. The contract separates runtime
+ADR-0001 Decisions 1–7 were accepted on 2026-08-12. The reviewed P1 implementation
+was replayed without conflicts onto `origin/main` at `9aa8abc` in the isolated
+`feature/agenthub-work-os-beta` worktree on 2026-09-01. The contract separates runtime
 generation from worker producer epoch, uses a hashed writer lease, accepts only
 schema/source-authorized events, and defines field-specific state precedence,
 bounded gap handling, mixed-version fallback, and behavior rollback. Product code
@@ -221,6 +222,41 @@ server-owned state mutation also converges under concurrent SQLite and PostgreSQ
 writers. These are local implementation results,
 not substitutes for restored-production, canary, signed-artifact, or real-device
 evidence.
+
+## Work OS Beta Integration
+
+The six-month Work OS Beta program is active in the isolated
+`feature/agenthub-work-os-beta` worktree. The program plan and the Runtime Fabric,
+Work Graph/workspace, Agent Pool/orchestration, and voice/context execution plans
+live under `docs/superpowers/plans/2026-08-31-*.md`.
+
+Runtime Fabric P1 was replayed as its original 14 ordered commits after the current
+main commit, preserving the newer Codex desktop owner bridge. No cherry-pick conflict
+or manual whole-file replacement occurred. All Runtime Fabric and shadow flags remain
+false by default.
+
+Fresh integration evidence on supported Python `3.12.13` and Node `24.19.0`:
+
+- focused Runtime Fabric/worker protocol selection: `250 passed, 4 skipped`;
+- full API: `763 passed, 8 skipped`;
+- Web: `226 passed` plus production build;
+- Capacitor/WebView: `16 passed`;
+- React Native: `221 passed` plus TypeScript typecheck;
+- Desktop: `34 passed` plus TypeScript build;
+- Worker CLI/macOS assets: `21 passed`;
+- shared client core: `9 passed`;
+- release version check: `1.0.10`.
+
+The optional PostgreSQL Runtime Fabric tests were not freshly executed in this
+worktree because no Docker daemon, local PostgreSQL service, or disposable
+`AGENTHUB_TEST_POSTGRES_URL` was available. The earlier P1 evidence records four
+passing PostgreSQL tests, but that evidence is not treated as a fresh integration
+run. Production remains untouched.
+
+The next implementation action is to replay the existing partial Work Graph P2A
+commits onto this verified P1 base, rerun their current contract/migration/service
+tests, and then complete relations, runs, steps, evidence, review, APIs, and the
+P2B workspace/FileRef slice test-first.
 
 ## Release Blockers and Proof Gaps
 
