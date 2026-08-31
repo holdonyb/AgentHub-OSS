@@ -3769,6 +3769,7 @@ class WorkGraphService:
             criterion.get("key") for criterion in criteria if isinstance(criterion, dict)
         }
         verified_keys: set[str] = set()
+        latest_verifications = self._latest_artifact_verifications(evidence)
         for item in evidence:
             if (
                 not item.hash_verified_at_creation
@@ -3776,40 +3777,30 @@ class WorkGraphService:
             ):
                 continue
             for criterion_key in json.loads(item.criterion_keys_json):
-                latest = self.db.scalar(
-                    select(WorkArtifactVerification)
-                    .where(
-                        WorkArtifactVerification.space_id == space_id,
-                        WorkArtifactVerification.artifact_evidence_id
-                        == item.artifact_evidence_id,
-                        WorkArtifactVerification.criterion_key == criterion_key,
-                        WorkArtifactVerification.artifact_sha256 == item.sha256,
-                        WorkArtifactVerification.criterion_snapshot_digest
-                        == run.criterion_snapshot_digest,
-                    )
-                    .order_by(WorkArtifactVerification.sequence.desc())
+                latest = latest_verifications.get(
+                    (item.artifact_evidence_id, criterion_key)
                 )
-                if latest is not None and latest.decision == "criterion_verified":
+                if (
+                    latest is not None
+                    and latest.artifact_sha256 == item.sha256
+                    and latest.criterion_snapshot_digest
+                    == run.criterion_snapshot_digest
+                    and latest.decision == "criterion_verified"
+                ):
                     verified_keys.add(criterion_key)
         if not required_keys.issubset(verified_keys):
             raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_UNVERIFIED")
 
     def _artifact_set_digest(self, evidence: list[WorkArtifactEvidence]) -> str:
         material: list[dict[str, object]] = []
+        latest_verifications = self._latest_artifact_verifications(evidence)
         for item in sorted(
             evidence, key=lambda value: value.artifact_evidence_id.encode("utf-8")
         ):
             decisions: list[dict[str, object]] = []
             for criterion_key in json.loads(item.criterion_keys_json):
-                latest = self.db.scalar(
-                    select(WorkArtifactVerification)
-                    .where(
-                        WorkArtifactVerification.space_id == item.space_id,
-                        WorkArtifactVerification.artifact_evidence_id
-                        == item.artifact_evidence_id,
-                        WorkArtifactVerification.criterion_key == criterion_key,
-                    )
-                    .order_by(WorkArtifactVerification.sequence.desc())
+                latest = latest_verifications.get(
+                    (item.artifact_evidence_id, criterion_key)
                 )
                 if latest is not None:
                     decisions.append({
@@ -3824,6 +3815,33 @@ class WorkGraphService:
                 "effective_verifications": decisions,
             })
         return canonical_sha256(material)
+
+    def _latest_artifact_verifications(
+        self, evidence: list[WorkArtifactEvidence]
+    ) -> dict[tuple[str, str], WorkArtifactVerification]:
+        if not evidence:
+            return {}
+        space_ids = {item.space_id for item in evidence}
+        if len(space_ids) != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_MISMATCH")
+        evidence_ids = [item.artifact_evidence_id for item in evidence]
+        latest: dict[tuple[str, str], WorkArtifactVerification] = {}
+        for verification in self.db.scalars(
+            select(WorkArtifactVerification)
+            .where(
+                WorkArtifactVerification.space_id == evidence[0].space_id,
+                WorkArtifactVerification.artifact_evidence_id.in_(evidence_ids),
+            )
+            .order_by(
+                WorkArtifactVerification.sequence.asc(),
+                WorkArtifactVerification.created_at.asc(),
+                WorkArtifactVerification.artifact_verification_id.asc(),
+            )
+        ):
+            latest[
+                (verification.artifact_evidence_id, verification.criterion_key)
+            ] = verification
+        return latest
 
     def _project_review_to_legacy(self, head: WorkTaskHead, task_id: str) -> None:
         legacy = self.db.scalar(

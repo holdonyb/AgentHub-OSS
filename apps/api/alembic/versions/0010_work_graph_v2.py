@@ -124,7 +124,7 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("source_classification IN ('created', 'adopted', 'edited', 'reconciled')", name="ck_work_task_revisions_source"),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_task_revisions_head"),
         _tenant_fk("project_id", "work_projects", "project_id", "fk_work_task_revisions_project"),
-        _tenant_fk("predecessor_task_revision_id", "work_task_revisions", "task_revision_id", "fk_work_task_revisions_predecessor"),
+        _tenant_fk("predecessor_task_revision_id", "work_task_revisions", "task_revision_id", "fk_work_task_revisions_predecessor", use_alter=True),
     )
     sa.Index("uq_work_task_revisions_space_revision", task_revisions.c.space_id, task_revisions.c.task_revision_id, unique=True)
     sa.Index("uq_work_task_revisions_head_number", task_revisions.c.space_id, task_revisions.c.task_head_id, task_revisions.c.revision_number, unique=True)
@@ -178,7 +178,7 @@ def _build_metadata() -> sa.MetaData:
         _tenant_fk("project_id", "work_projects", "project_id", "fk_work_runs_project"),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_runs_head"),
         _tenant_fk("task_revision_id", "work_task_revisions", "task_revision_id", "fk_work_runs_task_revision"),
-        _tenant_fk("predecessor_run_id", "work_runs", "run_id", "fk_work_runs_predecessor"),
+        _tenant_fk("predecessor_run_id", "work_runs", "run_id", "fk_work_runs_predecessor", use_alter=True),
     )
     sa.Index("uq_work_runs_space_run", runs.c.space_id, runs.c.run_id, unique=True)
     sa.Index("uq_work_runs_task_revision", runs.c.space_id, runs.c.task_head_id, runs.c.revision, unique=True)
@@ -260,7 +260,7 @@ def _build_metadata() -> sa.MetaData:
             ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
             name="fk_work_execution_links_step",
         ),
-        _tenant_fk("predecessor_execution_link_id", "work_execution_links", "execution_link_id", "fk_work_execution_links_predecessor"),
+        _tenant_fk("predecessor_execution_link_id", "work_execution_links", "execution_link_id", "fk_work_execution_links_predecessor", use_alter=True),
     )
     sa.Index("uq_work_execution_links_space_link", execution_links.c.space_id, execution_links.c.execution_link_id, unique=True)
     sa.Index("uq_work_execution_links_run_step_link", execution_links.c.space_id, execution_links.c.run_id, execution_links.c.step_id, execution_links.c.execution_link_id, unique=True)
@@ -298,7 +298,7 @@ def _build_metadata() -> sa.MetaData:
             ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
             name="fk_work_checkpoints_step",
         ),
-        _tenant_fk("predecessor_checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_checkpoints_predecessor"),
+        _tenant_fk("predecessor_checkpoint_id", "work_checkpoints", "checkpoint_id", "fk_work_checkpoints_predecessor", use_alter=True),
         sa.ForeignKeyConstraint(
             ["space_id", "run_id", "step_id", "execution_link_id"],
             ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"],
@@ -410,8 +410,8 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("length(artifact_set_digest) = 64", name="ck_work_review_decisions_artifact_digest"),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_review_decisions_head"),
         _tenant_fk("run_id", "work_runs", "run_id", "fk_work_review_decisions_run"),
-        _tenant_fk("proposal_id", "work_review_decisions", "review_decision_id", "fk_work_review_decisions_proposal"),
-        _tenant_fk("predecessor_review_decision_id", "work_review_decisions", "review_decision_id", "fk_work_review_decisions_predecessor"),
+        _tenant_fk("proposal_id", "work_review_decisions", "review_decision_id", "fk_work_review_decisions_proposal", use_alter=True),
+        _tenant_fk("predecessor_review_decision_id", "work_review_decisions", "review_decision_id", "fk_work_review_decisions_predecessor", use_alter=True),
         _tenant_fk("task_revision_id", "work_task_revisions", "task_revision_id", "fk_work_review_decisions_task_revision"),
     )
     sa.Index("uq_work_review_decisions_space_decision", review_decisions.c.space_id, review_decisions.c.review_decision_id, unique=True)
@@ -485,7 +485,7 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("length(criterion_snapshot_digest) = 64", name="ck_work_artifact_verifications_criterion_digest"),
         sa.CheckConstraint("decision IN ('criterion_verified', 'rejected')", name="ck_work_artifact_verifications_decision"),
         _tenant_fk("artifact_evidence_id", "work_artifact_evidence", "artifact_evidence_id", "fk_work_artifact_verifications_evidence"),
-        _tenant_fk("predecessor_artifact_verification_id", "work_artifact_verifications", "artifact_verification_id", "fk_work_artifact_verifications_predecessor"),
+        _tenant_fk("predecessor_artifact_verification_id", "work_artifact_verifications", "artifact_verification_id", "fk_work_artifact_verifications_predecessor", use_alter=True),
     )
     sa.Index("uq_work_artifact_verifications_space_verification", artifact_verifications.c.space_id, artifact_verifications.c.artifact_verification_id, unique=True)
     sa.Index("uq_work_artifact_verifications_sequence", artifact_verifications.c.space_id, artifact_verifications.c.artifact_evidence_id, artifact_verifications.c.criterion_key, artifact_verifications.c.sequence, unique=True)
@@ -566,7 +566,7 @@ def _build_metadata() -> sa.MetaData:
         sa.CheckConstraint("length(source_sha256) = 64", name="ck_work_adoption_items_source_sha256"),
         sa.CheckConstraint("outcome IN ('adopted', 'no_op', 'reconciled', 'quarantined')", name="ck_work_adoption_items_outcome"),
         _tenant_fk("adoption_run_id", "work_adoption_runs", "adoption_run_id", "fk_work_adoption_items_run"),
-        _tenant_fk("predecessor_adoption_item_id", "work_adoption_items", "adoption_item_id", "fk_work_adoption_items_predecessor"),
+        _tenant_fk("predecessor_adoption_item_id", "work_adoption_items", "adoption_item_id", "fk_work_adoption_items_predecessor", use_alter=True),
         _tenant_fk("task_head_id", "work_task_heads", "task_head_id", "fk_work_adoption_items_head"),
     )
     sa.Index("uq_work_adoption_items_space_item", adoption_items.c.space_id, adoption_items.c.adoption_item_id, unique=True)
@@ -630,19 +630,19 @@ EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
     "postgresql": {
         "work_adoption_items": "a68e5cc9069aba77ef725d181c2e2b70145120319bc8e62e746e86a7e142dec9",
         "work_adoption_runs": "b68de638b897d2f8b609c1a8a775efc5c62e879a748c33f8f24cd8154a0e2a1f",
-        "work_artifact_evidence": "c818a0bcacfb06ed2697ccca375eb1030116a68662a87683a24710282ace0044",
+        "work_artifact_evidence": "70e275a77469df5bd751335b6007232ae08b9af216f3b68784824e279bfd69df",
         "work_artifact_verifications": "0210a96f032dc353ec88b77d38b22f9f6f815ccd37cd970a508b303e9b1155a7",
-        "work_checkpoints": "77c218b6fd18a4f756968431ca090f4e2f1c65dcc0599df53a5f32ccb472d2c5",
-        "work_execution_links": "428c0700157a968769be3b5abdd3d17a0559bc27f019ca394153f812f4e1606d",
+        "work_checkpoints": "179083a912bc785016cf4d005006c440e235feab34f0c34e16f2378067420d6a",
+        "work_execution_links": "268b28ca18a524bc70d23f078ad2a6c94d3e5d60943cef4535b297f2f8589644",
         "work_handoff_receipts": "f998b3af2f1a6f990931f333e1d93e52a60d6aa1c98140652e8ada6a37f0228f",
-        "work_handoffs": "86194f14e610b10102f7a9d2e9b2d61fae18b3a70acf28eaea8f6941644dcd75",
+        "work_handoffs": "98939163b9ee685b6bec9e5593fd0f580cb3ffa6dbbbf47e81a519a5d4775689",
         "work_mutation_receipts": "2cc396012c257be13a0eaa26328efb8e42a3d4c38882df2c8653527b06f28abb",
         "work_projects": "b99c4dd40032b0252d565b3c178c71e5426f9f054eac84d34b94d3c3c6c19552",
         "work_review_decisions": "7c7c17788292ac0f2e999de8f2f27ac9fdb42ef82e8406c31f11af1bc32290bd",
         "work_runs": "7c9fe492b3c5253e343dd4cb5d80e648d8348b454538d2aa525cac61e49755b3",
         "work_shadow_comparisons": "866fe3fbfd318ca9ea68bb70349252e37875c51ea107c17e3e85dddf786c32f8",
         "work_step_dependencies": "d00c712d5ea00292636cc7373b27451d5602a508e15c13e336481b46fbeba133",
-        "work_steps": "4007cbe57b39203a6261b66336b5cc6f7b0e5c67360a1947ce1fd8d29a19442e",
+        "work_steps": "bb997b46422792900d8081b7184f07a80c49143aa85ef4f71d6f1b4125e549b1",
         "work_task_heads": "c4895470936f4fb5e3253303ebec367d9d425e0c67aac2bc01d5cb3b9a8208e7",
         "work_task_relations": "b024f9d8ff2dd1a5abab54e37fccfaaf39039685f5d81321081098a2187933a9",
         "work_task_revisions": "bc5792376979f0199e8094cea053d073da1b4a2efc2aa0ba4024f10f3b653014",
@@ -657,6 +657,11 @@ def _normalized_sql(value: object | None) -> str | None:
     normalized = re.sub(r"::(?:character varying|timestamp without time zone|text|integer|boolean)", "", normalized)
     normalized = "".join(normalized.split())
     normalized = re.sub(r"\(([a-z_][a-z0-9_.]*)\)", r"\1", normalized)
+    normalized = re.sub(
+        r"([a-z_][a-z0-9_.]*)=any\(array\[(.*?)\]\[\]\)",
+        r"\1in(\2)",
+        normalized,
+    )
     while normalized.startswith("(") and normalized.endswith(")"):
         depth = 0
         encloses_all = True
@@ -683,7 +688,10 @@ def _canonical_index_sql(value: object | None) -> str | None:
         "",
         raw,
     )
-    return _normalized_sql(body)
+    normalized = _normalized_sql(body)
+    if normalized is None:
+        return None
+    return re.sub(r"where\(([^()]*)\)$", r"where\1", normalized)
 
 
 def _shape_digest(shape: dict[str, object]) -> str:

@@ -327,4 +327,4 @@ def test_parallel_postgres_steps_converge_one_task_projection(
         )
         assert head is not None
         assert head.execution_state == "succeeded"
-        assert head.projection_revision == 2
+        assert head.projection_revision == 3

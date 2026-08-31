@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import Base, create_db_engine, create_session_local
@@ -21,6 +21,7 @@ from app.models import (
     Space,
     WorkProject,
     WorkCheckpoint,
+    WorkArtifactEvidence,
     WorkRun,
     WorkReviewDecision,
     WorkTaskHead,
@@ -230,6 +231,47 @@ def test_handoff_receipt_requires_exact_envelope_digest(
         db.commit()
 
     assert replay == accepted
+
+
+def test_artifact_set_digest_batches_verification_reads(
+    evidence_session_factory: sessionmaker[Session],
+) -> None:
+    with evidence_session_factory() as db:
+        run, step_id, link = _active_execution(db)
+        checkpoint = _checkpoint(db, run, step_id, link)
+        service = WorkGraphService(db)
+        _attach_evidence(
+            db, service, run, step_id, link, checkpoint.checkpoint_id,
+            "artifact-batch-one", "First evidence.", "mut-batch-one",
+        )
+        _attach_evidence(
+            db, service, run, step_id, link, checkpoint.checkpoint_id,
+            "artifact-batch-two", "Second evidence.", "mut-batch-two",
+        )
+        evidence = list(
+            db.scalars(
+                select(WorkArtifactEvidence).where(
+                    WorkArtifactEvidence.run_id == run.run_id
+                )
+            )
+        )
+        statements: list[str] = []
+
+        def capture_statement(*args: object) -> None:
+            statements.append(str(args[2]))
+
+        assert db.bind is not None
+        event.listen(db.bind, "before_cursor_execute", capture_statement)
+        try:
+            service._artifact_set_digest(evidence)
+        finally:
+            event.remove(db.bind, "before_cursor_execute", capture_statement)
+
+    verification_reads = [
+        statement for statement in statements
+        if "FROM work_artifact_verifications" in statement
+    ]
+    assert len(verification_reads) == 1
 
 
 def test_stale_review_cannot_accept_new_artifact_set(

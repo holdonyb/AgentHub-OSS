@@ -458,7 +458,7 @@ def get_task_detail(
         )
         .all()
     }
-    latest_verifications: dict[str, WorkArtifactVerification] = {}
+    latest_verifications: dict[tuple[str, str], WorkArtifactVerification] = {}
     for verification in (
         db.query(WorkArtifactVerification)
         .filter(
@@ -467,14 +467,46 @@ def get_task_detail(
                 [item.artifact_evidence_id for item in evidence]
             ),
         )
-        .order_by(WorkArtifactVerification.created_at.asc())
+        .order_by(
+            WorkArtifactVerification.sequence.asc(),
+            WorkArtifactVerification.created_at.asc(),
+            WorkArtifactVerification.artifact_verification_id.asc(),
+        )
         .all()
     ):
-        latest_verifications[verification.artifact_evidence_id] = verification
+        latest_verifications[
+            (verification.artifact_evidence_id, verification.criterion_key)
+        ] = verification
     evidence_items: list[dict[str, object]] = []
     for item in evidence:
-        latest = latest_verifications.get(item.artifact_evidence_id)
         artifact = artifacts.get(item.artifact_id)
+        criterion_keys = json.loads(item.criterion_keys_json)
+        criterion_verifications = []
+        for criterion_key in criterion_keys:
+            latest = latest_verifications.get(
+                (item.artifact_evidence_id, criterion_key)
+            )
+            if latest is not None:
+                criterion_verifications.append({
+                    "criterion_key": criterion_key,
+                    "decision": latest.decision,
+                    "sequence": latest.sequence,
+                })
+        decisions = {
+            verification["criterion_key"]: verification["decision"]
+            for verification in criterion_verifications
+        }
+        if "rejected" in decisions.values():
+            verification_state = "rejected"
+        elif criterion_keys and all(
+            decisions.get(criterion_key) == "criterion_verified"
+            for criterion_key in criterion_keys
+        ):
+            verification_state = "criterion_verified"
+        elif item.hash_verified_at_creation:
+            verification_state = "hash_verified"
+        else:
+            verification_state = "unverified"
         evidence_items.append({
             "artifact_evidence_id": item.artifact_evidence_id,
             "artifact_id": item.artifact_id,
@@ -483,11 +515,9 @@ def get_task_detail(
             "mime_type": item.mime_type,
             "byte_size": item.byte_size,
             "sha256": item.sha256,
-            "criterion_keys": json.loads(item.criterion_keys_json),
-            "verification_state": (
-                latest.decision if latest is not None
-                else "hash_verified" if item.hash_verified_at_creation else "unverified"
-            ),
+            "criterion_keys": criterion_keys,
+            "criterion_verifications": criterion_verifications,
+            "verification_state": verification_state,
         })
     reviews = (
         db.query(WorkReviewDecision)

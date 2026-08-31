@@ -187,7 +187,11 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
         {
             "key": "tests-pass", "text": "Focused tests pass",
             "verification_contract": "manual_review",
-        }
+        },
+        {
+            "key": "review-clear", "text": "Review evidence is clear",
+            "verification_contract": "manual_review",
+        },
     ]
     with session_local() as db:
         db.add_all(
@@ -395,7 +399,7 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
             "mime_type": "text/markdown",
             "byte_size": len(evidence_body.encode("utf-8")),
             "sha256": hashlib.sha256(evidence_body.encode("utf-8")).hexdigest(),
-            "criterion_keys": ["tests-pass"],
+            "criterion_keys": ["review-clear", "tests-pass"],
         },
     )
     assert evidence.status_code == 200, evidence.text
@@ -410,6 +414,18 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
         },
     )
     assert verification.status_code == 200, verification.text
+    second_verification = enabled_work_graph_client.post(
+        f"/api/work-graph/v2/evidence/{evidence.json()['artifact_evidence_id']}/verify",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-verify-review-clear",
+            "criterion_key": "review-clear",
+            "predecessor_artifact_verification_id": None, "sequence": 1,
+            "decision": "criterion_verified",
+            "reason_classification": "manual_review",
+        },
+    )
+    assert second_verification.status_code == 200, second_verification.text
     proposal = enabled_work_graph_client.post(
         "/api/internal/work-graph/v2/completion-proposals",
         headers=worker_headers,
@@ -445,6 +461,10 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
     assert detail.json()["checkpoints"][0]["envelope_sha256"]
     assert detail.json()["handoffs"][0]["receipt_decision"] == "accepted"
     assert detail.json()["evidence"][0]["verification_state"] == "criterion_verified"
+    assert detail.json()["evidence"][0]["criterion_verifications"] == [
+        {"criterion_key": "review-clear", "decision": "criterion_verified", "sequence": 1},
+        {"criterion_key": "tests-pass", "decision": "criterion_verified", "sequence": 1},
+    ]
     assert detail.json()["task"]["review_state"] == "accepted"
     with session_local() as db:
         job = db.scalar(select(Job).where(Job.job_id == "job-api-bind"))

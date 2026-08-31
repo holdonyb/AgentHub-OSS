@@ -339,6 +339,7 @@ class WorkArtifactEvidenceV2(BaseModel):
     byte_size: int = Field(ge=0)
     sha256: str
     criterion_keys: list[str] = Field(default_factory=list)
+    criterion_verifications: list[dict[str, Any]] = Field(default_factory=list)
     verification_state: Literal[
         "unverified", "hash_verified", "criterion_verified", "rejected"
     ]

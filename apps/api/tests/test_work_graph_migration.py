@@ -487,6 +487,28 @@ def test_new_graph_references_use_tenant_composite_foreign_keys() -> None:
     assert Base.metadata.tables["work_handoffs"].c.source_checkpoint_id.nullable is False
 
 
+def test_self_referential_tenant_foreign_keys_are_deferred_until_indexes_exist() -> None:
+    expected_names = {
+        "fk_work_task_revisions_predecessor",
+        "fk_work_runs_predecessor",
+        "fk_work_execution_links_predecessor",
+        "fk_work_checkpoints_predecessor",
+        "fk_work_review_decisions_proposal",
+        "fk_work_review_decisions_predecessor",
+        "fk_work_artifact_verifications_predecessor",
+        "fk_work_adoption_items_predecessor",
+    }
+    observed = {
+        constraint.name: constraint.use_alter
+        for table_name in WORK_GRAPH_TABLES
+        for constraint in Base.metadata.tables[table_name].constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+        and constraint.referred_table is Base.metadata.tables[table_name]
+    }
+
+    assert observed == {name: True for name in expected_names}
+
+
 def test_stable_uniques_partial_indexes_and_checks_are_declared() -> None:
     assert "uq_work_task_heads_space_task" in _index_names("work_task_heads")
     assert "uq_work_task_relations_logical" in _index_names("work_task_relations")
@@ -1490,19 +1512,17 @@ def test_postgresql_real_migration_matrix_requires_opt_in(
         Base.metadata.drop_all(engine)
         with engine.begin() as connection:
             connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
-            connection.execute(text("DROP TABLE IF EXISTS p2a_migration_marker"))
 
     try:
-        # A harmless marker bypasses env.py's empty-database create_all shortcut so
-        # the complete real Alembic chain executes on a fresh disposable database.
+        # Exercise the actual empty-database bootstrap path. Historical migrations
+        # before the supported 0009 baseline are not a production bootstrap path.
         clean()
-        with engine.begin() as connection:
-            connection.execute(text("CREATE TABLE p2a_migration_marker (id INTEGER PRIMARY KEY)"))
         command.upgrade(config, "head")
         assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
         command.downgrade(config, "0009_runtime_fabric_v1")
         command.upgrade(config, "0010_work_graph_v2")
         command.upgrade(config, "0010_work_graph_v2")
+        command.upgrade(config, "head")
         command.downgrade(config, "0009_runtime_fabric_v1")
         assert not (WORK_GRAPH_TABLES & set(inspect(engine).get_table_names()))
 

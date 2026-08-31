@@ -402,6 +402,11 @@ export interface WorkArtifactEvidenceV2 {
   byte_size: number;
   sha256: string;
   criterion_keys: string[];
+  criterion_verifications: Array<{
+    criterion_key: string;
+    decision: 'criterion_verified' | 'rejected';
+    sequence: number;
+  }>;
   verification_state: 'unverified' | 'hash_verified' | 'criterion_verified' | 'rejected';
 }
 
