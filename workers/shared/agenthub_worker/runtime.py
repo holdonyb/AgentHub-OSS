@@ -284,7 +284,12 @@ class WorkerRuntime:
             try:
                 self.client.complete_job(
                     job_id,
-                    execute_job(job, client=self._runtime_aware_client, worker_id=self.worker_id),
+                    execute_job(
+                        job,
+                        client=self._runtime_aware_client,
+                        worker_id=self.worker_id,
+                        registered_workspace_roots=tuple(self.workspace_roots),
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
                 self.client.fail_job(job_id, str(exc))
@@ -292,7 +297,12 @@ class WorkerRuntime:
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         try:
-            result = execute_job(job, client=self._runtime_aware_client, worker_id=self.worker_id)
+            result = execute_job(
+                job,
+                client=self._runtime_aware_client,
+                worker_id=self.worker_id,
+                registered_workspace_roots=tuple(self.workspace_roots),
+            )
         except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:
                 self.client.fail_job(job_id, str(exc))

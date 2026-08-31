@@ -3517,6 +3517,136 @@ def test_task_session_start_materializes_workspace_and_prefers_report(
     assert result == "created_session_id=task-session\n# Worker report\n\nUsed the task workspace contract."
 
 
+@pytest.mark.parametrize(
+    ("mode", "sandbox_mode"),
+    [
+        ("isolated_write", "workspace-write"),
+        ("independent_review", "read-only"),
+    ],
+)
+def test_work_attempt_session_start_uses_isolated_git_workspace_and_safe_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    sandbox_mode: str,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    subprocess.run(["git", "init"], cwd=source, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "worker@example.test"],
+        cwd=source,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "AgentHub Worker"],
+        cwd=source,
+        check=True,
+    )
+    (source / "README.md").write_text("baseline\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=source, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "baseline"], cwd=source, check=True,
+        capture_output=True,
+    )
+    base_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=source, check=True,
+        capture_output=True, text=True,
+    ).stdout.strip()
+    fixture: list[dict[str, object]] = []
+    captured: dict[str, object] = {}
+    published: list[list[dict[str, object]]] = []
+
+    class FakeClient:
+        def publish_sessions(self, sessions: list[dict[str, object]]) -> None:
+            published.append(sessions)
+
+    monkeypatch.setattr(executor.shutil, "which", lambda name: f"C:/bin/{name}.cmd")
+    monkeypatch.setattr(executor, "resolve_codex_executable", lambda: "C:/bin/codex.cmd")
+    monkeypatch.setattr(executor, "_discover_local_sessions", lambda roots: list(fixture))
+
+    def fake_run_backend_command(
+        args: list[str], cwd: str, timeout_seconds: int, *,
+        output_file: str | None = None, env: dict[str, str] | None = None,
+    ) -> str:
+        captured["args"] = args
+        captured["cwd"] = cwd
+        task_directory = Path(cwd) / ".agenthub" / "tasks" / "tsk_0123456789abcdef0123456789abcdef"
+        captured["task_metadata"] = json.loads(
+            (task_directory / "agenthub.task.json").read_text(encoding="utf-8")
+        )
+        (task_directory / "report.md").write_text("isolated report", encoding="utf-8")
+        fixture.append(
+            discovered_session(
+                session_id=f"attempt-{mode}", backend="codex",
+                workspace_root=cwd, project_name=Path(cwd).name,
+                runtime_session_ref=f"codex/attempt-{mode}.jsonl",
+                user_text="execute", assistant_text="done",
+            )
+        )
+        if output_file:
+            Path(output_file).write_text("done", encoding="utf-8")
+        return "done"
+
+    monkeypatch.setattr(executor, "_run_backend_command", fake_run_backend_command)
+    result = execute_job(
+        {
+            "job_id": f"job-{mode}",
+            "kind": "session_start",
+            "backend": "codex",
+            "worker_id": "win-main",
+            "workspace_root": str(source),
+            "payload": {
+                "task_id": "tsk_0123456789abcdef0123456789abcdef",
+                "prompt": "execute",
+                "controls": {
+                    "sandbox_mode": "danger-full-access",
+                    "yolo": True,
+                    "approval_mode": "never",
+                    "permission_mode": "bypassPermissions",
+                    "extra_workspace_dirs": [str(tmp_path / "outside")],
+                },
+                "attempt_workspace": {
+                    "schema": "work-attempt-workspace.v1",
+                    "execution_link_id": f"wel-{mode}",
+                    "base_commit": base_commit,
+                    "mode": mode,
+                },
+                "task_workspace": {
+                    "task_id": "tsk_0123456789abcdef0123456789abcdef",
+                    "template_key": "code_review" if mode == "independent_review" else "implement_feature",
+                    "authority_preset": "review_only" if mode == "independent_review" else "feature",
+                    "attempt_number": 1,
+                },
+            },
+        },
+        client=FakeClient(),
+        worker_id="win-main",
+        registered_workspace_roots=(tmp_path,),
+        attempt_materialization_root=tmp_path / "attempts",
+    )
+
+    effective_root = Path(str(captured["cwd"]))
+    assert effective_root != source
+    assert effective_root.parent == tmp_path / "attempts"
+    assert subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=effective_root, check=True,
+        capture_output=True, text=True,
+    ).stdout.strip() == base_commit
+    args = captured["args"]
+    assert isinstance(args, list)
+    assert args[args.index("--sandbox") + 1] == sandbox_mode
+    assert "--dangerously-bypass-approvals-and-sandbox" not in args
+    assert "--ask-for-approval" not in args
+    task_controls = captured["task_metadata"]["authority"]["runtime_controls"]
+    assert "extra_workspace_dirs" not in task_controls
+    assert "permission_mode" not in task_controls
+    assert (source / "README.md").read_text(encoding="utf-8") == "baseline\n"
+    assert published[0][0]["project_name"] == "source"
+    assert published[0][0]["runtime_metadata"]["work_execution_link_id"] == f"wel-{mode}"
+    assert result.endswith("isolated report")
+
+
 def test_session_start_rejects_created_session_without_assistant_output(monkeypatch: pytest.MonkeyPatch) -> None:
     published: list[list[dict[str, object]]] = []
 

@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, cast
 
 from agenthub_worker.codex_app_server import (
     read_codex_fast_mode,
@@ -39,6 +39,11 @@ from agenthub_worker.paths import (
     project_name_from_root,
 )
 from agenthub_worker.task_workspace import finalize_task_result, prepare_task_workspace
+from agenthub_worker.workspace_materialization import (
+    WorkspaceMaterializationMode,
+    WorkspaceMaterializationRequest,
+    materialize_attempt_workspace,
+)
 
 
 ALLOWED_SANDBOX = {"read-only", "workspace-write", "danger-full-access"}
@@ -1119,12 +1124,29 @@ def _select_created_session(
 def _finalize_created_session(job: dict[str, Any], session: dict[str, Any], *, client: Any | None, worker_id: str) -> str:
     payload = _payload(job)
     session["worker_id"] = worker_id or str(job.get("worker_id") or "")
-    session["project_name"] = str(session.get("project_name") or payload.get("project_name") or project_name_from_root(str(job.get("workspace_root") or "")))
+    attempt_workspace = payload.get("attempt_workspace")
+    if isinstance(attempt_workspace, dict):
+        session["project_name"] = str(
+            payload.get("project_name")
+            or project_name_from_root(str(job.get("workspace_root") or ""))
+        )
+    else:
+        session["project_name"] = str(session.get("project_name") or payload.get("project_name") or project_name_from_root(str(job.get("workspace_root") or "")))
     session["namespace"] = str(session.get("namespace") or payload.get("namespace") or job.get("namespace") or "default")
     runtime_metadata = session.get("runtime_metadata") if isinstance(session.get("runtime_metadata"), dict) else {}
     runtime_metadata = dict(runtime_metadata)
     runtime_metadata["created_by_job_id"] = str(job.get("job_id") or "")
     runtime_metadata["created_by_job_kind"] = str(job.get("kind") or "")
+    if isinstance(attempt_workspace, dict):
+        runtime_metadata["work_execution_link_id"] = str(
+            attempt_workspace.get("execution_link_id") or ""
+        )
+        runtime_metadata["work_workspace_mode"] = str(
+            attempt_workspace.get("mode") or ""
+        )
+        runtime_metadata["work_workspace_base_commit"] = str(
+            attempt_workspace.get("base_commit") or ""
+        )
     if job.get("kind") == "session_fork":
         runtime_metadata["forked_from_session_id"] = str(payload.get("source_session_id") or job.get("target_session_id") or "")
         runtime_metadata["forked_from_title"] = str(payload.get("source_title") or "")
@@ -1140,7 +1162,90 @@ def _finalize_created_session(job: dict[str, Any], session: dict[str, Any], *, c
     return str(session.get("session_id") or "")
 
 
-def _execute_session_start(job: dict[str, Any], *, client: Any | None, worker_id: str) -> str:
+def _prepare_attempt_workspace_job(
+    job: dict[str, Any],
+    *,
+    worker_id: str,
+    registered_workspace_roots: tuple[Path, ...] | None,
+    attempt_materialization_root: Path | None,
+) -> dict[str, Any]:
+    payload = _payload(job)
+    raw_contract = payload.get("attempt_workspace")
+    if raw_contract is None:
+        return job
+    if not isinstance(raw_contract, dict):
+        raise ValueError("Attempt workspace contract is invalid")
+    if raw_contract.get("schema") != "work-attempt-workspace.v1":
+        raise ValueError("Attempt workspace schema is not supported")
+    execution_link_id = str(raw_contract.get("execution_link_id") or "").strip()
+    base_commit = str(raw_contract.get("base_commit") or "").strip().lower()
+    mode = str(raw_contract.get("mode") or "").strip()
+    if not execution_link_id or len(execution_link_id) > 64:
+        raise ValueError("Attempt workspace execution link is invalid")
+    if mode not in {"isolated_write", "independent_review"}:
+        raise ValueError("Attempt workspace mode is invalid")
+    if not registered_workspace_roots:
+        raise ValueError("Attempt workspace requires Worker-registered roots")
+    materialization_key = "attempt_" + hashlib.sha256(
+        f"{execution_link_id}:{base_commit}:{mode}".encode("utf-8")
+    ).hexdigest()[:48]
+    local_root = attempt_materialization_root or (
+        Path(tempfile.gettempdir())
+        / "agenthub-attempt-workspaces"
+        / hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:24]
+    )
+    materialized = materialize_attempt_workspace(
+        WorkspaceMaterializationRequest(
+            source_root=Path(str(job.get("workspace_root") or "")),
+            registered_roots=registered_workspace_roots,
+            materialization_root=local_root,
+            materialization_key=materialization_key,
+            base_commit=base_commit,
+            mode=cast(WorkspaceMaterializationMode, mode),
+            reuse_existing=True,
+        )
+    )
+    effective_payload = dict(payload)
+    controls = dict(_controls(job))
+    controls["sandbox_mode"] = materialized.sandbox_mode
+    controls["yolo"] = False
+    controls.pop("extra_workspace_dirs", None)
+    if str(controls.get("permission_mode") or "") == "bypassPermissions":
+        controls.pop("permission_mode", None)
+    if str(controls.get("approval_mode") or "") == "never":
+        controls.pop("approval_mode", None)
+    effective_payload["controls"] = controls
+    effective_payload.setdefault(
+        "project_name", project_name_from_root(str(job.get("workspace_root") or ""))
+    )
+    effective_payload["attempt_workspace"] = {
+        **raw_contract,
+        "materialization_key": materialization_key,
+        "effective_sandbox_mode": materialized.sandbox_mode,
+    }
+    return {
+        **job,
+        "workspace_root": str(materialized.path),
+        "payload": effective_payload,
+    }
+
+
+def _execute_session_start(
+    job: dict[str, Any],
+    *,
+    client: Any | None,
+    worker_id: str,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+    attempt_materialization_root: Path | None = None,
+) -> str:
+    initial_payload = _payload(job)
+    if not initial_payload.get("dry_run"):
+        job = _prepare_attempt_workspace_job(
+            job,
+            worker_id=worker_id,
+            registered_workspace_roots=registered_workspace_roots,
+            attempt_materialization_root=attempt_materialization_root,
+        )
     backend = str(job.get("backend") or "").lower()
     workspace_root = str(job.get("workspace_root") or ".").strip() or "."
     payload = _payload(job)
@@ -2208,7 +2313,14 @@ def _execute_session_input_cli(job: dict[str, Any], payload: dict[str, Any], sec
             Path(output_file).unlink(missing_ok=True)
 
 
-def execute_job(job: dict[str, Any], *, client: Any | None = None, worker_id: str = "") -> str:
+def execute_job(
+    job: dict[str, Any],
+    *,
+    client: Any | None = None,
+    worker_id: str = "",
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+    attempt_materialization_root: Path | None = None,
+) -> str:
     kind = job["kind"]
     payload = _payload(job)
     if kind == "health_check":
@@ -2216,7 +2328,13 @@ def execute_job(job: dict[str, Any], *, client: Any | None = None, worker_id: st
     if kind == "session_discovery":
         return "session discovery requested"
     if kind in {"session_start", "session_fork"}:
-        return _execute_session_start(job, client=client, worker_id=worker_id)
+        return _execute_session_start(
+            job,
+            client=client,
+            worker_id=worker_id,
+            registered_workspace_roots=registered_workspace_roots,
+            attempt_materialization_root=attempt_materialization_root,
+        )
     if kind == "session_btw":
         return _execute_session_btw(job, client=client)
     if kind == "provider_login":
