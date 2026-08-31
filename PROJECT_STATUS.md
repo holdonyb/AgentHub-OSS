@@ -272,7 +272,7 @@ the verified P1 base. Its pure contract, additive `0010`/`0011` migrations, ORM
 schema, Project CRUD, mutation receipts, and bounded historical adoption are now
 part of this integration branch.
 
-Three new TDD checkpoints complete the next graph layers:
+Four new TDD checkpoints complete the next graph layers:
 
 - `ab04f93` adds tenant/project-scoped `parent`, `blocks`, and canonical `related`
   relations; project `graph_version` serializes topology writers before cycle
@@ -286,6 +286,11 @@ Three new TDD checkpoints complete the next graph layers:
   attempts, CASes step and task-head projections, and routes enabled legacy job
   transitions through the canonical service. Default-off and payload-free shadow
   modes preserve the 1.0 path; late completion cannot overwrite an accepted Work.
+- the immutable-evidence checkpoint adds version-bound checkpoints with a non-forking
+  predecessor chain, digest-bound handoff envelopes and receiver acknowledgements,
+  inline artifact byte/hash verification, append-only criterion decisions, exact
+  artifact-set completion proposals, human-only acceptance/rejection, and successor
+  runs for requested changes. Legacy path-only artifacts remain visible but unverified.
 
 Fresh Work Graph evidence:
 
@@ -295,15 +300,17 @@ Fresh Work Graph evidence:
 - dedicated Relation tests: `6 passed`; dedicated Run tests: `5 passed`;
 - dedicated execution/projection tests: `8 passed`; focused projection, lifecycle,
   Workbench, and settings regression: `55 passed`;
-- full API after the execution/projection checkpoint: `951 passed, 12 skipped`;
+- dedicated evidence/review tests: `10 passed`; full Work Graph plus Workbench
+  regression: `196 passed`;
+- full API after the immutable-evidence checkpoint: `962 passed, 12 skipped`;
 - PostgreSQL relation and active-run concurrency tests are present and collected,
   and `psycopg` is now a production API dependency, but both real-PostgreSQL cases
   remain freshly unexecuted because the local Docker daemon is unavailable.
 
-The next implementation action is immutable checkpoints, handoffs, artifact evidence,
-and review, followed by V2 routes/protocol, holistic E2E, and then the P2B
-workspace/FileRef slice. None of the new graph paths is registered in the HTTP API
-yet; feature-off 1.0 behavior remains the only deployed path.
+The next implementation action is the default-off V2 routes and shared protocol,
+followed by holistic E2E and then the P2B workspace/FileRef slice. None of the new
+graph paths is registered in the HTTP API yet; feature-off 1.0 behavior remains the
+only deployed path.
 
 UI/UX is an explicit Beta gate. Before Phase 3 implementation, the current Workbench
 must be audited and three visual directions must be evaluated; the selected direction

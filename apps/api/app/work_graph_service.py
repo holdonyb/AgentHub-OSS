@@ -21,16 +21,24 @@ from app.core.work_graph import (
     validate_directed_edge,
 )
 from app.models import (
+    AgentArtifact,
     AgentTask,
     AgentTaskExecution,
     Job,
+    RuntimeConversation,
     RuntimeInstance,
     WorkAdoptionItem,
     WorkAdoptionRun,
+    WorkArtifactEvidence,
+    WorkArtifactVerification,
+    WorkCheckpoint,
     WorkExecutionLink,
+    WorkHandoff,
+    WorkHandoffReceipt,
     WorkMutationReceipt,
     WorkProject,
     WorkRun,
+    WorkReviewDecision,
     WorkStep,
     WorkStepDependency,
     WorkTaskHead,
@@ -65,6 +73,29 @@ def _is_bounded_utf8(value: object, maximum_bytes: int, *, allow_empty: bool = F
         return len(value.encode("utf-8")) <= maximum_bytes
     except UnicodeEncodeError:
         return False
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _canonical_json(value: object, maximum_bytes: int) -> tuple[str, int]:
+    try:
+        body = json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        )
+        canonical_sha256(value)
+    except (TypeError, ValueError, OverflowError, RecursionError, WorkGraphContractError) as exc:
+        raise WorkGraphServiceError("WORK_GRAPH_INVALID_PAYLOAD") from exc
+    size = len(body.encode("utf-8"))
+    if size > maximum_bytes:
+        raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+    return body, size
 
 
 def _legacy_dimensions(source: AgentTask) -> tuple[str, str, str, str]:
@@ -590,6 +621,444 @@ class TransitionLinkedStepCommand:
 
 
 @dataclass(frozen=True)
+class CreateWorkCheckpointCommand:
+    mutation_id: str
+    run_id: str
+    step_id: str
+    expected_task_version: int
+    expected_run_version: int
+    expected_step_version: int
+    predecessor_checkpoint_id: str | None
+    execution_link_id: str
+    runtime_id: str | None
+    runtime_generation: int | None
+    summary_markdown: str
+    state: object
+    payload_schema: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if any(not _is_bounded_utf8(value, 64) for value in (
+            self.run_id, self.step_id, self.execution_link_id
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_CHECKPOINT")
+        if self.predecessor_checkpoint_id is not None and not _is_bounded_utf8(
+            self.predecessor_checkpoint_id, 64
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_CHECKPOINT")
+        if any(type(value) is not int or value < 1 for value in (
+            self.expected_task_version, self.expected_run_version,
+            self.expected_step_version,
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if (self.runtime_id is None) != (self.runtime_generation is None):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_id is not None and not _is_bounded_utf8(self.runtime_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_generation is not None and (
+            type(self.runtime_generation) is not int or self.runtime_generation < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if not _is_bounded_utf8(self.summary_markdown, 48 * 1024, allow_empty=True):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_CHECKPOINT")
+        if not _is_bounded_utf8(self.payload_schema, 120):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_CHECKPOINT")
+        _canonical_json(self.state, WorkGraphLimits().max_checkpoint_bytes)
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.create-checkpoint.v1",
+            "run_id": self.run_id, "step_id": self.step_id,
+            "expected_task_version": self.expected_task_version,
+            "expected_run_version": self.expected_run_version,
+            "expected_step_version": self.expected_step_version,
+            "predecessor_checkpoint_id": self.predecessor_checkpoint_id,
+            "execution_link_id": self.execution_link_id,
+            "runtime_id": self.runtime_id,
+            "runtime_generation": self.runtime_generation,
+            "summary_markdown": self.summary_markdown,
+            "state": self.state, "payload_schema": self.payload_schema,
+        }
+
+
+@dataclass(frozen=True)
+class CreateWorkHandoffCommand:
+    mutation_id: str
+    run_id: str
+    step_id: str
+    expected_task_version: int
+    expected_run_version: int
+    expected_step_version: int
+    source_checkpoint_id: str
+    execution_link_id: str
+    runtime_id: str | None
+    runtime_generation: int | None
+    objective_markdown: str
+    constraints: object
+    acceptance_criteria: object
+    unresolved_risks: object
+    artifact_refs: object
+    checkpoint_refs: object
+    workspace_context: object
+    requested_role: str
+    authority_policy: object
+    required_capabilities: object
+    receiver_worker_selector: str | None
+    receiver_provider_selector: str | None
+    receiver_runtime_selector: str | None
+    envelope_schema: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if any(not _is_bounded_utf8(value, 64) for value in (
+            self.run_id, self.step_id, self.source_checkpoint_id,
+            self.execution_link_id,
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF")
+        if any(type(value) is not int or value < 1 for value in (
+            self.expected_task_version, self.expected_run_version,
+            self.expected_step_version,
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if (self.runtime_id is None) != (self.runtime_generation is None):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_id is not None and not _is_bounded_utf8(self.runtime_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_generation is not None and (
+            type(self.runtime_generation) is not int or self.runtime_generation < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if not _is_bounded_utf8(self.objective_markdown, 64 * 1024):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF")
+        if not _is_bounded_utf8(self.requested_role, 120) or not _is_bounded_utf8(
+            self.envelope_schema, 120
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF")
+        if (
+            not isinstance(self.constraints, dict)
+            or not isinstance(self.acceptance_criteria, list)
+            or not isinstance(self.unresolved_risks, list)
+            or not isinstance(self.artifact_refs, list)
+            or not isinstance(self.checkpoint_refs, list)
+            or not isinstance(self.workspace_context, dict)
+            or not isinstance(self.authority_policy, dict)
+            or not isinstance(self.required_capabilities, list)
+            or any(
+                not _is_bounded_utf8(value, 64)
+                for value in (*self.artifact_refs, *self.checkpoint_refs)
+            )
+            or len(set(self.artifact_refs)) != len(self.artifact_refs)
+            or len(set(self.checkpoint_refs)) != len(self.checkpoint_refs)
+            or any(
+                not _is_bounded_utf8(value, 120)
+                for value in self.required_capabilities
+            )
+            or len(set(self.required_capabilities)) != len(self.required_capabilities)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF")
+        for selector, maximum in (
+            (self.receiver_worker_selector, 160),
+            (self.receiver_provider_selector, 64),
+            (self.receiver_runtime_selector, 160),
+        ):
+            if selector is not None and not _is_bounded_utf8(selector, maximum):
+                raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF")
+        _canonical_json(self.to_canonical_request(), WorkGraphLimits().max_handoff_bytes)
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.create-handoff.v1",
+            "run_id": self.run_id, "step_id": self.step_id,
+            "expected_task_version": self.expected_task_version,
+            "expected_run_version": self.expected_run_version,
+            "expected_step_version": self.expected_step_version,
+            "source_checkpoint_id": self.source_checkpoint_id,
+            "execution_link_id": self.execution_link_id,
+            "runtime_id": self.runtime_id,
+            "runtime_generation": self.runtime_generation,
+            "objective_markdown": self.objective_markdown,
+            "constraints": self.constraints,
+            "acceptance_criteria": self.acceptance_criteria,
+            "unresolved_risks": self.unresolved_risks,
+            "artifact_refs": self.artifact_refs,
+            "checkpoint_refs": self.checkpoint_refs,
+            "workspace_context": self.workspace_context,
+            "requested_role": self.requested_role,
+            "authority_policy": self.authority_policy,
+            "required_capabilities": self.required_capabilities,
+            "receiver_worker_selector": self.receiver_worker_selector,
+            "receiver_provider_selector": self.receiver_provider_selector,
+            "receiver_runtime_selector": self.receiver_runtime_selector,
+            "envelope_schema": self.envelope_schema,
+        }
+
+
+@dataclass(frozen=True)
+class AcknowledgeWorkHandoffCommand:
+    mutation_id: str
+    handoff_id: str
+    observed_envelope_sha256: str
+    decision: str
+    reason_classification: str
+    receiver_runtime_id: str | None
+    receiver_runtime_generation: int | None
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.handoff_id, 64) or not _is_sha256(
+            self.observed_envelope_sha256
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF_RECEIPT")
+        if self.decision not in {"accepted", "rejected"} or not _is_bounded_utf8(
+            self.reason_classification, 120
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF_RECEIPT")
+        if (self.receiver_runtime_id is None) != (
+            self.receiver_runtime_generation is None
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.receiver_runtime_id is not None and not _is_bounded_utf8(
+            self.receiver_runtime_id, 64
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.receiver_runtime_generation is not None and (
+            type(self.receiver_runtime_generation) is not int
+            or self.receiver_runtime_generation < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.acknowledge-handoff.v1",
+            "handoff_id": self.handoff_id,
+            "observed_envelope_sha256": self.observed_envelope_sha256,
+            "decision": self.decision,
+            "reason_classification": self.reason_classification,
+            "receiver_runtime_id": self.receiver_runtime_id,
+            "receiver_runtime_generation": self.receiver_runtime_generation,
+        }
+
+
+@dataclass(frozen=True)
+class AttachArtifactEvidenceCommand:
+    mutation_id: str
+    artifact_id: str
+    run_id: str
+    step_id: str
+    checkpoint_id: str | None
+    execution_link_id: str
+    runtime_id: str | None
+    runtime_generation: int | None
+    content_kind: str
+    source_kind: str
+    mime_type: str
+    byte_size: int
+    sha256: str
+    criterion_keys: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if any(not _is_bounded_utf8(value, 64) for value in (
+            self.artifact_id, self.run_id, self.step_id, self.execution_link_id,
+            self.content_kind, self.source_kind,
+        )) or not _is_bounded_utf8(self.mime_type, 160):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_EVIDENCE")
+        if self.checkpoint_id is not None and not _is_bounded_utf8(
+            self.checkpoint_id, 64
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_EVIDENCE")
+        if type(self.byte_size) is not int or self.byte_size < 0 or not _is_sha256(
+            self.sha256
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_EVIDENCE")
+        if (
+            not isinstance(self.criterion_keys, tuple)
+            or len(self.criterion_keys) > 256
+            or any(not _is_bounded_utf8(key, 120) for key in self.criterion_keys)
+            or tuple(sorted(self.criterion_keys, key=lambda key: key.encode("utf-8")))
+            != self.criterion_keys
+            or len(set(self.criterion_keys)) != len(self.criterion_keys)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_EVIDENCE")
+        if (self.runtime_id is None) != (self.runtime_generation is None):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_id is not None and not _is_bounded_utf8(self.runtime_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_generation is not None and (
+            type(self.runtime_generation) is not int or self.runtime_generation < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.attach-artifact-evidence.v1",
+            "artifact_id": self.artifact_id, "run_id": self.run_id,
+            "step_id": self.step_id, "checkpoint_id": self.checkpoint_id,
+            "execution_link_id": self.execution_link_id,
+            "runtime_id": self.runtime_id,
+            "runtime_generation": self.runtime_generation,
+            "content_kind": self.content_kind, "source_kind": self.source_kind,
+            "mime_type": self.mime_type, "byte_size": self.byte_size,
+            "sha256": self.sha256, "criterion_keys": list(self.criterion_keys),
+        }
+
+
+@dataclass(frozen=True)
+class VerifyArtifactEvidenceCommand:
+    mutation_id: str
+    artifact_evidence_id: str
+    criterion_key: str
+    predecessor_artifact_verification_id: str | None
+    sequence: int
+    decision: str
+    reason_classification: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.artifact_evidence_id, 64) or not _is_bounded_utf8(
+            self.criterion_key, 120
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_VERIFICATION")
+        if self.predecessor_artifact_verification_id is not None and not _is_bounded_utf8(
+            self.predecessor_artifact_verification_id, 64
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_VERIFICATION")
+        if type(self.sequence) is not int or self.sequence < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_VERIFICATION")
+        if self.decision not in {"criterion_verified", "rejected"} or not _is_bounded_utf8(
+            self.reason_classification, 120
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_VERIFICATION")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.verify-artifact-evidence.v1",
+            "artifact_evidence_id": self.artifact_evidence_id,
+            "criterion_key": self.criterion_key,
+            "predecessor_artifact_verification_id": self.predecessor_artifact_verification_id,
+            "sequence": self.sequence, "decision": self.decision,
+            "reason_classification": self.reason_classification,
+        }
+
+
+@dataclass(frozen=True)
+class ProposeWorkCompletionCommand:
+    mutation_id: str
+    run_id: str
+    expected_task_version: int
+    expected_run_revision: int
+    artifact_evidence_ids: tuple[str, ...]
+    note_markdown: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.run_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+        if any(type(value) is not int or value < 1 for value in (
+            self.expected_task_version, self.expected_run_revision
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if (
+            not isinstance(self.artifact_evidence_ids, tuple)
+            or not self.artifact_evidence_ids
+            or len(self.artifact_evidence_ids) > WorkGraphLimits().max_artifacts_per_proposal
+            or any(not _is_bounded_utf8(value, 64) for value in self.artifact_evidence_ids)
+            or tuple(sorted(self.artifact_evidence_ids, key=lambda value: value.encode("utf-8")))
+            != self.artifact_evidence_ids
+            or len(set(self.artifact_evidence_ids)) != len(self.artifact_evidence_ids)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+        if not _is_bounded_utf8(
+            self.note_markdown, WorkGraphLimits().max_review_note_bytes,
+            allow_empty=True,
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.propose-completion.v1", "run_id": self.run_id,
+            "expected_task_version": self.expected_task_version,
+            "expected_run_revision": self.expected_run_revision,
+            "artifact_evidence_ids": list(self.artifact_evidence_ids),
+            "note_markdown": self.note_markdown,
+        }
+
+
+@dataclass(frozen=True)
+class DecideWorkReviewCommand:
+    mutation_id: str
+    proposal_id: str
+    expected_task_version: int
+    expected_run_revision: int
+    decision: str
+    note_markdown: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.proposal_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+        if any(type(value) is not int or value < 1 for value in (
+            self.expected_task_version, self.expected_run_revision
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if self.decision not in {"accept", "reject"}:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+        if not _is_bounded_utf8(
+            self.note_markdown, WorkGraphLimits().max_review_note_bytes,
+            allow_empty=True,
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.decide-review.v1",
+            "proposal_id": self.proposal_id,
+            "expected_task_version": self.expected_task_version,
+            "expected_run_revision": self.expected_run_revision,
+            "decision": self.decision, "note_markdown": self.note_markdown,
+        }
+
+
+@dataclass(frozen=True)
+class RequestWorkReviewChangesCommand:
+    mutation_id: str
+    proposal_id: str
+    expected_task_version: int
+    expected_run_revision: int
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.proposal_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+        if any(type(value) is not int or value < 1 for value in (
+            self.expected_task_version, self.expected_run_revision
+        )):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if not _is_bounded_utf8(
+            self.reason, WorkGraphLimits().max_review_note_bytes
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.request-review-changes.v1",
+            "proposal_id": self.proposal_id,
+            "expected_task_version": self.expected_task_version,
+            "expected_run_revision": self.expected_run_revision,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
 class WorkProjectResult:
     project_id: str
     version: int
@@ -855,6 +1324,187 @@ class WorkExecutionResult:
             step_version=value["step_version"], state=value["state"],
             projection_revision=value["projection_revision"],
         )
+
+
+@dataclass(frozen=True)
+class WorkCheckpointResult:
+    checkpoint_id: str
+    envelope_sha256: str
+    step_version: int
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.checkpoint-result.v1", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkCheckpointResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {
+                "schema", "checkpoint_id", "envelope_sha256", "step_version"
+            }
+            or value.get("schema") != "work-graph.checkpoint-result.v1"
+            or not _is_bounded_utf8(value.get("checkpoint_id"), 64)
+            or not _is_sha256(value.get("envelope_sha256"))
+            or type(value.get("step_version")) is not int
+            or value["step_version"] < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            value["checkpoint_id"], value["envelope_sha256"], value["step_version"]
+        )
+
+
+@dataclass(frozen=True)
+class WorkHandoffResult:
+    handoff_id: str
+    envelope_sha256: str
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.handoff-result.v1", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkHandoffResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema", "handoff_id", "envelope_sha256"}
+            or value.get("schema") != "work-graph.handoff-result.v1"
+            or not _is_bounded_utf8(value.get("handoff_id"), 64)
+            or not _is_sha256(value.get("envelope_sha256"))
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(value["handoff_id"], value["envelope_sha256"])
+
+
+@dataclass(frozen=True)
+class WorkHandoffReceiptResult:
+    handoff_receipt_id: str
+    handoff_id: str
+    decision: str
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.handoff-receipt-result.v1", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkHandoffReceiptResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema", "handoff_receipt_id", "handoff_id", "decision"}
+            or value.get("schema") != "work-graph.handoff-receipt-result.v1"
+            or not _is_bounded_utf8(value.get("handoff_receipt_id"), 64)
+            or not _is_bounded_utf8(value.get("handoff_id"), 64)
+            or value.get("decision") not in {"accepted", "rejected"}
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(value["handoff_receipt_id"], value["handoff_id"], value["decision"])
+
+
+@dataclass(frozen=True)
+class WorkArtifactEvidenceResult:
+    artifact_evidence_id: str
+    artifact_id: str
+    sha256: str
+    verification_state: str
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.artifact-evidence-result.v1", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkArtifactEvidenceResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {
+                "schema", "artifact_evidence_id", "artifact_id", "sha256",
+                "verification_state",
+            }
+            or value.get("schema") != "work-graph.artifact-evidence-result.v1"
+            or not _is_bounded_utf8(value.get("artifact_evidence_id"), 64)
+            or not _is_bounded_utf8(value.get("artifact_id"), 64)
+            or not _is_sha256(value.get("sha256"))
+            or value.get("verification_state") not in {"hash_verified", "unverified"}
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            value["artifact_evidence_id"], value["artifact_id"], value["sha256"],
+            value["verification_state"],
+        )
+
+
+@dataclass(frozen=True)
+class WorkArtifactVerificationResult:
+    artifact_verification_id: str
+    artifact_evidence_id: str
+    sequence: int
+    verification_state: str
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.artifact-verification-result.v1", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkArtifactVerificationResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {
+                "schema", "artifact_verification_id", "artifact_evidence_id",
+                "sequence", "verification_state",
+            }
+            or value.get("schema") != "work-graph.artifact-verification-result.v1"
+            or not _is_bounded_utf8(value.get("artifact_verification_id"), 64)
+            or not _is_bounded_utf8(value.get("artifact_evidence_id"), 64)
+            or type(value.get("sequence")) is not int or value["sequence"] < 1
+            or value.get("verification_state") not in {"criterion_verified", "rejected"}
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            value["artifact_verification_id"], value["artifact_evidence_id"],
+            value["sequence"], value["verification_state"],
+        )
+
+
+@dataclass(frozen=True)
+class WorkReviewResult:
+    review_decision_id: str
+    task_version: int
+    review_state: str
+    artifact_set_digest: str
+    successor_run_id: str | None = None
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.review-result.v1", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkReviewResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {
+                "schema", "review_decision_id", "task_version", "review_state",
+                "artifact_set_digest", "successor_run_id",
+            }
+            or value.get("schema") != "work-graph.review-result.v1"
+            or not _is_bounded_utf8(value.get("review_decision_id"), 64)
+            or type(value.get("task_version")) is not int or value["task_version"] < 1
+            or value.get("review_state") not in {
+                "pending", "changes_requested", "accepted", "rejected"
+            }
+            or not _is_sha256(value.get("artifact_set_digest"))
+            or (
+                value.get("successor_run_id") is not None
+                and not _is_bounded_utf8(value.get("successor_run_id"), 64)
+            )
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            value["review_decision_id"], value["task_version"],
+            value["review_state"], value["artifact_set_digest"],
+            value["successor_run_id"],
+        )
+
+
+@dataclass(frozen=True)
+class WorkArtifactSummary:
+    artifact_id: str
+    artifact_evidence_id: str | None
+    verification_state: str
+    sha256: str | None
 
 
 class WorkGraphService:
@@ -1931,6 +2581,968 @@ class WorkGraphService:
         )
         return result
 
+    def create_checkpoint(
+        self, actor: WorkGraphActor, command: CreateWorkCheckpointCommand
+    ) -> WorkCheckpointResult:
+        if actor.actor_class != "worker":
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="create_checkpoint",
+                request_sha256=request_sha256,
+            )
+            return WorkCheckpointResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+        head, run, step, link = self._execution_context(
+            actor, run_id=command.run_id, step_id=command.step_id,
+            execution_link_id=command.execution_link_id,
+            runtime_id=command.runtime_id,
+            runtime_generation=command.runtime_generation,
+        )
+        if (
+            head.version != command.expected_task_version
+            or run.version != command.expected_run_version
+            or step.version != command.expected_step_version
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_VERSION_CONFLICT")
+        latest = self.db.scalar(
+            select(WorkCheckpoint)
+            .where(
+                WorkCheckpoint.space_id == actor.space_id,
+                WorkCheckpoint.run_id == run.run_id,
+                WorkCheckpoint.step_id == step.step_id,
+            )
+            .order_by(WorkCheckpoint.created_at.desc(), WorkCheckpoint.checkpoint_id.desc())
+        )
+        expected_predecessor = latest.checkpoint_id if latest is not None else None
+        if command.predecessor_checkpoint_id != expected_predecessor:
+            raise WorkGraphServiceError("WORK_GRAPH_CHECKPOINT_PREDECESSOR_STALE")
+        changed = self.db.execute(
+            update(WorkStep)
+            .where(
+                WorkStep.space_id == actor.space_id,
+                WorkStep.run_id == run.run_id,
+                WorkStep.step_id == step.step_id,
+                WorkStep.version == command.expected_step_version,
+            )
+            .values(version=WorkStep.version + 1, updated_at=utcnow())
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_VERSION_CONFLICT")
+        step = self.db.scalar(
+            select(WorkStep).where(
+                WorkStep.space_id == actor.space_id,
+                WorkStep.step_id == step.step_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert step is not None
+        state_json, _ = _canonical_json(command.state, self.limits.max_checkpoint_bytes)
+        envelope = {
+            "schema": "work-graph.checkpoint-envelope.v1",
+            "task_head_id": head.task_head_id, "run_id": run.run_id,
+            "step_id": step.step_id, "task_version": head.version,
+            "run_version": run.version, "step_version": step.version,
+            "predecessor_checkpoint_id": command.predecessor_checkpoint_id,
+            "execution_link_id": link.execution_link_id,
+            "execution_id": link.execution_id, "runtime_id": command.runtime_id,
+            "runtime_generation": command.runtime_generation,
+            "summary_markdown": command.summary_markdown,
+            "state": command.state, "payload_schema": command.payload_schema,
+        }
+        _canonical_json(envelope, self.limits.max_checkpoint_bytes)
+        envelope_sha256 = canonical_sha256(envelope)
+        checkpoint = WorkCheckpoint(
+            checkpoint_id=new_id("wcp"), space_id=actor.space_id,
+            task_head_id=head.task_head_id, run_id=run.run_id, step_id=step.step_id,
+            task_version=head.version, run_version=run.version,
+            step_version=step.version,
+            predecessor_checkpoint_id=command.predecessor_checkpoint_id,
+            execution_link_id=link.execution_link_id,
+            execution_id=link.execution_id, runtime_id=command.runtime_id,
+            runtime_generation=command.runtime_generation,
+            summary_markdown=command.summary_markdown, state_json=state_json,
+            payload_schema=command.payload_schema,
+            envelope_sha256=envelope_sha256,
+        )
+        self.db.add(checkpoint)
+        self.db.flush()
+        result = WorkCheckpointResult(
+            checkpoint.checkpoint_id, envelope_sha256, step.version
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="create_checkpoint", request_sha256=request_sha256,
+            result=result, target_type="checkpoint",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_checkpoint",
+            source_id=checkpoint.checkpoint_id,
+            event_type="work_graph.checkpoint.created",
+            payload={"run_id": run.run_id, "step_id": step.step_id,
+                     "envelope_sha256": envelope_sha256},
+        )
+        return result
+
+    def create_handoff(
+        self, actor: WorkGraphActor, command: CreateWorkHandoffCommand
+    ) -> WorkHandoffResult:
+        if actor.actor_class != "worker":
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="create_handoff",
+                request_sha256=request_sha256,
+            )
+            return WorkHandoffResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+        head, run, step, link = self._execution_context(
+            actor, run_id=command.run_id, step_id=command.step_id,
+            execution_link_id=command.execution_link_id,
+            runtime_id=command.runtime_id,
+            runtime_generation=command.runtime_generation,
+        )
+        if (
+            head.version != command.expected_task_version
+            or run.version != command.expected_run_version
+            or step.version != command.expected_step_version
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_VERSION_CONFLICT")
+        checkpoint = self.db.scalar(
+            select(WorkCheckpoint).where(
+                WorkCheckpoint.space_id == actor.space_id,
+                WorkCheckpoint.checkpoint_id == command.source_checkpoint_id,
+                WorkCheckpoint.run_id == run.run_id,
+                WorkCheckpoint.step_id == step.step_id,
+                WorkCheckpoint.execution_link_id == link.execution_link_id,
+            )
+        )
+        if checkpoint is None:
+            raise WorkGraphServiceError("WORK_GRAPH_CHECKPOINT_NOT_FOUND")
+        checkpoint_ref_ids = set(command.checkpoint_refs)
+        if checkpoint.checkpoint_id not in checkpoint_ref_ids:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_HANDOFF")
+        referenced_checkpoints = set(self.db.scalars(
+            select(WorkCheckpoint.checkpoint_id).where(
+                WorkCheckpoint.space_id == actor.space_id,
+                WorkCheckpoint.run_id == run.run_id,
+                WorkCheckpoint.checkpoint_id.in_(checkpoint_ref_ids),
+            )
+        ))
+        if referenced_checkpoints != checkpoint_ref_ids:
+            raise WorkGraphServiceError("WORK_GRAPH_CHECKPOINT_NOT_FOUND")
+        artifact_ref_ids = set(command.artifact_refs)
+        if artifact_ref_ids:
+            referenced_artifacts = set(self.db.scalars(
+                select(WorkArtifactEvidence.artifact_evidence_id).where(
+                    WorkArtifactEvidence.space_id == actor.space_id,
+                    WorkArtifactEvidence.run_id == run.run_id,
+                    WorkArtifactEvidence.artifact_evidence_id.in_(artifact_ref_ids),
+                )
+            ))
+            if referenced_artifacts != artifact_ref_ids:
+                raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
+        envelope = {
+            key: value for key, value in command.to_canonical_request().items()
+            if not key.startswith("expected_")
+        }
+        envelope.update({
+            "task_head_id": head.task_head_id, "task_version": head.version,
+            "run_version": run.version, "step_version": step.version,
+            "source_checkpoint_sha256": checkpoint.envelope_sha256,
+        })
+        _canonical_json(envelope, self.limits.max_handoff_bytes)
+        envelope_sha256 = canonical_sha256(envelope)
+        handoff = WorkHandoff(
+            handoff_id=new_id("who"), space_id=actor.space_id,
+            task_head_id=head.task_head_id, run_id=run.run_id, step_id=step.step_id,
+            task_version=head.version, run_version=run.version,
+            step_version=step.version,
+            source_checkpoint_id=checkpoint.checkpoint_id,
+            execution_link_id=link.execution_link_id,
+            runtime_id=command.runtime_id,
+            runtime_generation=command.runtime_generation,
+            objective_markdown=command.objective_markdown,
+            constraints_json=_canonical_json(command.constraints, self.limits.max_handoff_bytes)[0],
+            acceptance_criteria_json=_canonical_json(
+                command.acceptance_criteria, self.limits.max_handoff_bytes
+            )[0],
+            unresolved_risks_json=_canonical_json(
+                command.unresolved_risks, self.limits.max_handoff_bytes
+            )[0],
+            artifact_refs_json=_canonical_json(
+                command.artifact_refs, self.limits.max_handoff_bytes
+            )[0],
+            checkpoint_refs_json=_canonical_json(
+                command.checkpoint_refs, self.limits.max_handoff_bytes
+            )[0],
+            workspace_context_json=_canonical_json(
+                command.workspace_context, self.limits.max_handoff_bytes
+            )[0],
+            requested_role=command.requested_role,
+            authority_policy_json=_canonical_json(
+                command.authority_policy, self.limits.max_handoff_bytes
+            )[0],
+            required_capabilities_json=_canonical_json(
+                command.required_capabilities, self.limits.max_handoff_bytes
+            )[0],
+            receiver_worker_selector=command.receiver_worker_selector,
+            receiver_provider_selector=command.receiver_provider_selector,
+            receiver_runtime_selector=command.receiver_runtime_selector,
+            envelope_schema=command.envelope_schema,
+            envelope_sha256=envelope_sha256,
+        )
+        self.db.add(handoff)
+        self.db.flush()
+        result = WorkHandoffResult(handoff.handoff_id, envelope_sha256)
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="create_handoff", request_sha256=request_sha256,
+            result=result, target_type="handoff",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_handoff",
+            source_id=handoff.handoff_id, event_type="work_graph.handoff.created",
+            payload={"run_id": run.run_id, "step_id": step.step_id,
+                     "envelope_sha256": envelope_sha256},
+        )
+        return result
+
+    def acknowledge_handoff(
+        self, actor: WorkGraphActor, command: AcknowledgeWorkHandoffCommand
+    ) -> WorkHandoffReceiptResult:
+        if actor.actor_class != "worker":
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="acknowledge_handoff",
+                request_sha256=request_sha256,
+            )
+            return WorkHandoffReceiptResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+        handoff = self.db.scalar(
+            select(WorkHandoff).where(
+                WorkHandoff.space_id == actor.space_id,
+                WorkHandoff.handoff_id == command.handoff_id,
+            )
+        )
+        if handoff is None:
+            raise WorkGraphServiceError("WORK_GRAPH_HANDOFF_NOT_FOUND")
+        if handoff.envelope_sha256 != command.observed_envelope_sha256:
+            raise WorkGraphServiceError("WORK_GRAPH_HANDOFF_DIGEST_MISMATCH")
+        if (
+            handoff.receiver_worker_selector is not None
+            and handoff.receiver_worker_selector != actor.actor_id
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        if (
+            handoff.receiver_runtime_selector is not None
+            and handoff.receiver_runtime_selector != command.receiver_runtime_id
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        self._verify_runtime_identity(
+            actor.space_id, command.receiver_runtime_id,
+            command.receiver_runtime_generation, actor.actor_id,
+            actor_worker_id=actor.actor_id,
+        )
+        receiver_provider = None
+        if command.receiver_runtime_id is not None:
+            receiver_provider = self.db.scalar(
+                select(RuntimeConversation.provider)
+                .join(
+                    RuntimeInstance,
+                    RuntimeInstance.conversation_id == RuntimeConversation.conversation_id,
+                )
+                .where(
+                    RuntimeConversation.space_id == actor.space_id,
+                    RuntimeInstance.space_id == actor.space_id,
+                    RuntimeInstance.runtime_id == command.receiver_runtime_id,
+                )
+            )
+        if (
+            handoff.receiver_provider_selector is not None
+            and handoff.receiver_provider_selector != receiver_provider
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        receipt = WorkHandoffReceipt(
+            handoff_receipt_id=new_id("whr"), space_id=actor.space_id,
+            handoff_id=handoff.handoff_id, receiver_worker_id=actor.actor_id,
+            receiver_provider=receiver_provider,
+            receiver_runtime_id=command.receiver_runtime_id,
+            receiver_runtime_generation=command.receiver_runtime_generation,
+            mutation_id=command.mutation_id,
+            observed_envelope_sha256=command.observed_envelope_sha256,
+            decision=command.decision,
+            reason_classification=command.reason_classification,
+        )
+        self.db.add(receipt)
+        self.db.flush()
+        result = WorkHandoffReceiptResult(
+            receipt.handoff_receipt_id, handoff.handoff_id, receipt.decision
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="acknowledge_handoff", request_sha256=request_sha256,
+            result=result, target_type="handoff_receipt",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_handoff",
+            source_id=handoff.handoff_id,
+            event_type="work_graph.handoff.acknowledged",
+            payload={"decision": receipt.decision,
+                     "envelope_sha256": handoff.envelope_sha256},
+        )
+        return result
+
+    def attach_artifact_evidence(
+        self, actor: WorkGraphActor, command: AttachArtifactEvidenceCommand
+    ) -> WorkArtifactEvidenceResult:
+        if actor.actor_class != "worker":
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="attach_artifact_evidence",
+                request_sha256=request_sha256,
+            )
+            return WorkArtifactEvidenceResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+        head, run, step, link = self._execution_context(
+            actor, run_id=command.run_id, step_id=command.step_id,
+            execution_link_id=command.execution_link_id,
+            runtime_id=command.runtime_id,
+            runtime_generation=command.runtime_generation,
+        )
+        artifact = self.db.scalar(
+            select(AgentArtifact).where(
+                AgentArtifact.space_id == actor.space_id,
+                AgentArtifact.artifact_id == command.artifact_id,
+                AgentArtifact.task_id == head.task_id,
+            )
+        )
+        if artifact is None:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
+        if self.db.scalar(
+            select(WorkArtifactEvidence.artifact_evidence_id).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.artifact_id == artifact.artifact_id,
+            )
+        ) is not None:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_EVIDENCE_EXISTS")
+        if command.source_kind != "inline" or artifact.content_markdown is None:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_UNVERIFIED")
+        content = artifact.content_markdown.encode("utf-8")
+        if len(content) != command.byte_size or hashlib.sha256(content).hexdigest() != command.sha256:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_DIGEST_MISMATCH")
+        revision = self.db.scalar(
+            select(WorkTaskRevision).where(
+                WorkTaskRevision.space_id == actor.space_id,
+                WorkTaskRevision.task_revision_id == run.task_revision_id,
+            )
+        )
+        if revision is None:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        criteria = json.loads(revision.acceptance_criteria_json)
+        criterion_keys = {
+            criterion.get("key") for criterion in criteria if isinstance(criterion, dict)
+        }
+        if not set(command.criterion_keys).issubset(criterion_keys):
+            raise WorkGraphServiceError("WORK_GRAPH_CRITERION_NOT_FOUND")
+        if command.checkpoint_id is not None:
+            checkpoint = self.db.scalar(
+                select(WorkCheckpoint).where(
+                    WorkCheckpoint.space_id == actor.space_id,
+                    WorkCheckpoint.checkpoint_id == command.checkpoint_id,
+                    WorkCheckpoint.run_id == run.run_id,
+                    WorkCheckpoint.step_id == step.step_id,
+                    WorkCheckpoint.execution_link_id == link.execution_link_id,
+                )
+            )
+            if checkpoint is None:
+                raise WorkGraphServiceError("WORK_GRAPH_CHECKPOINT_NOT_FOUND")
+        evidence = WorkArtifactEvidence(
+            artifact_evidence_id=new_id("wae"), space_id=actor.space_id,
+            artifact_id=artifact.artifact_id, task_head_id=head.task_head_id,
+            run_id=run.run_id, step_id=step.step_id,
+            checkpoint_id=command.checkpoint_id,
+            execution_link_id=link.execution_link_id,
+            execution_id=link.execution_id, runtime_id=command.runtime_id,
+            runtime_generation=command.runtime_generation,
+            content_kind=command.content_kind, source_kind=command.source_kind,
+            mime_type=command.mime_type, byte_size=command.byte_size,
+            sha256=command.sha256, captured_at=utcnow(),
+            hash_verified_at_creation=True,
+            criterion_snapshot_digest=run.criterion_snapshot_digest,
+            criterion_keys_json=json.dumps(
+                list(command.criterion_keys), separators=(",", ":"), ensure_ascii=False
+            ),
+        )
+        self.db.add(evidence)
+        self.db.flush()
+        result = WorkArtifactEvidenceResult(
+            evidence.artifact_evidence_id, artifact.artifact_id, evidence.sha256,
+            "hash_verified",
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="attach_artifact_evidence", request_sha256=request_sha256,
+            result=result, target_type="artifact_evidence",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_artifact_evidence",
+            source_id=evidence.artifact_evidence_id,
+            event_type="work_graph.artifact_evidence.attached",
+            payload={"run_id": run.run_id, "step_id": step.step_id,
+                     "sha256": evidence.sha256},
+        )
+        return result
+
+    def verify_artifact_evidence(
+        self, actor: WorkGraphActor, command: VerifyArtifactEvidenceCommand
+    ) -> WorkArtifactVerificationResult:
+        if actor.actor_class not in {"user", "server", "system"}:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="verify_artifact_evidence",
+                request_sha256=request_sha256,
+            )
+            return WorkArtifactVerificationResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+        evidence = self.db.scalar(
+            select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.artifact_evidence_id == command.artifact_evidence_id,
+            )
+        )
+        if evidence is None:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
+        if command.criterion_key not in set(json.loads(evidence.criterion_keys_json)):
+            raise WorkGraphServiceError("WORK_GRAPH_CRITERION_NOT_FOUND")
+        latest = self.db.scalar(
+            select(WorkArtifactVerification)
+            .where(
+                WorkArtifactVerification.space_id == actor.space_id,
+                WorkArtifactVerification.artifact_evidence_id == evidence.artifact_evidence_id,
+                WorkArtifactVerification.criterion_key == command.criterion_key,
+            )
+            .order_by(WorkArtifactVerification.sequence.desc())
+        )
+        expected_predecessor = (
+            latest.artifact_verification_id if latest is not None else None
+        )
+        expected_sequence = latest.sequence + 1 if latest is not None else 1
+        if (
+            command.predecessor_artifact_verification_id != expected_predecessor
+            or command.sequence != expected_sequence
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_VERIFICATION_PREDECESSOR_STALE")
+        if not evidence.hash_verified_at_creation:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_UNVERIFIED")
+        verification = WorkArtifactVerification(
+            artifact_verification_id=new_id("wav"), space_id=actor.space_id,
+            artifact_evidence_id=evidence.artifact_evidence_id,
+            artifact_sha256=evidence.sha256,
+            criterion_snapshot_digest=evidence.criterion_snapshot_digest,
+            criterion_key=command.criterion_key,
+            predecessor_artifact_verification_id=expected_predecessor,
+            sequence=command.sequence, decision=command.decision,
+            verifier_actor_class=actor.actor_class,
+            verifier_actor_id=actor.actor_id,
+            reason_classification=command.reason_classification,
+        )
+        self.db.add(verification)
+        self.db.flush()
+        result = WorkArtifactVerificationResult(
+            verification.artifact_verification_id, evidence.artifact_evidence_id,
+            verification.sequence, verification.decision,
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="verify_artifact_evidence", request_sha256=request_sha256,
+            result=result, target_type="artifact_verification",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_artifact_evidence",
+            source_id=evidence.artifact_evidence_id,
+            event_type="work_graph.artifact_evidence.verified",
+            payload={"criterion_key": command.criterion_key,
+                     "decision": command.decision, "sequence": command.sequence},
+        )
+        return result
+
+    def propose_completion(
+        self, actor: WorkGraphActor, command: ProposeWorkCompletionCommand
+    ) -> WorkReviewResult:
+        if actor.actor_class not in {"worker", "server", "compat_adapter", "system"}:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="propose_completion",
+                request_sha256=request_sha256,
+            )
+            return WorkReviewResult.from_receipt_response(json.loads(replay.response_json))
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id, WorkRun.run_id == command.run_id,
+            )
+        )
+        if run is None or run.state != "active":
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_NOT_ACTIVE")
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == run.task_head_id,
+                WorkTaskHead.current_run_id == run.run_id,
+            )
+        )
+        if head is None:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        if (
+            head.version != command.expected_task_version
+            or run.revision != command.expected_run_revision
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        if head.review_state not in {"not_requested", "changes_requested"}:
+            raise WorkGraphServiceError("WORK_GRAPH_STATE_INVALID")
+        step_states = tuple(self.db.scalars(
+            select(WorkStep.execution_state).where(
+                WorkStep.space_id == actor.space_id, WorkStep.run_id == run.run_id,
+            )
+        ))
+        if not step_states or any(state != "succeeded" for state in step_states):
+            raise WorkGraphServiceError("WORK_GRAPH_STATE_INVALID")
+        evidence = list(self.db.scalars(
+            select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.run_id == run.run_id,
+            )
+        ))
+        current_ids = tuple(sorted(
+            (item.artifact_evidence_id for item in evidence), key=lambda value: value.encode("utf-8")
+        ))
+        if current_ids != command.artifact_evidence_ids:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        if actor.actor_class == "worker":
+            owns_proposal_evidence = any(
+                item.runtime_id is not None
+                and self.db.scalar(
+                    select(RuntimeInstance.runtime_id).where(
+                        RuntimeInstance.space_id == actor.space_id,
+                        RuntimeInstance.runtime_id == item.runtime_id,
+                        RuntimeInstance.generation == item.runtime_generation,
+                        RuntimeInstance.owner_worker_id == actor.actor_id,
+                        RuntimeInstance.lifecycle_state == "active",
+                    )
+                ) is not None
+                for item in evidence
+            )
+            if not owns_proposal_evidence:
+                raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        self._require_verified_criteria(actor.space_id, run, evidence)
+        artifact_set_digest = self._artifact_set_digest(evidence)
+        revision = self.db.scalar(
+            select(WorkTaskRevision).where(
+                WorkTaskRevision.space_id == actor.space_id,
+                WorkTaskRevision.task_revision_id == run.task_revision_id,
+            )
+        )
+        assert revision is not None
+        changed = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == head.task_head_id,
+                WorkTaskHead.version == command.expected_task_version,
+                WorkTaskHead.current_run_id == run.run_id,
+            )
+            .values(
+                version=WorkTaskHead.version + 1, review_state="pending",
+                attention_state="review_required", updated_at=utcnow(),
+            )
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == run.task_head_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert head is not None
+        decision = WorkReviewDecision(
+            review_decision_id=new_id("wrd"), space_id=actor.space_id,
+            task_head_id=head.task_head_id, run_id=run.run_id,
+            proposal_id=None,
+            predecessor_review_decision_id=head.latest_review_decision_id,
+            decision="propose_completion", task_version=head.version,
+            run_revision=run.revision,
+            task_revision_id=revision.task_revision_id,
+            task_revision_digest=revision.envelope_sha256,
+            criterion_snapshot_digest=run.criterion_snapshot_digest,
+            artifact_evidence_ids_json=json.dumps(list(current_ids), separators=(",", ":")),
+            artifact_set_digest=artifact_set_digest,
+            note_markdown=command.note_markdown,
+            reviewer_actor_class=actor.actor_class,
+            reviewer_actor_id=actor.actor_id,
+        )
+        self.db.add(decision)
+        self.db.flush()
+        head.latest_review_decision_id = decision.review_decision_id
+        self._project_review_to_legacy(head, run.task_id)
+        result = WorkReviewResult(
+            decision.review_decision_id, head.version, "pending", artifact_set_digest
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="propose_completion", request_sha256=request_sha256,
+            result=result, target_type="review_decision",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_review_decision",
+            source_id=decision.review_decision_id,
+            event_type="work_graph.review.proposed",
+            payload={"run_id": run.run_id, "artifact_set_digest": artifact_set_digest},
+        )
+        return result
+
+    def decide_review(
+        self, actor: WorkGraphActor, command: DecideWorkReviewCommand
+    ) -> WorkReviewResult:
+        if actor.actor_class != "user":
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="decide_review",
+                request_sha256=request_sha256,
+            )
+            return WorkReviewResult.from_receipt_response(json.loads(replay.response_json))
+        proposal = self.db.scalar(
+            select(WorkReviewDecision).where(
+                WorkReviewDecision.space_id == actor.space_id,
+                WorkReviewDecision.review_decision_id == command.proposal_id,
+                WorkReviewDecision.decision == "propose_completion",
+            )
+        )
+        if proposal is None:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_NOT_FOUND")
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == proposal.task_head_id,
+            )
+        )
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id, WorkRun.run_id == proposal.run_id,
+            )
+        )
+        if head is None or run is None:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_NOT_FOUND")
+        if (
+            head.version != command.expected_task_version
+            or proposal.task_version != command.expected_task_version
+            or run.revision != command.expected_run_revision
+            or proposal.run_revision != command.expected_run_revision
+            or head.current_run_id != run.run_id
+            or head.review_state != "pending"
+            or head.latest_review_decision_id != proposal.review_decision_id
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        evidence = list(self.db.scalars(
+            select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.run_id == run.run_id,
+            )
+        ))
+        current_ids = tuple(sorted(
+            (item.artifact_evidence_id for item in evidence), key=lambda value: value.encode("utf-8")
+        ))
+        if (
+            json.loads(proposal.artifact_evidence_ids_json) != list(current_ids)
+            or self._artifact_set_digest(evidence) != proposal.artifact_set_digest
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        revision = self.db.scalar(
+            select(WorkTaskRevision).where(
+                WorkTaskRevision.space_id == actor.space_id,
+                WorkTaskRevision.task_revision_id == proposal.task_revision_id,
+            )
+        )
+        if (
+            revision is None
+            or revision.envelope_sha256 != proposal.task_revision_digest
+            or run.criterion_snapshot_digest != proposal.criterion_snapshot_digest
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        self._require_verified_criteria(actor.space_id, run, evidence)
+        review_state = "accepted" if command.decision == "accept" else "rejected"
+        changed = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == head.task_head_id,
+                WorkTaskHead.version == command.expected_task_version,
+                WorkTaskHead.review_state == "pending",
+            )
+            .values(
+                version=WorkTaskHead.version + 1, review_state=review_state,
+                attention_state="none", updated_at=utcnow(),
+            )
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        run.state = "succeeded"
+        run.version += 1
+        run.terminal_at = utcnow()
+        run.terminal_reason = f"review_{command.decision}"
+        run.updated_at = run.terminal_at
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == proposal.task_head_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert head is not None
+        decision = WorkReviewDecision(
+            review_decision_id=new_id("wrd"), space_id=actor.space_id,
+            task_head_id=head.task_head_id, run_id=run.run_id,
+            proposal_id=proposal.review_decision_id,
+            predecessor_review_decision_id=proposal.review_decision_id,
+            decision=command.decision, task_version=head.version,
+            run_revision=run.revision,
+            task_revision_id=proposal.task_revision_id,
+            task_revision_digest=proposal.task_revision_digest,
+            criterion_snapshot_digest=proposal.criterion_snapshot_digest,
+            artifact_evidence_ids_json=proposal.artifact_evidence_ids_json,
+            artifact_set_digest=proposal.artifact_set_digest,
+            note_markdown=command.note_markdown,
+            reviewer_actor_class=actor.actor_class,
+            reviewer_actor_id=actor.actor_id,
+        )
+        self.db.add(decision)
+        self.db.flush()
+        head.latest_review_decision_id = decision.review_decision_id
+        self._project_review_to_legacy(head, run.task_id)
+        result = WorkReviewResult(
+            decision.review_decision_id, head.version, review_state,
+            proposal.artifact_set_digest,
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="decide_review", request_sha256=request_sha256,
+            result=result, target_type="review_decision",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_review_decision",
+            source_id=decision.review_decision_id,
+            event_type=f"work_graph.review.{command.decision}",
+            payload={"proposal_id": proposal.review_decision_id,
+                     "artifact_set_digest": proposal.artifact_set_digest},
+        )
+        return result
+
+    def request_review_changes(
+        self, actor: WorkGraphActor, command: RequestWorkReviewChangesCommand
+    ) -> WorkReviewResult:
+        if actor.actor_class != "user":
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="request_review_changes",
+                request_sha256=request_sha256,
+            )
+            return WorkReviewResult.from_receipt_response(json.loads(replay.response_json))
+        proposal = self.db.scalar(
+            select(WorkReviewDecision).where(
+                WorkReviewDecision.space_id == actor.space_id,
+                WorkReviewDecision.review_decision_id == command.proposal_id,
+                WorkReviewDecision.decision == "propose_completion",
+            )
+        )
+        if proposal is None:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_NOT_FOUND")
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == proposal.task_head_id,
+            )
+        )
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id, WorkRun.run_id == proposal.run_id,
+            )
+        )
+        if head is None or run is None:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_NOT_FOUND")
+        if (
+            head.version != command.expected_task_version
+            or proposal.task_version != command.expected_task_version
+            or run.revision != command.expected_run_revision
+            or proposal.run_revision != command.expected_run_revision
+            or head.current_run_id != run.run_id
+            or head.review_state != "pending"
+            or head.latest_review_decision_id != proposal.review_decision_id
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        evidence = list(self.db.scalars(
+            select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.run_id == run.run_id,
+            )
+        ))
+        current_ids = tuple(sorted(
+            (item.artifact_evidence_id for item in evidence), key=lambda value: value.encode("utf-8")
+        ))
+        if (
+            json.loads(proposal.artifact_evidence_ids_json) != list(current_ids)
+            or self._artifact_set_digest(evidence) != proposal.artifact_set_digest
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        successor = self.request_run_changes(
+            actor,
+            RequestWorkRunChangesCommand(
+                mutation_id="review_successor_" + hashlib.sha256(
+                    command.mutation_id.encode("utf-8")
+                ).hexdigest(),
+                run_id=run.run_id, expected_run_version=run.version,
+                reason=command.reason[:120],
+            ),
+        )
+        successor_row = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id,
+                WorkRun.run_id == successor.run_id,
+            )
+        )
+        assert successor_row is not None
+        successor_row.based_on_task_version = command.expected_task_version + 1
+        changed = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == head.task_head_id,
+                WorkTaskHead.version == command.expected_task_version,
+                WorkTaskHead.current_run_id == successor.run_id,
+            )
+            .values(
+                version=WorkTaskHead.version + 1,
+                review_state="changes_requested",
+                execution_state="not_started",
+                attention_state="review_required", updated_at=utcnow(),
+            )
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == proposal.task_head_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert head is not None
+        decision = WorkReviewDecision(
+            review_decision_id=new_id("wrd"), space_id=actor.space_id,
+            task_head_id=head.task_head_id, run_id=run.run_id,
+            proposal_id=proposal.review_decision_id,
+            predecessor_review_decision_id=proposal.review_decision_id,
+            decision="request_changes", task_version=head.version,
+            run_revision=run.revision,
+            task_revision_id=proposal.task_revision_id,
+            task_revision_digest=proposal.task_revision_digest,
+            criterion_snapshot_digest=proposal.criterion_snapshot_digest,
+            artifact_evidence_ids_json=proposal.artifact_evidence_ids_json,
+            artifact_set_digest=proposal.artifact_set_digest,
+            note_markdown=command.reason,
+            reviewer_actor_class=actor.actor_class,
+            reviewer_actor_id=actor.actor_id,
+        )
+        self.db.add(decision)
+        self.db.flush()
+        head.latest_review_decision_id = decision.review_decision_id
+        self._project_review_to_legacy(head, run.task_id)
+        result = WorkReviewResult(
+            decision.review_decision_id, head.version, "changes_requested",
+            proposal.artifact_set_digest, successor.run_id,
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="request_review_changes", request_sha256=request_sha256,
+            result=result, target_type="review_decision",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_review_decision",
+            source_id=decision.review_decision_id,
+            event_type="work_graph.review.changes_requested",
+            payload={"proposal_id": proposal.review_decision_id,
+                     "successor_run_id": successor.run_id},
+        )
+        return result
+
+    def artifact_summary(
+        self, actor: WorkGraphActor, artifact_id: str
+    ) -> WorkArtifactSummary:
+        if not _is_bounded_utf8(artifact_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_ARTIFACT_EVIDENCE")
+        artifact = self.db.scalar(
+            select(AgentArtifact).where(
+                AgentArtifact.space_id == actor.space_id,
+                AgentArtifact.artifact_id == artifact_id,
+            )
+        )
+        if artifact is None:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
+        evidence = self.db.scalar(
+            select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.artifact_id == artifact.artifact_id,
+            )
+        )
+        if evidence is None:
+            return WorkArtifactSummary(artifact.artifact_id, None, "unverified", None)
+        verification = self.db.scalar(
+            select(WorkArtifactVerification)
+            .where(
+                WorkArtifactVerification.space_id == actor.space_id,
+                WorkArtifactVerification.artifact_evidence_id == evidence.artifact_evidence_id,
+            )
+            .order_by(WorkArtifactVerification.created_at.desc())
+        )
+        state = (
+            verification.decision if verification is not None
+            else "hash_verified" if evidence.hash_verified_at_creation else "unverified"
+        )
+        return WorkArtifactSummary(
+            artifact.artifact_id, evidence.artifact_evidence_id, state, evidence.sha256
+        )
+
     def start_adoption(
         self, actor: WorkGraphActor, command: StartWorkAdoptionCommand
     ) -> WorkAdoptionStartResult:
@@ -2071,6 +3683,161 @@ class WorkGraphService:
         if project.archived_at is not None:
             raise WorkGraphServiceError("WORK_GRAPH_PROJECT_ARCHIVED")
         return project
+
+    def _execution_context(
+        self,
+        actor: WorkGraphActor,
+        *,
+        run_id: str,
+        step_id: str,
+        execution_link_id: str,
+        runtime_id: str | None,
+        runtime_generation: int | None,
+    ) -> tuple[WorkTaskHead, WorkRun, WorkStep, WorkExecutionLink]:
+        link = self.db.scalar(
+            select(WorkExecutionLink).where(
+                WorkExecutionLink.space_id == actor.space_id,
+                WorkExecutionLink.execution_link_id == execution_link_id,
+                WorkExecutionLink.run_id == run_id,
+                WorkExecutionLink.step_id == step_id,
+            )
+        )
+        if link is None:
+            raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_LINK_NOT_FOUND")
+        if link.runtime_id != runtime_id or link.runtime_generation != runtime_generation:
+            raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        latest_attempt = self.db.scalar(
+            select(func.max(WorkExecutionLink.attempt_number)).where(
+                WorkExecutionLink.space_id == actor.space_id,
+                WorkExecutionLink.step_id == step_id,
+            )
+        )
+        if latest_attempt != link.attempt_number:
+            raise WorkGraphServiceError("WORK_GRAPH_ATTEMPT_STALE")
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id, WorkRun.run_id == run_id,
+            )
+        )
+        step = self.db.scalar(
+            select(WorkStep).where(
+                WorkStep.space_id == actor.space_id, WorkStep.run_id == run_id,
+                WorkStep.step_id == step_id,
+            )
+        )
+        if run is None or step is None:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_NOT_FOUND")
+        if run.state != "active":
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_NOT_ACTIVE")
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == run.task_head_id,
+                WorkTaskHead.current_run_id == run.run_id,
+            )
+        )
+        if head is None:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        job = self.db.scalar(
+            select(Job).where(
+                Job.space_id == actor.space_id, Job.job_id == link.job_id,
+            )
+        ) if link.job_id is not None else None
+        self._verify_runtime_identity(
+            actor.space_id, runtime_id, runtime_generation,
+            job.worker_id if job is not None else None,
+            actor_worker_id=actor.actor_id if actor.actor_class == "worker" else None,
+        )
+        return head, run, step, link
+
+    def _require_verified_criteria(
+        self,
+        space_id: str,
+        run: WorkRun,
+        evidence: list[WorkArtifactEvidence],
+    ) -> None:
+        revision = self.db.scalar(
+            select(WorkTaskRevision).where(
+                WorkTaskRevision.space_id == space_id,
+                WorkTaskRevision.task_revision_id == run.task_revision_id,
+            )
+        )
+        if revision is None:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        criteria = json.loads(revision.acceptance_criteria_json)
+        required_keys = {
+            criterion.get("key") for criterion in criteria if isinstance(criterion, dict)
+        }
+        verified_keys: set[str] = set()
+        for item in evidence:
+            if (
+                not item.hash_verified_at_creation
+                or item.criterion_snapshot_digest != run.criterion_snapshot_digest
+            ):
+                continue
+            for criterion_key in json.loads(item.criterion_keys_json):
+                latest = self.db.scalar(
+                    select(WorkArtifactVerification)
+                    .where(
+                        WorkArtifactVerification.space_id == space_id,
+                        WorkArtifactVerification.artifact_evidence_id
+                        == item.artifact_evidence_id,
+                        WorkArtifactVerification.criterion_key == criterion_key,
+                        WorkArtifactVerification.artifact_sha256 == item.sha256,
+                        WorkArtifactVerification.criterion_snapshot_digest
+                        == run.criterion_snapshot_digest,
+                    )
+                    .order_by(WorkArtifactVerification.sequence.desc())
+                )
+                if latest is not None and latest.decision == "criterion_verified":
+                    verified_keys.add(criterion_key)
+        if not required_keys.issubset(verified_keys):
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_UNVERIFIED")
+
+    def _artifact_set_digest(self, evidence: list[WorkArtifactEvidence]) -> str:
+        material: list[dict[str, object]] = []
+        for item in sorted(
+            evidence, key=lambda value: value.artifact_evidence_id.encode("utf-8")
+        ):
+            decisions: list[dict[str, object]] = []
+            for criterion_key in json.loads(item.criterion_keys_json):
+                latest = self.db.scalar(
+                    select(WorkArtifactVerification)
+                    .where(
+                        WorkArtifactVerification.space_id == item.space_id,
+                        WorkArtifactVerification.artifact_evidence_id
+                        == item.artifact_evidence_id,
+                        WorkArtifactVerification.criterion_key == criterion_key,
+                    )
+                    .order_by(WorkArtifactVerification.sequence.desc())
+                )
+                if latest is not None:
+                    decisions.append({
+                        "artifact_verification_id": latest.artifact_verification_id,
+                        "criterion_key": criterion_key,
+                        "sequence": latest.sequence,
+                        "decision": latest.decision,
+                    })
+            material.append({
+                "artifact_evidence_id": item.artifact_evidence_id,
+                "sha256": item.sha256,
+                "effective_verifications": decisions,
+            })
+        return canonical_sha256(material)
+
+    def _project_review_to_legacy(self, head: WorkTaskHead, task_id: str) -> None:
+        legacy = self.db.scalar(
+            select(AgentTask).where(
+                AgentTask.space_id == head.space_id, AgentTask.task_id == task_id,
+            )
+        )
+        if legacy is None:
+            return
+        legacy.status = project_legacy_task_status(
+            head.lifecycle_state, head.execution_state,
+            head.review_state, head.attention_state,
+        )
+        legacy.updated_at = head.updated_at
 
     def _verify_runtime_identity(
         self,
@@ -2430,7 +4197,13 @@ class WorkGraphService:
         mutation_id: str,
         operation: str,
         request_sha256: str,
-        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult | WorkTaskRelationResult | WorkRunResult | WorkExecutionResult,
+        result: (
+            WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult
+            | WorkTaskRelationResult | WorkRunResult | WorkExecutionResult
+            | WorkCheckpointResult | WorkHandoffResult | WorkHandoffReceiptResult
+            | WorkArtifactEvidenceResult | WorkArtifactVerificationResult
+            | WorkReviewResult
+        ),
         target_type: str,
     ) -> None:
         response_json = json.dumps(
@@ -2461,6 +4234,18 @@ class WorkGraphService:
                     if isinstance(result, WorkRunResult)
                     else result.execution_link_id
                     if isinstance(result, WorkExecutionResult)
+                    else result.checkpoint_id
+                    if isinstance(result, WorkCheckpointResult)
+                    else result.handoff_id
+                    if isinstance(result, WorkHandoffResult)
+                    else result.handoff_receipt_id
+                    if isinstance(result, WorkHandoffReceiptResult)
+                    else result.artifact_evidence_id
+                    if isinstance(result, WorkArtifactEvidenceResult)
+                    else result.artifact_verification_id
+                    if isinstance(result, WorkArtifactVerificationResult)
+                    else result.review_decision_id
+                    if isinstance(result, WorkReviewResult)
                     else result.adoption_run_id
                 ),
                 target_version=(
@@ -2472,36 +4257,56 @@ class WorkGraphService:
                     if isinstance(result, WorkRunResult)
                     else result.step_version
                     if isinstance(result, WorkExecutionResult)
+                    else result.step_version
+                    if isinstance(result, WorkCheckpointResult)
+                    else result.task_version
+                    if isinstance(result, WorkReviewResult)
                     else result.run_version
                     if isinstance(result, WorkAdoptionBatchResult)
                     else None
                 ),
             )
         )
+        self.db.flush()
 
 
 __all__ = [
+    "AcknowledgeWorkHandoffCommand",
     "AdoptWorkAdoptionBatchCommand",
     "ActivateWorkRunCommand",
     "AddWorkStepCommand",
     "AddWorkStepDependencyCommand",
     "BindExistingExecutionCommand",
+    "AttachArtifactEvidenceCommand",
+    "CreateWorkCheckpointCommand",
+    "CreateWorkHandoffCommand",
     "CreateWorkTaskRelationCommand",
     "CreateWorkProjectCommand",
     "CreateWorkRunCommand",
     "DeleteWorkTaskRelationCommand",
+    "DecideWorkReviewCommand",
     "ArchiveWorkProjectCommand",
     "RestoreWorkProjectCommand",
     "RequestWorkRunChangesCommand",
+    "RequestWorkReviewChangesCommand",
+    "ProposeWorkCompletionCommand",
     "StartWorkAdoptionCommand",
     "TransitionLinkedStepCommand",
     "UpdateWorkProjectCommand",
+    "VerifyArtifactEvidenceCommand",
     "WorkGraphActor",
     "WorkGraphService",
     "WorkGraphServiceError",
     "WorkExecutionResult",
+    "WorkArtifactEvidenceResult",
+    "WorkArtifactSummary",
+    "WorkArtifactVerificationResult",
+    "WorkCheckpointResult",
+    "WorkHandoffReceiptResult",
+    "WorkHandoffResult",
     "WorkProjectResult",
     "WorkRunResult",
+    "WorkReviewResult",
     "WorkTaskRelationResult",
     "WorkAdoptionStartResult",
     "WorkAdoptionBatchResult",
