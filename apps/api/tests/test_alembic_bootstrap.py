@@ -11,6 +11,7 @@ from app.models import FileTransfer
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
+CURRENT_MIGRATION_HEAD = "0011_work_graph_v2_compat"
 
 
 def test_fresh_sqlite_upgrade_bootstraps_current_schema(
@@ -38,10 +39,15 @@ def test_fresh_sqlite_upgrade_bootstraps_current_schema(
             "runtime_events",
             "runtime_projections",
             "spaces",
+            "work_projects",
+            "work_task_heads",
+            "work_runs",
+            "work_steps",
+            "work_mutation_receipts",
         }.issubset(tables)
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0009_runtime_fabric_v1"
+        assert revision == CURRENT_MIGRATION_HEAD
     finally:
         engine.dispose()
 
@@ -77,7 +83,7 @@ def test_existing_sqlite_upgrade_commits_revision_and_is_repeatable(
         )
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0009_runtime_fabric_v1"
+        assert revision == CURRENT_MIGRATION_HEAD
     finally:
         engine.dispose()
 
@@ -108,6 +114,6 @@ def test_upgrade_adopts_file_transfer_table_created_by_compatibility_bootstrap(
         assert "file_transfers" in inspect(engine).get_table_names()
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0009_runtime_fabric_v1"
+        assert revision == CURRENT_MIGRATION_HEAD
     finally:
         engine.dispose()

@@ -1,12 +1,12 @@
 <!-- PROJECT-CAPSULE:START
 {
   "schema_version": 1,
-  "generated_at": "2026-08-31T16:08:08Z",
+  "generated_at": "2026-08-31T16:43:19Z",
   "project_root": ".",
   "git": {
     "available": true,
     "branch": "feature/agenthub-work-os-beta",
-    "head": "14b96783f6fb7cb64de4f6db49246fd99f2e90eb",
+    "head": "81e222ead33865d353af3e336ad3ef1286a86627",
     "dirty_paths": []
   },
   "versions": {
@@ -267,10 +267,37 @@ worktree because no Docker daemon, local PostgreSQL service, or disposable
 passing PostgreSQL tests, but that evidence is not treated as a fresh integration
 run. Production remains untouched.
 
-The next implementation action is to replay the existing partial Work Graph P2A
-commits onto this verified P1 base, rerun their current contract/migration/service
-tests, and then complete relations, runs, steps, evidence, review, APIs, and the
-P2B workspace/FileRef slice test-first.
+The existing 19-commit P2A Work Graph branch was replayed without conflicts after
+the verified P1 base. Its pure contract, additive `0010`/`0011` migrations, ORM
+schema, Project CRUD, mutation receipts, and bounded historical adoption are now
+part of this integration branch.
+
+Two new TDD checkpoints complete the next graph layers:
+
+- `ab04f93` adds tenant/project-scoped `parent`, `blocks`, and canonical `related`
+  relations; project `graph_version` serializes topology writers before cycle
+  validation, one-parent and relation limits are enforced, and create/delete
+  mutations have actor-bound receipts and audit events.
+- `81e222e` adds draft Work Runs with exact task-revision and criterion digests,
+  bounded steps and dependency DAGs, activation-time freezing, stale-task fences,
+  one-active-run arbitration, and immutable successor history for requested changes.
+
+Fresh Work Graph evidence:
+
+- replayed contract/migration/service selection: `187 passed, 2 skipped`;
+- Relation plus Workbench regression: `65 passed, 1 skipped`;
+- Run/Relation/Service/Core/legacy task regression: `178 passed`;
+- dedicated Relation tests: `6 passed`; dedicated Run tests: `5 passed`;
+- full API after the Relation/Run checkpoints: `943 passed, 12 skipped`;
+- PostgreSQL relation and active-run concurrency tests are present and collected,
+  and `psycopg` is now a production API dependency, but both real-PostgreSQL cases
+  remain freshly unexecuted because the local Docker daemon is unavailable.
+
+The next implementation action is P2A execution links and deterministic legacy
+projection, followed by checkpoints/handoffs/evidence/review, V2 routes/protocol,
+holistic E2E, and then the P2B workspace/FileRef slice. None of the new graph paths
+is registered in the HTTP API yet; feature-off 1.0 behavior remains the only
+deployed path.
 
 ## Release Blockers and Proof Gaps
 
