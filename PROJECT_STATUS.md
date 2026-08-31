@@ -272,7 +272,7 @@ the verified P1 base. Its pure contract, additive `0010`/`0011` migrations, ORM
 schema, Project CRUD, mutation receipts, and bounded historical adoption are now
 part of this integration branch.
 
-Four new TDD checkpoints complete the next graph layers:
+Five new TDD checkpoints complete the next graph layers:
 
 - `ab04f93` adds tenant/project-scoped `parent`, `blocks`, and canonical `related`
   relations; project `graph_version` serializes topology writers before cycle
@@ -291,6 +291,13 @@ Four new TDD checkpoints complete the next graph layers:
   inline artifact byte/hash verification, append-only criterion decisions, exact
   artifact-set completion proposals, human-only acceptance/rejection, and successor
   runs for requested changes. Legacy path-only artifacts remain visible but unverified.
+- the default-off V2 API checkpoint exposes tenant-scoped Project, graph snapshot,
+  task detail, Run topology, execution binding, adoption, checkpoint, handoff,
+  Evidence, and human review routes. Every write uses the domain service and stable
+  mutation/version envelopes; authenticated Worker routes have private/relay parity,
+  wrong-worker producers fail closed, oversized or compressed bodies are rejected,
+  and read models omit lease tokens, local paths, checkpoint bodies, and handoff bodies.
+  Payload-free shadow-comparison diagnostics are available to tenant viewers.
 
 Fresh Work Graph evidence:
 
@@ -302,15 +309,19 @@ Fresh Work Graph evidence:
   Workbench, and settings regression: `55 passed`;
 - dedicated evidence/review tests: `10 passed`; full Work Graph plus Workbench
   regression: `196 passed`;
-- full API after the immutable-evidence checkpoint: `962 passed, 12 skipped`;
+- dedicated V2 API tests: `12 passed`; focused API/config/projection/evidence/legacy
+  regression: `79 passed`;
+- full API before the final two API-boundary additions: `976 passed, 12 skipped`;
+  those additions then passed their dedicated V2 API suite and compile check;
 - PostgreSQL relation and active-run concurrency tests are present and collected,
   and `psycopg` is now a production API dependency, but both real-PostgreSQL cases
   remain freshly unexecuted because the local Docker daemon is unavailable.
 
-The next implementation action is the default-off V2 routes and shared protocol,
-followed by holistic E2E and then the P2B workspace/FileRef slice. None of the new
-graph paths is registered in the HTTP API yet; feature-off 1.0 behavior remains the
-only deployed path.
+The next implementation action is the additive shared Python/TypeScript protocol and
+legacy compatibility adapter, followed by holistic E2E and then the P2B
+workspace/FileRef slice. V2 routes are registered but hidden unless both API and
+canonical-write flags are enabled; feature-off 1.0 behavior remains the deployment
+default.
 
 UI/UX is an explicit Beta gate. Before Phase 3 implementation, the current Workbench
 must be audited and three visual directions must be evaluated; the selected direction

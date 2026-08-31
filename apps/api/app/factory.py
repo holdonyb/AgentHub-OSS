@@ -34,6 +34,7 @@ from app.routers import (
     tasks,
     timeline,
     voice,
+    work_graph,
     worker_relay,
     workers,
     workspace_files,
@@ -101,6 +102,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def enforce_runtime_fabric_boundary(request: Request, call_next):
         path = request.url.path
+        is_work_graph_v2 = path.startswith(
+            (
+                "/api/work-graph/v2/",
+                "/api/internal/work-graph/v2/",
+                "/api/worker/work-graph/v2/",
+            )
+        )
+        if is_work_graph_v2:
+            if not settings.work_graph_v2_api_enabled:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "detail": {
+                            "message": "Work Graph V2 is disabled",
+                            "code": "WORK_GRAPH_DISABLED",
+                        }
+                    },
+                )
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                content_encoding = request.headers.get("content-encoding", "").strip().lower()
+                if content_encoding not in {"", "identity"}:
+                    return JSONResponse(
+                        status_code=415,
+                        content={
+                            "detail": {
+                                "message": "Work Graph V2 does not accept compressed request bodies",
+                                "code": "WORK_GRAPH_CONTENT_ENCODING_UNSUPPORTED",
+                            }
+                        },
+                    )
+                max_work_graph_body = settings.work_graph_v2_max_handoff_bytes + 64 * 1024
+                content_length = request.headers.get("content-length")
+                if (
+                    content_length and content_length.isdigit()
+                    and int(content_length) > max_work_graph_body
+                ):
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": {
+                                "message": "Work Graph V2 request body exceeds the configured bound",
+                                "code": "WORK_GRAPH_REQUEST_TOO_LARGE",
+                            }
+                        },
+                    )
+                chunks: list[bytes] = []
+                body_bytes = 0
+                async for chunk in request.stream():
+                    body_bytes += len(chunk)
+                    if body_bytes > max_work_graph_body:
+                        return JSONResponse(
+                            status_code=413,
+                            content={
+                                "detail": {
+                                    "message": "Work Graph V2 request body exceeds the configured bound",
+                                    "code": "WORK_GRAPH_REQUEST_TOO_LARGE",
+                                }
+                            },
+                        )
+                    chunks.append(chunk)
+                request._body = b"".join(chunks)
         if path.startswith(("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")):
             if not settings.runtime_fabric_enabled:
                 return JSONResponse(
@@ -158,6 +220,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(workers.router)
     app.include_router(sessions.router)
     app.include_router(tasks.router)
+    app.include_router(work_graph.router)
+    app.include_router(work_graph.worker_router)
     app.include_router(timeline.router)
     app.include_router(jobs.router)
     app.include_router(workspace_files.router)

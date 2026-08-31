@@ -151,8 +151,8 @@ def cancel_job(job_id: str, request: Request, db: DbSession, actor: Actor = Depe
         state="cancelled",
         at=now,
         detail_text=job.error_text or "",
-        work_graph_enabled=request.app.state.settings.work_graph_enabled,
-        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_enabled,
+        work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
+        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
     db.flush()
     if job.kind == "session_input" and job.target_session_id:

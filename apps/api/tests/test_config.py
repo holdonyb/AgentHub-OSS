@@ -67,3 +67,35 @@ def test_work_graph_defaults_to_disabled(monkeypatch: pytest.MonkeyPatch) -> Non
     settings = Settings(_env_file=None)
     assert settings.work_graph_enabled is False
     assert settings.work_graph_shadow_enabled is False
+    assert settings.work_graph_v2_api_enabled is False
+    assert settings.work_graph_v2_canonical_writes_enabled is False
+    assert settings.work_graph_v2_shadow_enabled is False
+
+
+def test_work_graph_canonical_writes_require_v2_api() -> None:
+    with pytest.raises(ValueError, match="Work Graph V2 API"):
+        Settings(
+            _env_file=None,
+            work_graph_v2_api_enabled=False,
+            work_graph_v2_canonical_writes_enabled=True,
+        )
+
+
+def test_work_graph_v2_flags_drive_mixed_version_projection() -> None:
+    settings = Settings(
+        _env_file=None,
+        work_graph_v2_api_enabled=True,
+        work_graph_v2_canonical_writes_enabled=True,
+        work_graph_v2_shadow_enabled=True,
+    )
+    assert settings.work_graph_canonical_projection_enabled is True
+    assert settings.work_graph_shadow_projection_enabled is True
+
+
+def test_work_graph_v2_rejects_incoherent_payload_bounds() -> None:
+    with pytest.raises(ValueError, match="Work Graph V2"):
+        Settings(
+            _env_file=None,
+            work_graph_v2_max_checkpoint_bytes=256 * 1024,
+            work_graph_v2_max_handoff_bytes=128 * 1024,
+        )

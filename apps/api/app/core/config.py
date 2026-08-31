@@ -32,6 +32,18 @@ class Settings(BaseSettings):
     runtime_fabric_shadow_enabled: bool = False
     work_graph_enabled: bool = False
     work_graph_shadow_enabled: bool = False
+    work_graph_v2_shadow_enabled: bool = False
+    work_graph_v2_api_enabled: bool = False
+    work_graph_v2_canonical_writes_enabled: bool = False
+    work_graph_v2_max_tasks_per_project: Annotated[int, Field(ge=1, le=100_000)] = 1000
+    work_graph_v2_max_relations_per_project: Annotated[int, Field(ge=1, le=200_000)] = 2000
+    work_graph_v2_max_steps_per_run: Annotated[int, Field(ge=1, le=2048)] = 128
+    work_graph_v2_max_dependencies_per_run: Annotated[int, Field(ge=1, le=8192)] = 512
+    work_graph_v2_max_checkpoint_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 64 * 1024
+    work_graph_v2_max_handoff_bytes: Annotated[int, Field(ge=1024, le=2 * 1024 * 1024)] = 128 * 1024
+    work_graph_v2_max_artifacts_per_proposal: Annotated[int, Field(ge=1, le=1024)] = 256
+    work_graph_v2_max_review_note_bytes: Annotated[int, Field(ge=256, le=128 * 1024)] = 20 * 1024
+    work_graph_v2_max_receipt_response_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 64 * 1024
     runtime_fabric_max_events_per_batch: Annotated[int, Field(ge=1, le=1000)] = 100
     runtime_fabric_max_event_bytes: Annotated[int, Field(ge=256, le=1024 * 1024)] = 64 * 1024
     runtime_fabric_max_batch_bytes: Annotated[int, Field(ge=1024, le=16 * 1024 * 1024)] = 256 * 1024
@@ -103,7 +115,21 @@ class Settings(BaseSettings):
             raise ValueError("Runtime Fabric event bound cannot exceed the batch bound")
         if self.runtime_fabric_max_event_bytes > self.runtime_fabric_max_pending_bytes:
             raise ValueError("Runtime Fabric event bound cannot exceed the pending-byte bound")
+        if self.work_graph_v2_canonical_writes_enabled and not self.work_graph_v2_api_enabled:
+            raise ValueError("Work Graph V2 API must be enabled before canonical writes")
+        if self.work_graph_v2_max_checkpoint_bytes > self.work_graph_v2_max_handoff_bytes:
+            raise ValueError("Work Graph V2 checkpoint bound cannot exceed the handoff bound")
+        if self.work_graph_v2_max_review_note_bytes > self.work_graph_v2_max_handoff_bytes:
+            raise ValueError("Work Graph V2 review-note bound cannot exceed the handoff bound")
         return self
+
+    @property
+    def work_graph_canonical_projection_enabled(self) -> bool:
+        return self.work_graph_enabled or self.work_graph_v2_canonical_writes_enabled
+
+    @property
+    def work_graph_shadow_projection_enabled(self) -> bool:
+        return self.work_graph_shadow_enabled or self.work_graph_v2_shadow_enabled
 
     @field_validator("cors_origins", mode="before")
     @classmethod

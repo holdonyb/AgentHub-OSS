@@ -1,0 +1,1166 @@
+from __future__ import annotations
+
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.work_graph import WorkGraphLimits
+from app.models import (
+    AgentArtifact,
+    WorkArtifactEvidence,
+    WorkArtifactVerification,
+    WorkAdoptionItem,
+    WorkAdoptionRun,
+    WorkCheckpoint,
+    WorkHandoff,
+    WorkHandoffReceipt,
+    WorkProject,
+    WorkReviewDecision,
+    WorkRun,
+    WorkShadowComparison,
+    WorkStep,
+    WorkStepDependency,
+    WorkTaskHead,
+    WorkTaskRelation,
+    WorkTaskRevision,
+)
+from app.schemas import (
+    WorkAdoptionBatchIn,
+    WorkAdoptionStartIn,
+    WorkArtifactEvidenceCreateIn,
+    WorkArtifactVerificationIn,
+    WorkCheckpointCreateIn,
+    WorkCompletionProposalIn,
+    WorkExecutionBindIn,
+    WorkHandoffAcknowledgeIn,
+    WorkHandoffCreateIn,
+    WorkProjectCreateIn,
+    WorkProjectUpdateIn,
+    WorkReviewChangesIn,
+    WorkReviewDecisionIn,
+    WorkRunCreateIn,
+    WorkStepCreateIn,
+    WorkStepDependencyCreateIn,
+    WorkStepTransitionIn,
+    WorkTaskRelationCreateIn,
+    WorkTaskRelationDeleteIn,
+    WorkVersionMutationIn,
+)
+from app.work_graph_service import (
+    AcknowledgeWorkHandoffCommand,
+    ActivateWorkRunCommand,
+    AddWorkStepCommand,
+    AddWorkStepDependencyCommand,
+    ArchiveWorkProjectCommand,
+    AdoptWorkAdoptionBatchCommand,
+    AttachArtifactEvidenceCommand,
+    BindExistingExecutionCommand,
+    CreateWorkCheckpointCommand,
+    CreateWorkHandoffCommand,
+    CreateWorkProjectCommand,
+    CreateWorkRunCommand,
+    CreateWorkTaskRelationCommand,
+    DeleteWorkTaskRelationCommand,
+    DecideWorkReviewCommand,
+    ProposeWorkCompletionCommand,
+    RequestWorkReviewChangesCommand,
+    RestoreWorkProjectCommand,
+    StartWorkAdoptionCommand,
+    TransitionLinkedStepCommand,
+    UpdateWorkProjectCommand,
+    VerifyArtifactEvidenceCommand,
+    WorkGraphActor,
+    WorkGraphService,
+    WorkGraphServiceError,
+    WorkProjectResult,
+)
+
+
+router = APIRouter(prefix="/api/work-graph/v2", tags=["work-graph-v2"])
+worker_router = APIRouter(tags=["work-graph-v2-worker"])
+
+
+def _require_api(request: Request, *, writes: bool = False) -> None:
+    settings = request.app.state.settings
+    if not settings.work_graph_v2_api_enabled:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Work Graph V2 is disabled", "code": "WORK_GRAPH_DISABLED"},
+        )
+    if writes and not settings.work_graph_v2_canonical_writes_enabled:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Work Graph V2 canonical writes are disabled",
+                "code": "WORK_GRAPH_WRITES_DISABLED",
+            },
+        )
+
+
+def _limits(request: Request) -> WorkGraphLimits:
+    settings = request.app.state.settings
+    return WorkGraphLimits(
+        max_tasks_per_project=settings.work_graph_v2_max_tasks_per_project,
+        max_relations_per_project=settings.work_graph_v2_max_relations_per_project,
+        max_steps_per_run=settings.work_graph_v2_max_steps_per_run,
+        max_dependencies_per_run=settings.work_graph_v2_max_dependencies_per_run,
+        max_checkpoint_bytes=settings.work_graph_v2_max_checkpoint_bytes,
+        max_handoff_bytes=settings.work_graph_v2_max_handoff_bytes,
+        max_artifacts_per_proposal=settings.work_graph_v2_max_artifacts_per_proposal,
+        max_review_note_bytes=settings.work_graph_v2_max_review_note_bytes,
+        max_receipt_response_bytes=settings.work_graph_v2_max_receipt_response_bytes,
+    )
+
+
+def _domain_actor(actor: Actor) -> WorkGraphActor:
+    assert actor.space_id is not None
+    return WorkGraphActor(actor.space_id, actor.actor_type, actor.actor_id)
+
+
+def _project_out(project: WorkProject) -> dict[str, object]:
+    return {
+        "project_id": project.project_id,
+        "name": project.name,
+        "description_markdown": project.description_markdown,
+        "version": project.version,
+        "graph_version": project.graph_version,
+        "archived": project.archived_at is not None,
+    }
+
+
+def _project_result_out(result: WorkProjectResult) -> dict[str, object]:
+    return result.to_receipt_response() | {"schema": "work-graph.project.v2"}
+
+
+def _raise_domain_error(error: WorkGraphServiceError) -> None:
+    code = str(error)
+    if (
+        code == "WORK_GRAPH_MUTATION_ID_REUSED"
+        or code.endswith("VERSION_CONFLICT")
+        or code.endswith("_STALE")
+        or code in {
+            "WORK_GRAPH_ACTIVE_RUN_EXISTS", "WORK_GRAPH_RUN_FROZEN",
+            "WORK_GRAPH_STATE_INVALID", "WORK_GRAPH_ATTEMPT_EXISTS",
+        }
+    ):
+        status = 409
+    elif code.endswith("_NOT_FOUND"):
+        status = 404
+    elif code.endswith("_FORBIDDEN") or code in {
+        "WORK_GRAPH_PRODUCER_FENCED",
+        "WORK_GRAPH_RUNTIME_WORKER_MISMATCH",
+    }:
+        status = 403
+    elif code == "WORK_GRAPH_LIMIT_EXCEEDED":
+        status = 413
+    else:
+        status = 422
+    raise HTTPException(
+        status_code=status,
+        detail={"message": "Work Graph request was rejected", "code": code},
+    ) from error
+
+
+@router.get("/projects")
+def list_projects(
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    items = (
+        db.query(WorkProject)
+        .filter(WorkProject.space_id == actor.space_id)
+        .order_by(WorkProject.created_at.asc(), WorkProject.project_id.asc())
+        .all()
+    )
+    return {"items": [_project_out(project) for project in items]}
+
+
+@router.get("/shadow-comparisons")
+def list_shadow_comparisons(
+    request: Request,
+    db: DbSession,
+    limit: int = Query(default=100, ge=1, le=500),
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    items = (
+        db.query(WorkShadowComparison)
+        .filter(WorkShadowComparison.space_id == actor.space_id)
+        .order_by(
+            WorkShadowComparison.created_at.desc(),
+            WorkShadowComparison.shadow_comparison_id.desc(),
+        )
+        .limit(limit)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "shadow_comparison_id": item.shadow_comparison_id,
+                "source_mutation_id": item.source_mutation_id,
+                "source_audit_id": item.source_audit_id,
+                "task_id": item.task_id,
+                "classifier_name": item.classifier_name,
+                "classifier_version": item.classifier_version,
+                "source_status": item.source_status,
+                "canonical_status": item.canonical_status,
+                "source_sha256": item.source_sha256,
+                "canonical_sha256": item.canonical_sha256,
+                "classification": item.classification,
+                "created_at": item.created_at,
+            }
+            for item in items
+        ]
+    }
+
+
+@router.post("/projects")
+def create_project(
+    payload: WorkProjectCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_project(
+            _domain_actor(actor),
+            CreateWorkProjectCommand(
+                mutation_id=payload.mutation_id,
+                name=payload.name,
+                description_markdown=payload.description_markdown,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return _project_result_out(result)
+
+
+@router.get("/projects/{project_id}")
+def get_project(
+    project_id: str,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    project = (
+        db.query(WorkProject)
+        .filter(
+            WorkProject.space_id == actor.space_id,
+            WorkProject.project_id == project_id,
+        )
+        .one_or_none()
+    )
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Work project not found", "code": "WORK_GRAPH_PROJECT_NOT_FOUND"},
+        )
+    return _project_out(project)
+
+
+@router.get("/projects/{project_id}/graph")
+def get_project_graph(
+    project_id: str,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+    graph_version: int | None = Query(default=None, ge=1),
+    cursor: str | None = Query(default=None, min_length=1, max_length=64),
+    limit: int = Query(default=100, ge=1, le=200),
+):
+    _require_api(request)
+    project = (
+        db.query(WorkProject)
+        .filter(
+            WorkProject.space_id == actor.space_id,
+            WorkProject.project_id == project_id,
+        )
+        .one_or_none()
+    )
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Work project not found", "code": "WORK_GRAPH_PROJECT_NOT_FOUND"},
+        )
+    if graph_version is not None and graph_version != project.graph_version:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Work graph snapshot changed",
+                "code": "WORK_GRAPH_VERSION_CONFLICT",
+                "current_graph_version": project.graph_version,
+            },
+        )
+    query = db.query(WorkTaskHead).filter(
+        WorkTaskHead.space_id == actor.space_id,
+        WorkTaskHead.project_id == project.project_id,
+    )
+    if cursor is not None:
+        query = query.filter(WorkTaskHead.task_head_id > cursor)
+    heads = query.order_by(WorkTaskHead.task_head_id.asc()).limit(limit + 1).all()
+    has_more = len(heads) > limit
+    heads = heads[:limit]
+    revisions = {
+        revision.task_revision_id: revision
+        for revision in db.query(WorkTaskRevision)
+        .filter(
+            WorkTaskRevision.space_id == actor.space_id,
+            WorkTaskRevision.task_revision_id.in_(
+                [head.current_task_revision_id for head in heads]
+            ),
+        )
+        .all()
+    }
+    task_items: list[dict[str, object]] = []
+    for head in heads:
+        revision = revisions[head.current_task_revision_id]
+        task_items.append({
+            "task_head_id": head.task_head_id,
+            "task_id": head.task_id,
+            "project_id": head.project_id,
+            "version": head.version,
+            "projection_revision": head.projection_revision,
+            "lifecycle_state": head.lifecycle_state,
+            "execution_state": head.execution_state,
+            "review_state": head.review_state,
+            "attention_state": head.attention_state,
+            "current_run_id": head.current_run_id,
+            "title": revision.canonical_title,
+        })
+    relations = (
+        db.query(WorkTaskRelation)
+        .filter(
+            WorkTaskRelation.space_id == actor.space_id,
+            WorkTaskRelation.project_id == project.project_id,
+        )
+        .order_by(WorkTaskRelation.relation_id.asc())
+        .all()
+    )
+    return {
+        "schema": "work-graph.project-graph.v2",
+        "project": _project_out(project),
+        "graph_version": project.graph_version,
+        "items": task_items,
+        "relations": [
+            {
+                "relation_id": relation.relation_id,
+                "kind": relation.kind,
+                "source_task_head_id": relation.source_task_head_id,
+                "target_task_head_id": relation.target_task_head_id,
+            }
+            for relation in relations
+        ],
+        "next_cursor": heads[-1].task_head_id if has_more and heads else None,
+    }
+
+
+@router.get("/tasks/{task_head_id}")
+def get_task_detail(
+    task_head_id: str,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    head = (
+        db.query(WorkTaskHead)
+        .filter(
+            WorkTaskHead.space_id == actor.space_id,
+            WorkTaskHead.task_head_id == task_head_id,
+        )
+        .one_or_none()
+    )
+    if head is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Work task not found", "code": "WORK_GRAPH_TASK_NOT_FOUND"},
+        )
+    revision = (
+        db.query(WorkTaskRevision)
+        .filter(
+            WorkTaskRevision.space_id == actor.space_id,
+            WorkTaskRevision.task_revision_id == head.current_task_revision_id,
+        )
+        .one()
+    )
+    runs = (
+        db.query(WorkRun)
+        .filter(WorkRun.space_id == actor.space_id, WorkRun.task_head_id == head.task_head_id)
+        .order_by(WorkRun.revision.desc())
+        .all()
+    )
+    current_run = next((run for run in runs if run.run_id == head.current_run_id), None)
+    steps = [] if current_run is None else (
+        db.query(WorkStep)
+        .filter(WorkStep.space_id == actor.space_id, WorkStep.run_id == current_run.run_id)
+        .order_by(WorkStep.sequence_hint.asc(), WorkStep.step_id.asc())
+        .all()
+    )
+    dependencies = [] if current_run is None else (
+        db.query(WorkStepDependency)
+        .filter(
+            WorkStepDependency.space_id == actor.space_id,
+            WorkStepDependency.run_id == current_run.run_id,
+        )
+        .order_by(WorkStepDependency.step_dependency_id.asc())
+        .all()
+    )
+    checkpoints = [] if current_run is None else (
+        db.query(WorkCheckpoint)
+        .filter(
+            WorkCheckpoint.space_id == actor.space_id,
+            WorkCheckpoint.run_id == current_run.run_id,
+        )
+        .order_by(WorkCheckpoint.created_at.asc(), WorkCheckpoint.checkpoint_id.asc())
+        .all()
+    )
+    handoffs = [] if current_run is None else (
+        db.query(WorkHandoff)
+        .filter(
+            WorkHandoff.space_id == actor.space_id,
+            WorkHandoff.run_id == current_run.run_id,
+        )
+        .order_by(WorkHandoff.created_at.asc(), WorkHandoff.handoff_id.asc())
+        .all()
+    )
+    receipts_by_handoff = {
+        receipt.handoff_id: receipt
+        for receipt in db.query(WorkHandoffReceipt)
+        .filter(
+            WorkHandoffReceipt.space_id == actor.space_id,
+            WorkHandoffReceipt.handoff_id.in_([handoff.handoff_id for handoff in handoffs]),
+        )
+        .order_by(WorkHandoffReceipt.created_at.asc())
+        .all()
+    }
+    evidence = [] if current_run is None else (
+        db.query(WorkArtifactEvidence)
+        .filter(
+            WorkArtifactEvidence.space_id == actor.space_id,
+            WorkArtifactEvidence.run_id == current_run.run_id,
+        )
+        .order_by(WorkArtifactEvidence.created_at.asc())
+        .all()
+    )
+    artifacts = {
+        artifact.artifact_id: artifact
+        for artifact in db.query(AgentArtifact)
+        .filter(
+            AgentArtifact.space_id == actor.space_id,
+            AgentArtifact.artifact_id.in_([item.artifact_id for item in evidence]),
+        )
+        .all()
+    }
+    latest_verifications: dict[str, WorkArtifactVerification] = {}
+    for verification in (
+        db.query(WorkArtifactVerification)
+        .filter(
+            WorkArtifactVerification.space_id == actor.space_id,
+            WorkArtifactVerification.artifact_evidence_id.in_(
+                [item.artifact_evidence_id for item in evidence]
+            ),
+        )
+        .order_by(WorkArtifactVerification.created_at.asc())
+        .all()
+    ):
+        latest_verifications[verification.artifact_evidence_id] = verification
+    evidence_items: list[dict[str, object]] = []
+    for item in evidence:
+        latest = latest_verifications.get(item.artifact_evidence_id)
+        artifact = artifacts.get(item.artifact_id)
+        evidence_items.append({
+            "artifact_evidence_id": item.artifact_evidence_id,
+            "artifact_id": item.artifact_id,
+            "title": artifact.title if artifact is not None else "",
+            "content_kind": item.content_kind,
+            "mime_type": item.mime_type,
+            "byte_size": item.byte_size,
+            "sha256": item.sha256,
+            "criterion_keys": json.loads(item.criterion_keys_json),
+            "verification_state": (
+                latest.decision if latest is not None
+                else "hash_verified" if item.hash_verified_at_creation else "unverified"
+            ),
+        })
+    reviews = (
+        db.query(WorkReviewDecision)
+        .filter(
+            WorkReviewDecision.space_id == actor.space_id,
+            WorkReviewDecision.task_head_id == head.task_head_id,
+        )
+        .order_by(WorkReviewDecision.created_at.asc())
+        .all()
+    )
+    return {
+        "schema": "work-graph.task-detail.v2",
+        "task": {
+            "task_head_id": head.task_head_id, "task_id": head.task_id,
+            "project_id": head.project_id, "version": head.version,
+            "projection_revision": head.projection_revision,
+            "lifecycle_state": head.lifecycle_state,
+            "execution_state": head.execution_state,
+            "review_state": head.review_state,
+            "attention_state": head.attention_state,
+            "current_run_id": head.current_run_id,
+            "title": revision.canonical_title,
+            "brief_markdown": revision.canonical_brief_markdown,
+            "acceptance_criteria": json.loads(revision.acceptance_criteria_json),
+            "criterion_digest": revision.criterion_digest,
+        },
+        "runs": [
+            {
+                "run_id": run.run_id, "revision": run.revision,
+                "version": run.version, "topology_revision": run.topology_revision,
+                "state": run.state, "predecessor_run_id": run.predecessor_run_id,
+                "criterion_snapshot_digest": run.criterion_snapshot_digest,
+            }
+            for run in runs
+        ],
+        "steps": [
+            {
+                "step_id": step.step_id, "key": step.key, "kind": step.kind,
+                "title": step.title, "objective_markdown": step.objective_markdown,
+                "version": step.version, "sequence_hint": step.sequence_hint,
+                "execution_state": step.execution_state,
+            }
+            for step in steps
+        ],
+        "dependencies": [
+            {
+                "step_dependency_id": dependency.step_dependency_id,
+                "prerequisite_step_id": dependency.prerequisite_step_id,
+                "dependent_step_id": dependency.dependent_step_id,
+            }
+            for dependency in dependencies
+        ],
+        "checkpoints": [
+            {
+                "checkpoint_id": checkpoint.checkpoint_id,
+                "step_id": checkpoint.step_id,
+                "predecessor_checkpoint_id": checkpoint.predecessor_checkpoint_id,
+                "summary_markdown": checkpoint.summary_markdown,
+                "envelope_sha256": checkpoint.envelope_sha256,
+                "created_at": checkpoint.created_at,
+            }
+            for checkpoint in checkpoints
+        ],
+        "handoffs": [
+            {
+                "handoff_id": handoff.handoff_id, "step_id": handoff.step_id,
+                "requested_role": handoff.requested_role,
+                "envelope_sha256": handoff.envelope_sha256,
+                "receipt_decision": (
+                    receipts_by_handoff[handoff.handoff_id].decision
+                    if handoff.handoff_id in receipts_by_handoff else None
+                ),
+            }
+            for handoff in handoffs
+        ],
+        "evidence": evidence_items,
+        "reviews": [
+            {
+                "review_decision_id": review.review_decision_id,
+                "proposal_id": review.proposal_id, "decision": review.decision,
+                "task_version": review.task_version,
+                "run_revision": review.run_revision,
+                "artifact_set_digest": review.artifact_set_digest,
+                "note_markdown": review.note_markdown,
+                "reviewer_actor_class": review.reviewer_actor_class,
+                "created_at": review.created_at,
+            }
+            for review in reviews
+        ],
+    }
+
+
+@router.patch("/projects/{project_id}")
+def update_project(
+    project_id: str,
+    payload: WorkProjectUpdateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).update_project(
+            _domain_actor(actor),
+            UpdateWorkProjectCommand(
+                payload.mutation_id, project_id, payload.expected_version,
+                payload.name, payload.description_markdown,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return _project_result_out(result)
+
+
+@router.post("/projects/{project_id}/archive")
+def archive_project(
+    project_id: str,
+    payload: WorkVersionMutationIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).archive_project(
+            _domain_actor(actor),
+            ArchiveWorkProjectCommand(
+                payload.mutation_id, project_id, payload.expected_version
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return _project_result_out(result)
+
+
+@router.post("/projects/{project_id}/restore")
+def restore_project(
+    project_id: str,
+    payload: WorkVersionMutationIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).restore_project(
+            _domain_actor(actor),
+            RestoreWorkProjectCommand(
+                payload.mutation_id, project_id, payload.expected_version
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return _project_result_out(result)
+
+
+@router.post("/projects/{project_id}/relations")
+def create_relation(
+    project_id: str,
+    payload: WorkTaskRelationCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_task_relation(
+            _domain_actor(actor),
+            CreateWorkTaskRelationCommand(
+                payload.mutation_id, project_id, payload.expected_graph_version,
+                payload.kind, payload.source_task_head_id,
+                payload.target_task_head_id,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.task-relation.v2"}
+
+
+@router.delete("/projects/{project_id}/relations/{relation_id}")
+def delete_relation(
+    project_id: str,
+    relation_id: str,
+    payload: WorkTaskRelationDeleteIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).delete_task_relation(
+            _domain_actor(actor),
+            DeleteWorkTaskRelationCommand(
+                payload.mutation_id, project_id, relation_id,
+                payload.expected_graph_version,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.task-relation.v2"}
+
+
+@router.post("/runs")
+def create_run(
+    payload: WorkRunCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_run(
+            _domain_actor(actor),
+            CreateWorkRunCommand(
+                payload.mutation_id, payload.task_head_id,
+                payload.expected_task_version,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.run.v2"}
+
+
+@router.post("/runs/{run_id}/steps")
+def add_step(
+    run_id: str,
+    payload: WorkStepCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).add_step(
+            _domain_actor(actor),
+            AddWorkStepCommand(
+                payload.mutation_id, run_id, payload.expected_run_version,
+                payload.key, payload.kind, payload.title,
+                payload.objective_markdown, payload.sequence_hint,
+                json.dumps(payload.required_capabilities, separators=(",", ":")),
+                json.dumps(payload.authority_policy, separators=(",", ":")),
+                payload.custom_subtype,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.run.v2"}
+
+
+@router.post("/runs/{run_id}/dependencies")
+def add_dependency(
+    run_id: str,
+    payload: WorkStepDependencyCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).add_step_dependency(
+            _domain_actor(actor),
+            AddWorkStepDependencyCommand(
+                payload.mutation_id, run_id, payload.expected_run_version,
+                payload.prerequisite_step_id, payload.dependent_step_id,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.run.v2"}
+
+
+@router.post("/runs/{run_id}/activate")
+def activate_run(
+    run_id: str,
+    payload: WorkVersionMutationIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).activate_run(
+            _domain_actor(actor),
+            ActivateWorkRunCommand(
+                payload.mutation_id, run_id, payload.expected_version
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.run.v2"}
+
+
+@router.post("/executions/bind")
+def bind_existing_execution(
+    payload: WorkExecutionBindIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).bind_existing_execution(
+            _domain_actor(actor),
+            BindExistingExecutionCommand(
+                mutation_id=payload.mutation_id,
+                run_id=payload.run_id,
+                step_id=payload.step_id,
+                expected_step_version=payload.expected_step_version,
+                attempt_number=payload.attempt_number,
+                execution_id=payload.execution_id,
+                job_id=payload.job_id,
+                runtime_id=payload.runtime_id,
+                runtime_generation=payload.runtime_generation,
+                link_reason=payload.link_reason,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.execution-link.v2"}
+
+
+@router.post("/adoptions")
+def start_adoption(
+    payload: WorkAdoptionStartIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).start_adoption(
+            _domain_actor(actor),
+            StartWorkAdoptionCommand(
+                payload.mutation_id, tuple(payload.source_task_ids)
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.adoption.v2"}
+
+
+@router.post("/adoptions/{adoption_run_id}/batches")
+def adopt_next_batch(
+    adoption_run_id: str,
+    payload: WorkAdoptionBatchIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).adopt_next_batch(
+            _domain_actor(actor),
+            AdoptWorkAdoptionBatchCommand(
+                payload.mutation_id, adoption_run_id,
+                payload.expected_version, payload.batch_size,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.adoption-batch.v2"}
+
+
+@router.get("/adoptions/{adoption_run_id}")
+def get_adoption(
+    adoption_run_id: str,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    run = (
+        db.query(WorkAdoptionRun)
+        .filter(
+            WorkAdoptionRun.space_id == actor.space_id,
+            WorkAdoptionRun.adoption_run_id == adoption_run_id,
+        )
+        .one_or_none()
+    )
+    if run is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Adoption run not found", "code": "WORK_GRAPH_ADOPTION_NOT_FOUND"},
+        )
+    items = (
+        db.query(WorkAdoptionItem)
+        .filter(
+            WorkAdoptionItem.space_id == actor.space_id,
+            WorkAdoptionItem.adoption_run_id == run.adoption_run_id,
+        )
+        .order_by(WorkAdoptionItem.source_task_id.asc())
+        .all()
+    )
+    return {
+        "schema": "work-graph.adoption-detail.v2",
+        "adoption_run_id": run.adoption_run_id, "project_id": run.project_id,
+        "version": run.version, "state": run.state,
+        "selected_count": run.selected_count,
+        "processed_count": run.processed_count,
+        "adopted_count": run.adopted_count,
+        "no_op_count": run.no_op_count,
+        "quarantined_count": run.quarantined_count,
+        "items": [
+            {
+                "source_task_id": item.source_task_id,
+                "outcome": item.outcome,
+                "reason_classification": item.classification_code,
+                "task_head_id": item.task_head_id,
+            }
+            for item in items
+        ],
+    }
+
+
+@worker_router.post("/api/internal/work-graph/v2/steps/transition")
+@worker_router.post("/api/worker/work-graph/v2/steps/transition")
+def transition_step(
+    payload: WorkStepTransitionIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).transition_linked_step(
+            _domain_actor(actor),
+            TransitionLinkedStepCommand(
+                payload.mutation_id, payload.execution_id,
+                payload.expected_step_version, payload.state,
+                payload.runtime_id, payload.runtime_generation,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.step-transition.v2"}
+
+
+@worker_router.post("/api/internal/work-graph/v2/checkpoints")
+@worker_router.post("/api/worker/work-graph/v2/checkpoints")
+def create_checkpoint(
+    payload: WorkCheckpointCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_checkpoint(
+            _domain_actor(actor),
+            CreateWorkCheckpointCommand(
+                payload.mutation_id, payload.run_id, payload.step_id,
+                payload.expected_task_version, payload.expected_run_version,
+                payload.expected_step_version, payload.predecessor_checkpoint_id,
+                payload.execution_link_id, payload.runtime_id,
+                payload.runtime_generation, payload.summary_markdown,
+                payload.state, payload.payload_schema,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.checkpoint.v2"}
+
+
+@worker_router.post("/api/internal/work-graph/v2/handoffs")
+@worker_router.post("/api/worker/work-graph/v2/handoffs")
+def create_handoff(
+    payload: WorkHandoffCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_handoff(
+            _domain_actor(actor),
+            CreateWorkHandoffCommand(
+                payload.mutation_id, payload.run_id, payload.step_id,
+                payload.expected_task_version, payload.expected_run_version,
+                payload.expected_step_version, payload.source_checkpoint_id,
+                payload.execution_link_id, payload.runtime_id,
+                payload.runtime_generation, payload.objective_markdown,
+                payload.constraints, payload.acceptance_criteria,
+                payload.unresolved_risks, payload.artifact_refs,
+                payload.checkpoint_refs, payload.workspace_context,
+                payload.requested_role, payload.authority_policy,
+                payload.required_capabilities, payload.receiver_worker_selector,
+                payload.receiver_provider_selector, payload.receiver_runtime_selector,
+                payload.envelope_schema,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.handoff.v2"}
+
+
+@worker_router.post("/api/internal/work-graph/v2/handoffs/{handoff_id}/ack")
+@worker_router.post("/api/worker/work-graph/v2/handoffs/{handoff_id}/ack")
+def acknowledge_handoff(
+    handoff_id: str,
+    payload: WorkHandoffAcknowledgeIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).acknowledge_handoff(
+            _domain_actor(actor),
+            AcknowledgeWorkHandoffCommand(
+                payload.mutation_id, handoff_id,
+                payload.observed_envelope_sha256, payload.decision,
+                payload.reason_classification, payload.receiver_runtime_id,
+                payload.receiver_runtime_generation,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.handoff-receipt.v2"}
+
+
+@worker_router.post("/api/internal/work-graph/v2/evidence")
+@worker_router.post("/api/worker/work-graph/v2/evidence")
+def attach_evidence(
+    payload: WorkArtifactEvidenceCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).attach_artifact_evidence(
+            _domain_actor(actor),
+            AttachArtifactEvidenceCommand(
+                payload.mutation_id, payload.artifact_id, payload.run_id,
+                payload.step_id, payload.checkpoint_id, payload.execution_link_id,
+                payload.runtime_id, payload.runtime_generation,
+                payload.content_kind, payload.source_kind, payload.mime_type,
+                payload.byte_size, payload.sha256, tuple(payload.criterion_keys),
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.artifact-evidence.v2"}
+
+
+@worker_router.post("/api/internal/work-graph/v2/completion-proposals")
+@worker_router.post("/api/worker/work-graph/v2/completion-proposals")
+def propose_completion(
+    payload: WorkCompletionProposalIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).propose_completion(
+            _domain_actor(actor),
+            ProposeWorkCompletionCommand(
+                payload.mutation_id, payload.run_id,
+                payload.expected_task_version, payload.expected_run_revision,
+                tuple(payload.artifact_evidence_ids), payload.note_markdown,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.review-proposal.v2"}
+
+
+@router.post("/evidence/{artifact_evidence_id}/verify")
+def verify_evidence(
+    artifact_evidence_id: str,
+    payload: WorkArtifactVerificationIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).verify_artifact_evidence(
+            _domain_actor(actor),
+            VerifyArtifactEvidenceCommand(
+                payload.mutation_id, artifact_evidence_id, payload.criterion_key,
+                payload.predecessor_artifact_verification_id, payload.sequence,
+                payload.decision, payload.reason_classification,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.artifact-verification.v2"}
+
+
+@router.post("/reviews/{proposal_id}/decision")
+def decide_review(
+    proposal_id: str,
+    payload: WorkReviewDecisionIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).decide_review(
+            _domain_actor(actor),
+            DecideWorkReviewCommand(
+                payload.mutation_id, proposal_id, payload.expected_task_version,
+                payload.expected_run_revision, payload.decision,
+                payload.note_markdown,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.review-decision.v2"}
+
+
+@router.post("/reviews/{proposal_id}/request-changes")
+def request_review_changes(
+    proposal_id: str,
+    payload: WorkReviewChangesIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).request_review_changes(
+            _domain_actor(actor),
+            RequestWorkReviewChangesCommand(
+                payload.mutation_id, proposal_id, payload.expected_task_version,
+                payload.expected_run_revision, payload.reason,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.review-changes.v2"}

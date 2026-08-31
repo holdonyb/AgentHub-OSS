@@ -481,8 +481,8 @@ def claim_job(
     job.updated_at = now
     project_task_job_lifecycle(
         db, job, state="running", at=now,
-        work_graph_enabled=request.app.state.settings.work_graph_enabled,
-        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_enabled,
+        work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
+        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
     if job.target_session_id and _job_updates_target_session(job):
         session = db.query(AgentSession).filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id).one_or_none()
@@ -554,8 +554,8 @@ def complete_job(
         state="succeeded",
         at=now,
         detail_text=payload.result_text or "",
-        work_graph_enabled=request.app.state.settings.work_graph_enabled,
-        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_enabled,
+        work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
+        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
     write_event(
         db,
@@ -625,8 +625,8 @@ def fail_job(
         state="failed",
         at=now,
         detail_text=payload.error_text or "",
-        work_graph_enabled=request.app.state.settings.work_graph_enabled,
-        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_enabled,
+        work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
+        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
     write_event(
         db,
