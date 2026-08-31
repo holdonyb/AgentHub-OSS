@@ -9,7 +9,13 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
-from app.core.work_graph import WorkGraphContractError, WorkGraphLimits, canonical_sha256
+from app.core.work_graph import (
+    WorkGraphContractError,
+    WorkGraphLimits,
+    canonical_relation,
+    canonical_sha256,
+    validate_directed_edge,
+)
 from app.models import (
     AgentTask,
     WorkAdoptionItem,
@@ -17,6 +23,7 @@ from app.models import (
     WorkMutationReceipt,
     WorkProject,
     WorkTaskHead,
+    WorkTaskRelation,
     WorkTaskRevision,
     new_id,
     utcnow,
@@ -221,6 +228,80 @@ class AdoptWorkAdoptionBatchCommand:
 
 
 @dataclass(frozen=True)
+class CreateWorkTaskRelationCommand:
+    mutation_id: str
+    project_id: str
+    expected_graph_version: int
+    kind: str
+    source_task_head_id: str
+    target_task_head_id: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.project_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_PROJECT")
+        if type(self.expected_graph_version) is not int or self.expected_graph_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if not (
+            _is_bounded_utf8(self.source_task_head_id, 64)
+            and _is_bounded_utf8(self.target_task_head_id, 64)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RELATION")
+        try:
+            canonical_relation(
+                self.kind, self.source_task_head_id, self.target_task_head_id
+            )
+        except WorkGraphContractError as exc:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RELATION") from exc
+
+    def normalized_endpoints(self) -> tuple[str, str]:
+        try:
+            return canonical_relation(
+                self.kind, self.source_task_head_id, self.target_task_head_id
+            )
+        except WorkGraphContractError as exc:  # pragma: no cover - guarded at construction
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RELATION") from exc
+
+    def to_canonical_request(self) -> dict[str, object]:
+        source, target = self.normalized_endpoints()
+        return {
+            "schema": "work-graph.create-task-relation.v1",
+            "project_id": self.project_id,
+            "expected_graph_version": self.expected_graph_version,
+            "kind": self.kind,
+            "source_task_head_id": source,
+            "target_task_head_id": target,
+        }
+
+
+@dataclass(frozen=True)
+class DeleteWorkTaskRelationCommand:
+    mutation_id: str
+    project_id: str
+    relation_id: str
+    expected_graph_version: int
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.project_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_PROJECT")
+        if not _is_bounded_utf8(self.relation_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RELATION")
+        if type(self.expected_graph_version) is not int or self.expected_graph_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.delete-task-relation.v1",
+            "project_id": self.project_id,
+            "relation_id": self.relation_id,
+            "expected_graph_version": self.expected_graph_version,
+        }
+
+
+@dataclass(frozen=True)
 class WorkProjectResult:
     project_id: str
     version: int
@@ -321,6 +402,50 @@ class WorkAdoptionBatchResult:
         ):
             raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
         return cls(identifiers, *counters, value["state"])
+
+
+@dataclass(frozen=True)
+class WorkTaskRelationResult:
+    relation_id: str
+    project_id: str
+    graph_version: int
+    deleted: bool
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.task-relation-result.v1",
+            "relation_id": self.relation_id,
+            "project_id": self.project_id,
+            "graph_version": self.graph_version,
+            "deleted": self.deleted,
+        }
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkTaskRelationResult":
+        expected = {
+            "schema",
+            "relation_id",
+            "project_id",
+            "graph_version",
+            "deleted",
+        }
+        if (
+            not isinstance(value, dict)
+            or set(value) != expected
+            or value.get("schema") != "work-graph.task-relation-result.v1"
+            or not _is_bounded_utf8(value.get("relation_id"), 64)
+            or not _is_bounded_utf8(value.get("project_id"), 64)
+            or type(value.get("graph_version")) is not int
+            or value["graph_version"] < 1
+            or type(value.get("deleted")) is not bool
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            relation_id=value["relation_id"],
+            project_id=value["project_id"],
+            graph_version=value["graph_version"],
+            deleted=value["deleted"],
+        )
 
 
 class WorkGraphService:
@@ -514,6 +639,189 @@ class WorkGraphService:
         write_event(self.db, space_id=actor.space_id, actor_type=actor.actor_class, actor_id=actor.actor_id, source_type="work_project", source_id=project.project_id, event_type="work_graph.project.restored", payload={"project_id": project.project_id, "version": project.version})
         return result
 
+    def create_task_relation(
+        self, actor: WorkGraphActor, command: CreateWorkTaskRelationCommand
+    ) -> WorkTaskRelationResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay,
+                actor=actor,
+                operation="create_task_relation",
+                request_sha256=request_sha256,
+            )
+            return WorkTaskRelationResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+
+        project = self._acquire_graph_revision(
+            actor,
+            project_id=command.project_id,
+            expected_graph_version=command.expected_graph_version,
+        )
+        source_task_head_id, target_task_head_id = command.normalized_endpoints()
+        heads = list(
+            self.db.scalars(
+                select(WorkTaskHead).where(
+                    WorkTaskHead.space_id == actor.space_id,
+                    WorkTaskHead.project_id == command.project_id,
+                    WorkTaskHead.task_head_id.in_(
+                        (source_task_head_id, target_task_head_id)
+                    ),
+                )
+            )
+        )
+        if {head.task_head_id for head in heads} != {
+            source_task_head_id,
+            target_task_head_id,
+        }:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+
+        relations = list(
+            self.db.scalars(
+                select(WorkTaskRelation).where(
+                    WorkTaskRelation.space_id == actor.space_id,
+                    WorkTaskRelation.project_id == command.project_id,
+                )
+            )
+        )
+        if len(relations) >= self.limits.max_relations_per_project:
+            raise WorkGraphServiceError("WORK_GRAPH_RELATION_LIMIT")
+        if any(
+            relation.kind == command.kind
+            and relation.source_task_head_id == source_task_head_id
+            and relation.target_task_head_id == target_task_head_id
+            for relation in relations
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RELATION_EXISTS")
+        if command.kind == "parent" and any(
+            relation.kind == "parent"
+            and relation.target_task_head_id == target_task_head_id
+            for relation in relations
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_PARENT_EXISTS")
+        if command.kind in {"parent", "blocks"}:
+            try:
+                validate_directed_edge(
+                    (
+                        (
+                            relation.source_task_head_id,
+                            relation.target_task_head_id,
+                        )
+                        for relation in relations
+                        if relation.kind == command.kind
+                    ),
+                    (source_task_head_id, target_task_head_id),
+                    self.limits.max_tasks_per_project,
+                )
+            except WorkGraphContractError as exc:
+                raise WorkGraphServiceError("WORK_GRAPH_CYCLE_DETECTED") from exc
+
+        relation = WorkTaskRelation(
+            relation_id=new_id("wrl"),
+            space_id=actor.space_id,
+            project_id=command.project_id,
+            source_task_head_id=source_task_head_id,
+            target_task_head_id=target_task_head_id,
+            kind=command.kind,
+            created_by=actor.actor_id,
+        )
+        self.db.add(relation)
+        self.db.flush()
+        result = WorkTaskRelationResult(
+            relation_id=relation.relation_id,
+            project_id=command.project_id,
+            graph_version=project.graph_version,
+            deleted=False,
+        )
+        self._store_receipt(
+            actor=actor,
+            mutation_id=command.mutation_id,
+            operation="create_task_relation",
+            request_sha256=request_sha256,
+            result=result,
+            target_type="task_relation",
+        )
+        write_event(
+            self.db,
+            space_id=actor.space_id,
+            actor_type=actor.actor_class,
+            actor_id=actor.actor_id,
+            source_type="work_task_relation",
+            source_id=relation.relation_id,
+            event_type="work_graph.task_relation.created",
+            payload={
+                "relation_id": relation.relation_id,
+                "project_id": command.project_id,
+                "kind": relation.kind,
+                "graph_version": project.graph_version,
+            },
+        )
+        return result
+
+    def delete_task_relation(
+        self, actor: WorkGraphActor, command: DeleteWorkTaskRelationCommand
+    ) -> WorkTaskRelationResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay,
+                actor=actor,
+                operation="delete_task_relation",
+                request_sha256=request_sha256,
+            )
+            return WorkTaskRelationResult.from_receipt_response(
+                json.loads(replay.response_json)
+            )
+
+        project = self._acquire_graph_revision(
+            actor,
+            project_id=command.project_id,
+            expected_graph_version=command.expected_graph_version,
+        )
+        relation = self.db.scalar(
+            select(WorkTaskRelation).where(
+                WorkTaskRelation.space_id == actor.space_id,
+                WorkTaskRelation.project_id == command.project_id,
+                WorkTaskRelation.relation_id == command.relation_id,
+            )
+        )
+        if relation is None:
+            raise WorkGraphServiceError("WORK_GRAPH_RELATION_NOT_FOUND")
+        self.db.delete(relation)
+        self.db.flush()
+        result = WorkTaskRelationResult(
+            relation_id=command.relation_id,
+            project_id=command.project_id,
+            graph_version=project.graph_version,
+            deleted=True,
+        )
+        self._store_receipt(
+            actor=actor,
+            mutation_id=command.mutation_id,
+            operation="delete_task_relation",
+            request_sha256=request_sha256,
+            result=result,
+            target_type="task_relation",
+        )
+        write_event(
+            self.db,
+            space_id=actor.space_id,
+            actor_type=actor.actor_class,
+            actor_id=actor.actor_id,
+            source_type="work_task_relation",
+            source_id=command.relation_id,
+            event_type="work_graph.task_relation.deleted",
+            payload={
+                "relation_id": command.relation_id,
+                "project_id": command.project_id,
+                "graph_version": project.graph_version,
+            },
+        )
+        return result
+
     def start_adoption(
         self, actor: WorkGraphActor, command: StartWorkAdoptionCommand
     ) -> WorkAdoptionStartResult:
@@ -556,6 +864,47 @@ class WorkGraphService:
         self._store_receipt(actor=actor, mutation_id=command.mutation_id, operation="start_adoption", request_sha256=request_sha256, result=result, target_type="adoption_run")
         write_event(self.db, space_id=actor.space_id, actor_type=actor.actor_class, actor_id=actor.actor_id, source_type="work_adoption_run", source_id=run.adoption_run_id, event_type="work_graph.adoption.started", payload={"adoption_run_id": run.adoption_run_id, "selected_count": run.selected_count})
         return result
+
+    def _acquire_graph_revision(
+        self,
+        actor: WorkGraphActor,
+        *,
+        project_id: str,
+        expected_graph_version: int,
+    ) -> WorkProject:
+        changed = self.db.execute(
+            update(WorkProject)
+            .where(
+                WorkProject.space_id == actor.space_id,
+                WorkProject.project_id == project_id,
+                WorkProject.graph_version == expected_graph_version,
+                WorkProject.archived_at.is_(None),
+            )
+            .values(
+                graph_version=WorkProject.graph_version + 1,
+                updated_at=utcnow(),
+            )
+        )
+        if changed.rowcount != 1:
+            project = self.db.scalar(
+                select(WorkProject).where(
+                    WorkProject.space_id == actor.space_id,
+                    WorkProject.project_id == project_id,
+                )
+            )
+            if project is not None and project.archived_at is not None:
+                raise WorkGraphServiceError("WORK_GRAPH_PROJECT_ARCHIVED")
+            raise WorkGraphServiceError("WORK_GRAPH_VERSION_CONFLICT")
+        project = self.db.scalar(
+            select(WorkProject)
+            .where(
+                WorkProject.space_id == actor.space_id,
+                WorkProject.project_id == project_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        assert project is not None
+        return project
 
     def adopt_next_batch(
         self, actor: WorkGraphActor, command: AdoptWorkAdoptionBatchCommand
@@ -806,7 +1155,7 @@ class WorkGraphService:
         mutation_id: str,
         operation: str,
         request_sha256: str,
-        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult,
+        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult | WorkTaskRelationResult,
         target_type: str,
     ) -> None:
         response_json = json.dumps(
@@ -831,11 +1180,15 @@ class WorkGraphService:
                 target_id=(
                     result.project_id
                     if isinstance(result, WorkProjectResult)
+                    else result.relation_id
+                    if isinstance(result, WorkTaskRelationResult)
                     else result.adoption_run_id
                 ),
                 target_version=(
                     result.version
                     if isinstance(result, WorkProjectResult)
+                    else result.graph_version
+                    if isinstance(result, WorkTaskRelationResult)
                     else result.run_version
                     if isinstance(result, WorkAdoptionBatchResult)
                     else None
@@ -846,7 +1199,9 @@ class WorkGraphService:
 
 __all__ = [
     "AdoptWorkAdoptionBatchCommand",
+    "CreateWorkTaskRelationCommand",
     "CreateWorkProjectCommand",
+    "DeleteWorkTaskRelationCommand",
     "ArchiveWorkProjectCommand",
     "RestoreWorkProjectCommand",
     "StartWorkAdoptionCommand",
@@ -855,6 +1210,7 @@ __all__ = [
     "WorkGraphService",
     "WorkGraphServiceError",
     "WorkProjectResult",
+    "WorkTaskRelationResult",
     "WorkAdoptionStartResult",
     "WorkAdoptionBatchResult",
 ]
