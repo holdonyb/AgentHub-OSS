@@ -15,12 +15,19 @@ from app.core.work_graph import (
     STEP_KINDS,
     canonical_relation,
     canonical_sha256,
+    derive_attention,
+    project_legacy_task_status,
+    project_run_execution,
     validate_directed_edge,
 )
 from app.models import (
     AgentTask,
+    AgentTaskExecution,
+    Job,
+    RuntimeInstance,
     WorkAdoptionItem,
     WorkAdoptionRun,
+    WorkExecutionLink,
     WorkMutationReceipt,
     WorkProject,
     WorkRun,
@@ -492,6 +499,97 @@ class RequestWorkRunChangesCommand:
 
 
 @dataclass(frozen=True)
+class BindExistingExecutionCommand:
+    mutation_id: str
+    run_id: str
+    step_id: str
+    expected_step_version: int
+    attempt_number: int
+    execution_id: str | None
+    job_id: str | None
+    runtime_id: str | None
+    runtime_generation: int | None
+    link_reason: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.run_id, 64) or not _is_bounded_utf8(self.step_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_LINK")
+        if type(self.expected_step_version) is not int or self.expected_step_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if type(self.attempt_number) is not int or self.attempt_number < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_LINK")
+        if self.execution_id is None and self.job_id is None:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_LINK")
+        for value in (self.execution_id, self.job_id):
+            if value is not None and not _is_bounded_utf8(value, 64):
+                raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_LINK")
+        if (self.runtime_id is None) != (self.runtime_generation is None):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_id is not None and not _is_bounded_utf8(self.runtime_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_generation is not None and (
+            type(self.runtime_generation) is not int or self.runtime_generation < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if not _is_bounded_utf8(self.link_reason, 120):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_LINK")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.bind-existing-execution.v1",
+            "run_id": self.run_id, "step_id": self.step_id,
+            "expected_step_version": self.expected_step_version,
+            "attempt_number": self.attempt_number,
+            "execution_id": self.execution_id, "job_id": self.job_id,
+            "runtime_id": self.runtime_id,
+            "runtime_generation": self.runtime_generation,
+            "link_reason": self.link_reason,
+        }
+
+
+@dataclass(frozen=True)
+class TransitionLinkedStepCommand:
+    mutation_id: str
+    execution_id: str
+    expected_step_version: int
+    state: str
+    runtime_id: str | None
+    runtime_generation: int | None
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.execution_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_LINK")
+        if type(self.expected_step_version) is not int or self.expected_step_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if self.state not in {
+            "queued", "running", "blocked", "succeeded", "failed", "cancelled"
+        }:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP_STATE")
+        if (self.runtime_id is None) != (self.runtime_generation is None):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_id is not None and not _is_bounded_utf8(self.runtime_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+        if self.runtime_generation is not None and (
+            type(self.runtime_generation) is not int or self.runtime_generation < 1
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUNTIME_IDENTITY")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.transition-linked-step.v1",
+            "execution_id": self.execution_id,
+            "expected_step_version": self.expected_step_version,
+            "state": self.state,
+            "runtime_id": self.runtime_id,
+            "runtime_generation": self.runtime_generation,
+        }
+
+
+@dataclass(frozen=True)
 class WorkProjectResult:
     project_id: str
     version: int
@@ -705,6 +803,57 @@ class WorkRunResult:
             predecessor_run_id=value["predecessor_run_id"],
             step_id=value["step_id"],
             dependency_id=value["dependency_id"],
+        )
+
+
+@dataclass(frozen=True)
+class WorkExecutionResult:
+    execution_link_id: str
+    run_id: str
+    step_id: str
+    attempt_number: int
+    step_version: int
+    state: str
+    projection_revision: int | None = None
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.execution-result.v1",
+            "execution_link_id": self.execution_link_id,
+            "run_id": self.run_id, "step_id": self.step_id,
+            "attempt_number": self.attempt_number,
+            "step_version": self.step_version, "state": self.state,
+            "projection_revision": self.projection_revision,
+        }
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkExecutionResult":
+        expected = {
+            "schema", "execution_link_id", "run_id", "step_id", "attempt_number",
+            "step_version", "state", "projection_revision",
+        }
+        if (
+            not isinstance(value, dict) or set(value) != expected
+            or value.get("schema") != "work-graph.execution-result.v1"
+            or any(not _is_bounded_utf8(value.get(key), 64) for key in (
+                "execution_link_id", "run_id", "step_id"
+            ))
+            or type(value.get("attempt_number")) is not int or value["attempt_number"] < 1
+            or type(value.get("step_version")) is not int or value["step_version"] < 1
+            or value.get("state") not in {
+                "not_started", "queued", "running", "blocked", "succeeded", "failed", "cancelled"
+            }
+            or (
+                value.get("projection_revision") is not None
+                and (type(value["projection_revision"]) is not int or value["projection_revision"] < 1)
+            )
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            execution_link_id=value["execution_link_id"], run_id=value["run_id"],
+            step_id=value["step_id"], attempt_number=value["attempt_number"],
+            step_version=value["step_version"], state=value["state"],
+            projection_revision=value["projection_revision"],
         )
 
 
@@ -1499,6 +1648,289 @@ class WorkGraphService:
         )
         return result
 
+    def bind_existing_execution(
+        self, actor: WorkGraphActor, command: BindExistingExecutionCommand
+    ) -> WorkExecutionResult:
+        if actor.actor_class not in {"user", "server", "compat_adapter", "system"}:
+            raise WorkGraphServiceError("WORK_GRAPH_BIND_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="bind_existing_execution",
+                request_sha256=request_sha256,
+            )
+            return WorkExecutionResult.from_receipt_response(json.loads(replay.response_json))
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id, WorkRun.run_id == command.run_id,
+            )
+        )
+        step = self.db.scalar(
+            select(WorkStep).where(
+                WorkStep.space_id == actor.space_id, WorkStep.run_id == command.run_id,
+                WorkStep.step_id == command.step_id,
+            )
+        )
+        if run is None or step is None:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_NOT_FOUND")
+        if run.state != "active":
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_NOT_ACTIVE")
+        if step.version != command.expected_step_version:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_VERSION_CONFLICT")
+        execution = (
+            self.db.scalar(
+                select(AgentTaskExecution).where(
+                    AgentTaskExecution.space_id == actor.space_id,
+                    AgentTaskExecution.execution_id == command.execution_id,
+                )
+            )
+            if command.execution_id is not None else None
+        )
+        job = (
+            self.db.scalar(
+                select(Job).where(
+                    Job.space_id == actor.space_id, Job.job_id == command.job_id,
+                )
+            )
+            if command.job_id is not None else None
+        )
+        if command.execution_id is not None and execution is None:
+            raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_NOT_FOUND")
+        if command.job_id is not None and job is None:
+            raise WorkGraphServiceError("WORK_GRAPH_JOB_NOT_FOUND")
+        if execution is not None and (
+            execution.task_id != run.task_id
+            or (job is not None and execution.job_id != job.job_id)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_MISMATCH")
+        if job is not None:
+            try:
+                payload = json.loads(job.payload_json)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise WorkGraphServiceError("WORK_GRAPH_JOB_MISMATCH") from exc
+            if not isinstance(payload, dict) or payload.get("task_id") != run.task_id:
+                raise WorkGraphServiceError("WORK_GRAPH_JOB_MISMATCH")
+        self._verify_runtime_identity(
+            actor.space_id, command.runtime_id, command.runtime_generation,
+            job.worker_id if job is not None else None,
+        )
+        existing = self.db.scalar(
+            select(WorkExecutionLink).where(
+                WorkExecutionLink.space_id == actor.space_id,
+                WorkExecutionLink.step_id == step.step_id,
+                WorkExecutionLink.attempt_number == command.attempt_number,
+            )
+        )
+        if existing is not None:
+            raise WorkGraphServiceError("WORK_GRAPH_ATTEMPT_EXISTS")
+        predecessor = None
+        if command.attempt_number > 1:
+            predecessor = self.db.scalar(
+                select(WorkExecutionLink).where(
+                    WorkExecutionLink.space_id == actor.space_id,
+                    WorkExecutionLink.step_id == step.step_id,
+                    WorkExecutionLink.attempt_number == command.attempt_number - 1,
+                )
+            )
+            if predecessor is None:
+                raise WorkGraphServiceError("WORK_GRAPH_ATTEMPT_PREDECESSOR_MISSING")
+        changed = self.db.execute(
+            update(WorkStep)
+            .where(
+                WorkStep.space_id == actor.space_id, WorkStep.step_id == step.step_id,
+                WorkStep.version == command.expected_step_version,
+            )
+            .values(version=WorkStep.version + 1, updated_at=utcnow())
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_VERSION_CONFLICT")
+        step = self.db.scalar(
+            select(WorkStep).where(
+                WorkStep.space_id == actor.space_id, WorkStep.step_id == step.step_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert step is not None
+        link = WorkExecutionLink(
+            execution_link_id=new_id("wel"), space_id=actor.space_id,
+            run_id=run.run_id, step_id=step.step_id,
+            attempt_number=command.attempt_number, execution_id=command.execution_id,
+            job_id=command.job_id, session_id=execution.session_id if execution else None,
+            runtime_id=command.runtime_id, runtime_generation=command.runtime_generation,
+            predecessor_execution_link_id=(
+                predecessor.execution_link_id if predecessor is not None else None
+            ),
+            supersession_reason="retry" if predecessor is not None else None,
+            link_reason=command.link_reason,
+        )
+        self.db.add(link)
+        self.db.flush()
+        result = WorkExecutionResult(
+            link.execution_link_id, run.run_id, step.step_id, link.attempt_number,
+            step.version, step.execution_state,
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="bind_existing_execution", request_sha256=request_sha256,
+            result=result, target_type="execution_link",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_execution_link",
+            source_id=link.execution_link_id, event_type="work_graph.execution.bound",
+            payload={"run_id": run.run_id, "step_id": step.step_id, "attempt_number": link.attempt_number},
+        )
+        return result
+
+    def transition_linked_step(
+        self, actor: WorkGraphActor, command: TransitionLinkedStepCommand
+    ) -> WorkExecutionResult:
+        if actor.actor_class not in {"worker", "server", "compat_adapter", "system"}:
+            raise WorkGraphServiceError("WORK_GRAPH_TRANSITION_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="transition_linked_step",
+                request_sha256=request_sha256,
+            )
+            return WorkExecutionResult.from_receipt_response(json.loads(replay.response_json))
+        link = self.db.scalar(
+            select(WorkExecutionLink).where(
+                WorkExecutionLink.space_id == actor.space_id,
+                WorkExecutionLink.execution_id == command.execution_id,
+            )
+        )
+        if link is None:
+            raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_LINK_NOT_FOUND")
+        if (
+            link.runtime_id != command.runtime_id
+            or link.runtime_generation != command.runtime_generation
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RUNTIME_GENERATION_STALE")
+        execution = self.db.scalar(
+            select(AgentTaskExecution).where(
+                AgentTaskExecution.space_id == actor.space_id,
+                AgentTaskExecution.execution_id == command.execution_id,
+            )
+        )
+        job = (
+            self.db.scalar(
+                select(Job).where(
+                    Job.space_id == actor.space_id, Job.job_id == link.job_id,
+                )
+            ) if link.job_id is not None else None
+        )
+        if execution is None:
+            raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_NOT_FOUND")
+        self._verify_runtime_identity(
+            actor.space_id, command.runtime_id, command.runtime_generation,
+            job.worker_id if job is not None else None,
+            actor_worker_id=actor.actor_id if actor.actor_class == "worker" else None,
+        )
+        latest_attempt = self.db.scalar(
+            select(func.max(WorkExecutionLink.attempt_number)).where(
+                WorkExecutionLink.space_id == actor.space_id,
+                WorkExecutionLink.step_id == link.step_id,
+            )
+        )
+        if latest_attempt != link.attempt_number:
+            raise WorkGraphServiceError("WORK_GRAPH_ATTEMPT_STALE")
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id, WorkRun.run_id == link.run_id,
+            )
+        )
+        if run is None or run.state != "active":
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_NOT_ACTIVE")
+        current_step = self.db.scalar(
+            select(WorkStep).where(
+                WorkStep.space_id == actor.space_id,
+                WorkStep.step_id == link.step_id,
+                WorkStep.run_id == link.run_id,
+            )
+        )
+        if current_step is None:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_NOT_FOUND")
+        allowed_transitions = {
+            "not_started": {"queued", "running", "blocked", "succeeded", "failed", "cancelled"},
+            "queued": {"running", "blocked", "succeeded", "failed", "cancelled"},
+            "running": {"blocked", "succeeded", "failed", "cancelled"},
+            "blocked": {"queued", "running", "succeeded", "failed", "cancelled"},
+            "succeeded": set(), "failed": set(), "cancelled": set(),
+        }
+        if command.state not in allowed_transitions[current_step.execution_state]:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_TRANSITION_INVALID")
+        changed = self.db.execute(
+            update(WorkStep)
+            .where(
+                WorkStep.space_id == actor.space_id, WorkStep.step_id == link.step_id,
+                WorkStep.run_id == link.run_id,
+                WorkStep.version == command.expected_step_version,
+            )
+            .values(
+                version=WorkStep.version + 1, execution_state=command.state,
+                terminal_reason=None, updated_at=utcnow(),
+            )
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_VERSION_CONFLICT")
+        step = self.db.scalar(
+            select(WorkStep).where(
+                WorkStep.space_id == actor.space_id, WorkStep.step_id == link.step_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert step is not None
+        execution.status = command.state
+        execution.updated_at = utcnow()
+        if job is not None:
+            job.status = command.state
+            job.updated_at = execution.updated_at
+        head = self._acquire_projection_head(actor.space_id, run)
+        step_states = tuple(
+            self.db.scalars(
+                select(WorkStep.execution_state).where(
+                    WorkStep.space_id == actor.space_id, WorkStep.run_id == run.run_id,
+                )
+            )
+        )
+        execution_state = project_run_execution(step_states)
+        attention_state = derive_attention(head.review_state, step_states)
+        head.execution_state = execution_state
+        head.attention_state = attention_state
+        head.updated_at = utcnow()
+        legacy = self.db.scalar(
+            select(AgentTask).where(
+                AgentTask.space_id == actor.space_id, AgentTask.task_id == run.task_id,
+            )
+        )
+        if legacy is not None:
+            legacy.status = project_legacy_task_status(
+                head.lifecycle_state, execution_state, head.review_state, attention_state
+            )
+            legacy.latest_job_id = link.job_id
+            if execution.session_id:
+                legacy.latest_session_id = execution.session_id
+            legacy.updated_at = head.updated_at
+        self.db.flush()
+        result = WorkExecutionResult(
+            link.execution_link_id, run.run_id, step.step_id, link.attempt_number,
+            step.version, step.execution_state, head.projection_revision,
+        )
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="transition_linked_step", request_sha256=request_sha256,
+            result=result, target_type="step",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_step", source_id=step.step_id,
+            event_type="work_graph.step.transitioned",
+            payload={"run_id": run.run_id, "step_id": step.step_id, "state": step.execution_state,
+                     "projection_revision": head.projection_revision},
+        )
+        return result
+
     def start_adoption(
         self, actor: WorkGraphActor, command: StartWorkAdoptionCommand
     ) -> WorkAdoptionStartResult:
@@ -1639,6 +2071,78 @@ class WorkGraphService:
         if project.archived_at is not None:
             raise WorkGraphServiceError("WORK_GRAPH_PROJECT_ARCHIVED")
         return project
+
+    def _verify_runtime_identity(
+        self,
+        space_id: str,
+        runtime_id: str | None,
+        runtime_generation: int | None,
+        job_worker_id: str | None,
+        *,
+        actor_worker_id: str | None = None,
+    ) -> None:
+        if runtime_id is None:
+            if actor_worker_id is not None and job_worker_id != actor_worker_id:
+                raise WorkGraphServiceError("WORK_GRAPH_RUNTIME_WORKER_MISMATCH")
+            return
+        runtime = self.db.scalar(
+            select(RuntimeInstance).where(
+                RuntimeInstance.space_id == space_id,
+                RuntimeInstance.runtime_id == runtime_id,
+            )
+        )
+        if runtime is None:
+            raise WorkGraphServiceError("WORK_GRAPH_RUNTIME_NOT_FOUND")
+        if runtime.generation != runtime_generation or runtime.lifecycle_state != "active":
+            raise WorkGraphServiceError("WORK_GRAPH_RUNTIME_GENERATION_STALE")
+        if (
+            (job_worker_id is not None and runtime.owner_worker_id != job_worker_id)
+            or (actor_worker_id is not None and runtime.owner_worker_id != actor_worker_id)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RUNTIME_WORKER_MISMATCH")
+
+    def _acquire_projection_head(
+        self, space_id: str, run: WorkRun
+    ) -> WorkTaskHead:
+        for _ in range(3):
+            head = self.db.scalar(
+                select(WorkTaskHead)
+                .where(
+                    WorkTaskHead.space_id == space_id,
+                    WorkTaskHead.task_head_id == run.task_head_id,
+                )
+                .execution_options(populate_existing=True)
+            )
+            if head is None:
+                raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+            if head.current_run_id != run.run_id:
+                raise WorkGraphServiceError("WORK_GRAPH_RUN_STALE")
+            changed = self.db.execute(
+                update(WorkTaskHead)
+                .where(
+                    WorkTaskHead.space_id == space_id,
+                    WorkTaskHead.task_head_id == head.task_head_id,
+                    WorkTaskHead.projection_revision == head.projection_revision,
+                    WorkTaskHead.current_run_id == run.run_id,
+                )
+                .values(
+                    projection_revision=WorkTaskHead.projection_revision + 1,
+                    updated_at=utcnow(),
+                )
+            )
+            if changed.rowcount == 1:
+                refreshed = self.db.scalar(
+                    select(WorkTaskHead)
+                    .where(
+                        WorkTaskHead.space_id == space_id,
+                        WorkTaskHead.task_head_id == head.task_head_id,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                assert refreshed is not None
+                return refreshed
+            self.db.expire_all()
+        raise WorkGraphServiceError("WORK_GRAPH_PROJECTION_CONFLICT")
 
     def _validate_dependency_dag(
         self, dependencies: list[WorkStepDependency]
@@ -1926,7 +2430,7 @@ class WorkGraphService:
         mutation_id: str,
         operation: str,
         request_sha256: str,
-        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult | WorkTaskRelationResult | WorkRunResult,
+        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult | WorkTaskRelationResult | WorkRunResult | WorkExecutionResult,
         target_type: str,
     ) -> None:
         response_json = json.dumps(
@@ -1955,6 +2459,8 @@ class WorkGraphService:
                     if isinstance(result, WorkTaskRelationResult)
                     else result.step_id or result.dependency_id or result.run_id
                     if isinstance(result, WorkRunResult)
+                    else result.execution_link_id
+                    if isinstance(result, WorkExecutionResult)
                     else result.adoption_run_id
                 ),
                 target_version=(
@@ -1964,6 +2470,8 @@ class WorkGraphService:
                     if isinstance(result, WorkTaskRelationResult)
                     else result.version
                     if isinstance(result, WorkRunResult)
+                    else result.step_version
+                    if isinstance(result, WorkExecutionResult)
                     else result.run_version
                     if isinstance(result, WorkAdoptionBatchResult)
                     else None
@@ -1977,6 +2485,7 @@ __all__ = [
     "ActivateWorkRunCommand",
     "AddWorkStepCommand",
     "AddWorkStepDependencyCommand",
+    "BindExistingExecutionCommand",
     "CreateWorkTaskRelationCommand",
     "CreateWorkProjectCommand",
     "CreateWorkRunCommand",
@@ -1985,10 +2494,12 @@ __all__ = [
     "RestoreWorkProjectCommand",
     "RequestWorkRunChangesCommand",
     "StartWorkAdoptionCommand",
+    "TransitionLinkedStepCommand",
     "UpdateWorkProjectCommand",
     "WorkGraphActor",
     "WorkGraphService",
     "WorkGraphServiceError",
+    "WorkExecutionResult",
     "WorkProjectResult",
     "WorkRunResult",
     "WorkTaskRelationResult",

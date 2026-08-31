@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     claimed_job_stale_seconds: Annotated[int, Field(ge=1)] = 900
     runtime_fabric_enabled: bool = False
     runtime_fabric_shadow_enabled: bool = False
+    work_graph_enabled: bool = False
+    work_graph_shadow_enabled: bool = False
     runtime_fabric_max_events_per_batch: Annotated[int, Field(ge=1, le=1000)] = 100
     runtime_fabric_max_event_bytes: Annotated[int, Field(ge=256, le=1024 * 1024)] = 64 * 1024
     runtime_fabric_max_batch_bytes: Annotated[int, Field(ge=1024, le=16 * 1024 * 1024)] = 256 * 1024

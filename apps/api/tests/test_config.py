@@ -59,3 +59,11 @@ def test_runtime_fabric_settings_cannot_exceed_persisted_cursor_bounds(
 ) -> None:
     with pytest.raises(ValueError):
         Settings(_env_file=None, **overrides)
+
+
+def test_work_graph_defaults_to_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENTHUB_WORK_GRAPH_ENABLED", raising=False)
+    monkeypatch.delenv("AGENTHUB_WORK_GRAPH_SHADOW_ENABLED", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.work_graph_enabled is False
+    assert settings.work_graph_shadow_enabled is False

@@ -75,6 +75,8 @@ def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str)
             state="failed",
             at=now,
             detail_text=job.error_text or "",
+            work_graph_enabled=get_settings().work_graph_enabled,
+            work_graph_shadow_enabled=get_settings().work_graph_shadow_enabled,
         )
         recovered += 1
         if job.target_session_id and _job_updates_target_session(job):
@@ -148,6 +150,8 @@ def recover_orphaned_running_jobs(
             state="failed",
             at=now,
             detail_text=job.error_text or "",
+            work_graph_enabled=get_settings().work_graph_enabled,
+            work_graph_shadow_enabled=get_settings().work_graph_shadow_enabled,
         )
         recovered += 1
         if job.target_session_id and _job_updates_target_session(job):
@@ -230,6 +234,8 @@ def _recover_disconnected_worker_jobs(db: Session, worker: Worker, now: datetime
             state="failed",
             at=now,
             detail_text=job.error_text or "",
+            work_graph_enabled=get_settings().work_graph_enabled,
+            work_graph_shadow_enabled=get_settings().work_graph_shadow_enabled,
         )
         recovered += 1
         if job.target_session_id and _job_updates_target_session(job):

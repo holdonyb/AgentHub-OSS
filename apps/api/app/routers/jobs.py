@@ -134,7 +134,7 @@ def get_job(job_id: str, request: Request, db: DbSession, actor: Actor = Depends
 
 
 @router.post("/api/jobs/{job_id}/cancel")
-def cancel_job(job_id: str, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
+def cancel_job(job_id: str, request: Request, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
     job = db.query(Job).filter(Job.space_id == actor.space_id, Job.job_id == job_id).one_or_none()
     if job is None:
         raise HTTPException(status_code=404, detail={"message": "Job not found", "code": "JOB_NOT_FOUND"})
@@ -151,6 +151,8 @@ def cancel_job(job_id: str, db: DbSession, actor: Actor = Depends(require_min_ro
         state="cancelled",
         at=now,
         detail_text=job.error_text or "",
+        work_graph_enabled=request.app.state.settings.work_graph_enabled,
+        work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_enabled,
     )
     db.flush()
     if job.kind == "session_input" and job.target_session_id:

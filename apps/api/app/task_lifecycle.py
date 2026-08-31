@@ -7,8 +7,28 @@ from typing import Literal
 
 from sqlalchemy.orm import Session
 
+from app.core.work_graph import (
+    canonical_sha256,
+    derive_attention,
+    project_legacy_task_status,
+    project_run_execution,
+)
 from app.core.json import loads_json
-from app.models import AgentArtifact, AgentTask, AgentTaskExecution, Job
+from app.models import (
+    AgentArtifact,
+    AgentTask,
+    AgentTaskExecution,
+    Job,
+    WorkExecutionLink,
+    WorkShadowComparison,
+    WorkStep,
+    WorkTaskHead,
+)
+from app.work_graph_service import (
+    TransitionLinkedStepCommand,
+    WorkGraphActor,
+    WorkGraphService,
+)
 
 TaskJobState = Literal["running", "succeeded", "failed", "cancelled"]
 
@@ -109,6 +129,8 @@ def project_task_job_lifecycle(
     state: TaskJobState,
     at: datetime,
     detail_text: str = "",
+    work_graph_enabled: bool = False,
+    work_graph_shadow_enabled: bool = False,
 ) -> bool:
     """Project a job transition onto its linked Workbench task, if any."""
     task_id = _task_id_from_job(job)
@@ -122,10 +144,72 @@ def project_task_job_lifecycle(
     if task is None:
         return False
 
+    if work_graph_shadow_enabled:
+        _record_work_graph_shadow(db, job, task, state=state, at=at)
+
     if state == "succeeded":
         session_id = _created_session_id(job, detail_text)
         if session_id is not None:
             job.target_session_id = session_id
+
+    graph_head = (
+        db.query(WorkTaskHead)
+        .filter(
+            WorkTaskHead.space_id == job.space_id,
+            WorkTaskHead.task_id == task.task_id,
+        )
+        .one_or_none()
+        if work_graph_enabled
+        else None
+    )
+    if graph_head is not None:
+        execution = _task_execution_for_job(db, job, task.task_id)
+        if execution is not None and job.target_session_id:
+            execution.session_id = job.target_session_id
+        _ensure_terminal_artifact(
+            db, job, task, state=state, detail_text=detail_text,
+        )
+        link = (
+            db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == job.space_id,
+                WorkExecutionLink.job_id == job.job_id,
+            )
+            .one_or_none()
+        )
+        if link is None or execution is None:
+            return True
+        step = (
+            db.query(WorkStep)
+            .filter(
+                WorkStep.space_id == job.space_id,
+                WorkStep.step_id == link.step_id,
+                WorkStep.run_id == link.run_id,
+            )
+            .one_or_none()
+        )
+        if step is None:
+            return True
+        mutation_material = (
+            f"{job.space_id}:{job.job_id}:{execution.execution_id}:"
+            f"{state}:{at.isoformat()}"
+        )
+        WorkGraphService(db).transition_linked_step(
+            WorkGraphActor(
+                space_id=str(job.space_id),
+                actor_class="compat_adapter",
+                actor_id=job.worker_id or "server",
+            ),
+            TransitionLinkedStepCommand(
+                mutation_id="compat_" + sha256(mutation_material.encode("utf-8")).hexdigest(),
+                execution_id=execution.execution_id,
+                expected_step_version=step.version,
+                state=state,
+                runtime_id=link.runtime_id,
+                runtime_generation=link.runtime_generation,
+            ),
+        )
+        return True
 
     execution = _task_execution_for_job(db, job, task.task_id)
     if execution is not None:
@@ -149,3 +233,93 @@ def project_task_job_lifecycle(
             task.latest_session_id = job.target_session_id
         task.updated_at = at
     return True
+
+
+def _record_work_graph_shadow(
+    db: Session,
+    job: Job,
+    task: AgentTask,
+    *,
+    state: TaskJobState,
+    at: datetime,
+) -> None:
+    head = (
+        db.query(WorkTaskHead)
+        .filter(
+            WorkTaskHead.space_id == job.space_id,
+            WorkTaskHead.task_id == task.task_id,
+        )
+        .one_or_none()
+    )
+    source_status = (
+        task.status
+        if task.status in _PROTECTED_TASK_STATUSES
+        else _TASK_STATUS_BY_JOB_STATE[state]
+    )
+    canonical_status = project_legacy_task_status(
+        head.lifecycle_state,
+        head.execution_state,
+        head.review_state,
+        head.attention_state,
+    ) if head is not None else source_status
+    classification = "unknown"
+    link = (
+        db.query(WorkExecutionLink)
+        .filter(
+            WorkExecutionLink.space_id == job.space_id,
+            WorkExecutionLink.job_id == job.job_id,
+        )
+        .one_or_none()
+        if head is not None
+        else None
+    )
+    if head is not None and link is not None and head.current_run_id == link.run_id:
+        steps = (
+            db.query(WorkStep)
+            .filter(
+                WorkStep.space_id == job.space_id,
+                WorkStep.run_id == link.run_id,
+            )
+            .all()
+        )
+        states = tuple(state if step.step_id == link.step_id else step.execution_state for step in steps)
+        projected_execution = project_run_execution(states)
+        projected_attention = derive_attention(head.review_state, states)
+        canonical_status = project_legacy_task_status(
+            head.lifecycle_state,
+            projected_execution,
+            head.review_state,
+            projected_attention,
+        )
+        if source_status == canonical_status:
+            classification = "match"
+        elif task.status in _PROTECTED_TASK_STATUSES:
+            classification = "expected_divergence"
+        else:
+            classification = "contradiction"
+    mutation_material = f"{job.space_id}:{job.job_id}:{state}:{at.isoformat()}"
+    source_mutation_id = "shadow_" + sha256(mutation_material.encode("utf-8")).hexdigest()
+    if (
+        db.query(WorkShadowComparison.shadow_comparison_id)
+        .filter(
+            WorkShadowComparison.space_id == job.space_id,
+            WorkShadowComparison.source_mutation_id == source_mutation_id,
+            WorkShadowComparison.task_id == task.task_id,
+            WorkShadowComparison.classifier_version == 1,
+        )
+        .first()
+        is not None
+    ):
+        return
+    db.add(
+        WorkShadowComparison(
+            shadow_comparison_id="wsc_" + sha256(source_mutation_id.encode("utf-8")).hexdigest()[:32],
+            space_id=str(job.space_id), source_mutation_id=source_mutation_id,
+            task_id=task.task_id, classifier_name="work-projection-v1",
+            classifier_version=1, source_status=source_status,
+            canonical_status=canonical_status,
+            source_sha256=canonical_sha256({"task_id": task.task_id, "status": source_status}),
+            canonical_sha256=canonical_sha256({"task_id": task.task_id, "status": canonical_status}),
+            classification=classification,
+        )
+    )

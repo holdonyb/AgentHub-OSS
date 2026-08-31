@@ -165,24 +165,25 @@ def heartbeat_public(
 @router.post("/api/worker/jobs/claim")
 def claim_job_public(
     response: Response,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
     worker = actor.worker
     assert worker is not None
-    return claim_job_internal(ClaimJobIn(worker_id=worker.worker_id), response=response, db=db, actor=actor)
+    return claim_job_internal(ClaimJobIn(worker_id=worker.worker_id), response=response, request=request, db=db, actor=actor)
 
 
 @router.post("/api/worker/jobs/{job_id}/complete")
-def complete_job_public(job_id: str, payload: CompleteJobIn, db: DbSession, actor: Actor = Depends(require_worker)):
+def complete_job_public(job_id: str, payload: CompleteJobIn, request: Request, db: DbSession, actor: Actor = Depends(require_worker)):
     worker = _assert_worker_binding(actor, payload.worker_id)
-    return complete_job_internal(job_id, payload, db=db, actor=Actor(actor.actor_type, actor.actor_id, actor.auth_mode, worker=worker, space_id=worker.space_id))
+    return complete_job_internal(job_id, payload, request=request, db=db, actor=Actor(actor.actor_type, actor.actor_id, actor.auth_mode, worker=worker, space_id=worker.space_id))
 
 
 @router.post("/api/worker/jobs/{job_id}/fail")
-def fail_job_public(job_id: str, payload: FailJobIn, db: DbSession, actor: Actor = Depends(require_worker)):
+def fail_job_public(job_id: str, payload: FailJobIn, request: Request, db: DbSession, actor: Actor = Depends(require_worker)):
     worker = _assert_worker_binding(actor, payload.worker_id)
-    return fail_job_internal(job_id, payload, db=db, actor=Actor(actor.actor_type, actor.actor_id, actor.auth_mode, worker=worker, space_id=worker.space_id))
+    return fail_job_internal(job_id, payload, request=request, db=db, actor=Actor(actor.actor_type, actor.actor_id, actor.auth_mode, worker=worker, space_id=worker.space_id))
 
 
 @router.post("/api/worker/sessions/discovered")
