@@ -11,7 +11,10 @@ from app.core.database import Base, create_db_engine, create_session_local
 from app.core.work_graph import canonical_sha256
 from app.models import Space, WorkProject, WorkTaskHead, WorkTaskRelation, WorkTaskRevision
 from app.work_graph_service import (
+    ActivateWorkRunCommand,
+    AddWorkStepCommand,
     CreateWorkTaskRelationCommand,
+    CreateWorkRunCommand,
     WorkGraphActor,
     WorkGraphService,
     WorkGraphServiceError,
@@ -139,3 +142,56 @@ def test_two_postgres_writers_cannot_commit_a_split_brain_cycle(
             )
         )
     assert not ({("wth-pg-b", "wth-pg-c"), ("wth-pg-c", "wth-pg-a")} <= edges)
+
+
+def test_two_postgres_drafts_cannot_both_become_active(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    actor = WorkGraphActor("spc-pg", "user", "usr-pg")
+    with postgres_session_factory() as db:
+        service = WorkGraphService(db)
+        first = service.create_run(
+            actor, CreateWorkRunCommand("mut-pg-run-first", "wth-pg-a", 1)
+        )
+        second = service.create_run(
+            actor, CreateWorkRunCommand("mut-pg-run-second", "wth-pg-a", 1)
+        )
+        first_step = service.add_step(
+            actor,
+            AddWorkStepCommand(
+                "mut-pg-step-first", first.run_id, 1, "first", "implement",
+                "First", "Implement", 0, "[]", "{}",
+            ),
+        )
+        second_step = service.add_step(
+            actor,
+            AddWorkStepCommand(
+                "mut-pg-step-second", second.run_id, 1, "second", "test",
+                "Second", "Test", 0, "[]", "{}",
+            ),
+        )
+        db.commit()
+
+    def activate(mutation_id: str, run_id: str, version: int) -> str:
+        with postgres_session_factory() as db:
+            try:
+                WorkGraphService(db).activate_run(
+                    actor, ActivateWorkRunCommand(mutation_id, run_id, version)
+                )
+                db.commit()
+                return "OK"
+            except WorkGraphServiceError as exc:
+                db.rollback()
+                return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(
+            pool.map(
+                lambda args: activate(*args),
+                (
+                    ("mut-pg-activate-first", first.run_id, first_step.version),
+                    ("mut-pg-activate-second", second.run_id, second_step.version),
+                ),
+            )
+        )
+    assert sorted(outcomes) == ["OK", "WORK_GRAPH_ACTIVE_RUN_EXISTS"]

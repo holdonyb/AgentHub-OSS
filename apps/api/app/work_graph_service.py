@@ -5,13 +5,14 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
 from app.core.work_graph import (
     WorkGraphContractError,
     WorkGraphLimits,
+    STEP_KINDS,
     canonical_relation,
     canonical_sha256,
     validate_directed_edge,
@@ -22,6 +23,9 @@ from app.models import (
     WorkAdoptionRun,
     WorkMutationReceipt,
     WorkProject,
+    WorkRun,
+    WorkStep,
+    WorkStepDependency,
     WorkTaskHead,
     WorkTaskRelation,
     WorkTaskRevision,
@@ -301,6 +305,192 @@ class DeleteWorkTaskRelationCommand:
         }
 
 
+def _canonical_json_snapshot(value: str, expected_type: type, code: str) -> str:
+    if not _is_bounded_utf8(value, 64 * 1024, allow_empty=False):
+        raise WorkGraphServiceError(code)
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise WorkGraphServiceError(code) from exc
+    if type(decoded) is not expected_type:
+        raise WorkGraphServiceError(code)
+    try:
+        return json.dumps(
+            decoded,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise WorkGraphServiceError(code) from exc
+
+
+@dataclass(frozen=True)
+class CreateWorkRunCommand:
+    mutation_id: str
+    task_head_id: str
+    expected_task_version: int
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.task_head_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_TASK")
+        if type(self.expected_task_version) is not int or self.expected_task_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.create-run.v1",
+            "task_head_id": self.task_head_id,
+            "expected_task_version": self.expected_task_version,
+        }
+
+
+@dataclass(frozen=True)
+class AddWorkStepCommand:
+    mutation_id: str
+    run_id: str
+    expected_run_version: int
+    key: str
+    kind: str
+    title: str
+    objective_markdown: str
+    sequence_hint: int
+    required_capabilities_json: str
+    authority_policy_json: str
+    custom_subtype: str | None = None
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.run_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUN")
+        if type(self.expected_run_version) is not int or self.expected_run_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if not _is_bounded_utf8(self.key, 120) or not _is_bounded_utf8(self.title, 240):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP")
+        if not _is_bounded_utf8(self.objective_markdown, 64 * 1024, allow_empty=True):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP")
+        if self.kind not in STEP_KINDS:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP")
+        if (
+            self.kind == "custom"
+            and not _is_bounded_utf8(self.custom_subtype, 120)
+        ) or (self.kind != "custom" and self.custom_subtype is not None):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP")
+        if type(self.sequence_hint) is not int or self.sequence_hint < 0:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP")
+        self.canonical_capabilities_json()
+        self.canonical_authority_json()
+
+    def canonical_capabilities_json(self) -> str:
+        return _canonical_json_snapshot(
+            self.required_capabilities_json, list, "WORK_GRAPH_INVALID_STEP_POLICY"
+        )
+
+    def canonical_authority_json(self) -> str:
+        return _canonical_json_snapshot(
+            self.authority_policy_json, dict, "WORK_GRAPH_INVALID_STEP_POLICY"
+        )
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.add-step.v1",
+            "run_id": self.run_id,
+            "expected_run_version": self.expected_run_version,
+            "key": self.key,
+            "kind": self.kind,
+            "custom_subtype": self.custom_subtype,
+            "title": self.title,
+            "objective_markdown": self.objective_markdown,
+            "sequence_hint": self.sequence_hint,
+            "required_capabilities": json.loads(self.canonical_capabilities_json()),
+            "authority_policy": json.loads(self.canonical_authority_json()),
+        }
+
+
+@dataclass(frozen=True)
+class AddWorkStepDependencyCommand:
+    mutation_id: str
+    run_id: str
+    expected_run_version: int
+    prerequisite_step_id: str
+    dependent_step_id: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.run_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUN")
+        if type(self.expected_run_version) is not int or self.expected_run_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if not (
+            _is_bounded_utf8(self.prerequisite_step_id, 64)
+            and _is_bounded_utf8(self.dependent_step_id, 64)
+            and self.prerequisite_step_id != self.dependent_step_id
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_DEPENDENCY")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.add-step-dependency.v1",
+            "run_id": self.run_id,
+            "expected_run_version": self.expected_run_version,
+            "prerequisite_step_id": self.prerequisite_step_id,
+            "dependent_step_id": self.dependent_step_id,
+        }
+
+
+@dataclass(frozen=True)
+class ActivateWorkRunCommand:
+    mutation_id: str
+    run_id: str
+    expected_run_version: int
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.run_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUN")
+        if type(self.expected_run_version) is not int or self.expected_run_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.activate-run.v1",
+            "run_id": self.run_id,
+            "expected_run_version": self.expected_run_version,
+        }
+
+
+@dataclass(frozen=True)
+class RequestWorkRunChangesCommand:
+    mutation_id: str
+    run_id: str
+    expected_run_version: int
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.run_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_RUN")
+        if type(self.expected_run_version) is not int or self.expected_run_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if not _is_bounded_utf8(self.reason, 120):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW_NOTE")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.request-run-changes.v1",
+            "run_id": self.run_id,
+            "expected_run_version": self.expected_run_version,
+            "reason": self.reason,
+        }
+
+
 @dataclass(frozen=True)
 class WorkProjectResult:
     project_id: str
@@ -445,6 +635,76 @@ class WorkTaskRelationResult:
             project_id=value["project_id"],
             graph_version=value["graph_version"],
             deleted=value["deleted"],
+        )
+
+
+@dataclass(frozen=True)
+class WorkRunResult:
+    run_id: str
+    version: int
+    topology_revision: int
+    state: str
+    revision: int
+    predecessor_run_id: str | None
+    step_id: str | None = None
+    dependency_id: str | None = None
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.run-result.v1",
+            "run_id": self.run_id,
+            "version": self.version,
+            "topology_revision": self.topology_revision,
+            "state": self.state,
+            "revision": self.revision,
+            "predecessor_run_id": self.predecessor_run_id,
+            "step_id": self.step_id,
+            "dependency_id": self.dependency_id,
+        }
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkRunResult":
+        expected = {
+            "schema", "run_id", "version", "topology_revision", "state",
+            "revision", "predecessor_run_id", "step_id", "dependency_id",
+        }
+        if (
+            not isinstance(value, dict)
+            or set(value) != expected
+            or value.get("schema") != "work-graph.run-result.v1"
+            or not _is_bounded_utf8(value.get("run_id"), 64)
+            or type(value.get("version")) is not int
+            or value["version"] < 1
+            or type(value.get("topology_revision")) is not int
+            or value["topology_revision"] < 0
+            or value.get("state") not in {
+                "draft", "active", "succeeded", "failed", "cancelled", "superseded"
+            }
+            or type(value.get("revision")) is not int
+            or value["revision"] < 1
+            or (
+                value.get("predecessor_run_id") is not None
+                and not _is_bounded_utf8(value.get("predecessor_run_id"), 64)
+            )
+            or (
+                value.get("step_id") is not None
+                and not _is_bounded_utf8(value.get("step_id"), 64)
+            )
+            or (
+                value.get("dependency_id") is not None
+                and not _is_bounded_utf8(value.get("dependency_id"), 64)
+            )
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(
+            run_id=value["run_id"],
+            version=value["version"],
+            topology_revision=value["topology_revision"],
+            state=value["state"],
+            revision=value["revision"],
+            predecessor_run_id=value["predecessor_run_id"],
+            step_id=value["step_id"],
+            dependency_id=value["dependency_id"],
         )
 
 
@@ -822,6 +1082,423 @@ class WorkGraphService:
         )
         return result
 
+    def create_run(
+        self, actor: WorkGraphActor, command: CreateWorkRunCommand
+    ) -> WorkRunResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="create_run", request_sha256=request_sha256
+            )
+            return WorkRunResult.from_receipt_response(json.loads(replay.response_json))
+
+        # A no-version-bump row write serializes run revision allocation while keeping
+        # task content/version semantics independent from plan creation.
+        acquired = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == command.task_head_id,
+                WorkTaskHead.version == command.expected_task_version,
+            )
+            .values(updated_at=utcnow())
+        )
+        if acquired.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_VERSION_CONFLICT")
+        head = self.db.scalar(
+            select(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == command.task_head_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        assert head is not None
+        if head.lifecycle_state != "active":
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_ARCHIVED")
+        project = self.db.scalar(
+            select(WorkProject).where(
+                WorkProject.space_id == actor.space_id,
+                WorkProject.project_id == head.project_id,
+            )
+        )
+        if project is None:
+            raise WorkGraphServiceError("WORK_GRAPH_PROJECT_NOT_FOUND")
+        if project.archived_at is not None:
+            raise WorkGraphServiceError("WORK_GRAPH_PROJECT_ARCHIVED")
+        revision = self.db.scalar(
+            select(WorkTaskRevision).where(
+                WorkTaskRevision.space_id == actor.space_id,
+                WorkTaskRevision.task_head_id == head.task_head_id,
+                WorkTaskRevision.task_revision_id == head.current_task_revision_id,
+            )
+        )
+        if revision is None:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_REVISION_NOT_FOUND")
+        latest_revision = self.db.scalar(
+            select(func.max(WorkRun.revision)).where(
+                WorkRun.space_id == actor.space_id,
+                WorkRun.task_head_id == head.task_head_id,
+            )
+        )
+        run = WorkRun(
+            run_id=new_id("wrn"),
+            space_id=actor.space_id,
+            project_id=head.project_id,
+            task_head_id=head.task_head_id,
+            task_id=head.task_id,
+            based_on_task_version=head.version,
+            task_revision_id=revision.task_revision_id,
+            task_revision_digest=revision.envelope_sha256,
+            criterion_snapshot_digest=revision.criterion_digest,
+            revision=(latest_revision or 0) + 1,
+            version=1,
+            topology_revision=0,
+            state="draft",
+        )
+        self.db.add(run)
+        self.db.flush()
+        result = self._run_result(run)
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id, operation="create_run",
+            request_sha256=request_sha256, result=result, target_type="run",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_run", source_id=run.run_id,
+            event_type="work_graph.run.created",
+            payload={"run_id": run.run_id, "revision": run.revision},
+        )
+        return result
+
+    def add_step(
+        self, actor: WorkGraphActor, command: AddWorkStepCommand
+    ) -> WorkRunResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="add_step", request_sha256=request_sha256
+            )
+            return WorkRunResult.from_receipt_response(json.loads(replay.response_json))
+        run = self._acquire_draft_run(
+            actor, command.run_id, command.expected_run_version, topology_change=True
+        )
+        steps = list(
+            self.db.scalars(
+                select(WorkStep).where(
+                    WorkStep.space_id == actor.space_id, WorkStep.run_id == run.run_id
+                )
+            )
+        )
+        if len(steps) >= self.limits.max_steps_per_run:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_LIMIT")
+        if any(step.key == command.key for step in steps):
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_KEY_EXISTS")
+        step = WorkStep(
+            step_id=new_id("wst"), space_id=actor.space_id, run_id=run.run_id,
+            key=command.key, kind=command.kind, custom_subtype=command.custom_subtype,
+            title=command.title, objective_markdown=command.objective_markdown,
+            version=1, sequence_hint=command.sequence_hint, execution_state="not_started",
+            required_capabilities_json=command.canonical_capabilities_json(),
+            authority_policy_json=command.canonical_authority_json(),
+        )
+        self.db.add(step)
+        self.db.flush()
+        result = self._run_result(run, step_id=step.step_id)
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id, operation="add_step",
+            request_sha256=request_sha256, result=result, target_type="step",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_step", source_id=step.step_id,
+            event_type="work_graph.step.created",
+            payload={"run_id": run.run_id, "step_id": step.step_id, "run_version": run.version},
+        )
+        return result
+
+    def add_step_dependency(
+        self, actor: WorkGraphActor, command: AddWorkStepDependencyCommand
+    ) -> WorkRunResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="add_step_dependency",
+                request_sha256=request_sha256,
+            )
+            return WorkRunResult.from_receipt_response(json.loads(replay.response_json))
+        run = self._acquire_draft_run(
+            actor, command.run_id, command.expected_run_version, topology_change=True
+        )
+        endpoint_ids = {command.prerequisite_step_id, command.dependent_step_id}
+        endpoints = list(
+            self.db.scalars(
+                select(WorkStep).where(
+                    WorkStep.space_id == actor.space_id,
+                    WorkStep.run_id == run.run_id,
+                    WorkStep.step_id.in_(endpoint_ids),
+                )
+            )
+        )
+        if {step.step_id for step in endpoints} != endpoint_ids:
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_NOT_FOUND")
+        dependencies = list(
+            self.db.scalars(
+                select(WorkStepDependency).where(
+                    WorkStepDependency.space_id == actor.space_id,
+                    WorkStepDependency.run_id == run.run_id,
+                )
+            )
+        )
+        if len(dependencies) >= self.limits.max_dependencies_per_run:
+            raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_LIMIT")
+        candidate = (command.prerequisite_step_id, command.dependent_step_id)
+        if any(
+            (item.prerequisite_step_id, item.dependent_step_id) == candidate
+            for item in dependencies
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_EXISTS")
+        try:
+            validate_directed_edge(
+                (
+                    (item.prerequisite_step_id, item.dependent_step_id)
+                    for item in dependencies
+                ),
+                candidate,
+                self.limits.max_steps_per_run,
+            )
+        except WorkGraphContractError as exc:
+            raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_CYCLE") from exc
+        dependency = WorkStepDependency(
+            step_dependency_id=new_id("wsd"), space_id=actor.space_id,
+            run_id=run.run_id, prerequisite_step_id=command.prerequisite_step_id,
+            dependent_step_id=command.dependent_step_id,
+        )
+        self.db.add(dependency)
+        self.db.flush()
+        result = self._run_result(run, dependency_id=dependency.step_dependency_id)
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="add_step_dependency", request_sha256=request_sha256,
+            result=result, target_type="step_dependency",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_step_dependency",
+            source_id=dependency.step_dependency_id,
+            event_type="work_graph.step_dependency.created",
+            payload={"run_id": run.run_id, "dependency_id": dependency.step_dependency_id},
+        )
+        return result
+
+    def activate_run(
+        self, actor: WorkGraphActor, command: ActivateWorkRunCommand
+    ) -> WorkRunResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="activate_run", request_sha256=request_sha256
+            )
+            return WorkRunResult.from_receipt_response(json.loads(replay.response_json))
+        run = self._acquire_draft_run(
+            actor, command.run_id, command.expected_run_version, topology_change=False
+        )
+        steps = list(
+            self.db.scalars(
+                select(WorkStep).where(
+                    WorkStep.space_id == actor.space_id, WorkStep.run_id == run.run_id
+                )
+            )
+        )
+        if not steps:
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_EMPTY")
+        step_ids = {step.step_id for step in steps}
+        dependencies = list(
+            self.db.scalars(
+                select(WorkStepDependency).where(
+                    WorkStepDependency.space_id == actor.space_id,
+                    WorkStepDependency.run_id == run.run_id,
+                )
+            )
+        )
+        if any(
+            item.prerequisite_step_id not in step_ids
+            or item.dependent_step_id not in step_ids
+            for item in dependencies
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_INVALID")
+        self._validate_dependency_dag(dependencies)
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == run.task_head_id,
+            )
+        )
+        revision = self.db.scalar(
+            select(WorkTaskRevision).where(
+                WorkTaskRevision.space_id == actor.space_id,
+                WorkTaskRevision.task_revision_id == run.task_revision_id,
+                WorkTaskRevision.task_head_id == run.task_head_id,
+            )
+        )
+        if (
+            head is None
+            or revision is None
+            or head.version != run.based_on_task_version
+            or head.current_task_revision_id != run.task_revision_id
+            or revision.envelope_sha256 != run.task_revision_digest
+            or revision.criterion_digest != run.criterion_snapshot_digest
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_VERSION_CONFLICT")
+        acquired_head = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == run.task_head_id,
+                WorkTaskHead.version == run.based_on_task_version,
+                WorkTaskHead.current_task_revision_id == run.task_revision_id,
+                or_(
+                    WorkTaskHead.current_run_id.is_(None),
+                    WorkTaskHead.current_run_id == run.run_id,
+                ),
+            )
+            .values(current_run_id=run.run_id, updated_at=utcnow())
+        )
+        if acquired_head.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_ACTIVE_RUN_EXISTS")
+        run.state = "active"
+        run.activated_at = utcnow()
+        run.updated_at = run.activated_at
+        self.db.flush()
+        result = self._run_result(run)
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id, operation="activate_run",
+            request_sha256=request_sha256, result=result, target_type="run",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_run", source_id=run.run_id,
+            event_type="work_graph.run.activated",
+            payload={"run_id": run.run_id, "version": run.version},
+        )
+        return result
+
+    def request_run_changes(
+        self, actor: WorkGraphActor, command: RequestWorkRunChangesCommand
+    ) -> WorkRunResult:
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor=actor, operation="request_run_changes",
+                request_sha256=request_sha256,
+            )
+            return WorkRunResult.from_receipt_response(json.loads(replay.response_json))
+        changed = self.db.execute(
+            update(WorkRun)
+            .where(
+                WorkRun.space_id == actor.space_id,
+                WorkRun.run_id == command.run_id,
+                WorkRun.version == command.expected_run_version,
+                WorkRun.state.in_(("active", "succeeded")),
+            )
+            .values(
+                version=WorkRun.version + 1, state="superseded",
+                terminal_at=utcnow(), terminal_reason=command.reason, updated_at=utcnow(),
+            )
+        )
+        if changed.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_VERSION_CONFLICT")
+        predecessor = self.db.scalar(
+            select(WorkRun)
+            .where(WorkRun.space_id == actor.space_id, WorkRun.run_id == command.run_id)
+            .execution_options(populate_existing=True)
+        )
+        assert predecessor is not None
+        self._require_mutable_project(actor, predecessor.project_id)
+        old_steps = list(
+            self.db.scalars(
+                select(WorkStep).where(
+                    WorkStep.space_id == actor.space_id,
+                    WorkStep.run_id == predecessor.run_id,
+                )
+            )
+        )
+        old_dependencies = list(
+            self.db.scalars(
+                select(WorkStepDependency).where(
+                    WorkStepDependency.space_id == actor.space_id,
+                    WorkStepDependency.run_id == predecessor.run_id,
+                )
+            )
+        )
+        successor = WorkRun(
+            run_id=new_id("wrn"), space_id=actor.space_id,
+            project_id=predecessor.project_id, task_head_id=predecessor.task_head_id,
+            task_id=predecessor.task_id,
+            based_on_task_version=predecessor.based_on_task_version,
+            task_revision_id=predecessor.task_revision_id,
+            task_revision_digest=predecessor.task_revision_digest,
+            criterion_snapshot_digest=predecessor.criterion_snapshot_digest,
+            revision=predecessor.revision + 1, predecessor_run_id=predecessor.run_id,
+            version=1, topology_revision=predecessor.topology_revision, state="draft",
+        )
+        self.db.add(successor)
+        self.db.flush()
+        step_id_map: dict[str, str] = {}
+        for old in old_steps:
+            step_id_map[old.step_id] = new_id("wst")
+            self.db.add(
+                WorkStep(
+                    step_id=step_id_map[old.step_id], space_id=actor.space_id,
+                    run_id=successor.run_id, key=old.key, kind=old.kind,
+                    custom_subtype=old.custom_subtype, title=old.title,
+                    objective_markdown=old.objective_markdown, version=1,
+                    sequence_hint=old.sequence_hint, execution_state="not_started",
+                    required_capabilities_json=old.required_capabilities_json,
+                    authority_policy_json=old.authority_policy_json,
+                )
+            )
+        self.db.flush()
+        for old in old_dependencies:
+            self.db.add(
+                WorkStepDependency(
+                    step_dependency_id=new_id("wsd"), space_id=actor.space_id,
+                    run_id=successor.run_id,
+                    prerequisite_step_id=step_id_map[old.prerequisite_step_id],
+                    dependent_step_id=step_id_map[old.dependent_step_id],
+                )
+            )
+        moved = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == predecessor.task_head_id,
+                WorkTaskHead.current_run_id == predecessor.run_id,
+            )
+            .values(current_run_id=successor.run_id, updated_at=utcnow())
+        )
+        if moved.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_ACTIVE_RUN_EXISTS")
+        self.db.flush()
+        result = self._run_result(successor)
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="request_run_changes", request_sha256=request_sha256,
+            result=result, target_type="run",
+        )
+        write_event(
+            self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+            actor_id=actor.actor_id, source_type="work_run", source_id=successor.run_id,
+            event_type="work_graph.run.changes_requested",
+            payload={"run_id": successor.run_id, "predecessor_run_id": predecessor.run_id},
+        )
+        return result
+
     def start_adoption(
         self, actor: WorkGraphActor, command: StartWorkAdoptionCommand
     ) -> WorkAdoptionStartResult:
@@ -905,6 +1582,100 @@ class WorkGraphService:
         )
         assert project is not None
         return project
+
+    def _acquire_draft_run(
+        self,
+        actor: WorkGraphActor,
+        run_id: str,
+        expected_version: int,
+        *,
+        topology_change: bool,
+    ) -> WorkRun:
+        values: dict[str, object] = {
+            "version": WorkRun.version + 1,
+            "updated_at": utcnow(),
+        }
+        if topology_change:
+            values["topology_revision"] = WorkRun.topology_revision + 1
+        changed = self.db.execute(
+            update(WorkRun)
+            .where(
+                WorkRun.space_id == actor.space_id,
+                WorkRun.run_id == run_id,
+                WorkRun.version == expected_version,
+                WorkRun.state == "draft",
+            )
+            .values(**values)
+        )
+        if changed.rowcount != 1:
+            run = self.db.scalar(
+                select(WorkRun).where(
+                    WorkRun.space_id == actor.space_id, WorkRun.run_id == run_id
+                )
+            )
+            if run is not None and run.state != "draft":
+                raise WorkGraphServiceError("WORK_GRAPH_RUN_FROZEN")
+            raise WorkGraphServiceError("WORK_GRAPH_RUN_VERSION_CONFLICT")
+        run = self.db.scalar(
+            select(WorkRun)
+            .where(WorkRun.space_id == actor.space_id, WorkRun.run_id == run_id)
+            .execution_options(populate_existing=True)
+        )
+        assert run is not None
+        self._require_mutable_project(actor, run.project_id)
+        return run
+
+    def _require_mutable_project(
+        self, actor: WorkGraphActor, project_id: str
+    ) -> WorkProject:
+        project = self.db.scalar(
+            select(WorkProject).where(
+                WorkProject.space_id == actor.space_id,
+                WorkProject.project_id == project_id,
+            )
+        )
+        if project is None:
+            raise WorkGraphServiceError("WORK_GRAPH_PROJECT_NOT_FOUND")
+        if project.archived_at is not None:
+            raise WorkGraphServiceError("WORK_GRAPH_PROJECT_ARCHIVED")
+        return project
+
+    def _validate_dependency_dag(
+        self, dependencies: list[WorkStepDependency]
+    ) -> None:
+        accepted: list[tuple[str, str]] = []
+        for dependency in dependencies:
+            candidate = (
+                dependency.prerequisite_step_id,
+                dependency.dependent_step_id,
+            )
+            try:
+                validate_directed_edge(
+                    accepted,
+                    candidate,
+                    self.limits.max_steps_per_run,
+                )
+            except WorkGraphContractError as exc:
+                raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_CYCLE") from exc
+            accepted.append(candidate)
+
+    @staticmethod
+    def _run_result(
+        run: WorkRun,
+        *,
+        step_id: str | None = None,
+        dependency_id: str | None = None,
+    ) -> WorkRunResult:
+        return WorkRunResult(
+            run_id=run.run_id,
+            version=run.version,
+            topology_revision=run.topology_revision,
+            state=run.state,
+            revision=run.revision,
+            predecessor_run_id=run.predecessor_run_id,
+            step_id=step_id,
+            dependency_id=dependency_id,
+        )
 
     def adopt_next_batch(
         self, actor: WorkGraphActor, command: AdoptWorkAdoptionBatchCommand
@@ -1155,7 +1926,7 @@ class WorkGraphService:
         mutation_id: str,
         operation: str,
         request_sha256: str,
-        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult | WorkTaskRelationResult,
+        result: WorkProjectResult | WorkAdoptionStartResult | WorkAdoptionBatchResult | WorkTaskRelationResult | WorkRunResult,
         target_type: str,
     ) -> None:
         response_json = json.dumps(
@@ -1182,6 +1953,8 @@ class WorkGraphService:
                     if isinstance(result, WorkProjectResult)
                     else result.relation_id
                     if isinstance(result, WorkTaskRelationResult)
+                    else result.step_id or result.dependency_id or result.run_id
+                    if isinstance(result, WorkRunResult)
                     else result.adoption_run_id
                 ),
                 target_version=(
@@ -1189,6 +1962,8 @@ class WorkGraphService:
                     if isinstance(result, WorkProjectResult)
                     else result.graph_version
                     if isinstance(result, WorkTaskRelationResult)
+                    else result.version
+                    if isinstance(result, WorkRunResult)
                     else result.run_version
                     if isinstance(result, WorkAdoptionBatchResult)
                     else None
@@ -1199,17 +1974,23 @@ class WorkGraphService:
 
 __all__ = [
     "AdoptWorkAdoptionBatchCommand",
+    "ActivateWorkRunCommand",
+    "AddWorkStepCommand",
+    "AddWorkStepDependencyCommand",
     "CreateWorkTaskRelationCommand",
     "CreateWorkProjectCommand",
+    "CreateWorkRunCommand",
     "DeleteWorkTaskRelationCommand",
     "ArchiveWorkProjectCommand",
     "RestoreWorkProjectCommand",
+    "RequestWorkRunChangesCommand",
     "StartWorkAdoptionCommand",
     "UpdateWorkProjectCommand",
     "WorkGraphActor",
     "WorkGraphService",
     "WorkGraphServiceError",
     "WorkProjectResult",
+    "WorkRunResult",
     "WorkTaskRelationResult",
     "WorkAdoptionStartResult",
     "WorkAdoptionBatchResult",
