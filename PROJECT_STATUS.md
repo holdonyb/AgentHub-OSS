@@ -299,6 +299,12 @@ holistic E2E, and then the P2B workspace/FileRef slice. None of the new graph pa
 is registered in the HTTP API yet; feature-off 1.0 behavior remains the only
 deployed path.
 
+UI/UX is an explicit Beta gate. Before Phase 3 implementation, the current Workbench
+must be audited and three visual directions must be evaluated; the selected direction
+then becomes the visual QA target for Web and mobile critical flows. Golden-loop
+usability, accessibility, responsive behavior, product copy, failure/recovery states,
+and transcript-free Evidence review are release evidence rather than optional polish.
+
 ## Release Blockers and Proof Gaps
 
 1. Create a fresh WAL-consistent production database backup and prove restore and

@@ -19,6 +19,32 @@
 - Low-risk work may advance automatically. Permission expansion, destructive actions, external publication, budget overflow, and final acceptance pause for confirmation.
 - Self-hosted is the release target. Hosted billing, arbitrary public shell, broad office connectors, and WebView parity are excluded.
 
+## Experience Contract
+
+UI/UX quality is a Beta gate, not a post-Beta polish task. AgentHub must feel like a
+calm work operating system rather than a chat dashboard with more panels.
+
+- Work, attention, evidence, risk, and the next human decision form the primary
+  information hierarchy. Session transcripts and runtime diagnostics are progressive
+  disclosure, never the default reading burden.
+- Every critical Work state has designed loading, empty, partial, offline, conflict,
+  permission, failure, recovery, and success states. Internal agent reasoning,
+  implementation notes, and raw orchestration payloads never appear as product copy.
+- The text and voice paths produce the same understandable Work Contract and expose
+  the same risk and confirmation semantics. Eyes-free interaction must announce what
+  will happen, why confirmation is required, and what changed afterward.
+- Web supports keyboard-first operation, visible focus, reduced motion, responsive
+  layouts, and WCAG 2.2 AA contrast/semantics. Mobile critical controls meet touch
+  target and one-handed-use requirements.
+- Before production UI implementation, audit the existing Workbench flow and create
+  three distinct visual directions for the Work surface. Implementation starts only
+  after one visual target is selected; rendered design QA then compares every critical
+  screen and state against that target.
+- Usability acceptance requires representative users to create a Work, resolve a
+  blocker, review an Evidence Pack, request changes, and accept completion without
+  facilitator explanation or opening a raw Session. Time-on-task, wrong-action rate,
+  abandonment, and transcript fallback are recorded.
+
 ## Program Order
 
 - [ ] **Phase 1: Land Runtime Fabric on current main**
@@ -32,6 +58,11 @@
 - [ ] **Phase 3: Deliver the Web Work golden loop**
 
   Add feature-owned Web modules for Projects, My Work, Needs Attention, Needs Review, Team Queue, Evidence, and Review. Existing installs retain their selected mode; new installs default to Work only after the empty state and onboarding are complete.
+
+  Begin with an evidence-based audit of the current Workbench and exactly three visual
+  directions covering desktop and narrow layouts. Establish reusable design tokens and
+  Work primitives before composing pages. Run accessibility, responsive, interaction,
+  copy, and visual-regression QA on the chosen direction before design-partner rollout.
 
 - [ ] **Phase 4: Add Agent Pool and deterministic orchestration**
 
@@ -50,6 +81,9 @@
 - [ ] Ten external 1-20 person teams use AgentHub for four consecutive weeks.
 - [ ] Each team completes at least five real Works per week.
 - [ ] At least 80% of accepted Works are reviewed without opening a raw Session transcript.
+- [ ] At least 80% of first-time design-partner users complete the golden Work loop
+  without facilitator help; no critical accessibility or destructive-action UX defect
+  remains open.
 - [ ] Fault-injection recovery succeeds in at least 95% of supported restart/disconnect scenarios.
 - [ ] Every risky mutation, review decision, and context promotion has tenant-scoped audit evidence.
 - [ ] Cross-Space access, wrong-scope credential use, and workspace contamination remain at zero.
