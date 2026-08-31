@@ -45,4 +45,3 @@
 - [ ] Swap the three roles and prove the coordinator remains provider-neutral.
 - [ ] Kill Sessions and Workers between steps; recover from Checkpoint/Handoff while preserving Work/Step/Attempt identity.
 - [ ] Prove stale lease, wrong Worker/generation, duplicate completion, revoked grant, and budget overflow fail closed and remain auditable.
-

@@ -58,4 +58,3 @@
 ## Rollout
 
 Roll out in this fixed order: local default-off -> shadow -> one-Space dogfood -> two design partners -> ten teams -> `v1.1.0-beta.1`. Every new read/write path has an independent flag and capability negotiation. Behavior rollback disables canonical reads/writes while preserving additive tables and immutable evidence.
-

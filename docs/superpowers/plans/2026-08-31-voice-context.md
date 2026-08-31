@@ -46,4 +46,3 @@
 - [ ] Implement deterministic scope filters and SQLite/PostgreSQL full-text retrieval; optional embeddings may rerank but cannot bypass scope or provenance filters.
 - [ ] Test promotion replay, conflicting candidates, supersession, revocation, wrong-scope retrieval, policy-version change, and rollback.
 - [ ] Prove text and voice creation produce equivalent Work Contracts and that accepted Work yields candidates without auto-polluting active context.
-

@@ -53,4 +53,3 @@
 - [ ] Keep all V2 flags off by default and retain legacy task reads/writes for unadopted tasks.
 - [ ] Prove bounded resumable adoption, stale-write rejection, restart recovery, Evidence Pack review, request-changes successor runs, and behavior rollback.
 - [ ] Run SQLite and PostgreSQL concurrency/migration tests, the full API suite, shared protocol tests, and `git diff --check`.
-
