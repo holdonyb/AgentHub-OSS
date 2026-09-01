@@ -548,6 +548,19 @@ export interface WorkStepDependencyV2 {
   dependent_step_id: string;
 }
 
+export interface WorkExecutionLinkSummaryV2 {
+  execution_link_id: string;
+  step_id: string;
+  attempt_number: number;
+  execution_id: string | null;
+  job_id: string | null;
+  session_id: string | null;
+  runtime_id: string | null;
+  runtime_generation: number | null;
+  linked_at: string;
+  link_reason: string;
+}
+
 export interface WorkCheckpointSummaryV2 {
   checkpoint_id: string;
   step_id: string;
@@ -583,6 +596,7 @@ export interface WorkTaskDetailV2 {
   runs: WorkRunV2[];
   steps: WorkStepV2[];
   dependencies: WorkStepDependencyV2[];
+  executions: WorkExecutionLinkSummaryV2[];
   checkpoints: WorkCheckpointSummaryV2[];
   handoffs: WorkHandoffSummaryV2[];
   evidence: WorkArtifactEvidenceV2[];

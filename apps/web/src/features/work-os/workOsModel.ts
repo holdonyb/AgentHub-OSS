@@ -1,5 +1,6 @@
 import type {
   WorkArtifactEvidenceV2,
+  WorkExecutionLinkSummaryV2,
   WorkStepV2,
   WorkTaskDetailV2,
   WorkTaskHeadV2,
@@ -25,6 +26,8 @@ export interface WorkCanvasNodeView {
   checkpointCount: number;
   evidenceCount: number;
   handoffCount: number;
+  attemptCount: number;
+  latestAttempt: WorkExecutionLinkSummaryV2 | null;
 }
 
 export interface WorkCanvasEdgeView {
@@ -133,6 +136,9 @@ export function buildCanvasGraph(detail: WorkTaskDetailV2): WorkCanvasGraph {
   const nodes = layered.map(({ step, depth: nodeDepth }) => {
     const lane = laneByDepth.get(nodeDepth) ?? 0;
     laneByDepth.set(nodeDepth, lane + 1);
+    const attempts = detail.executions
+      .filter((item) => item.step_id === step.step_id)
+      .sort((left, right) => left.attempt_number - right.attempt_number);
     return {
       step,
       depth: nodeDepth,
@@ -142,6 +148,8 @@ export function buildCanvasGraph(detail: WorkTaskDetailV2): WorkCanvasGraph {
       checkpointCount: detail.checkpoints.filter((item) => item.step_id === step.step_id).length,
       evidenceCount: detail.evidence.filter((item) => item.step_id === step.step_id).length,
       handoffCount: detail.handoffs.filter((item) => item.step_id === step.step_id).length,
+      attemptCount: attempts.length,
+      latestAttempt: attempts.at(-1) ?? null,
     };
   });
   const edges = detail.dependencies

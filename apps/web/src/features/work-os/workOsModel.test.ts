@@ -87,6 +87,32 @@ function detailFixture(): WorkTaskDetailV2 {
         dependent_step_id: 'step-test',
       },
     ],
+    executions: [
+      {
+        execution_link_id: 'execution-1',
+        step_id: 'step-implement',
+        attempt_number: 1,
+        execution_id: 'task-execution-1',
+        job_id: 'job-1',
+        session_id: 'session-1',
+        runtime_id: 'runtime-codex',
+        runtime_generation: 2,
+        linked_at: '2026-09-01T02:00:00Z',
+        link_reason: 'scheduler_assignment',
+      },
+      {
+        execution_link_id: 'execution-2',
+        step_id: 'step-implement',
+        attempt_number: 2,
+        execution_id: 'task-execution-2',
+        job_id: 'job-2',
+        session_id: 'session-2',
+        runtime_id: 'runtime-opencode',
+        runtime_generation: 1,
+        linked_at: '2026-09-01T03:00:00Z',
+        link_reason: 'manual_reassignment',
+      },
+    ],
     checkpoints: [
       {
         checkpoint_id: 'checkpoint-1',
@@ -140,6 +166,8 @@ describe('Work OS view model', () => {
       ['test', 1],
     ]);
     expect(graph.nodes.find((node) => node.step.key === 'implement')).toMatchObject({
+      attemptCount: 2,
+      latestAttempt: expect.objectContaining({ attempt_number: 2, runtime_id: 'runtime-opencode' }),
       checkpointCount: 1,
       evidenceCount: 1,
       handoffCount: 1,

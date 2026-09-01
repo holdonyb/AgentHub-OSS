@@ -628,6 +628,20 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
     assert '"state_json"' not in detail_text
     assert "lease" not in detail_text.lower()
     assert detail.json()["steps"][0]["execution_state"] == "succeeded"
+    assert detail.json()["executions"] == [
+        {
+            "execution_link_id": response.json()["execution_link_id"],
+            "step_id": step.step_id,
+            "attempt_number": 1,
+            "execution_id": "tex-api-bind",
+            "job_id": "job-api-bind",
+            "session_id": None,
+            "runtime_id": "rtm-api-bind",
+            "runtime_generation": 1,
+            "linked_at": detail.json()["executions"][0]["linked_at"],
+            "link_reason": "operator_assignment",
+        }
+    ]
     assert detail.json()["checkpoints"][0]["envelope_sha256"]
     assert detail.json()["handoffs"][0]["receipt_decision"] == "accepted"
     assert detail.json()["evidence"][0]["verification_state"] == "criterion_verified"

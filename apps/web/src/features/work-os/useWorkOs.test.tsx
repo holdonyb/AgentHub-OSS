@@ -53,6 +53,7 @@ function detail(id: string): WorkTaskDetailV2 {
     runs: [],
     steps: [],
     dependencies: [],
+    executions: [],
     checkpoints: [],
     handoffs: [],
     evidence: [],

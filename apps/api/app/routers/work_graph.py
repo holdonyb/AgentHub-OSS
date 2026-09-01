@@ -14,6 +14,7 @@ from app.models import (
     WorkAdoptionItem,
     WorkAdoptionRun,
     WorkCheckpoint,
+    WorkExecutionLink,
     WorkHandoff,
     WorkHandoffReceipt,
     WorkProject,
@@ -517,6 +518,19 @@ def get_task_detail(
         .order_by(WorkStepDependency.step_dependency_id.asc())
         .all()
     )
+    executions = [] if current_run is None else (
+        db.query(WorkExecutionLink)
+        .filter(
+            WorkExecutionLink.space_id == actor.space_id,
+            WorkExecutionLink.run_id == current_run.run_id,
+        )
+        .order_by(
+            WorkExecutionLink.step_id.asc(),
+            WorkExecutionLink.attempt_number.asc(),
+            WorkExecutionLink.execution_link_id.asc(),
+        )
+        .all()
+    )
     checkpoints = [] if current_run is None else (
         db.query(WorkCheckpoint)
         .filter(
@@ -675,6 +689,21 @@ def get_task_detail(
                 "dependent_step_id": dependency.dependent_step_id,
             }
             for dependency in dependencies
+        ],
+        "executions": [
+            {
+                "execution_link_id": execution.execution_link_id,
+                "step_id": execution.step_id,
+                "attempt_number": execution.attempt_number,
+                "execution_id": execution.execution_id,
+                "job_id": execution.job_id,
+                "session_id": execution.session_id,
+                "runtime_id": execution.runtime_id,
+                "runtime_generation": execution.runtime_generation,
+                "linked_at": execution.linked_at,
+                "link_reason": execution.link_reason,
+            }
+            for execution in executions
         ],
         "checkpoints": [
             {
