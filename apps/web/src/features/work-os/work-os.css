@@ -8,6 +8,10 @@
   background: var(--ah-bg);
 }
 
+.app-shell.work-os-enabled.mode-workbench > .work-os-shell {
+  height: calc(100dvh - 60px);
+}
+
 .work-os-nav {
   display: flex;
   min-height: 0;

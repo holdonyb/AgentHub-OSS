@@ -1123,6 +1123,107 @@ describe('AgentHub console', () => {
     expect(screen.getByRole('button', { name: /修复移动控制台/ })).toBeInTheDocument();
   });
 
+  it('opens Work OS by default for a new install when the Server advertises Work Graph V2', async () => {
+    const workInbox = {
+      schema: 'work-graph.inbox.v2',
+      lens: 'my_work',
+      counts: { my_work: 1, needs_attention: 0, needs_review: 1, team_queue: 1 },
+      items: [
+        {
+          task_head_id: 'work-head-1', task_id: 'work-task-1', project_id: 'work-project-1',
+          project_name: 'AgentHub', brief_markdown: 'Make orchestration visible.',
+          version: 1, projection_revision: 1, lifecycle_state: 'active',
+          execution_state: 'running', review_state: 'pending', attention_state: 'review_required',
+          current_run_id: 'work-run-1', title: 'Ship Work OS', updated_at: '2026-09-01T00:00:00Z',
+        },
+      ],
+      truncated: false,
+    };
+    const workDetail = {
+      schema: 'work-graph.task-detail.v2',
+      task: {
+        ...workInbox.items[0],
+        acceptance_criteria: [{ key: 'ready', text: 'Mission Control is usable' }],
+        criterion_digest: 'a'.repeat(64),
+      },
+      runs: [], steps: [], dependencies: [], executions: [], checkpoints: [], handoffs: [], evidence: [], reviews: [],
+    };
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({
+          user: { id: 'user-1', email: 'owner@example.com', role: 'owner' },
+          csrf_token: 'csrf-1',
+          space: { space_id: 'space-1', name: 'Design partners', slug: 'design-partners', mode: 'team', role: 'owner' },
+        });
+      }
+      if (url.endsWith('/api/settings')) return jsonResponse({
+        ...settingsPayload,
+        features: { work_graph_v2_api_enabled: true, work_graph_v2_canonical_writes_enabled: false },
+      });
+      if (url.includes('/api/work-graph/v2/inbox')) return jsonResponse(workInbox);
+      if (url.endsWith('/api/work-graph/v2/tasks/work-head-1')) return jsonResponse(workDetail);
+      if (url.endsWith('/api/sessions')) return jsonResponse(sessionPayload);
+      if (url.endsWith('/api/tasks')) return jsonResponse(taskPayload);
+      if (url.endsWith('/api/tasks/task-1')) return jsonResponse(taskDetailPayload);
+      if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) return jsonResponse(providersPayload);
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/sess-1/timeline')) return jsonResponse(timelinePayload);
+      if (url.includes('/api/sync/status')) return jsonResponse(syncStatusPayload);
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '任务控制台' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Ship Work OS' })).toBeInTheDocument();
+    await waitFor(() => expect(localStorage.getItem('agenthub.appMode')).toBe('workbench'));
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/work-graph/v2/inbox?lens=my_work',
+      expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }),
+    );
+  });
+
+  it('preserves an existing Session mode preference when Work OS becomes available', async () => {
+    localStorage.setItem('agenthub.appMode', 'session');
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({
+          user: { id: 'user-1', email: 'owner@example.com', role: 'owner' },
+          csrf_token: 'csrf-1',
+          space: { space_id: 'space-1', name: 'Design partners', slug: 'design-partners', mode: 'team', role: 'owner' },
+        });
+      }
+      if (url.endsWith('/api/settings')) return jsonResponse({
+        ...settingsPayload,
+        features: { work_graph_v2_api_enabled: true, work_graph_v2_canonical_writes_enabled: false },
+      });
+      if (url.endsWith('/api/sessions')) return jsonResponse(sessionPayload);
+      if (url.endsWith('/api/tasks')) return jsonResponse(taskPayload);
+      if (url.endsWith('/api/tasks/task-1')) return jsonResponse(taskDetailPayload);
+      if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) return jsonResponse(providersPayload);
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/sess-1/timeline')) return jsonResponse(timelinePayload);
+      if (url.includes('/api/sync/status')) return jsonResponse(syncStatusPayload);
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: /会话收件箱/ })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '任务控制台' })).not.toBeInTheDocument();
+    expect(localStorage.getItem('agenthub.appMode')).toBe('session');
+  });
+
   it('uses one explained mobile workspace menu instead of three crowded mode tabs', async () => {
     render(<App />);
 

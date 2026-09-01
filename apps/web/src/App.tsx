@@ -42,7 +42,7 @@ import {
   UserCircle,
   Users,
 } from 'lucide-react';
-import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -93,6 +93,8 @@ import {
   sanitizeRunnableHtml,
   type MessageRenderKind,
 } from './messageRenderPreview';
+
+const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
 
 type LoadState = 'loading' | 'ready' | 'login' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
@@ -1732,6 +1734,15 @@ function initialAppMode(): AppMode {
   }
 }
 
+function hasStoredAppMode(): boolean {
+  try {
+    const stored = localStorage.getItem(APP_MODE_STORAGE_KEY);
+    return stored === 'cockpit' || stored === 'workbench' || stored === 'session';
+  } catch {
+    return false;
+  }
+}
+
 function initialVoiceInputMode(): VoiceInputMode {
   try {
     return localStorage.getItem(VOICE_INPUT_MODE_STORAGE_KEY) === 'streaming' ? 'streaming' : 'standard';
@@ -3284,8 +3295,10 @@ function App() {
   const isIslandView = new URLSearchParams(window.location.search).get('view') === 'island';
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [user, setUser] = useState<User | null>(null);
+  const [activeSpace, setActiveSpace] = useState<NonNullable<AuthPayload['space']> | null>(null);
   const [csrfToken, setCsrfToken] = useState('');
   const [appMode, setAppMode] = useState<AppMode>(() => initialAppMode());
+  const hadStoredAppModeRef = useRef(hasStoredAppMode());
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
@@ -4691,8 +4704,17 @@ function App() {
       .then(async (payload) => {
         if (!active) return;
         setUser(payload.user);
+        setActiveSpace(payload.space ?? null);
         setCsrfToken(payload.csrf_token);
-        await loadSettings();
+        const loadedSettings = await loadSettings();
+        if (
+          active
+          && !hadStoredAppModeRef.current
+          && payload.space
+          && loadedSettings.features?.work_graph_v2_api_enabled
+        ) {
+          setAppMode('workbench');
+        }
         await loadData(payload.csrf_token, payload.user);
         if (active) setLoadState('ready');
       })
@@ -4923,8 +4945,16 @@ function App() {
     });
     flushNativeCookies();
     setUser(payload.user);
+    setActiveSpace(payload.space ?? null);
     setCsrfToken(payload.csrf_token);
-    await loadSettings();
+    const loadedSettings = await loadSettings();
+    if (
+      !hadStoredAppModeRef.current
+      && payload.space
+      && loadedSettings.features?.work_graph_v2_api_enabled
+    ) {
+      setAppMode('workbench');
+    }
     await loadData(payload.csrf_token);
     setLoadState('ready');
   }
@@ -5045,6 +5075,7 @@ function App() {
     stopNativeNotificationService();
     await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
     setUser(null);
+    setActiveSpace(null);
     setCsrfToken('');
     setSessions([]);
     setWorkers([]);
@@ -7055,8 +7086,12 @@ function App() {
     );
   }
 
+  const workOsAvailable = Boolean(
+    settings.features?.work_graph_v2_api_enabled && activeSpace?.space_id,
+  );
+
   return (
-    <main className={`app-shell mode-${appMode} theme-${themeMode} text-ink bg-paper`}>
+    <main className={`app-shell mode-${appMode} theme-${themeMode} ${workOsAvailable ? 'work-os-enabled' : ''} text-ink bg-paper`}>
       <header className="topbar">
         <div className="brand-row">
           <button
@@ -7088,7 +7123,9 @@ function App() {
                 ? pickLocale(locale, '会话', 'Sessions')
                 : appMode === 'cockpit'
                   ? pickLocale(locale, '运行总览', 'Runtime')
-                  : pickLocale(locale, '任务工作台', 'Tasks')}
+                  : workOsAvailable
+                    ? pickLocale(locale, '工作', 'Work')
+                    : pickLocale(locale, '任务工作台', 'Tasks')}
             </span>
             <ChevronDown size={15} />
           </button>
@@ -7137,8 +7174,8 @@ function App() {
               >
                 <FileText size={19} />
                 <span>
-                  <strong>{pickLocale(locale, '任务工作台', 'Task workbench')}</strong>
-                  <small>{pickLocale(locale, '下发、验收和返工结构化任务', 'Dispatch, review, and rework structured tasks')}</small>
+                  <strong>{workOsAvailable ? pickLocale(locale, '工作', 'Work') : pickLocale(locale, '任务工作台', 'Task workbench')}</strong>
+                  <small>{workOsAvailable ? pickLocale(locale, '编排、验收并恢复团队工作', 'Orchestrate, review, and recover team Work') : pickLocale(locale, '下发、验收和返工结构化任务', 'Dispatch, review, and rework structured tasks')}</small>
                 </span>
                 {appMode === 'workbench' ? <Check size={17} /> : null}
               </button>
@@ -7164,7 +7201,7 @@ function App() {
             aria-pressed={appMode === 'workbench'}
             onClick={() => setAppMode('workbench')}
           >
-            {pickLocale(locale, '任务工作台', 'Workbench')}
+            {workOsAvailable ? pickLocale(locale, '工作', 'Work') : pickLocale(locale, '任务工作台', 'Workbench')}
           </button>
           <button
             type="button"
@@ -7185,16 +7222,18 @@ function App() {
           >
             <Folder size={17} />
           </button>
-          <button
-            className="icon-button primary-top-action"
-            type="button"
-            aria-label={appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}
-            onClick={appMode === 'workbench' ? openTaskComposer : openStartSession}
-            disabled={!canOperate(user)}
-          >
-            <Plus size={17} />
-            <span>{appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}</span>
-          </button>
+          {!(workOsAvailable && appMode === 'workbench') ? (
+            <button
+              className="icon-button primary-top-action"
+              type="button"
+              aria-label={appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}
+              onClick={appMode === 'workbench' ? openTaskComposer : openStartSession}
+              disabled={!canOperate(user)}
+            >
+              <Plus size={17} />
+              <span>{appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}</span>
+            </button>
+          ) : null}
           <span className="sync-chip">
             {isRefreshing ? text.syncing : text.autosync}
           </span>
@@ -7302,18 +7341,29 @@ function App() {
           }}
         />
       ) : appMode === 'workbench' ? (
-        <WorkbenchShell
-          tasks={tasks}
-          selectedTaskId={selectedTaskId}
-          taskDetail={taskDetail}
-          locale={locale}
-          onSelectTask={(taskId) => {
-            void openTask(taskId).catch(() => setNotice('任务详情同步失败，稍后重试'));
-          }}
-          onReviewTask={(action, note) => {
-            void handleTaskReview(action, note).catch(() => setNotice('任务状态更新失败，稍后重试'));
-          }}
-        />
+        workOsAvailable && activeSpace ? (
+          <Suspense fallback={<div className="work-os-detail-state" role="status">{pickLocale(locale, '正在打开工作空间…', 'Opening the Work workspace…', '正在開啟工作空間…')}</div>}>
+            <WorkOsShell
+              spaceId={activeSpace.space_id}
+              spaceName={activeSpace.name}
+              locale={locale}
+              onOpenSessions={() => setAppMode('session')}
+            />
+          </Suspense>
+        ) : (
+          <WorkbenchShell
+            tasks={tasks}
+            selectedTaskId={selectedTaskId}
+            taskDetail={taskDetail}
+            locale={locale}
+            onSelectTask={(taskId) => {
+              void openTask(taskId).catch(() => setNotice('任务详情同步失败，稍后重试'));
+            }}
+            onReviewTask={(action, note) => {
+              void handleTaskReview(action, note).catch(() => setNotice('任务状态更新失败，稍后重试'));
+            }}
+          />
+        )
       ) : (
       <section className={`workspace mobile-pane-${mobilePane}`}>
         <aside className="session-list" aria-label={text.mobileSessions}>
