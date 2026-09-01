@@ -10,6 +10,10 @@ from agenthub_protocol.models import (
     TaskWorkspaceConfig,
     WorkerRegistration,
     WorkspaceBindingV2,
+    WorkspaceSnapshotReceiptV2,
+    WorkspaceSnapshotPullObjectV1,
+    WorkspaceSnapshotPullV1,
+    WorkspaceSnapshotV2,
     WorkArtifactEvidenceV2,
     WorkAttentionState,
     WorkCheckpointSummaryV2,
@@ -31,6 +35,17 @@ from agenthub_protocol.models import (
     WorkTaskDetailV2,
     WorkTaskHeadV2,
 )
+from agenthub_protocol.workspace_snapshot import (
+    SnapshotObject,
+    SnapshotObjectObservation,
+    VerifiedWorkspaceSnapshot,
+    WorkspaceSnapshotEnvelope,
+    WorkspaceSnapshotError,
+    build_workspace_snapshot_manifest,
+    normalize_git_remote_fingerprint,
+    parse_workspace_snapshot_manifest,
+    verify_workspace_snapshot,
+)
 
 __all__ = [
     "AgentTaskExecution",
@@ -44,6 +59,10 @@ __all__ = [
     "TaskWorkspaceConfig",
     "WorkerRegistration",
     "WorkspaceBindingV2",
+    "WorkspaceSnapshotReceiptV2",
+    "WorkspaceSnapshotPullObjectV1",
+    "WorkspaceSnapshotPullV1",
+    "WorkspaceSnapshotV2",
     "WorkArtifactEvidenceV2",
     "WorkAttentionState",
     "WorkCheckpointSummaryV2",
@@ -64,4 +83,13 @@ __all__ = [
     "WorkTaskDetailHeadV2",
     "WorkTaskDetailV2",
     "WorkTaskHeadV2",
+    "SnapshotObject",
+    "SnapshotObjectObservation",
+    "VerifiedWorkspaceSnapshot",
+    "WorkspaceSnapshotEnvelope",
+    "WorkspaceSnapshotError",
+    "build_workspace_snapshot_manifest",
+    "normalize_git_remote_fingerprint",
+    "parse_workspace_snapshot_manifest",
+    "verify_workspace_snapshot",
 ]

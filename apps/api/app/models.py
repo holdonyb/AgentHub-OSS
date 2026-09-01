@@ -1177,6 +1177,114 @@ class FileRef(Base):
     captured_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
+class WorkspaceSnapshot(Base):
+    __tablename__ = "workspace_snapshots"
+    __table_args__ = (
+        CheckConstraint("version = 1", name="ck_workspace_snapshots_immutable_version"),
+        CheckConstraint("object_count >= 1", name="ck_workspace_snapshots_object_count"),
+        CheckConstraint("total_size_bytes >= 0", name="ck_workspace_snapshots_total_size"),
+        CheckConstraint("length(remote_fingerprint) = 64", name="ck_workspace_snapshots_remote_fingerprint"),
+        CheckConstraint("length(base_commit) IN (40, 64)", name="ck_workspace_snapshots_base_commit"),
+        CheckConstraint("length(head_commit) IN (40, 64)", name="ck_workspace_snapshots_head_commit"),
+        CheckConstraint("length(manifest_sha256) = 64", name="ck_workspace_snapshots_manifest_sha256"),
+        ForeignKeyConstraint(
+            ["space_id", "project_id", "repository_ref_id"],
+            ["repository_refs.space_id", "repository_refs.project_id", "repository_refs.repository_ref_id"],
+            name="fk_workspace_snapshots_repository",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id", "repository_ref_id", "source_workspace_binding_id"],
+            ["workspace_bindings.space_id", "workspace_bindings.project_id", "workspace_bindings.repository_ref_id", "workspace_bindings.workspace_binding_id"],
+            name="fk_workspace_snapshots_source_binding",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "source_worker_id"],
+            ["workers.space_id", "workers.worker_id"],
+            name="fk_workspace_snapshots_source_worker",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id", "source_execution_link_id"],
+            ["work_execution_links.space_id", "work_execution_links.run_id", "work_execution_links.step_id", "work_execution_links.execution_link_id"],
+            name="fk_workspace_snapshots_execution_link",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "handoff_id"],
+            ["work_handoffs.space_id", "work_handoffs.handoff_id"],
+            name="fk_workspace_snapshots_handoff",
+        ),
+        Index("uq_workspace_snapshots_space_snapshot", "space_id", "snapshot_id", unique=True),
+        Index("uq_workspace_snapshots_handoff", "space_id", "handoff_id", unique=True),
+    )
+
+    snapshot_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wss"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    repository_ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_workspace_binding_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_execution_link_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    handoff_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    remote_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    base_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    head_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    manifest_json: Mapped[str] = mapped_column(Text, nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    object_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkspaceSnapshotReceipt(Base):
+    __tablename__ = "workspace_snapshot_receipts"
+    __table_args__ = (
+        CheckConstraint("decision IN ('accepted', 'rejected')", name="ck_workspace_snapshot_receipts_decision"),
+        CheckConstraint("length(observed_manifest_sha256) = 64", name="ck_workspace_snapshot_receipts_manifest_sha256"),
+        CheckConstraint("length(receiver_base_commit) IN (40, 64)", name="ck_workspace_snapshot_receipts_base_commit"),
+        ForeignKeyConstraint(
+            ["space_id", "snapshot_id"],
+            ["workspace_snapshots.space_id", "workspace_snapshots.snapshot_id"],
+            name="fk_workspace_snapshot_receipts_snapshot",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "handoff_id"],
+            ["work_handoffs.space_id", "work_handoffs.handoff_id"],
+            name="fk_workspace_snapshot_receipts_handoff",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id", "repository_ref_id", "receiver_workspace_binding_id"],
+            ["workspace_bindings.space_id", "workspace_bindings.project_id", "workspace_bindings.repository_ref_id", "workspace_bindings.workspace_binding_id"],
+            name="fk_workspace_snapshot_receipts_binding",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "receiver_worker_id"],
+            ["workers.space_id", "workers.worker_id"],
+            name="fk_workspace_snapshot_receipts_worker",
+        ),
+        Index("uq_workspace_snapshot_receipts_space_receipt", "space_id", "workspace_snapshot_receipt_id", unique=True),
+        Index("uq_workspace_snapshot_receipts_receiver", "space_id", "snapshot_id", "receiver_worker_id", unique=True),
+    )
+
+    workspace_snapshot_receipt_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("wsr")
+    )
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    snapshot_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    handoff_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    repository_ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    receiver_workspace_binding_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    receiver_worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    mutation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    observed_manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    receiver_base_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason_classification: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class WorkTaskHead(Base):
     __tablename__ = "work_task_heads"
     __table_args__ = (

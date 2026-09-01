@@ -86,6 +86,47 @@ class FileRefCaptureIn(WorkGraphStrictModel):
     producer_id: str = Field(min_length=1, max_length=160)
 
 
+class WorkspaceSnapshotObjectIn(WorkGraphStrictModel):
+    object_id: str = Field(min_length=1, max_length=128)
+    kind: Literal["commit_bundle", "patch_bundle", "untracked_file"]
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    relative_path: str | None = Field(default=None, min_length=1, max_length=4096)
+    file_ref_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class WorkspaceSnapshotRegisterIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    source_workspace_binding_id: str = Field(min_length=1, max_length=64)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    source_execution_link_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    base_commit: str = Field(min_length=40, max_length=64)
+    head_commit: str = Field(min_length=40, max_length=64)
+    objects: list[WorkspaceSnapshotObjectIn] = Field(min_length=1, max_length=4096)
+
+
+class WorkspaceSnapshotObservationIn(WorkGraphStrictModel):
+    object_id: str = Field(min_length=1, max_length=128)
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    complete: bool
+
+
+class WorkspaceSnapshotAcknowledgeIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    snapshot_id: str = Field(min_length=1, max_length=64)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    receiver_workspace_binding_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    observed_manifest_sha256: str = Field(min_length=64, max_length=64)
+    receiver_base_commit: str = Field(min_length=40, max_length=64)
+    observations: list[WorkspaceSnapshotObservationIn] = Field(
+        min_length=1, max_length=4096
+    )
+
+
 class WorkProjectCreateIn(WorkGraphStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=240)

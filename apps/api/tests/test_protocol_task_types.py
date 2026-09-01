@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import agenthub_protocol
 from agenthub_protocol import (
     FileRefV2,
     RepositoryRefV2,
@@ -85,6 +86,8 @@ def test_protocol_exposes_versioned_work_graph_read_contract() -> None:
 
 
 def test_protocol_exposes_path_independent_workspace_identity() -> None:
+    assert hasattr(agenthub_protocol, "WorkspaceSnapshotV2")
+    assert hasattr(agenthub_protocol, "WorkspaceSnapshotReceiptV2")
     repository = RepositoryRefV2(
         repository_ref_id="rrf-1",
         project_id="wpr-1",

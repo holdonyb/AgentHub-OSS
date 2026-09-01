@@ -46,6 +46,17 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
     engine = create_db_engine(POSTGRES_URL)
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+    # The test stamps a pre-Workspace-Graph revision, so keep the bootstrap
+    # schema internally consistent before exercising the forward migration.
+    with engine.begin() as connection:
+        for table_name in (
+            "workspace_snapshot_receipts",
+            "workspace_snapshots",
+            "file_refs",
+            "workspace_bindings",
+            "repository_refs",
+        ):
+            connection.execute(text(f'DROP TABLE IF EXISTS "{table_name}"'))
     monkeypatch.setenv("AGENTHUB_DATABASE_URL", POSTGRES_URL)
     config = Config(str(API_ROOT / "alembic.ini"))
     try:
@@ -53,7 +64,7 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
         command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0009_runtime_fabric_v1"
+                "0013_workspace_snapshots_v1"
             )
     finally:
         Base.metadata.drop_all(engine)

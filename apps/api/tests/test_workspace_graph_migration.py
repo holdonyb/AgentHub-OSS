@@ -59,7 +59,7 @@ def test_workspace_graph_migration_round_trips_additive_tables(
     try:
         assert WORKSPACE_TABLES.issubset(inspect(engine).get_table_names())
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_workspace_graph_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0013_workspace_snapshots_v1"
     finally:
         engine.dispose()
 
@@ -79,7 +79,7 @@ def test_workspace_graph_migration_adopts_exact_orm_bootstrap(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_workspace_graph_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0013_workspace_snapshots_v1"
     finally:
         engine.dispose()
 

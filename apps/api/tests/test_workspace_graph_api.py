@@ -121,6 +121,8 @@ def test_workspace_api_closes_text_to_hash_bound_file_ref_loop(
     assert body["repositories"][0]["remote_fingerprint"] == repository["remote_fingerprint"]
     assert body["bindings"][0]["worker_id"] == "workspace-worker"
     assert body["file_refs"][0]["sha256"] == digest
+    assert body["snapshots"] == []
+    assert body["snapshot_receipts"] == []
     assert "workspace_root" not in workspace.text
     assert "E:/work" not in workspace.text
 
@@ -175,3 +177,60 @@ def test_workspace_api_rejects_stale_digest_without_creating_file_ref(
     )
     assert workspace.status_code == 200
     assert workspace.json()["file_refs"] == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/worker/work-graph/v2/projects/project/snapshots",
+        "/api/internal/work-graph/v2/projects/project/snapshot-receipts",
+    ],
+)
+def test_workspace_snapshot_routes_require_worker_authentication(
+    workspace_api_client: TestClient, path: str
+) -> None:
+    response = workspace_api_client.post(path, json={})
+
+    assert response.status_code == 401
+
+
+def test_workspace_snapshot_pull_ticket_route_requires_worker_authentication(
+    workspace_api_client: TestClient,
+) -> None:
+    response = workspace_api_client.get(
+        "/api/worker/work-graph/v2/snapshots/snapshot/pull-tickets",
+        params={"receiver_workspace_binding_id": "binding", "expected_version": 1},
+    )
+
+    assert response.status_code == 401
+
+
+def test_workspace_snapshot_route_maps_invalid_contract_payload_to_422(
+    workspace_api_client: TestClient,
+) -> None:
+    worker = create_worker(workspace_api_client, "workspace-invalid-snapshot-worker")
+    response = workspace_api_client.post(
+        "/api/worker/work-graph/v2/projects/project/snapshots",
+        headers={"Authorization": f"Bearer {worker['worker_token']}"},
+        json={
+            "mutation_id": "invalid-snapshot",
+            "repository_ref_id": "repository",
+            "source_workspace_binding_id": "binding",
+            "handoff_id": "handoff",
+            "source_execution_link_id": "execution-link",
+            "expected_version": 1,
+            "base_commit": "a" * 40,
+            "head_commit": "b" * 40,
+            "objects": [
+                {
+                    "object_id": "_invalid",
+                    "kind": "commit_bundle",
+                    "sha256": "c" * 64,
+                    "size_bytes": 1,
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "WORKSPACE_SNAPSHOT_OBJECT_INVALID"

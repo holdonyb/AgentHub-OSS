@@ -376,6 +376,72 @@ export interface FileRefV2 {
   version: number;
 }
 
+export type WorkspaceSnapshotObjectKind =
+  | 'commit_bundle' | 'patch_bundle' | 'untracked_file';
+
+export interface WorkspaceSnapshotObjectV1 {
+  object_id: string;
+  kind: WorkspaceSnapshotObjectKind;
+  sha256: string;
+  size_bytes: number;
+  relative_path?: string;
+  file_ref_id?: string;
+}
+
+export interface WorkspaceSnapshotManifestV1 {
+  schema: 'workspace-snapshot.v1';
+  repository_ref_id: string;
+  remote_fingerprint: string;
+  base_commit: string;
+  head_commit: string;
+  source_execution_link_id: string;
+  objects: WorkspaceSnapshotObjectV1[];
+  total_size_bytes: number;
+}
+
+export interface WorkspaceSnapshotV2 {
+  snapshot_id: string;
+  project_id: string;
+  repository_ref_id: string;
+  source_worker_id: string;
+  source_execution_link_id: string;
+  handoff_id: string;
+  base_commit: string;
+  head_commit: string;
+  manifest_sha256: string;
+  object_count: number;
+  total_size_bytes: number;
+  version: number;
+}
+
+export interface WorkspaceSnapshotReceiptV2 {
+  workspace_snapshot_receipt_id: string;
+  snapshot_id: string;
+  handoff_id: string;
+  receiver_worker_id: string;
+  observed_manifest_sha256: string;
+  receiver_base_commit: string;
+  decision: 'accepted' | 'rejected';
+  reason_classification: string;
+}
+
+export interface WorkspaceSnapshotPullObjectV1 {
+  object_id: string;
+  sha256: string;
+  size_bytes: number;
+  download_url: string;
+  expires_at: number;
+}
+
+export interface WorkspaceSnapshotPullV1 {
+  schema: 'workspace-graph.workspace-snapshot-pull.v1';
+  snapshot_id: string;
+  manifest_version: number;
+  canonical_manifest_json: string;
+  manifest_sha256: string;
+  objects: WorkspaceSnapshotPullObjectV1[];
+}
+
 export interface WorkProjectV2 {
   project_id: string;
   name: string;

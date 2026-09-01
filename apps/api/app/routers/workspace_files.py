@@ -88,6 +88,35 @@ def _download_ticket_signature(transfer: FileTransfer, expires_at: int, request:
     return secret_value_hash(_download_ticket_payload(transfer, expires_at), request.app.state.settings)
 
 
+def transfer_download_ticket(
+    transfer: FileTransfer, request: Request, *, use_transfer_expiry: bool = False
+) -> dict[str, object]:
+    if (
+        transfer.status != "ready"
+        or not transfer.temp_path
+        or transfer.expires_at <= utcnow()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Transfer is not ready", "code": "TRANSFER_NOT_READY"},
+        )
+    if use_transfer_expiry:
+        expires_at = int(transfer.expires_at.timestamp())
+    else:
+        requested_expiry = utcnow() + timedelta(
+            seconds=request.app.state.settings.file_transfer_download_ticket_seconds
+        )
+        expires_at = int(min(requested_expiry, transfer.expires_at).timestamp())
+    signature = _download_ticket_signature(transfer, expires_at, request)
+    return {
+        "download_url": (
+            f"/api/workspaces/files/transfers/{transfer.transfer_id}/download"
+            f"?expires={expires_at}&signature={signature}"
+        ),
+        "expires_at": expires_at,
+    }
+
+
 def _normalized_workspace_root(value: str, *, windows: bool) -> str:
     normalized = value.strip().replace("\\", "/")
     while "//" in normalized:
@@ -632,21 +661,7 @@ def create_workspace_file_download_ticket(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     transfer = _require_user_transfer(db, actor, transfer_id)
-    if transfer.status != "ready" or not transfer.temp_path:
-        raise HTTPException(
-            status_code=409,
-            detail={"message": "Transfer is not ready", "code": "TRANSFER_NOT_READY"},
-        )
-    requested_expiry = utcnow() + timedelta(seconds=request.app.state.settings.file_transfer_download_ticket_seconds)
-    expires_at = int(min(requested_expiry, transfer.expires_at).timestamp())
-    signature = _download_ticket_signature(transfer, expires_at, request)
-    return {
-        "download_url": (
-            f"/api/workspaces/files/transfers/{transfer.transfer_id}/download"
-            f"?expires={expires_at}&signature={signature}"
-        ),
-        "expires_at": expires_at,
-    }
+    return transfer_download_ticket(transfer, request)
 
 
 @router.get("/api/workspaces/files/transfers/{transfer_id}/download")

@@ -6,19 +6,35 @@ import ntpath
 import posixpath
 import re
 from dataclasses import asdict, dataclass
-from urllib.parse import urlsplit
+from pathlib import Path
 
+from agenthub_protocol.workspace_snapshot import (
+    SnapshotObject,
+    SnapshotObjectObservation,
+    WorkspaceSnapshotEnvelope,
+    WorkspaceSnapshotError,
+    build_workspace_snapshot_manifest,
+    normalize_git_remote_fingerprint,
+    parse_workspace_snapshot_manifest,
+    verify_workspace_snapshot,
+)
 from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 
 from app.core.work_graph import WorkGraphContractError, canonical_sha256
 from app.models import (
     FileRef,
+    FileTransfer,
     RepositoryRef,
+    WorkExecutionLink,
+    WorkHandoff,
     WorkMutationReceipt,
     WorkProject,
+    WorkRun,
     Worker,
     WorkspaceBinding,
+    WorkspaceSnapshot,
+    WorkspaceSnapshotReceipt,
     new_id,
     utcnow,
 )
@@ -26,7 +42,6 @@ from app.models import (
 
 _COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SCP_REMOTE_RE = re.compile(r"^(?:[^@/:]+@)?(?P<host>[^/:]+):(?P<path>[^\\].+)$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
 
@@ -40,6 +55,8 @@ def _reject_immutable(_mapper, _connection, _target) -> None:
 
 event.listen(RepositoryRef, "before_update", _reject_immutable, propagate=True)
 event.listen(FileRef, "before_update", _reject_immutable, propagate=True)
+event.listen(WorkspaceSnapshot, "before_update", _reject_immutable, propagate=True)
+event.listen(WorkspaceSnapshotReceipt, "before_update", _reject_immutable, propagate=True)
 
 
 def _bounded(value: object, maximum_bytes: int, *, allow_empty: bool = False) -> bool:
@@ -58,54 +75,12 @@ def _normalize_commit(value: str) -> str:
     return normalized
 
 
-def _canonical_remote(remote_url: str) -> str:
-    candidate = remote_url.strip()
-    if not _bounded(candidate, 2048):
-        raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED")
-    if _WINDOWS_DRIVE_RE.match(candidate) or candidate.startswith(('/', '\\', '.')):
-        raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED")
-
-    scp_match = _SCP_REMOTE_RE.fullmatch(candidate)
-    if scp_match and "://" not in candidate:
-        host = scp_match.group("host").lower()
-        path = scp_match.group("path")
-        port = None
-    else:
-        parsed = urlsplit(candidate)
-        if parsed.scheme.lower() not in {"https", "ssh", "git"}:
-            raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED")
-        if (
-            parsed.query
-            or parsed.fragment
-            or not parsed.hostname
-            or parsed.password is not None
-            or (parsed.scheme.lower() == "https" and parsed.username is not None)
-        ):
-            raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED")
-        host = parsed.hostname.lower()
-        path = parsed.path
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED") from exc
-        if (parsed.scheme.lower(), port) in {("https", 443), ("ssh", 22), ("git", 9418)}:
-            port = None
-
-    normalized_path = posixpath.normpath(path.replace("\\", "/")).strip("/")
-    if normalized_path in {"", ".", ".."} or normalized_path.startswith("../"):
-        raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED")
-    if normalized_path.endswith(".git"):
-        normalized_path = normalized_path[:-4]
-    if not normalized_path:
-        raise WorkspaceGraphServiceError("WORKSPACE_REMOTE_UNSUPPORTED")
-    authority = host if port is None else f"{host}:{port}"
-    return f"git://{authority}/{normalized_path}"
-
-
 def normalize_remote_fingerprint(remote_url: str) -> str:
     """Return the opaque cross-Worker identity for a network Git remote."""
-
-    return hashlib.sha256(_canonical_remote(remote_url).encode("utf-8")).hexdigest()
+    try:
+        return normalize_git_remote_fingerprint(remote_url)
+    except WorkspaceSnapshotError as error:
+        raise WorkspaceGraphServiceError(str(error)) from error
 
 
 def normalize_relative_path(relative_path: str) -> str:
@@ -249,6 +224,97 @@ class CaptureFileRefCommand:
 
 
 @dataclass(frozen=True)
+class RegisterWorkspaceSnapshotCommand:
+    mutation_id: str
+    project_id: str
+    repository_ref_id: str
+    source_workspace_binding_id: str
+    handoff_id: str
+    source_execution_link_id: str
+    expected_version: int
+    base_commit: str
+    head_commit: str
+    objects: tuple[SnapshotObject, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not _bounded(self.mutation_id, 128)
+            or any(
+                not _bounded(value, 64)
+                for value in (
+                    self.project_id,
+                    self.repository_ref_id,
+                    self.source_workspace_binding_id,
+                    self.handoff_id,
+                    self.source_execution_link_id,
+                )
+            )
+            or type(self.expected_version) is not int
+            or self.expected_version < 1
+            or not isinstance(self.objects, tuple)
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_INVALID_COMMAND")
+
+    def canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "workspace-graph.register-snapshot.v1",
+            "project_id": self.project_id,
+            "repository_ref_id": self.repository_ref_id,
+            "source_workspace_binding_id": self.source_workspace_binding_id,
+            "handoff_id": self.handoff_id,
+            "source_execution_link_id": self.source_execution_link_id,
+            "expected_version": self.expected_version,
+            "base_commit": self.base_commit,
+            "head_commit": self.head_commit,
+            "objects": [item.canonical_payload() for item in self.objects],
+        }
+
+
+@dataclass(frozen=True)
+class AcknowledgeWorkspaceSnapshotCommand:
+    mutation_id: str
+    project_id: str
+    snapshot_id: str
+    handoff_id: str
+    receiver_workspace_binding_id: str
+    expected_version: int
+    observed_manifest_sha256: str
+    receiver_base_commit: str
+    observations: tuple[SnapshotObjectObservation, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not _bounded(self.mutation_id, 128)
+            or any(
+                not _bounded(value, 64)
+                for value in (
+                    self.project_id,
+                    self.snapshot_id,
+                    self.handoff_id,
+                    self.receiver_workspace_binding_id,
+                )
+            )
+            or type(self.expected_version) is not int
+            or self.expected_version < 1
+            or not isinstance(self.observations, tuple)
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_INVALID_COMMAND")
+
+    def canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "workspace-graph.acknowledge-snapshot.v1",
+            "project_id": self.project_id,
+            "snapshot_id": self.snapshot_id,
+            "handoff_id": self.handoff_id,
+            "receiver_workspace_binding_id": self.receiver_workspace_binding_id,
+            "expected_version": self.expected_version,
+            "observed_manifest_sha256": self.observed_manifest_sha256,
+            "receiver_base_commit": self.receiver_base_commit,
+            "observations": [asdict(item) for item in self.observations],
+        }
+
+
+@dataclass(frozen=True)
 class RepositoryRefResult:
     repository_ref_id: str
     project_id: str
@@ -286,10 +352,477 @@ class FileRefResult:
     version: int
 
 
+@dataclass(frozen=True)
+class WorkspaceSnapshotResult:
+    snapshot_id: str
+    project_id: str
+    repository_ref_id: str
+    handoff_id: str
+    manifest_sha256: str
+    canonical_manifest_json: str
+    object_count: int
+    total_size_bytes: int
+    version: int
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshotReceiptResult:
+    workspace_snapshot_receipt_id: str
+    snapshot_id: str
+    handoff_id: str
+    manifest_sha256: str
+    decision: str
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshotPullObject:
+    transfer_id: str
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshotPullPlan:
+    snapshot_id: str
+    manifest_version: int
+    canonical_manifest_json: str
+    manifest_sha256: str
+    objects: tuple[WorkspaceSnapshotPullObject, ...]
+
+
 class WorkspaceGraphService:
     def __init__(self, db: Session, *, max_receipt_bytes: int = 64 * 1024) -> None:
         self.db = db
         self.max_receipt_bytes = max_receipt_bytes
+
+    def register_workspace_snapshot(
+        self,
+        actor: WorkspaceGraphActor,
+        command: RegisterWorkspaceSnapshotCommand,
+    ) -> WorkspaceSnapshotResult:
+        request_sha256 = self._request_sha256(command.canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor, "register_workspace_snapshot", request_sha256
+            )
+            return self._snapshot_result(actor.space_id, replay.target_id)
+        self._require_worker_actor(actor, actor.actor_id)
+
+        binding = self.db.scalar(
+            select(WorkspaceBinding).where(
+                WorkspaceBinding.space_id == actor.space_id,
+                WorkspaceBinding.project_id == command.project_id,
+                WorkspaceBinding.repository_ref_id == command.repository_ref_id,
+                WorkspaceBinding.workspace_binding_id
+                == command.source_workspace_binding_id,
+            )
+        )
+        if binding is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if binding.worker_id != actor.actor_id:
+            raise WorkspaceGraphServiceError("WORKSPACE_WRONG_WORKER")
+        if binding.state != "active":
+            raise WorkspaceGraphServiceError("WORKSPACE_BINDING_INACTIVE")
+        if binding.version != command.expected_version:
+            raise WorkspaceGraphServiceError("WORKSPACE_VERSION_CONFLICT")
+        locked = self.db.execute(
+            update(WorkspaceBinding)
+            .where(
+                WorkspaceBinding.space_id == actor.space_id,
+                WorkspaceBinding.workspace_binding_id == binding.workspace_binding_id,
+                WorkspaceBinding.version == command.expected_version,
+            )
+            .values(version=WorkspaceBinding.version)
+        )
+        if locked.rowcount != 1:
+            raise WorkspaceGraphServiceError("WORKSPACE_VERSION_CONFLICT")
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor, "register_workspace_snapshot", request_sha256
+            )
+            return self._snapshot_result(actor.space_id, replay.target_id)
+
+        repository = self.db.scalar(
+            select(RepositoryRef).where(
+                RepositoryRef.space_id == actor.space_id,
+                RepositoryRef.project_id == command.project_id,
+                RepositoryRef.repository_ref_id == command.repository_ref_id,
+            )
+        )
+        handoff = self.db.scalar(
+            select(WorkHandoff).where(
+                WorkHandoff.space_id == actor.space_id,
+                WorkHandoff.handoff_id == command.handoff_id,
+            ).with_for_update()
+        )
+        link = self.db.scalar(
+            select(WorkExecutionLink).where(
+                WorkExecutionLink.space_id == actor.space_id,
+                WorkExecutionLink.execution_link_id
+                == command.source_execution_link_id,
+            )
+        )
+        if repository is None or handoff is None or link is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        run = self.db.scalar(
+            select(WorkRun).where(
+                WorkRun.space_id == actor.space_id,
+                WorkRun.run_id == link.run_id,
+            )
+        )
+        handoff_source = self.db.scalar(
+            select(WorkMutationReceipt).where(
+                WorkMutationReceipt.space_id == actor.space_id,
+                WorkMutationReceipt.operation == "create_handoff",
+                WorkMutationReceipt.target_type == "handoff",
+                WorkMutationReceipt.target_id == command.handoff_id,
+                WorkMutationReceipt.actor_class == "worker",
+                WorkMutationReceipt.actor_id == actor.actor_id,
+            )
+        )
+        if run is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if (
+            handoff.execution_link_id != link.execution_link_id
+            or handoff.run_id != link.run_id
+            or handoff.step_id != link.step_id
+            or run.project_id != command.project_id
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_HANDOFF_MISMATCH")
+        if handoff_source is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_SOURCE_MISMATCH")
+        try:
+            workspace_context = json.loads(handoff.workspace_context_json)
+        except (TypeError, ValueError) as error:
+            raise WorkspaceGraphServiceError(
+                "WORKSPACE_SNAPSHOT_HANDOFF_MISMATCH"
+            ) from error
+        if (
+            not isinstance(workspace_context, dict)
+            or workspace_context.get("repository_ref_id")
+            != command.repository_ref_id
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_HANDOFF_MISMATCH")
+        if self.db.scalar(
+            select(WorkspaceSnapshot.snapshot_id).where(
+                WorkspaceSnapshot.space_id == actor.space_id,
+                WorkspaceSnapshot.handoff_id == handoff.handoff_id,
+            )
+        ) is not None:
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_ALREADY_REGISTERED")
+        base_commit = _normalize_commit(command.base_commit)
+        head_commit = _normalize_commit(command.head_commit)
+        if (
+            base_commit != repository.base_commit
+            or base_commit != binding.observed_base_commit
+            or repository.remote_fingerprint != binding.remote_fingerprint
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_BASE_MISMATCH")
+
+        try:
+            envelope = build_workspace_snapshot_manifest(
+                repository_ref_id=repository.repository_ref_id,
+                remote_fingerprint=repository.remote_fingerprint,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                source_execution_link_id=link.execution_link_id,
+                objects=command.objects,
+            )
+        except WorkspaceSnapshotError as error:
+            raise WorkspaceGraphServiceError(str(error)) from error
+        for item in envelope.objects:
+            transfer = self.db.scalar(
+                select(FileTransfer).where(
+                    FileTransfer.space_id == actor.space_id,
+                    FileTransfer.transfer_id == item.object_id,
+                )
+            )
+            if transfer is None:
+                raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_TRANSFER_NOT_FOUND")
+            if transfer.worker_id != actor.actor_id:
+                raise WorkspaceGraphServiceError("WORKSPACE_WRONG_WORKER")
+            if transfer.direction != "download" or transfer.status != "ready":
+                raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_TRANSFER_NOT_READY")
+            if transfer.expires_at <= utcnow() or not transfer.temp_path:
+                raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_TRANSFER_NOT_READY")
+            if (
+                transfer.sha256 != item.sha256
+                or transfer.size_bytes != item.size_bytes
+            ):
+                raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_TRANSFER_MISMATCH")
+            transfer_path = Path(transfer.temp_path)
+            try:
+                observed_size, observed_sha256 = self._hash_file(transfer_path)
+            except OSError as error:
+                raise WorkspaceGraphServiceError(
+                    "WORKSPACE_SNAPSHOT_TRANSFER_NOT_READY"
+                ) from error
+            if observed_size != item.size_bytes or observed_sha256 != item.sha256:
+                raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_TRANSFER_MISMATCH")
+            if item.kind == "untracked_file":
+                file_ref = self.db.scalar(
+                    select(FileRef).where(
+                        FileRef.space_id == actor.space_id,
+                        FileRef.file_ref_id == item.file_ref_id,
+                    )
+                )
+                if (
+                    file_ref is None
+                    or file_ref.project_id != command.project_id
+                    or file_ref.repository_ref_id != command.repository_ref_id
+                    or file_ref.workspace_binding_id != binding.workspace_binding_id
+                    or file_ref.worker_id != actor.actor_id
+                    or file_ref.relative_path != item.relative_path
+                    or file_ref.captured_base_commit != base_commit
+                    or file_ref.sha256 != item.sha256
+                    or file_ref.byte_size != item.size_bytes
+                ):
+                    raise WorkspaceGraphServiceError(
+                        "WORKSPACE_SNAPSHOT_FILE_REF_MISMATCH"
+                    )
+        snapshot = WorkspaceSnapshot(
+            snapshot_id=new_id("wss"),
+            space_id=actor.space_id,
+            project_id=command.project_id,
+            repository_ref_id=command.repository_ref_id,
+            source_workspace_binding_id=binding.workspace_binding_id,
+            source_worker_id=actor.actor_id,
+            run_id=link.run_id,
+            step_id=link.step_id,
+            source_execution_link_id=link.execution_link_id,
+            handoff_id=handoff.handoff_id,
+            remote_fingerprint=repository.remote_fingerprint,
+            base_commit=base_commit,
+            head_commit=head_commit,
+            manifest_json=envelope.canonical_json,
+            manifest_sha256=envelope.manifest_sha256,
+            object_count=len(envelope.objects),
+            total_size_bytes=envelope.total_size_bytes,
+            version=1,
+        )
+        self.db.add(snapshot)
+        self.db.flush()
+        self._store_receipt(
+            actor,
+            command.mutation_id,
+            "register_workspace_snapshot",
+            request_sha256,
+            snapshot.snapshot_id,
+            snapshot.version,
+        )
+        return self._snapshot_result(actor.space_id, snapshot.snapshot_id)
+
+    def acknowledge_workspace_snapshot(
+        self,
+        actor: WorkspaceGraphActor,
+        command: AcknowledgeWorkspaceSnapshotCommand,
+    ) -> WorkspaceSnapshotReceiptResult:
+        request_sha256 = self._request_sha256(command.canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor, "acknowledge_workspace_snapshot", request_sha256
+            )
+            return self._snapshot_receipt_result(actor.space_id, replay.target_id)
+        self._require_worker_actor(actor, actor.actor_id)
+
+        snapshot = self.db.scalar(
+            select(WorkspaceSnapshot).where(
+                WorkspaceSnapshot.space_id == actor.space_id,
+                WorkspaceSnapshot.snapshot_id == command.snapshot_id,
+                WorkspaceSnapshot.handoff_id == command.handoff_id,
+            )
+        )
+        binding = self.db.scalar(
+            select(WorkspaceBinding).where(
+                WorkspaceBinding.space_id == actor.space_id,
+                WorkspaceBinding.workspace_binding_id
+                == command.receiver_workspace_binding_id,
+            )
+        )
+        if snapshot is None or binding is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if snapshot.version != command.expected_version:
+            raise WorkspaceGraphServiceError("WORKSPACE_VERSION_CONFLICT")
+        if snapshot.project_id != command.project_id:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if binding.worker_id != actor.actor_id:
+            raise WorkspaceGraphServiceError("WORKSPACE_WRONG_WORKER")
+        if binding.state != "active":
+            raise WorkspaceGraphServiceError("WORKSPACE_BINDING_INACTIVE")
+        locked = self.db.execute(
+            update(WorkspaceBinding)
+            .where(
+                WorkspaceBinding.space_id == actor.space_id,
+                WorkspaceBinding.workspace_binding_id == binding.workspace_binding_id,
+                WorkspaceBinding.version == binding.version,
+            )
+            .values(version=WorkspaceBinding.version)
+        )
+        if locked.rowcount != 1:
+            raise WorkspaceGraphServiceError("WORKSPACE_VERSION_CONFLICT")
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(
+                replay, actor, "acknowledge_workspace_snapshot", request_sha256
+            )
+            return self._snapshot_receipt_result(actor.space_id, replay.target_id)
+        handoff = self.db.scalar(
+            select(WorkHandoff).where(
+                WorkHandoff.space_id == actor.space_id,
+                WorkHandoff.handoff_id == snapshot.handoff_id,
+            )
+        )
+        if handoff is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if (
+            handoff.receiver_worker_selector is not None
+            and handoff.receiver_worker_selector != actor.actor_id
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_WRONG_WORKER")
+        if (
+            binding.project_id != snapshot.project_id
+            or binding.repository_ref_id != snapshot.repository_ref_id
+            or binding.remote_fingerprint != snapshot.remote_fingerprint
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_BINDING_MISMATCH")
+        if self.db.scalar(
+            select(WorkspaceSnapshotReceipt.workspace_snapshot_receipt_id).where(
+                WorkspaceSnapshotReceipt.space_id == actor.space_id,
+                WorkspaceSnapshotReceipt.snapshot_id == snapshot.snapshot_id,
+                WorkspaceSnapshotReceipt.receiver_worker_id == actor.actor_id,
+            )
+        ) is not None:
+            raise WorkspaceGraphServiceError(
+                "WORKSPACE_SNAPSHOT_ALREADY_ACKNOWLEDGED"
+            )
+        receiver_base_commit = _normalize_commit(command.receiver_base_commit)
+        if binding.observed_base_commit != receiver_base_commit:
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_BASE_MISMATCH")
+        envelope = self._load_snapshot_envelope(snapshot)
+        try:
+            verified = verify_workspace_snapshot(
+                envelope,
+                observed_manifest_sha256=command.observed_manifest_sha256,
+                receiver_base_commit=receiver_base_commit,
+                observations=command.observations,
+            )
+        except WorkspaceSnapshotError as error:
+            raise WorkspaceGraphServiceError(str(error)) from error
+
+        receipt = WorkspaceSnapshotReceipt(
+            workspace_snapshot_receipt_id=new_id("wsr"),
+            space_id=actor.space_id,
+            snapshot_id=snapshot.snapshot_id,
+            handoff_id=snapshot.handoff_id,
+            project_id=snapshot.project_id,
+            repository_ref_id=snapshot.repository_ref_id,
+            receiver_workspace_binding_id=binding.workspace_binding_id,
+            receiver_worker_id=actor.actor_id,
+            mutation_id=command.mutation_id,
+            observed_manifest_sha256=verified.manifest_sha256,
+            receiver_base_commit=receiver_base_commit,
+            decision="accepted",
+            reason_classification="verified",
+        )
+        self.db.add(receipt)
+        self.db.flush()
+        self._store_receipt(
+            actor,
+            command.mutation_id,
+            "acknowledge_workspace_snapshot",
+            request_sha256,
+            receipt.workspace_snapshot_receipt_id,
+            snapshot.version,
+        )
+        return self._snapshot_receipt_result(
+            actor.space_id, receipt.workspace_snapshot_receipt_id
+        )
+
+    def get_workspace_snapshot_pull_objects(
+        self,
+        actor: WorkspaceGraphActor,
+        snapshot_id: str,
+        receiver_workspace_binding_id: str,
+        expected_version: int,
+    ) -> WorkspaceSnapshotPullPlan:
+        self._require_worker_actor(actor, actor.actor_id)
+        snapshot = self.db.scalar(
+            select(WorkspaceSnapshot).where(
+                WorkspaceSnapshot.space_id == actor.space_id,
+                WorkspaceSnapshot.snapshot_id == snapshot_id,
+            )
+        )
+        binding = self.db.scalar(
+            select(WorkspaceBinding).where(
+                WorkspaceBinding.space_id == actor.space_id,
+                WorkspaceBinding.workspace_binding_id
+                == receiver_workspace_binding_id,
+            )
+        )
+        if snapshot is None or binding is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if type(expected_version) is not int or snapshot.version != expected_version:
+            raise WorkspaceGraphServiceError("WORKSPACE_VERSION_CONFLICT")
+        if binding.worker_id != actor.actor_id:
+            raise WorkspaceGraphServiceError("WORKSPACE_WRONG_WORKER")
+        if binding.state != "active":
+            raise WorkspaceGraphServiceError("WORKSPACE_BINDING_INACTIVE")
+        if (
+            binding.project_id != snapshot.project_id
+            or binding.repository_ref_id != snapshot.repository_ref_id
+            or binding.remote_fingerprint != snapshot.remote_fingerprint
+            or binding.observed_base_commit != snapshot.base_commit
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_BINDING_MISMATCH")
+        handoff = self.db.scalar(
+            select(WorkHandoff).where(
+                WorkHandoff.space_id == actor.space_id,
+                WorkHandoff.handoff_id == snapshot.handoff_id,
+            )
+        )
+        if handoff is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_NOT_FOUND")
+        if (
+            handoff.receiver_worker_selector is not None
+            and handoff.receiver_worker_selector != actor.actor_id
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_WRONG_WORKER")
+        envelope = self._load_snapshot_envelope(snapshot)
+        results: list[WorkspaceSnapshotPullObject] = []
+        for item in envelope.objects:
+            transfer = self.db.scalar(
+                select(FileTransfer).where(
+                    FileTransfer.space_id == actor.space_id,
+                    FileTransfer.transfer_id == item.object_id,
+                )
+            )
+            if (
+                transfer is None
+                or transfer.status != "ready"
+                or transfer.direction != "download"
+                or transfer.expires_at <= utcnow()
+                or not transfer.temp_path
+                or transfer.sha256 != item.sha256
+                or transfer.size_bytes != item.size_bytes
+            ):
+                raise WorkspaceGraphServiceError(
+                    "WORKSPACE_SNAPSHOT_TRANSFER_NOT_READY"
+                )
+            results.append(
+                WorkspaceSnapshotPullObject(
+                    transfer.transfer_id, item.sha256, item.size_bytes
+                )
+            )
+        return WorkspaceSnapshotPullPlan(
+            snapshot.snapshot_id,
+            snapshot.version,
+            snapshot.manifest_json,
+            snapshot.manifest_sha256,
+            tuple(results),
+        )
 
     def create_repository_ref(
         self, actor: WorkspaceGraphActor, command: CreateRepositoryRefCommand
@@ -649,6 +1182,80 @@ class WorkspaceGraphService:
             row.version,
         )
 
+    def _snapshot_result(
+        self, space_id: str, snapshot_id: str
+    ) -> WorkspaceSnapshotResult:
+        row = self.db.scalar(
+            select(WorkspaceSnapshot).where(
+                WorkspaceSnapshot.space_id == space_id,
+                WorkspaceSnapshot.snapshot_id == snapshot_id,
+            )
+        )
+        if row is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_REPLAY_TARGET_MISSING")
+        return WorkspaceSnapshotResult(
+            row.snapshot_id,
+            row.project_id,
+            row.repository_ref_id,
+            row.handoff_id,
+            row.manifest_sha256,
+            row.manifest_json,
+            row.object_count,
+            row.total_size_bytes,
+            row.version,
+        )
+
+    def _snapshot_receipt_result(
+        self, space_id: str, receipt_id: str
+    ) -> WorkspaceSnapshotReceiptResult:
+        row = self.db.scalar(
+            select(WorkspaceSnapshotReceipt).where(
+                WorkspaceSnapshotReceipt.space_id == space_id,
+                WorkspaceSnapshotReceipt.workspace_snapshot_receipt_id == receipt_id,
+            )
+        )
+        if row is None:
+            raise WorkspaceGraphServiceError("WORKSPACE_REPLAY_TARGET_MISSING")
+        return WorkspaceSnapshotReceiptResult(
+            row.workspace_snapshot_receipt_id,
+            row.snapshot_id,
+            row.handoff_id,
+            row.observed_manifest_sha256,
+            row.decision,
+        )
+
+    @staticmethod
+    def _hash_file(path: Path) -> tuple[int, str]:
+        digest = hashlib.sha256()
+        size = 0
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                size += len(chunk)
+                digest.update(chunk)
+        return size, digest.hexdigest()
+
+    @staticmethod
+    def _load_snapshot_envelope(snapshot: WorkspaceSnapshot) -> WorkspaceSnapshotEnvelope:
+        try:
+            envelope = parse_workspace_snapshot_manifest(
+                snapshot.manifest_json,
+                expected_manifest_sha256=snapshot.manifest_sha256,
+            )
+        except WorkspaceSnapshotError as error:
+            raise WorkspaceGraphServiceError(
+                "WORKSPACE_SNAPSHOT_MANIFEST_INVALID"
+            ) from error
+        if (
+            envelope.canonical_json != snapshot.manifest_json
+            or envelope.manifest_sha256 != snapshot.manifest_sha256
+            or envelope.repository_ref_id != snapshot.repository_ref_id
+            or envelope.base_commit != snapshot.base_commit
+            or envelope.head_commit != snapshot.head_commit
+            or envelope.source_execution_link_id != snapshot.source_execution_link_id
+        ):
+            raise WorkspaceGraphServiceError("WORKSPACE_SNAPSHOT_MANIFEST_MISMATCH")
+        return envelope
+
     def _load_receipt(
         self, actor: WorkspaceGraphActor, mutation_id: str
     ) -> WorkMutationReceipt | None:
@@ -719,15 +1326,21 @@ class WorkspaceGraphService:
 
 
 __all__ = [
+    "AcknowledgeWorkspaceSnapshotCommand",
     "BindWorkspaceCommand",
     "CaptureFileRefCommand",
     "CreateRepositoryRefCommand",
     "FileRefResult",
     "RepositoryRefResult",
+    "RegisterWorkspaceSnapshotCommand",
     "WorkspaceBindingResult",
     "WorkspaceGraphActor",
     "WorkspaceGraphService",
     "WorkspaceGraphServiceError",
+    "WorkspaceSnapshotReceiptResult",
+    "WorkspaceSnapshotPullObject",
+    "WorkspaceSnapshotPullPlan",
+    "WorkspaceSnapshotResult",
     "normalize_relative_path",
     "normalize_remote_fingerprint",
 ]

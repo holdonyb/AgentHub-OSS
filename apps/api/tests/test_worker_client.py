@@ -8,6 +8,10 @@ from typing import Any
 import httpx
 import pytest
 
+from agenthub_protocol.workspace_snapshot import (
+    SnapshotObject,
+    build_workspace_snapshot_manifest,
+)
 from agenthub_worker.client import AgentHubClient
 
 
@@ -241,3 +245,184 @@ def test_worker_client_rejects_transfer_without_valid_server_checksum(
         client.download_transfer("xfr-test", destination)
 
     assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("mode", "prefix"),
+    [
+        ("private", "/api/internal/work-graph/v2"),
+        ("public_relay", "/api/worker/work-graph/v2"),
+    ],
+)
+def test_worker_client_requests_authorized_snapshot_pull_tickets(
+    monkeypatch, mode: str, prefix: str
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    envelope = build_workspace_snapshot_manifest(
+        repository_ref_id="repository-1",
+        remote_fingerprint="d" * 64,
+        base_commit="a" * 40,
+        head_commit="b" * 40,
+        source_execution_link_id="execution-link-1",
+        objects=(
+            SnapshotObject(
+                object_id="bundle",
+                kind="commit_bundle",
+                sha256="c" * 64,
+                size_bytes=1,
+            ),
+        ),
+    )
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def get(self, url: str, **kwargs) -> httpx.Response:
+            calls.append((url, kwargs))
+            return httpx.Response(
+                200,
+                request=httpx.Request("GET", url),
+                json={
+                    "canonical_manifest_json": envelope.canonical_json,
+                    "manifest_sha256": envelope.manifest_sha256,
+                    "objects": [{"object_id": "bundle"}],
+                },
+            )
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    client = AgentHubClient(
+        "https://agenthub.example.com",
+        "worker-1",
+        "worker-token",
+        mode=mode,  # type: ignore[arg-type]
+    )
+
+    result = client.get_workspace_snapshot_pull_tickets(
+        "snapshot-1", "binding-1", 1
+    )
+
+    assert result["objects"][0]["object_id"] == "bundle"
+    assert calls[0][0] == (
+        f"https://agenthub.example.com{prefix}/snapshots/snapshot-1/pull-tickets"
+    )
+    assert calls[0][1]["params"] == {
+        "receiver_workspace_binding_id": "binding-1",
+        "expected_version": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "prefix"),
+    [
+        ("private", "/api/internal/work-graph/v2"),
+        ("public_relay", "/api/worker/work-graph/v2"),
+    ],
+)
+def test_worker_client_registers_and_acknowledges_workspace_snapshots(
+    monkeypatch, mode: str, prefix: str
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def post(self, url: str, **kwargs) -> httpx.Response:
+            calls.append((url, kwargs["json"]))
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={"ok": True},
+            )
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    client = AgentHubClient(
+        "https://agenthub.example.com",
+        "worker-1",
+        "worker-token",
+        mode=mode,  # type: ignore[arg-type]
+    )
+
+    assert client.register_workspace_snapshot("project-1", {"mutation_id": "m1"}) == {
+        "ok": True
+    }
+    assert client.acknowledge_workspace_snapshot(
+        "project-1", {"mutation_id": "m2"}
+    ) == {"ok": True}
+    assert [url for url, _payload in calls] == [
+        f"https://agenthub.example.com{prefix}/projects/project-1/snapshots",
+        f"https://agenthub.example.com{prefix}/projects/project-1/snapshot-receipts",
+    ]
+
+
+def test_worker_client_downloads_snapshot_object_against_manifest_digest(
+    monkeypatch, tmp_path: Path
+) -> None:
+    content = b"snapshot object"
+    expected = hashlib.sha256(content).hexdigest()
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        @contextmanager
+        def stream(self, method: str, url: str, **_kwargs):
+            assert url == (
+                "https://agenthub.example.com/api/workspaces/files/transfers/"
+                "xfr-one/download?expires=1&signature=signed"
+            )
+            yield httpx.Response(200, request=httpx.Request(method, url), content=content)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    destination = tmp_path / "object.part"
+    client = AgentHubClient(
+        "https://agenthub.example.com", "worker-1", "worker-token"
+    )
+
+    result = client.download_workspace_snapshot_object(
+        "/api/workspaces/files/transfers/xfr-one/download?expires=1&signature=signed",
+        destination,
+        expected_sha256=expected,
+        expected_size_bytes=len(content),
+    )
+
+    assert destination.read_bytes() == content
+    assert result == {"size_bytes": len(content), "sha256": expected}
+
+
+def test_worker_client_never_overwrites_an_existing_snapshot_destination(
+    monkeypatch, tmp_path: Path
+) -> None:
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    destination = tmp_path / "existing.bundle"
+    destination.write_bytes(b"preserve me")
+    client = AgentHubClient(
+        "https://agenthub.example.com", "worker-1", "worker-token"
+    )
+
+    with pytest.raises(ValueError, match="already exists"):
+        client.download_workspace_snapshot_object(
+            "/api/workspaces/files/transfers/xfr-one/download?expires=1&signature=signed",
+            destination,
+            expected_sha256="0" * 64,
+            expected_size_bytes=1,
+        )
+
+    assert destination.read_bytes() == b"preserve me"

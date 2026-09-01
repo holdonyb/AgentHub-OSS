@@ -2,10 +2,21 @@ from __future__ import annotations
 
 import os
 import re
+import hashlib
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+
+from agenthub_protocol.workspace_snapshot import (
+    SnapshotObjectObservation,
+    WorkspaceSnapshotEnvelope,
+    WorkspaceSnapshotError,
+    normalize_git_remote_fingerprint,
+    parse_workspace_snapshot_manifest,
+    verify_workspace_snapshot,
+)
 
 
 WorkspaceMaterializationMode = Literal["isolated_write", "independent_review"]
@@ -46,6 +57,14 @@ class WorkspaceMaterializationResult:
     base_commit: str
     mode: WorkspaceMaterializationMode
     sandbox_mode: Literal["workspace-write", "read-only"]
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshotRestoreResult:
+    path: Path
+    manifest_sha256: str
+    head_commit: str
+    object_count: int
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -253,10 +272,261 @@ def materialize_attempt_workspace(
     )
 
 
+def _hash_snapshot_object(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _resolve_snapshot_target(root: Path, relative_path: str) -> Path:
+    try:
+        target = (root / relative_path).resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise WorkspaceMaterializationError(
+            "WORKSPACE_SNAPSHOT_UNTRACKED_CONFLICT"
+        ) from exc
+    if not _is_within(target, root) or target.exists():
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_UNTRACKED_CONFLICT")
+    return target
+
+
+def restore_workspace_snapshot(
+    *,
+    envelope: WorkspaceSnapshotEnvelope,
+    expected_manifest_sha256: str,
+    destination: Path,
+    object_paths: dict[str, Path],
+) -> WorkspaceSnapshotRestoreResult:
+    try:
+        trusted_envelope = parse_workspace_snapshot_manifest(
+            envelope.canonical_json,
+            expected_manifest_sha256=expected_manifest_sha256,
+        )
+    except WorkspaceSnapshotError as exc:
+        raise WorkspaceMaterializationError(str(exc)) from exc
+    if trusted_envelope != envelope:
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_MANIFEST_MISMATCH")
+    try:
+        root = destination.resolve(strict=True)
+    except OSError as exc:
+        raise WorkspaceMaterializationError("WORKSPACE_DESTINATION_INVALID") from exc
+    if not root.is_dir() or not (root / ".git").is_file():
+        raise WorkspaceMaterializationError("WORKSPACE_DESTINATION_NOT_ISOLATED")
+    repository_root = _run_git(
+        root,
+        "rev-parse",
+        "--show-toplevel",
+        failure_code="WORKSPACE_REPOSITORY_INVALID",
+    )
+    try:
+        if Path(repository_root).resolve(strict=True) != root:
+            raise WorkspaceMaterializationError("WORKSPACE_REPOSITORY_ROOT_MISMATCH")
+    except OSError as exc:
+        raise WorkspaceMaterializationError("WORKSPACE_REPOSITORY_INVALID") from exc
+    if _run_git(
+        root,
+        "branch",
+        "--show-current",
+        failure_code="WORKSPACE_REPOSITORY_INVALID",
+    ):
+        raise WorkspaceMaterializationError("WORKSPACE_DESTINATION_NOT_ISOLATED")
+    remote_names = _run_git(
+        root,
+        "remote",
+        failure_code="WORKSPACE_SNAPSHOT_REPOSITORY_MISMATCH",
+    ).splitlines()
+    matching_remote = False
+    for remote_name in remote_names:
+        remote_url = _run_git(
+            root,
+            "remote",
+            "get-url",
+            remote_name,
+            failure_code="WORKSPACE_SNAPSHOT_REPOSITORY_MISMATCH",
+        )
+        try:
+            fingerprint = normalize_git_remote_fingerprint(remote_url)
+        except WorkspaceSnapshotError:
+            continue
+        if fingerprint == envelope.remote_fingerprint:
+            matching_remote = True
+            break
+    if not matching_remote:
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_REPOSITORY_MISMATCH")
+    observed_base = _run_git(
+        root, "rev-parse", "HEAD", failure_code="WORKSPACE_REPOSITORY_INVALID"
+    ).lower()
+    if observed_base != envelope.base_commit:
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_BASE_MISMATCH")
+    if _run_git(
+        root,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        failure_code="WORKSPACE_STATUS_UNAVAILABLE",
+    ):
+        raise WorkspaceMaterializationError("WORKSPACE_REVIEW_SNAPSHOT_DIRTY")
+    if _run_git(
+        root,
+        "clean",
+        "-ndx",
+        failure_code="WORKSPACE_STATUS_UNAVAILABLE",
+    ):
+        raise WorkspaceMaterializationError("WORKSPACE_REVIEW_SNAPSHOT_DIRTY")
+    expected_ids = {item.object_id for item in envelope.objects}
+    if set(object_paths) != expected_ids:
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_OBJECT_SET_MISMATCH")
+
+    observations: list[SnapshotObjectObservation] = []
+    resolved_paths: dict[str, Path] = {}
+    for item in envelope.objects:
+        try:
+            path = object_paths[item.object_id].resolve(strict=True)
+            if not path.is_file():
+                raise OSError
+            size_bytes, sha256 = _hash_snapshot_object(path)
+        except OSError as exc:
+            raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_INCOMPLETE") from exc
+        resolved_paths[item.object_id] = path
+        observations.append(
+            SnapshotObjectObservation(
+                object_id=item.object_id,
+                sha256=sha256,
+                size_bytes=size_bytes,
+                complete=True,
+            )
+        )
+    try:
+        verify_workspace_snapshot(
+            envelope,
+            observed_manifest_sha256=expected_manifest_sha256,
+            receiver_base_commit=observed_base,
+            observations=tuple(observations),
+        )
+    except WorkspaceSnapshotError as exc:
+        raise WorkspaceMaterializationError(str(exc)) from exc
+
+    commit_bundle = next(
+        item for item in envelope.objects if item.kind == "commit_bundle"
+    )
+    patch_bundle = next(
+        (item for item in envelope.objects if item.kind == "patch_bundle"), None
+    )
+    untracked = [item for item in envelope.objects if item.kind == "untracked_file"]
+    for item in untracked:
+        _resolve_snapshot_target(root, str(item.relative_path))
+
+    bundle_path = resolved_paths[commit_bundle.object_id]
+    _run_git(
+        root,
+        "bundle",
+        "verify",
+        str(bundle_path),
+        failure_code="WORKSPACE_SNAPSHOT_BUNDLE_INVALID",
+        timeout_seconds=120,
+    )
+    _run_git(
+        root,
+        "fetch",
+        "--no-tags",
+        str(bundle_path),
+        "HEAD",
+        failure_code="WORKSPACE_SNAPSHOT_BUNDLE_INVALID",
+        timeout_seconds=120,
+    )
+    fetched_head = _run_git(
+        root,
+        "rev-parse",
+        "FETCH_HEAD",
+        failure_code="WORKSPACE_SNAPSHOT_BUNDLE_INVALID",
+    ).lower()
+    if fetched_head != envelope.head_commit:
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_HEAD_MISMATCH")
+    _run_git(
+        root,
+        "merge-base",
+        "--is-ancestor",
+        envelope.base_commit,
+        envelope.head_commit,
+        failure_code="WORKSPACE_SNAPSHOT_HEAD_NOT_DESCENDANT",
+    )
+
+    rollback_needed = False
+    try:
+        rollback_needed = True
+        _run_git(
+            root,
+            "checkout",
+            "--detach",
+            envelope.head_commit,
+            failure_code="WORKSPACE_SNAPSHOT_RESTORE_FAILED",
+            timeout_seconds=120,
+        )
+        if patch_bundle is not None:
+            patch_path = resolved_paths[patch_bundle.object_id]
+            _run_git(
+                root,
+                "apply",
+                "--check",
+                "--binary",
+                str(patch_path),
+                failure_code="WORKSPACE_SNAPSHOT_PATCH_INVALID",
+                timeout_seconds=120,
+            )
+            _run_git(
+                root,
+                "apply",
+                "--binary",
+                str(patch_path),
+                failure_code="WORKSPACE_SNAPSHOT_RESTORE_FAILED",
+                timeout_seconds=120,
+            )
+        for item in untracked:
+            target = _resolve_snapshot_target(root, str(item.relative_path))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(resolved_paths[item.object_id], target)
+    except (OSError, WorkspaceMaterializationError) as exc:
+        if rollback_needed:
+            try:
+                _run_git(
+                    root,
+                    "reset",
+                    "--hard",
+                    envelope.base_commit,
+                    failure_code="WORKSPACE_SNAPSHOT_ROLLBACK_FAILED",
+                )
+                _run_git(
+                    root,
+                    "clean",
+                    "-fdx",
+                    failure_code="WORKSPACE_SNAPSHOT_ROLLBACK_FAILED",
+                )
+            except WorkspaceMaterializationError as rollback_error:
+                raise WorkspaceMaterializationError(
+                    "WORKSPACE_SNAPSHOT_ROLLBACK_FAILED"
+                ) from exc
+        if isinstance(exc, WorkspaceMaterializationError):
+            raise
+        raise WorkspaceMaterializationError("WORKSPACE_SNAPSHOT_RESTORE_FAILED") from exc
+
+    return WorkspaceSnapshotRestoreResult(
+        path=root,
+        manifest_sha256=envelope.manifest_sha256,
+        head_commit=envelope.head_commit,
+        object_count=len(envelope.objects),
+    )
+
+
 __all__ = [
     "WorkspaceMaterializationError",
     "WorkspaceMaterializationMode",
     "WorkspaceMaterializationRequest",
     "WorkspaceMaterializationResult",
+    "WorkspaceSnapshotRestoreResult",
     "materialize_attempt_workspace",
+    "restore_workspace_snapshot",
 ]

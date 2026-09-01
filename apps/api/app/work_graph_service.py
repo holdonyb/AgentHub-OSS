@@ -44,6 +44,8 @@ from app.models import (
     WorkTaskHead,
     WorkTaskRelation,
     WorkTaskRevision,
+    WorkspaceSnapshot,
+    WorkspaceSnapshotReceipt,
     new_id,
     utcnow,
 )
@@ -2834,7 +2836,7 @@ class WorkGraphService:
             select(WorkHandoff).where(
                 WorkHandoff.space_id == actor.space_id,
                 WorkHandoff.handoff_id == command.handoff_id,
-            )
+            ).with_for_update()
         )
         if handoff is None:
             raise WorkGraphServiceError("WORK_GRAPH_HANDOFF_NOT_FOUND")
@@ -2874,6 +2876,55 @@ class WorkGraphService:
             and handoff.receiver_provider_selector != receiver_provider
         ):
             raise WorkGraphServiceError("WORK_GRAPH_PRODUCER_FENCED")
+        try:
+            workspace_context = json.loads(handoff.workspace_context_json)
+        except (TypeError, ValueError):
+            workspace_context = {}
+        snapshot_required = (
+            isinstance(workspace_context, dict)
+            and workspace_context.get("workspace_snapshot_required") is True
+        )
+        handoff_source = self.db.scalar(
+            select(WorkMutationReceipt).where(
+                WorkMutationReceipt.space_id == actor.space_id,
+                WorkMutationReceipt.operation == "create_handoff",
+                WorkMutationReceipt.target_type == "handoff",
+                WorkMutationReceipt.target_id == handoff.handoff_id,
+                WorkMutationReceipt.actor_class == "worker",
+            )
+        )
+        snapshot_required = snapshot_required or (
+            handoff_source is not None
+            and handoff_source.actor_id != actor.actor_id
+        )
+        if command.decision == "accepted":
+            workspace_snapshot = self.db.scalar(
+                select(WorkspaceSnapshot).where(
+                    WorkspaceSnapshot.space_id == actor.space_id,
+                    WorkspaceSnapshot.handoff_id == handoff.handoff_id,
+                )
+            )
+            if snapshot_required or workspace_snapshot is not None:
+                if workspace_snapshot is None:
+                    raise WorkGraphServiceError(
+                        "WORK_GRAPH_WORKSPACE_SNAPSHOT_UNCONFIRMED"
+                    )
+                snapshot_receipt = self.db.scalar(
+                    select(WorkspaceSnapshotReceipt).where(
+                        WorkspaceSnapshotReceipt.space_id == actor.space_id,
+                        WorkspaceSnapshotReceipt.snapshot_id
+                        == workspace_snapshot.snapshot_id,
+                        WorkspaceSnapshotReceipt.handoff_id == handoff.handoff_id,
+                        WorkspaceSnapshotReceipt.receiver_worker_id == actor.actor_id,
+                        WorkspaceSnapshotReceipt.observed_manifest_sha256
+                        == workspace_snapshot.manifest_sha256,
+                        WorkspaceSnapshotReceipt.decision == "accepted",
+                    )
+                )
+                if snapshot_receipt is None:
+                    raise WorkGraphServiceError(
+                        "WORK_GRAPH_WORKSPACE_SNAPSHOT_UNCONFIRMED"
+                    )
         receipt = WorkHandoffReceipt(
             handoff_receipt_id=new_id("whr"), space_id=actor.space_id,
             handoff_id=handoff.handoff_id, receiver_worker_id=actor.actor_id,

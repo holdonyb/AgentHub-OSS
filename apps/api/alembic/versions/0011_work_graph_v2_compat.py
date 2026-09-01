@@ -942,13 +942,13 @@ def upgrade() -> None:
             for historical_name, schema_digest in historical.items()
         )
         # A complete empty schema can also have been created through the live
-        # ORM bootstrap before 0011 ran.  Its audited b655/d57 structural forms
-        # already carry DEFAULT 1; accept only that exact post-0011 default,
-        # never an arbitrary altered default.
+        # ORM bootstrap before 0011 ran.  Its audited b655/d57/real_pg_final
+        # structural forms already carry DEFAULT 1; accept only that exact
+        # post-0011 default, never an arbitrary altered default.
         and not any(
             structural_digest == historical.get(historical_name)
             and default_digest == current_final_0010_default
-            for historical_name in ("b655", "d57")
+            for historical_name in ("b655", "d57", "real_pg_final")
         )
     ):
         raise RuntimeError(

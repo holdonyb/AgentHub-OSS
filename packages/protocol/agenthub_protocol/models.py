@@ -284,6 +284,51 @@ class FileRefV2(BaseModel):
     version: int = Field(ge=1)
 
 
+class WorkspaceSnapshotV2(BaseModel):
+    snapshot_id: str
+    project_id: str
+    repository_ref_id: str
+    source_worker_id: str
+    source_execution_link_id: str
+    handoff_id: str
+    base_commit: str = Field(min_length=40, max_length=64)
+    head_commit: str = Field(min_length=40, max_length=64)
+    manifest_sha256: str = Field(min_length=64, max_length=64)
+    object_count: int = Field(ge=1)
+    total_size_bytes: int = Field(ge=0)
+    version: int = Field(ge=1)
+
+
+class WorkspaceSnapshotReceiptV2(BaseModel):
+    workspace_snapshot_receipt_id: str
+    snapshot_id: str
+    handoff_id: str
+    receiver_worker_id: str
+    observed_manifest_sha256: str = Field(min_length=64, max_length=64)
+    receiver_base_commit: str = Field(min_length=40, max_length=64)
+    decision: Literal["accepted", "rejected"]
+    reason_classification: str
+
+
+class WorkspaceSnapshotPullObjectV1(BaseModel):
+    object_id: str
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    download_url: str
+    expires_at: int
+
+
+class WorkspaceSnapshotPullV1(BaseModel):
+    schema_name: Literal["workspace-graph.workspace-snapshot-pull.v1"] = Field(
+        alias="schema", serialization_alias="schema"
+    )
+    snapshot_id: str
+    manifest_version: int = Field(ge=1)
+    canonical_manifest_json: str
+    manifest_sha256: str = Field(min_length=64, max_length=64)
+    objects: list[WorkspaceSnapshotPullObjectV1]
+
+
 class WorkProjectV2(BaseModel):
     project_id: str
     name: str

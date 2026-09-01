@@ -33,6 +33,10 @@ def _commit_sqlite_after_version_apply(*, ctx, step, heads, run_args) -> None:
         and not step.is_upgrade
         and (
             (
+                step.up_revision_id == "0013_workspace_snapshots_v1"
+                and step.down_revision_ids == ("0012_workspace_graph_v1",)
+            )
+            or (
                 step.up_revision_id == "0012_workspace_graph_v1"
                 and step.down_revision_ids == ("0011_work_graph_v2_compat",)
             )
