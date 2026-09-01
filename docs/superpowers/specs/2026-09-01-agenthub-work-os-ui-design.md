@@ -1,8 +1,8 @@
 # AgentHub Work OS UI/UX Design
 
 **Status:** Approved for implementation on 2026-09-01  
-**Selected direction:** Mission Control（任务指挥中心）  
-**Decision source:** Local desktop/mobile Workbench audit plus the user's instruction to continue with the recommended defaults.
+**Selected direction:** Mission Control Shell + Work Canvas（任务指挥中心外壳 + 工作流画布）
+**Decision source:** Local desktop/mobile Workbench audit, followed by the user's explicit decision to combine the recommended Mission Control direction with the Work Canvas direction.
 
 ## 1. Product Position
 
@@ -49,7 +49,7 @@ Space and Project context remain visible in the product rail, but do not occupy 
 
 ## 4. Desktop Mission Control Layout
 
-The first production slice uses three regions:
+The product uses Mission Control as its persistent shell and daily triage surface. Work Canvas is a first-class view inside the selected Work, not a separate application mode. The shell uses three regions:
 
 ### 4.1 Product rail
 
@@ -69,7 +69,9 @@ The first production slice uses three regions:
 
 ### 4.3 Work operating surface
 
-The selected Work reads top-to-bottom as one operational narrative:
+The selected Work provides three closely related views: Overview, Canvas and Evidence. Overview is the default for routine Work; Canvas is the default when the current Run contains branching or parallel dependencies; Evidence opens directly when review is required.
+
+Overview reads top-to-bottom as one operational narrative:
 
 1. Work Contract summary: title, goal, scope, risk and current state.
 2. Step chain: Planner → Implementer → Verifier → Independent Reviewer, using the actual `WorkStep` order and state.
@@ -79,7 +81,22 @@ The selected Work reads top-to-bottom as one operational narrative:
 
 The layout uses spacing, alignment, typography and dividers before borders. Cards are reserved for independently actionable objects such as one attention request or one evidence artifact.
 
-## 5. Progressive Disclosure
+## 5. Work Canvas
+
+Work Canvas makes cross-Agent orchestration visible and operable without turning the entire product into a diagram editor.
+
+- The canvas renders the current `WorkRun` DAG from `WorkStep` and `WorkStepDependency`.
+- A node shows Step role/kind, title, execution state, assigned Agent when available, Attempt count and evidence presence.
+- Edges show dependency direction. The active path receives the primary blue emphasis; completed or irrelevant branches recede without disappearing.
+- Handoffs, Checkpoints, approvals and review gates attach to their owning Step rather than floating as unrelated alerts.
+- Selecting a node opens the same right-side Inspector used by Overview. Inspector content and commands do not fork by view.
+- Pan, zoom, fit-to-view, keyboard node traversal and a text alternative are required on desktop.
+- Voice commands highlight every affected node and edge before confirmation. No mutating voice command executes from a diagram-only selection without the normal authorization and risk checks.
+- When the graph is linear, Overview remains the fastest representation; Canvas is still available but never forced.
+
+Canvas and Overview share selection in both directions. A Step selected in Canvas is the selected Step in Overview and Evidence provenance; changing views does not lose the user's place.
+
+## 6. Progressive Disclosure
 
 The default view shows outcome, current Step, blocker and evidence coverage. It hides low-level identifiers until requested.
 
@@ -89,7 +106,7 @@ The default view shows outcome, current Step, blocker and evidence coverage. It 
 
 Session transcript content never appears in the primary Work narrative. A diagnostic link may open the relevant Session or Runtime generation in a separate view.
 
-## 6. State and Attention Language
+## 7. State and Attention Language
 
 Human-facing labels are derived from canonical Work Graph state:
 
@@ -102,7 +119,7 @@ Human-facing labels are derived from canonical Work Graph state:
 
 The UI must not collapse execution state, attention state, and review state into one ambiguous badge. A Work may be execution-succeeded while still requiring review.
 
-## 7. Evidence-first Review
+## 8. Evidence-first Review
 
 Acceptance criteria are first-class rows. Evidence is grouped by `criterion_key` and shows:
 
@@ -114,7 +131,7 @@ Acceptance criteria are first-class rows. Evidence is grouped by `criterion_key`
 
 Accept is enabled only when the server exposes an actionable review state. Request changes requires a note and creates a successor Run; the UI never rewrites reviewed history.
 
-## 8. Voice
+## 9. Voice
 
 Desktop provides a persistent but subdued voice command entry. React Native treats voice as a primary control surface.
 
@@ -126,7 +143,7 @@ Desktop provides a persistent but subdued voice command entry. React Native trea
 
 Voice does not create a parallel navigation model. It invokes the same versioned Work commands as visual controls.
 
-## 9. Mobile Principle
+## 10. Mobile Principle
 
 Mobile is not a scaled desktop dashboard. It presents one decision per screen:
 
@@ -134,9 +151,9 @@ Mobile is not a scaled desktop dashboard. It presents one decision per screen:
 Needs Attention list → selected Work narrative → evidence or blocker → one primary decision
 ```
 
-The desktop Step graph becomes a vertical Step chain. DAG detail, Attempt history and raw identifiers are secondary sheets. Primary actions remain reachable above the safe-area inset and support 44 px minimum targets.
+The desktop Work Canvas becomes a vertical Step chain, preserving dependency groups and branch labels. Users may swipe between alternative Attempts and Handoffs, but the mobile client never shrinks or horizontally pans the desktop graph. DAG detail, Attempt history and raw identifiers are secondary sheets. Primary actions remain reachable above the safe-area inset and support 44 px minimum targets.
 
-## 10. Visual System
+## 11. Visual System
 
 - Preserve AgentHub's dark navy technical identity and restrained blue primary accent.
 - Provide complete light-theme parity.
@@ -148,7 +165,7 @@ The desktop Step graph becomes a vertical Step chain. DAG detail, Attempt histor
 - No decorative gradients, glassmorphism, nested-card grids or oversized marketing typography.
 - WCAG AA contrast, visible keyboard focus, logical tab order, semantic landmarks and reduced-motion support are required.
 
-## 11. Loading, Empty and Failure States
+## 12. Loading, Empty and Failure States
 
 - Loading: preserve layout geometry and state which Work surface is loading.
 - Empty My Work: explain how to create the first Work; do not show a blank canvas.
@@ -157,8 +174,9 @@ The desktop Step graph becomes a vertical Step chain. DAG detail, Attempt histor
 - V2 read failure: show a retryable Work OS error without falling through to a different tenant or stale Space.
 - Selection disappeared after refresh: clear the detail view and select the first visible Work deterministically.
 - Stale review action: retain the user's note, refresh the Work, and explain that the evidence or version changed.
+- Graph cannot be laid out: preserve the Work selection, show the ordered Step text alternative and offer retry; never hide the Work behind a blank canvas.
 
-## 12. Feature Boundary
+## 13. Feature Boundary
 
 New Work OS code lives under `apps/web/src/features/work-os/`. `App.tsx` owns only capability selection and high-level routing; it must not absorb Work OS rendering or derived-state logic.
 
@@ -167,12 +185,13 @@ The first implementation slice is read-focused and default-off:
 1. expose V2 capability in `/api/settings`;
 2. provide a tenant-scoped Work inbox endpoint;
 3. render My Work, Needs Attention, Needs Review and Team Queue from canonical Work Graph state;
-4. render Work Contract, Step chain, Handoff/Checkpoint summary and criterion-bound Evidence Pack;
-5. preserve the current Workbench when V2 is disabled.
+4. render Work Contract, Overview, a read-only but selectable Work Canvas, Handoff/Checkpoint summary and criterion-bound Evidence Pack;
+5. keep Overview/Canvas/ Evidence selection synchronized;
+6. preserve the current Workbench when V2 is disabled.
 
-Mutation controls, Agent Pool, Knowledge and full voice commands remain separate independently testable slices. Their destinations may be visible but disabled with final product copy until their backing capability is enabled.
+Canvas mutations, Agent Pool, Knowledge and full voice commands remain separate independently testable slices. Their destinations may be visible but disabled with final product copy until their backing capability is enabled. The first canvas slice proves the shared navigation and inspection model before enabling graph mutation.
 
-## 13. Acceptance Criteria
+## 14. Acceptance Criteria
 
 The first slice is accepted when:
 
@@ -180,11 +199,13 @@ The first slice is accepted when:
 2. V2 enabled shows Work OS as the primary Work mode without exposing raw Session transcript.
 3. Inbox lenses use canonical execution, attention and review state without conflation.
 4. Work detail renders ordered Steps, accepted/rejected Handoff receipts, latest Checkpoint summary and Evidence grouped by criterion.
-5. Cross-Space Work never appears in inbox or detail responses.
-6. Desktop 1440×1024 and mobile 390×844 have no clipped controls, horizontal page overflow or inaccessible primary actions.
-7. Loading, empty, API-disabled and retryable-error states use final bilingual product copy.
-8. Existing Web tests and production build continue to pass.
+5. Canvas renders the canonical DAG, synchronizes selected Step with the Inspector and exposes keyboard navigation plus an ordered text alternative.
+6. Mobile replaces the canvas with a vertical dependency-aware Step chain.
+7. Cross-Space Work never appears in inbox or detail responses.
+8. Desktop 1440×1024 and mobile 390×844 have no clipped controls, horizontal page overflow or inaccessible primary actions.
+9. Loading, empty, API-disabled and retryable-error states use final bilingual product copy.
+10. Existing Web tests and production build continue to pass.
 
-## 14. Deferred Work
+## 15. Deferred Work
 
 This design does not authorize unrelated `App.tsx` refactoring, a general design-system rewrite, hosted billing, public Shell access, generic office connectors or WebView parity. Those remain outside the Beta slice.

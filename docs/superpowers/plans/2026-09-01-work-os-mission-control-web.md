@@ -1,12 +1,12 @@
-# Work OS Mission Control Web Implementation Plan
+# Work OS Mission Control and Canvas Web Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Deliver a default-off, canonical Work Graph-powered Mission Control slice that exposes Work-first inboxes and evidence-oriented task detail while preserving the existing Workbench when V2 is disabled.
+**Goal:** Deliver a default-off, canonical Work Graph-powered Mission Control shell with a synchronized Work Canvas, Work-first inboxes and evidence-oriented task detail while preserving the existing Workbench when V2 is disabled.
 
-**Architecture:** The API exposes one tenant-scoped, bounded Work inbox projection and advertises Work Graph capability through settings. A focused `apps/web/src/features/work-os/` module owns data loading, derived view state, rendering and styles; `App.tsx` only selects the new feature when the server capability is enabled. Reads use V2 Work Graph objects and fail closed on Space changes or API errors.
+**Architecture:** The API exposes one tenant-scoped, bounded Work inbox projection and advertises Work Graph capability through settings. A focused `apps/web/src/features/work-os/` module owns data loading, deterministic DAG layout, Mission Control rendering, Canvas rendering and styles; `App.tsx` only selects the new feature when the server capability is enabled. Overview, Canvas and Evidence share one selected Work and Step, while reads use V2 Work Graph objects and fail closed on Space changes or API errors.
 
-**Tech Stack:** FastAPI, SQLAlchemy, Pydantic, shared TypeScript protocol, React 18, TypeScript, Vitest/Testing Library, CSS, Playwright/Chromium visual QA.
+**Tech Stack:** FastAPI, SQLAlchemy, Pydantic, shared TypeScript protocol, React 18, TypeScript, `@xyflow/react` 12.11.5, Vitest/Testing Library, CSS, Playwright/Chromium visual QA.
 
 ---
 
@@ -164,7 +164,7 @@ git commit -m "feat(work-graph): add tenant-scoped Work inbox"
 
 - [ ] **Step 1: Write failing model tests**
 
-Test deterministic attention labels, ordered Steps, evidence grouped by criterion, abbreviated hashes and missing evidence:
+Test deterministic attention labels, ordered Steps, evidence grouped by criterion, abbreviated hashes, missing evidence and DAG layering:
 
 ```ts
 expect(buildCriterionEvidence(detail)).toEqual([
@@ -173,6 +173,7 @@ expect(buildCriterionEvidence(detail)).toEqual([
 ]);
 expect(orderSteps(detail.steps).map((step) => step.key)).toEqual(['plan', 'implement', 'test']);
 expect(shortHash('a'.repeat(64))).toBe('aaaaaaaaaaaa');
+expect(buildCanvasGraph(detail).nodes.map((node) => node.depth)).toEqual([0, 1, 1]);
 ```
 
 - [ ] **Step 2: Run the focused test and verify module-not-found failure**
@@ -188,11 +189,12 @@ Export:
 ```ts
 export function orderSteps(steps: WorkStepV2[]): WorkStepV2[];
 export function buildCriterionEvidence(detail: WorkTaskDetailV2): CriterionEvidenceView[];
+export function buildCanvasGraph(detail: WorkTaskDetailV2): WorkCanvasGraph;
 export function attentionLabel(item: WorkTaskHeadV2, locale: LocaleCode): string;
 export function shortHash(value: string): string;
 ```
 
-Criteria accept `key`, `title` or `description` fields from the current generic contract. Unknown shapes render a stable `criterion-N` key and human-readable fallback instead of being discarded.
+Criteria accept `key`, `title` or `description` fields from the current generic contract. Unknown shapes render a stable `criterion-N` key and human-readable fallback instead of being discarded. `buildCanvasGraph` performs deterministic topological layering, preserves `sequence_hint` ordering inside a layer, marks cyclic input as invalid and still returns the ordered text alternative.
 
 - [ ] **Step 4: Run focused tests**
 
@@ -250,7 +252,65 @@ git add apps/web/src/features/work-os/useWorkOs.ts apps/web/src/features/work-os
 git commit -m "feat(web): add fenced Work OS data loader"
 ```
 
-### Task 5: Render Mission Control
+### Task 5: Render the synchronized Work Canvas
+
+**Files:**
+- Modify: `apps/web/package.json`
+- Modify: `package-lock.json`
+- Create: `apps/web/src/features/work-os/WorkCanvas.tsx`
+- Create: `apps/web/src/features/work-os/WorkCanvas.test.tsx`
+- Create: `apps/web/src/features/work-os/work-canvas.css`
+
+- [ ] **Step 1: Install the pinned graph renderer**
+
+```powershell
+npm install @xyflow/react@12.11.5 --workspace @agenthub/web
+```
+
+Expected: the Web workspace and root lockfile record exactly `12.11.5`.
+
+- [ ] **Step 2: Write failing Canvas tests**
+
+Test that the Canvas:
+
+- renders every canonical Step and dependency;
+- exposes the graph as `region` named `Work Canvas`;
+- synchronizes node click with `onSelectStep`;
+- exposes keyboard-selectable nodes and an ordered text alternative;
+- renders a vertical dependency-aware Step chain when `compact=true`;
+- shows the text alternative plus retry copy when layout is invalid.
+
+- [ ] **Step 3: Run the focused test and verify component-not-found failure**
+
+```powershell
+npm run web:test -- --run apps/web/src/features/work-os/WorkCanvas.test.tsx
+```
+
+- [ ] **Step 4: Implement the Canvas**
+
+```ts
+interface WorkCanvasProps {
+  detail: WorkTaskDetailV2;
+  selectedStepId: string | null;
+  compact: boolean;
+  onSelectStep: (stepId: string) => void;
+}
+```
+
+Use `ReactFlow` for desktop pan, zoom and fit-to-view. Use semantic buttons in the custom Step node, the existing Lucide icon family, and the pure layout from Task 3. `compact=true` must render the vertical HTML Step chain instead of initializing a two-dimensional canvas. The ordered text alternative remains available in both modes.
+
+- [ ] **Step 5: Run the focused tests**
+
+Expected: PASS without uncaught ResizeObserver or canvas warnings.
+
+- [ ] **Step 6: Commit**
+
+```powershell
+git add apps/web/package.json package-lock.json apps/web/src/features/work-os/WorkCanvas.tsx apps/web/src/features/work-os/WorkCanvas.test.tsx apps/web/src/features/work-os/work-canvas.css
+git commit -m "feat(web): add accessible Work Canvas"
+```
+
+### Task 6: Render Mission Control
 
 **Files:**
 - Create: `apps/web/src/features/work-os/WorkOsShell.tsx`
@@ -267,6 +327,7 @@ expect(screen.getByRole('heading', { name: 'Needs Attention' })).toBeInTheDocume
 expect(screen.getByRole('region', { name: 'Work Contract' })).toBeInTheDocument();
 expect(screen.getByRole('list', { name: 'Work steps' })).toBeInTheDocument();
 expect(screen.getByRole('region', { name: 'Evidence Pack' })).toBeInTheDocument();
+expect(screen.getByRole('button', { name: 'Canvas' })).toBeInTheDocument();
 expect(screen.queryByText(/transcript/i)).not.toBeInTheDocument();
 ```
 
@@ -289,11 +350,11 @@ interface WorkOsShellProps {
 }
 ```
 
-Use Lucide icons already installed by the Web app. Render navigation, lens counts, Work rows, Work Contract, Step chain, attention summary, Handoff/Checkpoint recovery summary and criterion evidence. Sessions is visible as a disabled diagnostic destination until the high-level router callback is added.
+Use Lucide icons already installed by the Web app. Render navigation, lens counts, Work rows, Work Contract, attention summary, Handoff/Checkpoint recovery summary and criterion evidence. Overview, Canvas and Evidence use one selected Step state; switching views preserves it. Sessions is visible as a disabled diagnostic destination until the high-level router callback is added.
 
 - [ ] **Step 4: Implement responsive styles**
 
-Desktop uses `220px minmax(320px, 380px) minmax(0, 1fr)`. At 900 px, the navigation becomes a horizontal lens strip. At 760 px, list and detail become mutually exclusive screens with 44 px touch targets and no horizontal page overflow.
+Desktop uses `220px minmax(320px, 380px) minmax(0, 1fr)`. The Canvas consumes the operating surface and the selected Step Inspector docks to its right without adding a fourth global column. At 900 px, the navigation becomes a horizontal lens strip. At 760 px, list and detail become mutually exclusive screens, Canvas becomes the vertical Step chain, and all controls have 44 px touch targets with no horizontal page overflow.
 
 - [ ] **Step 5: Run focused tests and stylesheet checks**
 
@@ -310,7 +371,7 @@ git add apps/web/src/features/work-os/WorkOsShell.tsx apps/web/src/features/work
 git commit -m "feat(web): render Work OS mission control"
 ```
 
-### Task 6: Integrate capability-gated routing
+### Task 7: Integrate capability-gated routing
 
 **Files:**
 - Modify: `apps/web/src/App.tsx`
@@ -359,7 +420,7 @@ git add apps/web/src/App.tsx apps/web/src/App.test.tsx
 git commit -m "feat(web): gate Work OS mission control"
 ```
 
-### Task 7: Verify the vertical slice and record the checkpoint
+### Task 8: Verify the vertical slice and record the checkpoint
 
 **Files:**
 - Create: `docs/next/2026-09-01-work-os-mission-control-local-acceptance.md`
@@ -380,9 +441,10 @@ git diff --check
 Start a disposable V2-enabled local API/Web instance, seed at least one blocked Work and one review-required Work, and capture:
 
 - 1440×1024 Needs Attention;
+- 1440×1024 Work Canvas with a branched Run and selected Step Inspector;
 - 1440×1024 Evidence Pack;
 - 390×844 Work list;
-- 390×844 Work detail.
+- 390×844 vertical Step chain and Work detail.
 
 Inspect each capture for clipped controls, spacing, typography, contrast, empty/error copy and horizontal overflow. Compare against the audited current Workbench at the same viewport.
 
