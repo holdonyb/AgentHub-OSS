@@ -1,0 +1,326 @@
+.work-canvas,
+.work-step-chain {
+  min-height: 0;
+  color: var(--ah-text);
+}
+
+.work-canvas {
+  position: relative;
+  height: 100%;
+}
+
+.work-canvas__viewport {
+  height: 100%;
+  min-height: 440px;
+  overflow: hidden;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: var(--ah-radius-panel);
+  background:
+    radial-gradient(circle at 42% 38%, color-mix(in srgb, var(--ah-accent-soft) 48%, transparent), transparent 42%),
+    var(--ah-bg-elevated);
+}
+
+.work-canvas .react-flow__pane {
+  cursor: grab;
+}
+
+.work-canvas .react-flow__pane:active {
+  cursor: grabbing;
+}
+
+.work-canvas .react-flow__edge-path {
+  stroke: color-mix(in srgb, var(--ah-muted) 54%, transparent);
+  transition: opacity 160ms ease, stroke 160ms ease;
+}
+
+.work-canvas .react-flow__edge.is-emphasized .react-flow__edge-path {
+  stroke: var(--ah-accent);
+}
+
+.work-canvas .react-flow__edge.is-dimmed {
+  opacity: 0.2;
+}
+
+.work-canvas .react-flow__controls {
+  overflow: hidden;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-control);
+  box-shadow: var(--ah-shadow-card);
+}
+
+.work-canvas .react-flow__controls-button {
+  color: var(--ah-text);
+  border-color: var(--ah-border-soft);
+  background: var(--ah-surface);
+}
+
+.work-canvas-node {
+  width: 252px;
+  border: 1px solid var(--ah-border);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--ah-surface) 96%, transparent);
+  box-shadow: 0 12px 30px rgba(4, 12, 22, 0.12);
+  transition: border-color 160ms ease, box-shadow 160ms ease, opacity 160ms ease, transform 160ms ease;
+}
+
+.work-canvas-node.is-selected {
+  border-color: var(--ah-accent);
+  box-shadow: 0 0 0 2px var(--ah-accent-soft), 0 16px 36px rgba(4, 12, 22, 0.2);
+}
+
+.work-canvas-node.is-command-preview {
+  border-color: var(--ah-status-approval);
+  box-shadow: 0 0 0 3px var(--ah-status-approval-bg);
+}
+
+.work-canvas-node.is-dimmed {
+  opacity: 0.36;
+}
+
+.work-canvas-node > button {
+  display: grid;
+  width: 100%;
+  gap: 9px;
+  padding: 15px 16px 14px;
+  color: inherit;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.work-canvas-node > button:focus-visible {
+  outline: 2px solid var(--ah-accent);
+  outline-offset: 3px;
+  border-radius: 11px;
+}
+
+.work-canvas-node__eyebrow,
+.work-canvas-node__runtime,
+.work-canvas-node__signals {
+  display: flex;
+  align-items: center;
+}
+
+.work-canvas-node__eyebrow {
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--ah-muted);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.work-canvas-node__state {
+  padding: 3px 7px;
+  color: var(--ah-muted-strong);
+  letter-spacing: 0;
+  text-transform: none;
+  border-radius: 99px;
+  background: var(--ah-status-idle-bg);
+}
+
+.work-canvas-node.state-running .work-canvas-node__state,
+.work-canvas-node.state-queued .work-canvas-node__state {
+  color: var(--ah-status-running);
+  background: var(--ah-status-running-bg);
+}
+
+.work-canvas-node.state-blocked .work-canvas-node__state,
+.work-canvas-node.state-failed .work-canvas-node__state {
+  color: var(--ah-status-failed);
+  background: var(--ah-status-failed-bg);
+}
+
+.work-canvas-node.state-succeeded .work-canvas-node__state {
+  color: var(--ah-status-success);
+  background: var(--ah-status-success-bg);
+}
+
+.work-canvas-node strong {
+  overflow: hidden;
+  font-size: 15px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-canvas-node__runtime {
+  gap: 6px;
+  color: var(--ah-muted);
+  font-size: 11px;
+}
+
+.work-canvas-node__signals {
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ah-border-soft);
+}
+
+.work-canvas-node__signals > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ah-muted-strong);
+  font-size: 11px;
+}
+
+.work-canvas-node .react-flow__handle {
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--ah-surface);
+  background: var(--ah-accent);
+}
+
+.work-canvas-warning {
+  position: absolute;
+  z-index: 8;
+  top: 14px;
+  left: 50%;
+  max-width: calc(100% - 32px);
+  padding: 9px 13px;
+  color: var(--ah-status-warning);
+  font-size: 12px;
+  border: 1px solid color-mix(in srgb, var(--ah-status-warning) 42%, transparent);
+  border-radius: var(--ah-radius-control);
+  background: var(--ah-status-warning-bg);
+  transform: translateX(-50%);
+}
+
+.work-canvas__outline {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.work-step-chain {
+  overflow: auto;
+}
+
+.work-step-chain .work-canvas-warning {
+  position: static;
+  margin-bottom: 12px;
+  transform: none;
+}
+
+.work-step-chain > ol {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.work-step-chain > ol > li {
+  position: relative;
+  padding: 14px;
+  overflow: hidden;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: var(--ah-radius-card);
+  background: var(--ah-surface);
+}
+
+.work-step-chain > ol > li.is-selected {
+  border-color: var(--ah-accent);
+  box-shadow: inset 3px 0 0 var(--ah-accent);
+}
+
+.work-step-chain > ol > li.is-command-preview {
+  border-color: var(--ah-status-approval);
+  box-shadow: inset 3px 0 0 var(--ah-status-approval);
+}
+
+.work-step-chain__head {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  width: 100%;
+  gap: 10px;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  border: 0;
+  background: transparent;
+}
+
+.work-step-chain__head > span:last-child {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.work-step-chain__head small {
+  color: var(--ah-muted);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.work-step-chain__head strong {
+  font-size: 14px;
+}
+
+.work-step-chain__head span span {
+  overflow: hidden;
+  color: var(--ah-muted-strong);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-step-chain__index {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  color: var(--ah-accent);
+  font-size: 11px;
+  font-weight: 800;
+  border-radius: 9px;
+  background: var(--ah-accent-soft);
+  place-items: center;
+}
+
+.work-step-chain__rail {
+  display: flex;
+  gap: 8px;
+  padding: 12px 0 2px 42px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+}
+
+.work-step-chain__signal {
+  display: grid;
+  flex: 0 0 auto;
+  min-width: 150px;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: 9px;
+  background: var(--ah-surface-soft);
+  scroll-snap-align: start;
+}
+
+.work-step-chain__signal strong {
+  font-size: 11px;
+}
+
+.work-step-chain__signal small {
+  color: var(--ah-muted);
+  font-size: 10px;
+}
+
+.work-step-chain__signal.is-handoff {
+  border-color: color-mix(in srgb, var(--ah-status-approval) 32%, var(--ah-border-soft));
+  background: var(--ah-status-approval-bg);
+}
+
+.work-step-chain__signal.is-evidence {
+  border-color: color-mix(in srgb, var(--ah-status-success) 32%, var(--ah-border-soft));
+  background: var(--ah-status-success-bg);
+}

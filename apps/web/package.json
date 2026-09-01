@@ -14,6 +14,7 @@
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.2",
     "@capacitor/local-notifications": "^7.0.6",
+    "@xyflow/react": "^12.11.5",
     "byted-ailab-speech-sdk": "^4.0.10",
     "dompurify": "3.4.12",
     "lucide-react": "^0.555.0",
