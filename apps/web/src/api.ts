@@ -1,9 +1,9 @@
-import { createAgentHubClient } from '@agenthub/client-core';
+import { createAgentHubClient, type RequestOptions } from '@agenthub/client-core';
 
 const client = createAgentHubClient();
 
-export function apiGet<T>(url: string): Promise<T> {
-  return client.get<T>(url);
+export function apiGet<T>(url: string, options?: RequestOptions): Promise<T> {
+  return client.get<T>(url, options);
 }
 
 export function apiPost<T>(url: string, body: unknown, csrfToken?: string): Promise<T> {
