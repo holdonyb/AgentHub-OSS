@@ -23,6 +23,7 @@ from app.routers import (
     jobs,
     memory,
     notifications,
+    orchestration,
     permissions,
     providers,
     push_devices,
@@ -103,6 +104,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def enforce_runtime_fabric_boundary(request: Request, call_next):
         path = request.url.path
+        is_orchestration_v1 = path.startswith("/api/orchestration/v1/")
+        if is_orchestration_v1:
+            if not settings.orchestration_v1_api_enabled:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "detail": {
+                            "message": "Orchestration V1 is disabled",
+                            "code": "ORCHESTRATION_DISABLED",
+                        }
+                    },
+                )
+            is_explanation = path.endswith("/assignment-explanations")
+            if (
+                request.method not in {"GET", "HEAD", "OPTIONS"}
+                and not is_explanation
+                and not settings.orchestration_v1_writes_enabled
+            ):
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "detail": {
+                            "message": "Orchestration V1 writes are disabled",
+                            "code": "ORCHESTRATION_WRITES_DISABLED",
+                        }
+                    },
+                )
         is_work_graph_v2 = path.startswith(
             (
                 "/api/work-graph/v2/",
@@ -223,6 +251,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(work_graph.router)
     app.include_router(work_graph.worker_router)
+    app.include_router(orchestration.router)
     app.include_router(workspace_graph.router)
     app.include_router(workspace_graph.worker_router)
     app.include_router(timeline.router)
@@ -251,6 +280,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/api/orchestration/v1/"):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": {
+                        "message": "Orchestration request is invalid",
+                        "code": "ORCHESTRATION_REQUEST_INVALID",
+                    }
+                },
+            )
         if request.url.path.startswith(("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")):
             timezone_required = any(
                 "RUNTIME_TIMESTAMP_TIMEZONE_REQUIRED" in str(error.get("msg", ""))

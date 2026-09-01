@@ -12,22 +12,22 @@
 
 ### Task 1: Finish team tenancy
 
-- [ ] Add tests proving an existing user can accept another Space invite and switch active Space.
-- [ ] Add Space list/switch and member-management APIs while retaining `X-AgentHub-Space` compatibility.
-- [ ] Add project grants for `work.create`, `work.dispatch`, `work.review`, `agent.use`, and `project.manage`.
+- [x] Add tests proving an existing user can accept another Space invite and switch active Space.
+- [ ] Add Space list/switch and member-management APIs while retaining `X-AgentHub-Space` compatibility. (Space list/switch and header compatibility are complete; member-management mutations remain.)
+- [x] Add project grants for `work.create`, `work.dispatch`, `work.review`, `agent.use`, and `project.manage`.
 - [ ] Prove every new lookup, unique constraint, audit event, and error is tenant-scoped and does not reveal foreign existence.
 
 ### Task 2: Add Agent Pool
 
-- [ ] Add failing model/service tests for `AgentProfile` ownership (`space | user`), provider/Worker selectors, roles, capabilities, concurrency, status, and version.
-- [ ] Add `AgentGrant` scoped to a project or Work with allowed roles, authority ceiling, expiry, and revocation.
-- [ ] Keep provider credentials on the selected Worker or behind existing Secret references; reject plaintext credential material in API payloads and logs.
+- [x] Add failing model/service tests for `AgentProfile` ownership (`space | user`), provider/Worker selectors, roles, capabilities, concurrency, status, and version.
+- [x] Add `AgentGrant` scoped to a project or Work with allowed roles, authority ceiling, expiry, and revocation.
+- [x] Keep provider credentials on the selected Worker or behind existing Secret references; reject plaintext credential material in API payloads and logs.
 - [ ] Build Web administration for team profiles, private profiles, grants, readiness, and why a profile is unavailable.
 
 ### Task 3: Implement deterministic scheduling
 
 - [ ] Define `WorkStepLease` with step, attempt number, AgentProfile, Worker, Runtime generation, lease epoch, expiry, state, and terminal reason.
-- [ ] Add failing tests for ready-step calculation, dependency gating, authorization, capability matching, workspace reachability, cost/load scoring, tie-breaking, concurrency, budget, timeout, and manual override.
+- [ ] Add failing tests for ready-step calculation, dependency gating, authorization, capability matching, workspace reachability, cost/load scoring, tie-breaking, concurrency, budget, timeout, and manual override. (Deterministic authorization/capability/reachability/cost/capacity/tie-breaking explanation is complete; graph readiness, budgets, timeouts, and overrides remain.)
 - [ ] Implement one transactionally claimed lease per attempt and create the existing Job/Execution plus immutable WorkExecutionLink.
 - [ ] Require an acknowledged Handoff digest before a receiver can acquire a successor lease.
 - [ ] Add idempotent start, pause, resume, cancel, reassign, and explain-assignment APIs.

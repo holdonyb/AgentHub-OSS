@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
+import json
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
-from app.models import Space, SpaceMembership, User, new_id, utcnow
+from app.models import SettingEntry, Space, SpaceMembership, User, new_id, utcnow
 
 if TYPE_CHECKING:
     from app.core.deps import Actor
@@ -15,6 +16,50 @@ if TYPE_CHECKING:
 SPACE_HEADER = "X-AgentHub-Space"
 ROLE_RANK = {"viewer": 10, "operator": 20, "admin": 30, "owner": 40}
 SLUG_RE = re.compile(r"[^a-z0-9]+")
+ACTIVE_SPACE_KEY = "active_space_id"
+
+
+def preferred_space_id(db: Session, user_id: str) -> str | None:
+    entry = (
+        db.query(SettingEntry)
+        .filter(
+            SettingEntry.scope_type == "user",
+            SettingEntry.scope_id == user_id,
+            SettingEntry.key == ACTIVE_SPACE_KEY,
+        )
+        .one_or_none()
+    )
+    if entry is None:
+        return None
+    try:
+        value = json.loads(entry.value_json)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def set_preferred_space(db: Session, user_id: str, space_id: str) -> None:
+    entry = (
+        db.query(SettingEntry)
+        .filter(
+            SettingEntry.scope_type == "user",
+            SettingEntry.scope_id == user_id,
+            SettingEntry.key == ACTIVE_SPACE_KEY,
+        )
+        .one_or_none()
+    )
+    if entry is None:
+        entry = SettingEntry(
+            scope_type="user",
+            scope_id=user_id,
+            key=ACTIVE_SPACE_KEY,
+            value_json=json.dumps(space_id),
+        )
+        db.add(entry)
+    else:
+        entry.value_json = json.dumps(space_id)
+        entry.updated_at = utcnow()
+    db.flush()
 
 
 def slugify_space_name(value: str) -> str:
@@ -94,7 +139,11 @@ def resolve_actor_space(
             status_code=403,
             detail={"message": "Token is bound to another space", "code": "SPACE_TOKEN_MISMATCH"},
         )
-    target_space_id = pinned_space_id or requested_space_id
+    target_space_id = (
+        pinned_space_id
+        or requested_space_id
+        or preferred_space_id(db, actor.user.id)
+    )
     memberships = (
         db.query(SpaceMembership)
         .filter(SpaceMembership.user_id == actor.user.id)

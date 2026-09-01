@@ -70,6 +70,17 @@ def test_work_graph_defaults_to_disabled(monkeypatch: pytest.MonkeyPatch) -> Non
     assert settings.work_graph_v2_api_enabled is False
     assert settings.work_graph_v2_canonical_writes_enabled is False
     assert settings.work_graph_v2_shadow_enabled is False
+    assert settings.orchestration_v1_api_enabled is False
+    assert settings.orchestration_v1_writes_enabled is False
+
+
+def test_orchestration_writes_require_v1_api() -> None:
+    with pytest.raises(ValueError, match="Orchestration V1 API"):
+        Settings(
+            _env_file=None,
+            orchestration_v1_api_enabled=False,
+            orchestration_v1_writes_enabled=True,
+        )
 
 
 def test_work_graph_canonical_writes_require_v2_api() -> None:

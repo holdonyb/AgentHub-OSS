@@ -602,3 +602,68 @@ export interface WorkTaskDetailV2 {
   evidence: WorkArtifactEvidenceV2[];
   reviews: WorkReviewDecisionV2[];
 }
+
+export type OrchestrationAgentProvider = 'codex' | 'claude' | 'opencode';
+export type OrchestrationAgentRole = 'planner' | 'implementer' | 'verifier' | 'reviewer';
+export type AgentProfileStatus = 'ready' | 'paused' | 'offline' | 'disabled';
+export type AgentAuthorityCeiling =
+  | 'read_workspace' | 'write_workspace' | 'elevated' | 'external_publish';
+export type ProjectGrantCapability =
+  | 'work.create' | 'work.dispatch' | 'work.review' | 'agent.use' | 'project.manage';
+
+export interface AgentProfileV1 {
+  schema: 'orchestration.agent-profile.v1';
+  profile_id: string;
+  display_name: string;
+  owner_type: 'space' | 'user';
+  owner_user_id: string | null;
+  provider: OrchestrationAgentProvider;
+  worker_selector: { worker_ids: string[] };
+  capabilities: string[];
+  allowed_roles: OrchestrationAgentRole[];
+  max_concurrency: number;
+  cost_priority: number;
+  status: AgentProfileStatus;
+  version: number;
+}
+
+export interface AgentGrantV1 {
+  schema: 'orchestration.agent-grant.v1';
+  grant_id: string;
+  profile_id: string;
+  scope_type: 'project' | 'work';
+  project_id: string;
+  task_head_id: string | null;
+  allowed_roles: OrchestrationAgentRole[];
+  authority_ceiling: AgentAuthorityCeiling;
+  expires_at: string | null;
+  state: 'active' | 'revoked';
+  version: number;
+}
+
+export interface ProjectGrantV1 {
+  schema: 'orchestration.project-grant.v1';
+  project_grant_id: string;
+  project_id: string;
+  user_id: string;
+  capabilities: ProjectGrantCapability[];
+  state: 'active' | 'revoked';
+  version: number;
+}
+
+export interface AssignmentCandidateExplanationV1 {
+  profile_id: string;
+  provider: OrchestrationAgentProvider;
+  eligible: boolean;
+  score: number | null;
+  selected_worker_id: string | null;
+  authorization_scope: 'space' | 'project' | 'work' | null;
+  reason_codes: string[];
+}
+
+export interface AssignmentExplanationV1 {
+  schema: 'orchestration.assignment-explanation.v1';
+  selected_profile_id: string | null;
+  selected_worker_id: string | null;
+  candidates: AssignmentCandidateExplanationV1[];
+}

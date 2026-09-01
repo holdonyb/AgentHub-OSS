@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     work_graph_v2_shadow_enabled: bool = False
     work_graph_v2_api_enabled: bool = False
     work_graph_v2_canonical_writes_enabled: bool = False
+    orchestration_v1_api_enabled: bool = False
+    orchestration_v1_writes_enabled: bool = False
     work_graph_v2_max_tasks_per_project: Annotated[int, Field(ge=1, le=100_000)] = 1000
     work_graph_v2_max_relations_per_project: Annotated[int, Field(ge=1, le=200_000)] = 2000
     work_graph_v2_max_steps_per_run: Annotated[int, Field(ge=1, le=2048)] = 128
@@ -117,6 +119,8 @@ class Settings(BaseSettings):
             raise ValueError("Runtime Fabric event bound cannot exceed the pending-byte bound")
         if self.work_graph_v2_canonical_writes_enabled and not self.work_graph_v2_api_enabled:
             raise ValueError("Work Graph V2 API must be enabled before canonical writes")
+        if self.orchestration_v1_writes_enabled and not self.orchestration_v1_api_enabled:
+            raise ValueError("Orchestration V1 API must be enabled before writes")
         if self.work_graph_v2_max_checkpoint_bytes > self.work_graph_v2_max_handoff_bytes:
             raise ValueError("Work Graph V2 checkpoint bound cannot exceed the handoff bound")
         if self.work_graph_v2_max_review_note_bytes > self.work_graph_v2_max_handoff_bytes:

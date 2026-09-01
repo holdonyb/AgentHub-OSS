@@ -23,6 +23,8 @@ def get_settings_view(db: DbSession, actor: Actor = Depends(require_space_user))
         features={
             "work_graph_v2_api_enabled": app_settings.work_graph_v2_api_enabled,
             "work_graph_v2_canonical_writes_enabled": app_settings.work_graph_v2_canonical_writes_enabled,
+            "orchestration_v1_api_enabled": app_settings.orchestration_v1_api_enabled,
+            "orchestration_v1_writes_enabled": app_settings.orchestration_v1_writes_enabled,
         },
         options={
             "locales": [

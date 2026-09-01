@@ -1792,6 +1792,190 @@ class WorkMutationReceipt(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
+class ProjectGrant(Base):
+    __tablename__ = "project_grants"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_project_grants_version"),
+        CheckConstraint(
+            "state IN ('active', 'revoked')", name="ck_project_grants_state"
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id"],
+            ["work_projects.space_id", "work_projects.project_id"],
+            name="fk_project_grants_project",
+        ),
+        Index(
+            "uq_project_grants_space_grant",
+            "space_id",
+            "project_grant_id",
+            unique=True,
+        ),
+        Index(
+            "uq_project_grants_subject",
+            "space_id",
+            "project_id",
+            "user_id",
+            unique=True,
+        ),
+    )
+
+    project_grant_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("pgr")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id"), nullable=False, index=True
+    )
+    capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AgentProfile(Base):
+    __tablename__ = "agent_profiles"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_agent_profiles_version"),
+        CheckConstraint(
+            "max_concurrency >= 1 AND max_concurrency <= 100",
+            name="ck_agent_profiles_concurrency",
+        ),
+        CheckConstraint(
+            "cost_priority >= 0 AND cost_priority <= 1000",
+            name="ck_agent_profiles_cost_priority",
+        ),
+        CheckConstraint(
+            "owner_type IN ('space', 'user')", name="ck_agent_profiles_owner_type"
+        ),
+        CheckConstraint(
+            "(owner_type = 'user' AND owner_user_id IS NOT NULL) OR "
+            "(owner_type = 'space' AND owner_user_id IS NULL)",
+            name="ck_agent_profiles_owner_identity",
+        ),
+        CheckConstraint(
+            "provider IN ('codex', 'claude', 'opencode')",
+            name="ck_agent_profiles_provider",
+        ),
+        CheckConstraint(
+            "status IN ('ready', 'paused', 'offline', 'disabled')",
+            name="ck_agent_profiles_status",
+        ),
+        Index(
+            "uq_agent_profiles_space_profile",
+            "space_id",
+            "profile_id",
+            unique=True,
+        ),
+        Index(
+            "ix_agent_profiles_pool",
+            "space_id",
+            "status",
+            "provider",
+        ),
+    )
+
+    profile_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("apf")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    display_name: Mapped[str] = mapped_column(String(240), nullable=False)
+    owner_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True, index=True
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    worker_selector_json: Mapped[str] = mapped_column(Text, nullable=False)
+    capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
+    allowed_roles_json: Mapped[str] = mapped_column(Text, nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, nullable=False)
+    cost_priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class AgentGrant(Base):
+    __tablename__ = "agent_grants"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_agent_grants_version"),
+        CheckConstraint(
+            "state IN ('active', 'revoked')", name="ck_agent_grants_state"
+        ),
+        CheckConstraint(
+            "authority_ceiling IN ('read_workspace', 'write_workspace', 'elevated', 'external_publish')",
+            name="ck_agent_grants_authority",
+        ),
+        CheckConstraint(
+            "(scope_type = 'project' AND task_head_id IS NULL) OR "
+            "(scope_type = 'work' AND task_head_id IS NOT NULL)",
+            name="ck_agent_grants_scope",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "profile_id"],
+            ["agent_profiles.space_id", "agent_profiles.profile_id"],
+            name="fk_agent_grants_profile",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "project_id"],
+            ["work_projects.space_id", "work_projects.project_id"],
+            name="fk_agent_grants_project",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "task_head_id"],
+            ["work_task_heads.space_id", "work_task_heads.task_head_id"],
+            name="fk_agent_grants_work",
+        ),
+        Index(
+            "uq_agent_grants_space_grant", "space_id", "grant_id", unique=True
+        ),
+        Index(
+            "uq_agent_grants_scope",
+            "space_id",
+            "profile_id",
+            "scope_key",
+            unique=True,
+        ),
+        Index(
+            "ix_agent_grants_authorization",
+            "space_id",
+            "project_id",
+            "task_head_id",
+            "state",
+        ),
+    )
+
+    grant_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("agr")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_head_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    allowed_roles_json: Mapped[str] = mapped_column(Text, nullable=False)
+    authority_ceiling: Mapped[str] = mapped_column(String(32), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class WorkAdoptionRun(Base):
     __tablename__ = "work_adoption_runs"
     __table_args__ = (

@@ -10,7 +10,13 @@ from app.core.deps import CSRF_COOKIE, SESSION_COOKIE, Actor, DbSession, require
 from app.core.json import dumps_json, loads_json
 from app.core.push_devices import disable_push_device
 from app.core.security import generate_token, hash_password, hash_token, verify_password
-from app.core.spaces import actor_space_payload, ensure_default_space, ensure_space_membership
+from app.core.spaces import (
+    actor_space_payload,
+    ensure_default_space,
+    ensure_space_membership,
+    preferred_space_id,
+    set_preferred_space,
+)
 from app.models import AccessToken, Invite, PushDevice, SessionToken, SpaceMembership, User, utcnow
 from app.schemas import BootstrapIn, InviteAcceptIn, InviteCreateIn, LoginIn, LogoutIn, TokenCreateIn
 from app.services import user_out
@@ -19,12 +25,15 @@ router = APIRouter()
 
 
 def _space_payload(db: Session, user: User) -> dict[str, str] | None:
+    query = db.query(SpaceMembership).filter(SpaceMembership.user_id == user.id)
+    preferred = preferred_space_id(db, user.id)
     membership = (
-        db.query(SpaceMembership)
-        .filter(SpaceMembership.user_id == user.id)
-        .order_by(SpaceMembership.created_at.asc())
-        .one_or_none()
+        query.filter(SpaceMembership.space_id == preferred).one_or_none()
+        if preferred
+        else None
     )
+    if membership is None:
+        membership = query.order_by(SpaceMembership.created_at.asc()).first()
     if membership is None:
         return None
     actor = Actor("user", user.id, "cookie", user=user, space_id=membership.space_id, space_role=membership.role)
@@ -226,18 +235,33 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
         raise HTTPException(status_code=400, detail={"message": "Invite is invalid or expired", "code": "INVITE_INVALID"})
     if invite.email.lower() != str(payload.email).lower():
         raise HTTPException(status_code=400, detail={"message": "Invite email mismatch", "code": "INVITE_EMAIL_MISMATCH"})
-    if db.query(User).filter(User.email == str(payload.email)).one_or_none():
-        raise HTTPException(status_code=409, detail={"message": "User already exists", "code": "USER_EXISTS"})
-    user = User(email=str(payload.email), password_hash=hash_password(payload.password), role=invite.role)
-    db.add(user)
-    db.flush()
+    user = db.query(User).filter(User.email == str(payload.email)).one_or_none()
+    if user is None:
+        user = User(email=str(payload.email), password_hash=hash_password(payload.password), role=invite.role)
+        db.add(user)
+        db.flush()
+    elif not user.is_active or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Invalid credentials", "code": "BAD_CREDENTIALS"},
+        )
     if invite.space_id:
-        ensure_space_membership(db, invite.space_id, user, role=invite.role)
+        existing_membership = (
+            db.query(SpaceMembership)
+            .filter(
+                SpaceMembership.space_id == invite.space_id,
+                SpaceMembership.user_id == user.id,
+            )
+            .one_or_none()
+        )
+        if existing_membership is None:
+            ensure_space_membership(db, invite.space_id, user, role=invite.role)
         event_space_id = invite.space_id
     else:
         event_space_id = ensure_default_space(db).space_id
         ensure_space_membership(db, event_space_id, user, role=invite.role)
     invite.used_at = utcnow()
+    set_preferred_space(db, user.id, event_space_id)
     write_event(
         db,
         space_id=event_space_id,
@@ -249,6 +273,76 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
     )
     csrf_token = _issue_session(request, response, db, user)
     return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
+
+
+@router.get("/api/spaces")
+def list_spaces(db: DbSession, actor: Actor = Depends(require_user)):
+    assert actor.user is not None
+    memberships = (
+        db.query(SpaceMembership)
+        .filter(SpaceMembership.user_id == actor.user.id)
+        .order_by(SpaceMembership.created_at.asc(), SpaceMembership.space_id.asc())
+        .all()
+    )
+    active_space_id = actor.space_id
+    return {
+        "items": [
+            {
+                "space_id": membership.space.space_id,
+                "name": membership.space.name,
+                "slug": membership.space.slug,
+                "mode": membership.space.mode,
+                "role": membership.role,
+                "active": membership.space_id == active_space_id,
+            }
+            for membership in memberships
+            if membership.space.archived_at is None
+        ]
+    }
+
+
+@router.post("/api/spaces/{space_id}/activate")
+def activate_space(
+    space_id: str,
+    db: DbSession,
+    actor: Actor = Depends(require_user),
+):
+    assert actor.user is not None
+    membership = (
+        db.query(SpaceMembership)
+        .filter(
+            SpaceMembership.space_id == space_id,
+            SpaceMembership.user_id == actor.user.id,
+        )
+        .one_or_none()
+    )
+    if membership is None or membership.space.archived_at is not None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Space not found", "code": "SPACE_NOT_FOUND"},
+        )
+    set_preferred_space(db, actor.user.id, membership.space_id)
+    write_event(
+        db,
+        space_id=membership.space_id,
+        actor_type="user",
+        actor_id=actor.user.id,
+        source_type="space",
+        source_id=membership.space_id,
+        event_type="space.activated",
+    )
+    db.commit()
+    selected = Actor(
+        "user",
+        actor.user.id,
+        actor.auth_mode,
+        user=actor.user,
+        space_id=membership.space_id,
+        space_role=membership.role,
+        space=membership.space,
+        space_membership=membership,
+    )
+    return {"space": actor_space_payload(selected)}
 
 
 @router.get("/api/tokens")

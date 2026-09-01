@@ -1411,6 +1411,8 @@ def test_settings_default_and_updates_round_trip(client: TestClient) -> None:
     assert baseline_payload["features"] == {
         "work_graph_v2_api_enabled": False,
         "work_graph_v2_canonical_writes_enabled": False,
+        "orchestration_v1_api_enabled": False,
+        "orchestration_v1_writes_enabled": False,
     }
 
     pref_patch = client.patch(
