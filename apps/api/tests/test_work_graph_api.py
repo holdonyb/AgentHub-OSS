@@ -66,6 +66,176 @@ def test_v2_is_disabled_by_default(client: TestClient) -> None:
     assert response.json()["detail"]["code"] == "WORK_GRAPH_DISABLED"
 
 
+def _seed_inbox_work(
+    client: TestClient,
+    *,
+    space_id: str,
+    project_id: str,
+    task_head_id: str,
+    task_id: str,
+    title: str,
+    created_by: str,
+    execution_state: str,
+    review_state: str,
+    attention_state: str,
+) -> None:
+    criteria = [
+        {
+            "key": "criterion-1",
+            "text": f"{title} is verified",
+            "verification_contract": "manual_review",
+        }
+    ]
+    with client.app.state.SessionLocal() as db:
+        revision_id = f"wtr-{task_id}"
+        db.add_all(
+            (
+                WorkTaskHead(
+                    task_head_id=task_head_id,
+                    space_id=space_id,
+                    project_id=project_id,
+                    task_id=task_id,
+                    current_task_revision_id=revision_id,
+                    execution_state=execution_state,
+                    review_state=review_state,
+                    attention_state=attention_state,
+                ),
+                WorkTaskRevision(
+                    task_revision_id=revision_id,
+                    space_id=space_id,
+                    task_head_id=task_head_id,
+                    project_id=project_id,
+                    task_id=task_id,
+                    revision_number=1,
+                    canonical_title=title,
+                    canonical_brief_markdown=f"Brief for {title}",
+                    acceptance_criteria_json=json.dumps(criteria),
+                    criterion_schema_version=1,
+                    criterion_digest=canonical_sha256(criteria),
+                    envelope_sha256=canonical_sha256(
+                        {"title": title, "brief": f"Brief for {title}", "criteria": criteria}
+                    ),
+                    source_classification="created",
+                    created_by_actor_class="user",
+                    created_by_actor_id=created_by,
+                ),
+            )
+        )
+        db.commit()
+
+
+def test_work_inbox_is_bounded_prioritized_and_tenant_scoped(
+    enabled_work_graph_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(enabled_work_graph_client)
+    headers = auth_headers(auth)
+    space_id = auth["space"]["space_id"]
+    user_id = auth["user"]["id"]
+    with enabled_work_graph_client.app.state.SessionLocal() as db:
+        db.add(
+            WorkProject(
+                project_id="wpr-inbox",
+                space_id=space_id,
+                name="Mission Control",
+                created_by=user_id,
+            )
+        )
+        db.add(Space(space_id="spc-inbox-other", name="Other", slug="inbox-other"))
+        db.commit()
+        db.add(
+            WorkProject(
+                project_id="wpr-inbox-other",
+                space_id="spc-inbox-other",
+                name="Private Other Space",
+                created_by="usr-other",
+            )
+        )
+        db.commit()
+
+    _seed_inbox_work(
+        enabled_work_graph_client,
+        space_id=space_id,
+        project_id="wpr-inbox",
+        task_head_id="wth-inbox-blocked",
+        task_id="tsk-inbox-blocked",
+        title="Resolve signed handoff",
+        created_by=user_id,
+        execution_state="blocked",
+        review_state="not_requested",
+        attention_state="blocked",
+    )
+    _seed_inbox_work(
+        enabled_work_graph_client,
+        space_id=space_id,
+        project_id="wpr-inbox",
+        task_head_id="wth-inbox-review",
+        task_id="tsk-inbox-review",
+        title="Review evidence pack",
+        created_by=user_id,
+        execution_state="succeeded",
+        review_state="pending",
+        attention_state="review_required",
+    )
+    _seed_inbox_work(
+        enabled_work_graph_client,
+        space_id=space_id,
+        project_id="wpr-inbox",
+        task_head_id="wth-inbox-running",
+        task_id="tsk-inbox-running",
+        title="Implement Work Canvas",
+        created_by=user_id,
+        execution_state="running",
+        review_state="not_requested",
+        attention_state="none",
+    )
+    _seed_inbox_work(
+        enabled_work_graph_client,
+        space_id="spc-inbox-other",
+        project_id="wpr-inbox-other",
+        task_head_id="wth-inbox-private",
+        task_id="tsk-inbox-private",
+        title="Private other-space Work",
+        created_by="usr-other",
+        execution_state="blocked",
+        review_state="pending",
+        attention_state="blocked",
+    )
+
+    response = enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?lens=needs_attention&limit=50",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["schema"] == "work-graph.inbox.v2"
+    assert payload["lens"] == "needs_attention"
+    assert payload["counts"] == {
+        "my_work": 3,
+        "needs_attention": 2,
+        "needs_review": 1,
+        "team_queue": 3,
+    }
+    assert [item["task_head_id"] for item in payload["items"]] == [
+        "wth-inbox-blocked",
+        "wth-inbox-review",
+    ]
+    assert payload["items"][0]["project_name"] == "Mission Control"
+    assert payload["items"][0]["brief_markdown"] == "Brief for Resolve signed handoff"
+    assert "wth-inbox-private" not in response.text
+    assert payload["truncated"] is False
+
+    bounded = enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?lens=team_queue&limit=2",
+        headers=headers,
+    )
+    assert bounded.status_code == 200, bounded.text
+    assert len(bounded.json()["items"]) == 2
+    assert bounded.json()["truncated"] is True
+    assert enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?limit=501", headers=headers
+    ).status_code == 422
+
+
 def test_owner_can_create_and_exactly_replay_project_mutation(
     enabled_work_graph_client: TestClient,
 ) -> None:

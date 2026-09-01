@@ -465,6 +465,22 @@ export interface WorkTaskHeadV2 {
   title: string;
 }
 
+export type WorkInboxLens = 'my_work' | 'needs_attention' | 'needs_review' | 'team_queue';
+
+export interface WorkInboxItemV2 extends WorkTaskHeadV2 {
+  project_name: string;
+  brief_markdown: string;
+  updated_at: string;
+}
+
+export interface WorkInboxV2 {
+  schema: 'work-graph.inbox.v2';
+  lens: WorkInboxLens;
+  counts: Record<WorkInboxLens, number>;
+  items: WorkInboxItemV2[];
+  truncated: boolean;
+}
+
 export interface WorkTaskRelationV2 {
   relation_id: string;
   kind: WorkRelationKind;

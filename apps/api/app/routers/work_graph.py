@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import and_, case, or_
 
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.work_graph import WorkGraphLimits
@@ -214,6 +215,110 @@ def list_shadow_comparisons(
             }
             for item in items
         ]
+    }
+
+
+@router.get("/inbox")
+def get_work_inbox(
+    request: Request,
+    db: DbSession,
+    lens: str = Query(
+        default="needs_attention",
+        pattern="^(my_work|needs_attention|needs_review|team_queue)$",
+    ),
+    limit: int = Query(default=100, ge=1, le=500),
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    base_query = (
+        db.query(WorkTaskHead, WorkTaskRevision, WorkProject)
+        .join(
+            WorkTaskRevision,
+            and_(
+                WorkTaskRevision.space_id == WorkTaskHead.space_id,
+                WorkTaskRevision.task_revision_id == WorkTaskHead.current_task_revision_id,
+            ),
+        )
+        .join(
+            WorkProject,
+            and_(
+                WorkProject.space_id == WorkTaskHead.space_id,
+                WorkProject.project_id == WorkTaskHead.project_id,
+            ),
+        )
+        .filter(
+            WorkTaskHead.space_id == actor.space_id,
+            WorkTaskHead.lifecycle_state == "active",
+        )
+    )
+
+    def filtered_query(selected_lens: str):
+        if selected_lens == "my_work":
+            return base_query.filter(
+                WorkTaskRevision.created_by_actor_class == "user",
+                WorkTaskRevision.created_by_actor_id == actor.actor_id,
+            )
+        if selected_lens == "needs_attention":
+            return base_query.filter(WorkTaskHead.attention_state != "none")
+        if selected_lens == "needs_review":
+            return base_query.filter(
+                or_(
+                    WorkTaskHead.review_state == "pending",
+                    WorkTaskHead.attention_state == "review_required",
+                )
+            )
+        return base_query
+
+    counts = {
+        selected_lens: filtered_query(selected_lens).count()
+        for selected_lens in (
+            "my_work",
+            "needs_attention",
+            "needs_review",
+            "team_queue",
+        )
+    }
+    attention_priority = case(
+        (WorkTaskHead.attention_state == "blocked", 0),
+        (WorkTaskHead.attention_state == "approval_required", 1),
+        (WorkTaskHead.attention_state == "review_required", 2),
+        else_=3,
+    )
+    rows = (
+        filtered_query(lens)
+        .order_by(
+            attention_priority.asc(),
+            WorkTaskHead.updated_at.desc(),
+            WorkTaskHead.task_head_id.asc(),
+        )
+        .limit(limit + 1)
+        .all()
+    )
+    truncated = len(rows) > limit
+    return {
+        "schema": "work-graph.inbox.v2",
+        "lens": lens,
+        "counts": counts,
+        "items": [
+            {
+                "task_head_id": head.task_head_id,
+                "task_id": head.task_id,
+                "project_id": head.project_id,
+                "project_name": project.name,
+                "version": head.version,
+                "projection_revision": head.projection_revision,
+                "lifecycle_state": head.lifecycle_state,
+                "execution_state": head.execution_state,
+                "review_state": head.review_state,
+                "attention_state": head.attention_state,
+                "current_run_id": head.current_run_id,
+                "title": revision.canonical_title,
+                "brief_markdown": revision.canonical_brief_markdown,
+                "updated_at": head.updated_at,
+            }
+            for head, revision, project in rows[:limit]
+        ],
+        "truncated": truncated,
     }
 
 
