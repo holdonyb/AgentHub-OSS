@@ -1,0 +1,422 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { WorkInboxLens, WorkStepV2, WorkTaskDetailV2 } from '@agenthub/protocol';
+import {
+  Bot,
+  Brain,
+  BriefcaseBusiness,
+  CheckCircle2,
+  ChevronRight,
+  CircleAlert,
+  ClipboardCheck,
+  FileCheck2,
+  FolderKanban,
+  Inbox,
+  LayoutDashboard,
+  Network,
+  RotateCcw,
+  Search,
+  TerminalSquare,
+  UsersRound,
+} from 'lucide-react';
+
+import { pickLocale, type LocaleCode } from '../../i18n';
+import { WorkCanvas } from './WorkCanvas';
+import { attentionLabel, buildCriterionEvidence, orderSteps, shortHash } from './workOsModel';
+import { useWorkOs } from './useWorkOs';
+
+import './work-os.css';
+
+type WorkView = 'overview' | 'canvas' | 'evidence';
+
+interface WorkOsShellProps {
+  spaceId: string;
+  spaceName: string;
+  locale: LocaleCode;
+  onOpenSessions?: () => void;
+  compact?: boolean;
+}
+
+const lensOrder: WorkInboxLens[] = ['my_work', 'needs_attention', 'needs_review', 'team_queue'];
+
+function lensLabel(lens: WorkInboxLens, locale: LocaleCode) {
+  if (lens === 'my_work') return pickLocale(locale, '我的工作', 'My Work', '我的工作');
+  if (lens === 'needs_attention') return pickLocale(locale, '需要处理', 'Needs attention', '需要處理');
+  if (lens === 'needs_review') return pickLocale(locale, '等待验收', 'Needs review', '等待驗收');
+  return pickLocale(locale, '团队队列', 'Team queue', '團隊佇列');
+}
+
+function LensIcon({ lens }: { lens: WorkInboxLens }) {
+  if (lens === 'needs_attention') return <CircleAlert aria-hidden="true" />;
+  if (lens === 'needs_review') return <ClipboardCheck aria-hidden="true" />;
+  if (lens === 'team_queue') return <UsersRound aria-hidden="true" />;
+  return <Inbox aria-hidden="true" />;
+}
+
+function stateTone(state: string) {
+  if (state === 'blocked' || state === 'failed' || state === 'rejected') return 'danger';
+  if (state === 'approval_required' || state === 'review_required' || state === 'pending') return 'attention';
+  if (state === 'succeeded' || state === 'accepted' || state === 'criterion_verified') return 'success';
+  if (state === 'running' || state === 'queued') return 'active';
+  return 'neutral';
+}
+
+function useCompactLayout(override?: boolean) {
+  const [compact, setCompact] = useState(() => override ?? false);
+  useEffect(() => {
+    if (override !== undefined) {
+      setCompact(override);
+      return;
+    }
+    if (typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia('(max-width: 860px)');
+    const update = () => setCompact(query.matches);
+    update();
+    query.addEventListener?.('change', update);
+    return () => query.removeEventListener?.('change', update);
+  }, [override]);
+  return compact;
+}
+
+function commandTargets(command: string, detail: WorkTaskDetailV2 | null) {
+  if (!detail || !command.trim()) return [];
+  const normalized = command.toLocaleLowerCase();
+  const kindKeywords: Record<WorkStepV2['kind'], string[]> = {
+    plan: ['plan', 'planner', '计划', '規劃'],
+    research: ['research', 'researcher', '调研', '研究'],
+    implement: ['implement', 'implementation', 'build', 'code', '实现', '開發', '开发'],
+    test: ['test', 'verify', 'verification', '测试', '驗證', '验证'],
+    review: ['review', 'reviewer', '审查', '評審', '评审'],
+    release: ['release', 'publish', '发布', '發佈'],
+    custom: ['custom', '自定义', '自訂'],
+  };
+  return detail.steps
+    .filter((step) => {
+      const direct = `${step.key} ${step.title}`.toLocaleLowerCase();
+      return normalized.includes(direct)
+        || direct.split(/\s+/).some((token) => token.length > 2 && normalized.includes(token))
+        || kindKeywords[step.kind].some((keyword) => normalized.includes(keyword));
+    })
+    .map((step) => step.step_id);
+}
+
+function Navigation({
+  locale,
+  lens,
+  counts,
+  onLens,
+  onOpenSessions,
+}: {
+  locale: LocaleCode;
+  lens: WorkInboxLens;
+  counts: Record<WorkInboxLens, number> | undefined;
+  onLens: (lens: WorkInboxLens) => void;
+  onOpenSessions?: () => void;
+}) {
+  return (
+    <nav className="work-os-nav" aria-label={pickLocale(locale, '产品导航', 'Product navigation', '產品導航')}>
+      <div className="work-os-brand" aria-label="AgentHub">
+        <Network aria-hidden="true" />
+        <span>AH</span>
+      </div>
+      <div className="work-os-nav__primary">
+        {lensOrder.map((item) => (
+          <button
+            type="button"
+            key={item}
+            aria-current={item === lens ? 'page' : undefined}
+            onClick={() => onLens(item)}
+          >
+            <LensIcon lens={item} />
+            <span>{lensLabel(item, locale)}</span>
+            <strong>{counts?.[item] ?? 0}</strong>
+          </button>
+        ))}
+      </div>
+      <div className="work-os-nav__secondary">
+        <button type="button" disabled title={pickLocale(locale, '项目中心即将开放', 'Project center is coming soon', '項目中心即將開放')}>
+          <FolderKanban aria-hidden="true" /><span>{pickLocale(locale, '项目', 'Projects', '項目')}</span>
+        </button>
+        <button type="button" disabled title={pickLocale(locale, 'Agent Pool 即将开放', 'Agent Pool is coming soon', 'Agent Pool 即將開放')}>
+          <Bot aria-hidden="true" /><span>{pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')}</span>
+        </button>
+        <button type="button" disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
+          <Brain aria-hidden="true" /><span>{pickLocale(locale, '知识', 'Knowledge', '知識')}</span>
+        </button>
+        <button type="button" disabled={!onOpenSessions} onClick={onOpenSessions}>
+          <TerminalSquare aria-hidden="true" /><span>{pickLocale(locale, '会话', 'Sessions', '工作階段')}</span>
+        </button>
+      </div>
+    </nav>
+  );
+}
+
+function WorkQueue({
+  locale,
+  lens,
+  data,
+}: {
+  locale: LocaleCode;
+  lens: WorkInboxLens;
+  data: ReturnType<typeof useWorkOs>;
+}) {
+  return (
+    <aside className="work-os-queue" aria-label={pickLocale(locale, '工作队列', 'Work queue', '工作佇列')}>
+      <header>
+        <div>
+          <span>{pickLocale(locale, '当前视图', 'Current view', '目前檢視')}</span>
+          <h2>{lensLabel(lens, locale)}</h2>
+        </div>
+        <button type="button" aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} disabled>
+          <Search aria-hidden="true" />
+        </button>
+      </header>
+      {data.inboxLoading ? (
+        <div className="work-os-state" role="status">
+          <RotateCcw className="is-spinning" aria-hidden="true" />
+          <strong>{pickLocale(locale, '正在同步工作…', 'Syncing Work…', '正在同步工作…')}</strong>
+          <span>{pickLocale(locale, '你的选择会在数据就绪后恢复。', 'Your selection will return when data is ready.', '你的選擇會在資料就緒後恢復。')}</span>
+        </div>
+      ) : data.inboxError ? (
+        <div className="work-os-state is-error" role="alert">
+          <CircleAlert aria-hidden="true" />
+          <strong>{pickLocale(locale, '无法载入工作。当前选择没有变化。', 'Work could not be loaded. Your current selection is unchanged.', '無法載入工作。目前選擇沒有變化。')}</strong>
+          <button type="button" onClick={data.retryInbox}>{pickLocale(locale, '重试', 'Try again', '重試')}</button>
+        </div>
+      ) : data.inbox && data.inbox.items.length === 0 ? (
+        <div className="work-os-state">
+          <CheckCircle2 aria-hidden="true" />
+          <strong>{pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
+          <span>{pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
+        </div>
+      ) : (
+        <div className="work-os-queue__items">
+          {data.inbox?.items.map((item) => (
+            <button
+              type="button"
+              key={item.task_head_id}
+              className={`work-os-work-card tone-${stateTone(item.attention_state || item.execution_state)}`}
+              aria-current={item.task_head_id === data.selectedTaskHeadId ? 'true' : undefined}
+              onClick={() => data.selectWork(item.task_head_id)}
+            >
+              <span className="work-os-work-card__meta">
+                <span>{item.project_name}</span>
+                <strong>{attentionLabel(item, locale)}</strong>
+              </span>
+              <b>{item.title}</b>
+              <span className="work-os-work-card__brief">{item.brief_markdown}</span>
+              <span className="work-os-work-card__foot">
+                <span>{pickLocale(locale, `版本 ${item.version}`, `Version ${item.version}`, `版本 ${item.version}`)}</span>
+                <ChevronRight aria-hidden="true" />
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </aside>
+  );
+}
+
+function Inspector({ detail, step, locale }: { detail: WorkTaskDetailV2; step: WorkStepV2 | null; locale: LocaleCode }) {
+  if (!step) {
+    return (
+      <aside className="work-os-inspector work-os-state">
+        <LayoutDashboard aria-hidden="true" />
+        <strong>{pickLocale(locale, '选择一个步骤查看执行细节。', 'Select a Step to inspect execution details.', '選擇一個步驟查看執行細節。')}</strong>
+      </aside>
+    );
+  }
+  const attempts = detail.executions.filter((item) => item.step_id === step.step_id)
+    .sort((left, right) => right.attempt_number - left.attempt_number);
+  const checkpoints = detail.checkpoints.filter((item) => item.step_id === step.step_id);
+  const handoffs = detail.handoffs.filter((item) => item.step_id === step.step_id);
+  const evidence = detail.evidence.filter((item) => item.step_id === step.step_id);
+  return (
+    <aside className="work-os-inspector" aria-label={pickLocale(locale, '步骤检查器', 'Step inspector', '步驟檢查器')}>
+      <header>
+        <span>{step.kind}</span>
+        <h2>{step.title}</h2>
+        <p>{step.objective_markdown}</p>
+      </header>
+      <section>
+        <h3>{pickLocale(locale, '执行尝试', 'Attempts', '執行嘗試')} <span>{attempts.length}</span></h3>
+        {attempts.length ? attempts.map((attempt) => (
+          <article className="work-os-inspector__attempt" key={attempt.execution_link_id}>
+            <div><strong>{pickLocale(locale, `尝试 ${attempt.attempt_number}`, `Attempt ${attempt.attempt_number}`, `嘗試 ${attempt.attempt_number}`)}</strong><span>{attempt.link_reason.replaceAll('_', ' ')}</span></div>
+            <p>{attempt.runtime_id ?? pickLocale(locale, 'Runtime 待连接', 'Runtime pending', 'Runtime 待連接')} {attempt.runtime_generation ? `· ${pickLocale(locale, '代', 'generation', '代')} ${attempt.runtime_generation}` : ''}</p>
+            {attempt.session_id ? <small>{pickLocale(locale, '会话', 'Session', '工作階段')} · {attempt.session_id}</small> : null}
+          </article>
+        )) : <p className="work-os-inspector__empty">{pickLocale(locale, '尚未分配执行尝试。', 'No execution attempt is assigned yet.', '尚未分配執行嘗試。')}</p>}
+      </section>
+      {checkpoints.length ? (
+        <section>
+          <h3>{pickLocale(locale, '恢复点', 'Checkpoints', '恢復點')} <span>{checkpoints.length}</span></h3>
+          {checkpoints.map((checkpoint) => (
+            <article className="work-os-inspector__fact" key={checkpoint.checkpoint_id}>
+              <strong>{checkpoint.summary_markdown}</strong><small>{shortHash(checkpoint.envelope_sha256)}</small>
+            </article>
+          ))}
+        </section>
+      ) : null}
+      {handoffs.length ? (
+        <section>
+          <h3>{pickLocale(locale, '交接', 'Handoffs', '交接')} <span>{handoffs.length}</span></h3>
+          {handoffs.map((handoff) => (
+            <article className="work-os-inspector__fact" key={handoff.handoff_id}>
+              <strong>{handoff.requested_role}</strong><small>{handoff.receipt_decision ?? pickLocale(locale, '等待接收', 'Awaiting receipt', '等待接收')}</small>
+            </article>
+          ))}
+        </section>
+      ) : null}
+      {evidence.length ? (
+        <section>
+          <h3>{pickLocale(locale, '证据', 'Evidence', '證據')} <span>{evidence.length}</span></h3>
+          {evidence.map((item) => <article className="work-os-inspector__fact" key={item.artifact_evidence_id}><strong>{item.title}</strong><small>{item.verification_state.replaceAll('_', ' ')}</small></article>)}
+        </section>
+      ) : null}
+    </aside>
+  );
+}
+
+function Overview({ detail, selectedStepId, onSelectStep, locale }: {
+  detail: WorkTaskDetailV2;
+  selectedStepId: string | null;
+  onSelectStep: (stepId: string) => void;
+  locale: LocaleCode;
+}) {
+  const completed = detail.steps.filter((step) => step.execution_state === 'succeeded').length;
+  return (
+    <div className="work-os-overview">
+      <section className="work-os-overview__brief">
+        <span>{pickLocale(locale, '工作目标', 'Work objective', '工作目標')}</span>
+        <p>{detail.task.brief_markdown || pickLocale(locale, '尚未补充工作目标。', 'No Work objective has been added yet.', '尚未補充工作目標。')}</p>
+      </section>
+      <section className="work-os-overview__progress">
+        <header><span>{pickLocale(locale, '执行路径', 'Execution path', '執行路徑')}</span><strong>{completed}/{detail.steps.length}</strong></header>
+        <div className="work-os-progress-track"><span style={{ width: `${detail.steps.length ? completed / detail.steps.length * 100 : 0}%` }} /></div>
+        <ol>
+          {orderSteps(detail.steps).map((step) => (
+            <li key={step.step_id} className={step.step_id === selectedStepId ? 'is-selected' : ''}>
+              <button type="button" onClick={() => onSelectStep(step.step_id)}>
+                <span className={`work-os-step-dot tone-${stateTone(step.execution_state)}`} />
+                <span><small>{step.kind}</small><strong>{step.title}</strong></span>
+                <span>{step.execution_state.replaceAll('_', ' ')}</span>
+              </button>
+            </li>
+          ))}
+        </ol>
+      </section>
+    </div>
+  );
+}
+
+function EvidencePack({ detail, locale }: { detail: WorkTaskDetailV2; locale: LocaleCode }) {
+  const criteria = buildCriterionEvidence(detail);
+  const label = (state: (typeof criteria)[number]['state']) => {
+    if (state === 'verified') return pickLocale(locale, '已验证', 'Verified', '已驗證');
+    if (state === 'hash_verified') return pickLocale(locale, '哈希已验证', 'Hash verified', '雜湊已驗證');
+    if (state === 'rejected') return pickLocale(locale, '已拒绝', 'Rejected', '已拒絕');
+    if (state === 'unverified') return pickLocale(locale, '待验证', 'Unverified', '待驗證');
+    return pickLocale(locale, '缺少证据', 'Missing evidence', '缺少證據');
+  };
+  return (
+    <div className="work-os-evidence">
+      <header><FileCheck2 aria-hidden="true" /><div><span>{pickLocale(locale, '验收证据包', 'Evidence Pack', '驗收證據包')}</span><strong>{criteria.filter((item) => item.state === 'verified').length}/{criteria.length} {pickLocale(locale, '项标准已验证', 'criteria verified', '項標準已驗證')}</strong></div></header>
+      <div className="work-os-evidence__criteria">
+        {criteria.map((criterion) => (
+          <article key={criterion.key} className={`tone-${stateTone(criterion.state)}`}>
+            <header><span>{criterion.key}</span><strong>{label(criterion.state)}</strong></header>
+            <h3>{criterion.label}</h3>
+            {criterion.evidence.length ? (
+              <ul>{criterion.evidence.map((item) => <li key={item.artifact_evidence_id}><FileCheck2 aria-hidden="true" /><span><strong>{item.title}</strong><small>SHA-256 · {shortHash(item.sha256)}</small></span></li>)}</ul>
+            ) : <p>{pickLocale(locale, '还没有绑定到这项标准的证据。', 'No evidence is bound to this criterion yet.', '還沒有綁定到這項標準的證據。')}</p>}
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride }: WorkOsShellProps) {
+  const [lens, setLens] = useState<WorkInboxLens>('my_work');
+  const [view, setView] = useState<WorkView>('overview');
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
+  const [command, setCommand] = useState('');
+  const data = useWorkOs({ spaceId, lens });
+  const compact = useCompactLayout(compactOverride);
+
+  useEffect(() => {
+    setSelectedStepId(data.detail?.steps[0]?.step_id ?? null);
+    setCommand('');
+  }, [data.detail?.task.task_head_id]);
+
+  const selectedStep = data.detail?.steps.find((step) => step.step_id === selectedStepId) ?? null;
+  const previewStepIds = useMemo(() => commandTargets(command, data.detail), [command, data.detail]);
+
+  return (
+    <div className={`work-os-shell${compact ? ' is-compact' : ''}`}>
+      <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={setLens} onOpenSessions={onOpenSessions} />
+      <WorkQueue locale={locale} lens={lens} data={data} />
+      <main className="work-os-main">
+        <header className="work-os-topbar">
+          <div>
+            <BriefcaseBusiness aria-hidden="true" />
+            <span>
+              <h2>{pickLocale(locale, '任务控制台', 'Mission Control', '任務控制台')}</h2>
+              <small>{pickLocale(locale, `空间 · ${spaceName}`, `Space · ${spaceName}`, `空間 · ${spaceName}`)}</small>
+            </span>
+          </div>
+          {data.detail ? (
+            <div className="work-os-command">
+              <Network aria-hidden="true" />
+              <input
+                value={command}
+                onChange={(event) => setCommand(event.target.value)}
+                aria-label={pickLocale(locale, '指挥工作', 'Command Work', '指揮工作')}
+                placeholder={pickLocale(locale, '例如：把测试改派给 OpenCode', 'For example: Reassign test to OpenCode', '例如：把測試改派給 OpenCode')}
+              />
+              <button type="button" disabled={!previewStepIds.length} onClick={() => setView('canvas')}>
+                {pickLocale(locale, '查看影响', 'Review impact', '查看影響')}
+              </button>
+            </div>
+          ) : null}
+        </header>
+        {command.trim() ? (
+          <div className="work-os-command__status" role="status">
+            {previewStepIds.length
+              ? pickLocale(locale, `将高亮 ${previewStepIds.length} 个步骤。尚未进行任何更改。`, `${previewStepIds.length} Step will be highlighted. No changes have been made.`, `將醒目提示 ${previewStepIds.length} 個步驟。尚未進行任何變更。`)
+              : pickLocale(locale, '没有匹配到步骤。请使用步骤名称或角色。', 'No Step matched. Use a Step name or role.', '沒有符合的步驟。請使用步驟名稱或角色。')}
+          </div>
+        ) : null}
+        {data.detailLoading ? (
+          <div className="work-os-detail-state" role="status"><RotateCcw className="is-spinning" /><strong>{pickLocale(locale, '正在载入工作图…', 'Loading the Work Graph…', '正在載入工作圖…')}</strong></div>
+        ) : data.detailError ? (
+          <div className="work-os-detail-state is-error" role="alert"><CircleAlert /><strong>{pickLocale(locale, '无法载入这项工作的详情。', 'This Work detail could not be loaded.', '無法載入這項工作的詳情。')}</strong><button type="button" onClick={data.retryDetail}>{pickLocale(locale, '重试', 'Try again', '重試')}</button></div>
+        ) : data.detail ? (
+          <>
+            <section className="work-os-work-head">
+              <div><span>{data.inbox?.items.find((item) => item.task_head_id === data.detail?.task.task_head_id)?.project_name ?? pickLocale(locale, '项目', 'Project', '項目')}</span><h1>{data.detail.task.title}</h1></div>
+              <span className={`work-os-status tone-${stateTone(data.detail.task.attention_state || data.detail.task.execution_state)}`}>{attentionLabel(data.detail.task, locale)}</span>
+            </section>
+            <div className="work-os-tabs" role="tablist" aria-label={pickLocale(locale, '工作视图', 'Work views', '工作檢視')}>
+              {(['overview', 'canvas', 'evidence'] as WorkView[]).map((item) => (
+                <button key={item} type="button" role="tab" aria-selected={view === item} onClick={() => setView(item)}>
+                  {item === 'overview' ? pickLocale(locale, '概览', 'Overview', '概覽') : item === 'canvas' ? pickLocale(locale, '画布', 'Canvas', '畫布') : pickLocale(locale, '证据', 'Evidence', '證據')}
+                </button>
+              ))}
+            </div>
+            <div className="work-os-workspace">
+              <section className="work-os-stage">
+                {view === 'overview' ? <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} /> : null}
+                {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} onSelectStep={setSelectedStepId} compact={compact} /> : null}
+                {view === 'evidence' ? <EvidencePack detail={data.detail} locale={locale} /> : null}
+              </section>
+              <Inspector detail={data.detail} step={selectedStep} locale={locale} />
+            </div>
+          </>
+        ) : (
+          <div className="work-os-detail-state"><LayoutDashboard /><strong>{pickLocale(locale, '从队列中选择一项工作。', 'Select a Work item from the queue.', '從佇列中選擇一項工作。')}</strong><span>{pickLocale(locale, '目标、执行路径和证据会显示在这里。', 'Its objective, execution path, and evidence will appear here.', '目標、執行路徑和證據會顯示在這裡。')}</span></div>
+        )}
+      </main>
+    </div>
+  );
+}
