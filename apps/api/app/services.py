@@ -41,6 +41,8 @@ ALLOWED_JOB_KINDS = {
     "file_rename",
     "file_transfer_prepare",
     "file_transfer_apply",
+    "workspace_snapshot_prepare",
+    "workspace_snapshot_apply",
 }
 TIMELINE_ACTIVITY_SKEW_TOLERANCE = timedelta(hours=14)
 EMPTY_ACTIVITY_SUMMARIES = {"", "当前空闲"}

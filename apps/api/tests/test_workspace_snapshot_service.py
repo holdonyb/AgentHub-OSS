@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from agenthub_protocol.workspace_snapshot import SnapshotObject, SnapshotObjectObservation
 from app.core.database import Base, create_db_engine, create_session_local
+from app.core.file_transfer_cleanup import cleanup_expired_file_transfers
 from app.core.work_graph import canonical_sha256
 from app.models import (
     AgentTask,
@@ -23,6 +24,7 @@ from app.models import (
     RuntimeInstance,
     Space,
     WorkProject,
+    WorkHandoff,
     WorkTaskHead,
     WorkTaskRevision,
     Worker,
@@ -44,9 +46,11 @@ from app.work_graph_service import (
 )
 from app.workspace_graph_service import (
     AcknowledgeWorkspaceSnapshotCommand,
+    AllocateWorkspaceSnapshotTransfersCommand,
     BindWorkspaceCommand,
     CreateRepositoryRefCommand,
     RegisterWorkspaceSnapshotCommand,
+    WorkspaceSnapshotTransferSpec,
     WorkspaceGraphActor,
     WorkspaceGraphService,
     WorkspaceGraphServiceError,
@@ -112,6 +116,9 @@ def snapshot_session_factory(tmp_path: Path) -> sessionmaker[Session]:
                     os="linux",
                     token_hash="source-hash",
                     workspace_roots_json='["/srv/source"]',
+                    capabilities_json=(
+                        '{"file_transfer_v2":true,"workspace_snapshot_v1":true}'
+                    ),
                 ),
                 Worker(
                     id="wrk-receiver-row",
@@ -121,6 +128,9 @@ def snapshot_session_factory(tmp_path: Path) -> sessionmaker[Session]:
                     os="linux",
                     token_hash="receiver-hash",
                     workspace_roots_json='["/srv/receiver"]',
+                    capabilities_json=(
+                        '{"file_transfer_v2":true,"workspace_snapshot_v1":true}'
+                    ),
                 ),
             )
         )
@@ -172,7 +182,12 @@ def snapshot_session_factory(tmp_path: Path) -> sessionmaker[Session]:
         engine.dispose()
 
 
-def _prepare_graph(db: Session):
+def _prepare_graph(
+    db: Session,
+    *,
+    handoff_workspace_context: dict[str, object] | None = None,
+    handoff_receiver_worker: str | None = RECEIVER.actor_id,
+):
     workspace = WorkspaceGraphService(db)
     repository = workspace.create_repository_ref(
         WorkspaceGraphActor(SPACE_ID, "user", "usr-operator"),
@@ -304,20 +319,95 @@ def _prepare_graph(db: Session):
             [],
             [],
             [checkpoint.checkpoint_id],
-            {
+            handoff_workspace_context
+            if handoff_workspace_context is not None
+            else {
                 "repository_ref_id": repository.repository_ref_id,
+                "source_workspace_binding_id": source_binding.workspace_binding_id,
+                "receiver_workspace_binding_id": receiver_binding.workspace_binding_id,
                 "workspace_snapshot_required": True,
             },
             "reviewer",
             {"mode": "read_only"},
             ["review"],
-            RECEIVER.actor_id,
+            handoff_receiver_worker,
             None,
             None,
             "work-handoff.v1",
         ),
     )
     return repository, source_binding, receiver_binding, link, handoff
+
+
+def test_cross_worker_handoff_queues_snapshot_producer_on_source_binding(
+    snapshot_session_factory: sessionmaker[Session],
+) -> None:
+    with snapshot_session_factory() as db:
+        repository, source_binding, _receiver_binding, link, handoff = _prepare_graph(db)
+        job = db.scalar(
+            select(Job).where(Job.kind == "workspace_snapshot_prepare")
+        )
+
+        assert job is not None
+        assert job.worker_id == SOURCE.actor_id
+        assert job.workspace_root == "/srv/source/agenthub"
+        assert json.loads(job.payload_json) == {
+            "project_id": PROJECT_ID,
+            "repository_ref_id": repository.repository_ref_id,
+            "source_workspace_binding_id": source_binding.workspace_binding_id,
+            "receiver_workspace_binding_id": _receiver_binding.workspace_binding_id,
+            "handoff_id": handoff.handoff_id,
+            "source_execution_link_id": link.execution_link_id,
+            "expected_version": source_binding.version,
+            "base_commit": BASE_COMMIT,
+        }
+
+
+def test_cross_worker_handoff_fails_closed_for_legacy_receiver(
+    snapshot_session_factory: sessionmaker[Session],
+) -> None:
+    with snapshot_session_factory() as db:
+        receiver = db.scalar(
+            select(Worker).where(Worker.worker_id == RECEIVER.actor_id)
+        )
+        assert receiver is not None
+        receiver.capabilities_json = '{"file_transfer_v2":true}'
+        db.flush()
+
+        with pytest.raises(
+            WorkGraphServiceError,
+            match="WORK_GRAPH_WORKSPACE_SNAPSHOT_UNSUPPORTED",
+        ):
+            _prepare_graph(db)
+
+
+@pytest.mark.parametrize(
+    ("workspace_context", "receiver_worker"),
+    [
+        ({}, RECEIVER.actor_id),
+        ({"workspace_snapshot_required": True}, None),
+    ],
+)
+def test_unroutable_cross_worker_handoff_is_rejected_before_persistence(
+    snapshot_session_factory: sessionmaker[Session],
+    workspace_context: dict[str, object],
+    receiver_worker: str | None,
+) -> None:
+    with snapshot_session_factory() as db:
+        with pytest.raises(
+            WorkGraphServiceError,
+            match="WORK_GRAPH_WORKSPACE_ROUTE_REQUIRED",
+        ):
+            _prepare_graph(
+                db,
+                handoff_workspace_context=workspace_context,
+                handoff_receiver_worker=receiver_worker,
+            )
+
+        assert db.scalar(select(WorkHandoff)) is None
+        assert db.scalar(
+            select(Job).where(Job.kind == "workspace_snapshot_prepare")
+        ) is None
 
 
 def _ready_transfer(
@@ -369,6 +459,119 @@ def _register_command(repository, source_binding, link, handoff, transfer: FileT
     )
 
 
+def test_allocate_snapshot_transfers_is_worker_bound_and_exactly_replayable(
+    snapshot_session_factory: sessionmaker[Session],
+) -> None:
+    with snapshot_session_factory() as db:
+        repository, source_binding, _receiver_binding, link, handoff = _prepare_graph(db)
+        command = AllocateWorkspaceSnapshotTransfersCommand(
+            mutation_id="snapshot-transfer-allocation",
+            project_id=PROJECT_ID,
+            repository_ref_id=repository.repository_ref_id,
+            source_workspace_binding_id=source_binding.workspace_binding_id,
+            handoff_id=handoff.handoff_id,
+            source_execution_link_id=link.execution_link_id,
+            expected_version=source_binding.version,
+            objects=(
+                WorkspaceSnapshotTransferSpec(
+                    capture_id="commit-bundle",
+                    kind="commit_bundle",
+                    sha256="c" * 64,
+                    size_bytes=128,
+                ),
+            ),
+        )
+
+        result = WorkspaceGraphService(db).allocate_workspace_snapshot_transfers(
+            SOURCE, command
+        )
+        replay = WorkspaceGraphService(db).allocate_workspace_snapshot_transfers(
+            SOURCE, command
+        )
+        db.commit()
+
+        assert replay == result
+        assert result.handoff_id == handoff.handoff_id
+        assert len(result.objects) == 1
+        allocated = result.objects[0]
+        assert allocated.capture_id == "commit-bundle"
+        assert allocated.status == "queued"
+        assert allocated.sha256 == ""
+        assert allocated.size_bytes is None
+        transfer = db.scalar(
+            select(FileTransfer).where(
+                FileTransfer.transfer_id == allocated.transfer_id
+            )
+        )
+        assert transfer is not None
+        assert transfer.worker_id == SOURCE.actor_id
+        assert transfer.workspace_root == "/srv/source/agenthub"
+        assert transfer.direction == "download"
+        assert transfer.status == "queued"
+        transfer.expires_at = utcnow() - timedelta(seconds=1)
+        renewed = WorkspaceGraphService(
+            db, transfer_ttl_seconds=120
+        ).allocate_workspace_snapshot_transfers(SOURCE, command)
+        assert renewed.objects[0].status == "queued"
+        assert transfer.expires_at > utcnow() + timedelta(seconds=100)
+        transfer.status = "ready"
+        transfer.sha256 = "c" * 64
+        transfer.size_bytes = 128
+        db.flush()
+        ready_replay = WorkspaceGraphService(
+            db
+        ).allocate_workspace_snapshot_transfers(SOURCE, command)
+        assert ready_replay.objects[0].status == "ready"
+        assert ready_replay.objects[0].sha256 == "c" * 64
+        assert ready_replay.objects[0].size_bytes == 128
+
+        changed = AllocateWorkspaceSnapshotTransfersCommand(
+            **{
+                **command.__dict__,
+                "objects": (
+                    WorkspaceSnapshotTransferSpec(
+                        capture_id="commit-bundle",
+                        kind="commit_bundle",
+                        sha256="d" * 64,
+                        size_bytes=128,
+                    ),
+                ),
+            }
+        )
+        with pytest.raises(
+            WorkspaceGraphServiceError, match="WORKSPACE_MUTATION_ID_REUSED"
+        ):
+            WorkspaceGraphService(db).allocate_workspace_snapshot_transfers(
+                SOURCE, changed
+            )
+
+
+def test_allocate_snapshot_transfers_rejects_the_wrong_source_worker(
+    snapshot_session_factory: sessionmaker[Session],
+) -> None:
+    with snapshot_session_factory() as db:
+        repository, source_binding, _receiver_binding, link, handoff = _prepare_graph(db)
+        command = AllocateWorkspaceSnapshotTransfersCommand(
+            "snapshot-transfer-wrong-worker",
+            PROJECT_ID,
+            repository.repository_ref_id,
+            source_binding.workspace_binding_id,
+            handoff.handoff_id,
+            link.execution_link_id,
+            source_binding.version,
+            (
+                WorkspaceSnapshotTransferSpec(
+                    "commit-bundle", "commit_bundle", "c" * 64, 128
+                ),
+            ),
+        )
+
+        with pytest.raises(WorkspaceGraphServiceError, match="WORKSPACE_WRONG_WORKER"):
+            WorkspaceGraphService(db).allocate_workspace_snapshot_transfers(
+                RECEIVER, command
+            )
+
+
 def test_register_snapshot_requires_ready_hash_verified_source_transfer(
     snapshot_session_factory: sessionmaker[Session], tmp_path: Path
 ) -> None:
@@ -379,6 +582,9 @@ def test_register_snapshot_requires_ready_hash_verified_source_transfer(
 
         result = WorkspaceGraphService(db).register_workspace_snapshot(SOURCE, command)
         replay = WorkspaceGraphService(db).register_workspace_snapshot(SOURCE, command)
+        receiver_job = db.scalar(
+            select(Job).where(Job.kind == "workspace_snapshot_apply")
+        )
         db.commit()
 
     assert replay == result
@@ -386,6 +592,19 @@ def test_register_snapshot_requires_ready_hash_verified_source_transfer(
         result.canonical_manifest_json.encode("utf-8")
     ).hexdigest()
     assert "/srv/source" not in result.canonical_manifest_json
+    assert receiver_job is not None
+    assert receiver_job.worker_id == RECEIVER.actor_id
+    assert receiver_job.workspace_root == "/srv/receiver/agenthub"
+    assert json.loads(receiver_job.payload_json) == {
+        "project_id": PROJECT_ID,
+        "snapshot_id": result.snapshot_id,
+        "snapshot_version": result.version,
+        "handoff_id": handoff.handoff_id,
+        "handoff_envelope_sha256": handoff.envelope_sha256,
+        "receiver_workspace_binding_id": receiver_binding.workspace_binding_id,
+        "base_commit": BASE_COMMIT,
+        "acknowledge_handoff": True,
+    }
 
     with snapshot_session_factory() as db:
         stored = db.scalar(
@@ -749,6 +968,79 @@ def test_receiver_can_pull_only_the_objects_of_its_bound_handoff(
                 receiver_binding.workspace_binding_id,
                 snapshot.version,
             )
+
+
+def test_pending_snapshot_protects_and_refreshes_expired_transfer(
+    snapshot_session_factory: sessionmaker[Session], tmp_path: Path
+) -> None:
+    with snapshot_session_factory() as db:
+        repository, source_binding, receiver_binding, link, handoff = _prepare_graph(db)
+        transfer, _content = _ready_transfer(db, tmp_path)
+        snapshot = WorkspaceGraphService(db).register_workspace_snapshot(
+            SOURCE,
+            _register_command(repository, source_binding, link, handoff, transfer),
+        )
+        transfer.expires_at = utcnow() - timedelta(seconds=1)
+        db.flush()
+
+        assert cleanup_expired_file_transfers(db, storage_dir=tmp_path) == 0
+        assert transfer.status == "ready"
+        assert Path(transfer.temp_path).is_file()
+
+        before_pull = utcnow()
+        plan = WorkspaceGraphService(
+            db, transfer_ttl_seconds=120
+        ).get_workspace_snapshot_pull_objects(
+            RECEIVER,
+            snapshot.snapshot_id,
+            receiver_binding.workspace_binding_id,
+            snapshot.version,
+        )
+        assert [item.transfer_id for item in plan.objects] == [transfer.transfer_id]
+        assert transfer.expires_at > before_pull + timedelta(seconds=100)
+
+        WorkspaceGraphService(db).acknowledge_workspace_snapshot(
+            RECEIVER,
+            AcknowledgeWorkspaceSnapshotCommand(
+                "snapshot-retention-receipt",
+                PROJECT_ID,
+                snapshot.snapshot_id,
+                handoff.handoff_id,
+                receiver_binding.workspace_binding_id,
+                snapshot.version,
+                snapshot.manifest_sha256,
+                BASE_COMMIT,
+                (
+                    SnapshotObjectObservation(
+                        object_id=transfer.transfer_id,
+                        sha256=transfer.sha256,
+                        size_bytes=transfer.size_bytes,
+                        complete=True,
+                    ),
+                ),
+            ),
+        )
+        transfer.expires_at = utcnow() - timedelta(seconds=1)
+        db.flush()
+
+        assert cleanup_expired_file_transfers(db, storage_dir=tmp_path) == 0
+        apply_job = db.scalar(
+            select(Job).where(
+                Job.kind == "workspace_snapshot_apply",
+                Job.status == "queued",
+            )
+        )
+        assert apply_job is not None
+        apply_payload = json.loads(apply_job.payload_json)
+        apply_payload["_snapshot_retry_attempt"] = 5
+        apply_job.payload_json = json.dumps(apply_payload)
+        apply_job.status = "failed"
+        apply_job.completed_at = utcnow()
+        db.flush()
+
+        assert cleanup_expired_file_transfers(db, storage_dir=tmp_path) == 1
+        assert transfer.status == "expired"
+        assert not Path(transfer.temp_path).is_file()
 
 
 def test_concurrent_snapshot_mutation_replay_converges_to_one_record(

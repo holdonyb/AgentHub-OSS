@@ -99,6 +99,7 @@ def test_macos_worker_advertises_streamed_file_transfer_capability() -> None:
     module = _load_main_module()
 
     assert module.discover_capabilities()["file_transfer_v2"] is True
+    assert module.discover_capabilities()["workspace_snapshot_v1"] is True
 
 
 def test_macos_heartbeat_keeps_tmux_as_capability_only() -> None:

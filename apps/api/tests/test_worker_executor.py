@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -8,7 +9,17 @@ import time
 
 import pytest
 
-from agenthub_worker import codex_app_server, codex_owner_bridge, executor
+from agenthub_protocol.workspace_snapshot import (
+    SnapshotObject,
+    build_workspace_snapshot_manifest,
+)
+
+from agenthub_worker import (
+    codex_app_server,
+    codex_owner_bridge,
+    executor,
+    workspace_materialization,
+)
 from agenthub_worker.executor import build_backend_command, build_session_start_command, execute_job
 
 
@@ -860,6 +871,320 @@ def test_file_transfer_prepare_streams_file_through_worker_client(tmp_path: Path
     assert client.calls[0][2] == "image/png"
     assert client.calls[0][3] == "preview.png"
     assert client.calls[0][4].endswith("Z")
+
+
+def test_workspace_snapshot_prepare_captures_uploads_and_registers_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_commit = "a" * 40
+    head_commit = "b" * 40
+    report_sha = hashlib.sha256(b"report").hexdigest()
+    commit_sha = hashlib.sha256(b"commit").hexdigest()
+    patch_sha = hashlib.sha256(b"patch").hexdigest()
+
+    def fake_capture(*, source: Path, output_dir: Path, base_commit: str):
+        output_dir.mkdir()
+        commit = output_dir / "commit.bundle"
+        patch = output_dir / "working.patch"
+        report = output_dir / "report.blob"
+        commit.write_bytes(b"commit")
+        patch.write_bytes(b"patch")
+        report.write_bytes(b"report")
+        return workspace_materialization.WorkspaceSnapshotCaptureResult(
+            source,
+            output_dir,
+            base_commit,
+            head_commit,
+            (
+                workspace_materialization.CapturedWorkspaceSnapshotObject(
+                    "commit-bundle", "commit_bundle", commit, commit_sha, 6
+                ),
+                workspace_materialization.CapturedWorkspaceSnapshotObject(
+                    "working-tree-patch", "patch_bundle", patch, patch_sha, 5
+                ),
+                workspace_materialization.CapturedWorkspaceSnapshotObject(
+                    "untracked-report",
+                    "untracked_file",
+                    report,
+                    report_sha,
+                    6,
+                    "reports/result.txt",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(
+        executor, "capture_workspace_snapshot", fake_capture, raising=False
+    )
+
+    class SnapshotClient:
+        def __init__(self) -> None:
+            self.file_refs: list[dict] = []
+            self.allocations: list[dict] = []
+            self.uploads: list[tuple[str, bytes]] = []
+            self.registrations: list[dict] = []
+
+        def capture_workspace_file_ref(self, project_id: str, payload: dict) -> dict:
+            assert project_id == "project-1"
+            self.file_refs.append(payload)
+            return {"file_ref_id": "frf-report"}
+
+        def allocate_workspace_snapshot_transfers(
+            self, project_id: str, payload: dict
+        ) -> dict:
+            assert project_id == "project-1"
+            self.allocations.append(payload)
+            return {
+                "objects": [
+                    {
+                        "capture_id": "commit-bundle",
+                        "transfer_id": "xfr-commit",
+                        "status": "ready",
+                        "sha256": commit_sha,
+                        "size_bytes": 6,
+                    },
+                    {
+                        "capture_id": "working-tree-patch",
+                        "transfer_id": "xfr-patch",
+                        "status": "queued",
+                        "sha256": "",
+                        "size_bytes": None,
+                    },
+                    {
+                        "capture_id": "untracked-report",
+                        "transfer_id": "xfr-report",
+                        "status": "queued",
+                        "sha256": "",
+                        "size_bytes": None,
+                    },
+                ]
+            }
+
+        def upload_transfer(
+            self,
+            transfer_id: str,
+            path: Path,
+            *,
+            content_type: str,
+            filename: str,
+            modified_at: str,
+        ) -> dict:
+            del content_type, filename, modified_at
+            self.uploads.append((transfer_id, path.read_bytes()))
+            return {
+                "transfer_id": transfer_id,
+                "status": "ready",
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "size_bytes": path.stat().st_size,
+            }
+
+        def register_workspace_snapshot(self, project_id: str, payload: dict) -> dict:
+            assert project_id == "project-1"
+            self.registrations.append(payload)
+            return {"snapshot_id": "snapshot-1", "manifest_sha256": "f" * 64}
+
+    client = SnapshotClient()
+    result = execute_job(
+        {
+            "job_id": "job-snapshot-prepare",
+            "kind": "workspace_snapshot_prepare",
+            "workspace_root": str(tmp_path),
+            "payload": {
+                "project_id": "project-1",
+                "repository_ref_id": "repository-1",
+                "source_workspace_binding_id": "binding-source",
+                "handoff_id": "handoff-1",
+                "source_execution_link_id": "execution-link-1",
+                "expected_version": 1,
+                "base_commit": base_commit,
+            },
+        },
+        client=client,
+    )
+
+    assert json.loads(result) == {
+        "manifest_sha256": "f" * 64,
+        "snapshot_id": "snapshot-1",
+    }
+    assert len(client.file_refs) == 1
+    assert client.file_refs[0]["mutation_id"].endswith(":file:untracked-report")
+    assert client.allocations[0]["objects"][2]["file_ref_id"] == "frf-report"
+    assert client.uploads == [("xfr-patch", b"patch"), ("xfr-report", b"report")]
+    registered = client.registrations[0]
+    assert registered["mutation_id"] == "job-snapshot-prepare:register"
+    assert [item["object_id"] for item in registered["objects"]] == [
+        "xfr-commit",
+        "xfr-patch",
+        "xfr-report",
+    ]
+
+
+def test_workspace_snapshot_apply_restores_receipts_and_acknowledges_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"commit bundle"
+    digest = hashlib.sha256(content).hexdigest()
+    envelope = build_workspace_snapshot_manifest(
+        repository_ref_id="repository-1",
+        remote_fingerprint="d" * 64,
+        base_commit="a" * 40,
+        head_commit="b" * 40,
+        source_execution_link_id="execution-link-1",
+        objects=(
+            SnapshotObject(
+                object_id="xfr-commit",
+                kind="commit_bundle",
+                sha256=digest,
+                size_bytes=len(content),
+            ),
+        ),
+    )
+    restored: list[dict] = []
+
+    def fake_restore(**kwargs):
+        restored.append(
+            {
+                "destination": kwargs["destination"],
+                "objects": {
+                    object_id: path.read_bytes()
+                    for object_id, path in kwargs["object_paths"].items()
+                },
+            }
+        )
+        return workspace_materialization.WorkspaceSnapshotRestoreResult(
+            kwargs["destination"], envelope.manifest_sha256, envelope.head_commit, 1
+        )
+
+    monkeypatch.setattr(
+        executor, "restore_workspace_snapshot", fake_restore, raising=False
+    )
+
+    class ReceiverClient:
+        def __init__(self) -> None:
+            self.snapshot_receipts: list[dict] = []
+            self.handoff_receipts: list[dict] = []
+
+        def get_workspace_snapshot_pull_tickets(
+            self, snapshot_id: str, binding_id: str, version: int
+        ) -> dict:
+            assert (snapshot_id, binding_id, version) == (
+                "snapshot-1",
+                "binding-receiver",
+                1,
+            )
+            return {
+                "canonical_manifest_json": envelope.canonical_json,
+                "manifest_sha256": envelope.manifest_sha256,
+                "objects": [
+                    {
+                        "object_id": "xfr-commit",
+                        "sha256": digest,
+                        "size_bytes": len(content),
+                        "download_url": (
+                            "/api/workspaces/files/transfers/xfr-commit/"
+                            "download?expires=1&signature=signed"
+                        ),
+                    }
+                ],
+            }
+
+        def get_workspace_snapshot_object_pull_ticket(
+            self,
+            snapshot_id: str,
+            object_id: str,
+            binding_id: str,
+            version: int,
+        ) -> dict:
+            assert (snapshot_id, object_id, binding_id, version) == (
+                "snapshot-1",
+                "xfr-commit",
+                "binding-receiver",
+                1,
+            )
+            return {
+                "manifest_sha256": envelope.manifest_sha256,
+                "object": {
+                    "object_id": "xfr-commit",
+                    "sha256": digest,
+                    "size_bytes": len(content),
+                    "download_url": (
+                        "/api/workspaces/files/transfers/xfr-commit/"
+                        "download?expires=2&signature=fresh"
+                    ),
+                },
+            }
+
+        def download_workspace_snapshot_object(
+            self,
+            download_url: str,
+            destination: Path,
+            *,
+            expected_sha256: str,
+            expected_size_bytes: int,
+        ) -> dict:
+            assert "xfr-commit" in download_url
+            assert "signature=fresh" in download_url
+            assert expected_sha256 == digest
+            assert expected_size_bytes == len(content)
+            destination.write_bytes(content)
+            return {"sha256": digest, "size_bytes": len(content)}
+
+        def acknowledge_workspace_snapshot(
+            self, project_id: str, payload: dict
+        ) -> dict:
+            assert project_id == "project-1"
+            self.snapshot_receipts.append(payload)
+            return {"workspace_snapshot_receipt_id": "receipt-1"}
+
+        def acknowledge_work_handoff(self, handoff_id: str, payload: dict) -> dict:
+            assert handoff_id == "handoff-1"
+            self.handoff_receipts.append(payload)
+            return {"handoff_receipt_id": "handoff-receipt-1"}
+
+    client = ReceiverClient()
+    result = execute_job(
+        {
+            "job_id": "job-snapshot-apply",
+            "kind": "workspace_snapshot_apply",
+            "workspace_root": str(tmp_path),
+            "payload": {
+                "project_id": "project-1",
+                "snapshot_id": "snapshot-1",
+                "snapshot_version": 1,
+                "handoff_id": "handoff-1",
+                "handoff_envelope_sha256": "e" * 64,
+                "receiver_workspace_binding_id": "binding-receiver",
+                "base_commit": "a" * 40,
+            },
+        },
+        client=client,
+    )
+
+    assert json.loads(result) == {
+        "handoff_id": "handoff-1",
+        "manifest_sha256": envelope.manifest_sha256,
+        "snapshot_id": "snapshot-1",
+    }
+    assert len(restored) == 1
+    assert restored[0]["objects"]["xfr-commit"] == content
+    snapshot_receipt = client.snapshot_receipts[0]
+    assert snapshot_receipt["mutation_id"] == "job-snapshot-apply:snapshot-receipt"
+    assert snapshot_receipt["observations"] == [
+        {
+            "object_id": "xfr-commit",
+            "sha256": digest,
+            "size_bytes": len(content),
+            "complete": True,
+        }
+    ]
+    assert client.handoff_receipts[0] == {
+        "mutation_id": "job-snapshot-apply:handoff-ack",
+        "observed_envelope_sha256": "e" * 64,
+        "decision": "accepted",
+        "reason_classification": "workspace_snapshot_verified",
+        "receiver_runtime_id": None,
+        "receiver_runtime_generation": None,
+    }
 
 
 def test_file_transfer_prepare_requires_explicit_reveal_for_private_keys(tmp_path: Path) -> None:

@@ -280,6 +280,15 @@ def test_worker_client_requests_authorized_snapshot_pull_tickets(
 
         def get(self, url: str, **kwargs) -> httpx.Response:
             calls.append((url, kwargs))
+            if "/objects/" in url:
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", url),
+                    json={
+                        "manifest_sha256": envelope.manifest_sha256,
+                        "object": {"object_id": "bundle", "download_url": "/fresh"},
+                    },
+                )
             return httpx.Response(
                 200,
                 request=httpx.Request("GET", url),
@@ -313,6 +322,14 @@ def test_worker_client_requests_authorized_snapshot_pull_tickets(
         "receiver_workspace_binding_id": "binding-1",
         "expected_version": 1,
     }
+    fresh = client.get_workspace_snapshot_object_pull_ticket(
+        "snapshot-1", "bundle", "binding-1", 1
+    )
+    assert fresh["object"]["download_url"] == "/fresh"
+    assert calls[1][0] == (
+        f"https://agenthub.example.com{prefix}/snapshots/snapshot-1/"
+        "objects/bundle/pull-ticket"
+    )
 
 
 @pytest.mark.parametrize(
@@ -322,7 +339,7 @@ def test_worker_client_requests_authorized_snapshot_pull_tickets(
         ("public_relay", "/api/worker/work-graph/v2"),
     ],
 )
-def test_worker_client_registers_and_acknowledges_workspace_snapshots(
+def test_worker_client_captures_allocates_registers_and_acknowledges_workspace_snapshots(
     monkeypatch, mode: str, prefix: str
 ) -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -350,15 +367,27 @@ def test_worker_client_registers_and_acknowledges_workspace_snapshots(
         mode=mode,  # type: ignore[arg-type]
     )
 
-    assert client.register_workspace_snapshot("project-1", {"mutation_id": "m1"}) == {
+    assert client.capture_workspace_file_ref(
+        "project-1", {"mutation_id": "m0"}
+    ) == {"ok": True}
+    assert client.allocate_workspace_snapshot_transfers(
+        "project-1", {"mutation_id": "m1"}
+    ) == {"ok": True}
+    assert client.register_workspace_snapshot("project-1", {"mutation_id": "m2"}) == {
         "ok": True
     }
     assert client.acknowledge_workspace_snapshot(
-        "project-1", {"mutation_id": "m2"}
+        "project-1", {"mutation_id": "m3"}
+    ) == {"ok": True}
+    assert client.acknowledge_work_handoff(
+        "handoff-1", {"mutation_id": "m4"}
     ) == {"ok": True}
     assert [url for url, _payload in calls] == [
+        f"https://agenthub.example.com{prefix}/projects/project-1/file-refs",
+        f"https://agenthub.example.com{prefix}/projects/project-1/snapshot-transfer-allocations",
         f"https://agenthub.example.com{prefix}/projects/project-1/snapshots",
         f"https://agenthub.example.com{prefix}/projects/project-1/snapshot-receipts",
+        f"https://agenthub.example.com{prefix}/handoffs/handoff-1/ack",
     ]
 
 

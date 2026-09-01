@@ -17,6 +17,8 @@ import tempfile
 import time
 from typing import Any, cast
 
+from agenthub_protocol.workspace_snapshot import parse_workspace_snapshot_manifest
+
 from agenthub_worker.codex_app_server import (
     read_codex_fast_mode,
     resolve_codex_executable,
@@ -42,7 +44,9 @@ from agenthub_worker.task_workspace import finalize_task_result, prepare_task_wo
 from agenthub_worker.workspace_materialization import (
     WorkspaceMaterializationMode,
     WorkspaceMaterializationRequest,
+    capture_workspace_snapshot,
     materialize_attempt_workspace,
+    restore_workspace_snapshot,
 )
 
 
@@ -415,6 +419,342 @@ def _execute_file_transfer_prepare(job: dict[str, Any], *, client: Any | None) -
         modified_at=_modified_at(target),
     )
     return _json_result(result)
+
+
+def _execute_workspace_snapshot_prepare(
+    job: dict[str, Any], *, client: Any | None
+) -> str:
+    required_methods = (
+        "capture_workspace_file_ref",
+        "allocate_workspace_snapshot_transfers",
+        "upload_transfer",
+        "register_workspace_snapshot",
+    )
+    if client is None or any(
+        not callable(getattr(client, method, None)) for method in required_methods
+    ):
+        raise ValueError("Worker client does not support workspace snapshots")
+    payload = _payload(job)
+    required = {
+        name: str(payload.get(name) or "").strip()
+        for name in (
+            "project_id",
+            "repository_ref_id",
+            "source_workspace_binding_id",
+            "handoff_id",
+            "source_execution_link_id",
+            "base_commit",
+        )
+    }
+    if any(not value for value in required.values()):
+        raise ValueError("Workspace snapshot job identity is incomplete")
+    expected_version = payload.get("expected_version")
+    if type(expected_version) is not int or expected_version < 1:
+        raise ValueError("Workspace snapshot version is invalid")
+    job_id = str(job.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("Workspace snapshot job id is required")
+    source = _workspace_root(job)
+
+    with tempfile.TemporaryDirectory(prefix="agenthub-snapshot-") as temp_dir:
+        capture = capture_workspace_snapshot(
+            source=source,
+            output_dir=Path(temp_dir) / "capture",
+            base_commit=required["base_commit"],
+        )
+        file_ref_ids: dict[str, str] = {}
+        for item in capture.objects:
+            if item.kind != "untracked_file":
+                continue
+            response = client.capture_workspace_file_ref(
+                required["project_id"],
+                {
+                    "mutation_id": f"{job_id}:file:{item.capture_id}",
+                    "repository_ref_id": required["repository_ref_id"],
+                    "workspace_binding_id": required[
+                        "source_workspace_binding_id"
+                    ],
+                    "expected_version": expected_version,
+                    "relative_path": item.relative_path,
+                    "captured_base_commit": capture.base_commit,
+                    "expected_sha256": item.sha256,
+                    "observed_sha256": item.sha256,
+                    "byte_size": item.size_bytes,
+                    "producer_kind": "attempt",
+                    "producer_id": required["source_execution_link_id"],
+                },
+            )
+            file_ref_id = str(response.get("file_ref_id") or "").strip()
+            if not file_ref_id:
+                raise ValueError("Workspace snapshot FileRef response is invalid")
+            file_ref_ids[item.capture_id] = file_ref_id
+
+        allocation_payload = {
+            "mutation_id": f"{job_id}:allocate",
+            "repository_ref_id": required["repository_ref_id"],
+            "source_workspace_binding_id": required["source_workspace_binding_id"],
+            "handoff_id": required["handoff_id"],
+            "source_execution_link_id": required["source_execution_link_id"],
+            "expected_version": expected_version,
+            "objects": [
+                {
+                    "capture_id": item.capture_id,
+                    "kind": item.kind,
+                    "sha256": item.sha256,
+                    "size_bytes": item.size_bytes,
+                    **(
+                        {
+                            "relative_path": item.relative_path,
+                            "file_ref_id": file_ref_ids[item.capture_id],
+                        }
+                        if item.kind == "untracked_file"
+                        else {}
+                    ),
+                }
+                for item in capture.objects
+            ],
+        }
+        allocation = client.allocate_workspace_snapshot_transfers(
+            required["project_id"], allocation_payload
+        )
+        allocated_items = allocation.get("objects")
+        if not isinstance(allocated_items, list):
+            raise ValueError("Workspace snapshot transfer allocation is invalid")
+        allocated_by_capture: dict[str, dict[str, Any]] = {}
+        for allocated in allocated_items:
+            if not isinstance(allocated, dict):
+                raise ValueError("Workspace snapshot transfer allocation is invalid")
+            capture_id = str(allocated.get("capture_id") or "").strip()
+            if not capture_id or capture_id in allocated_by_capture:
+                raise ValueError("Workspace snapshot transfer allocation is invalid")
+            allocated_by_capture[capture_id] = allocated
+        if set(allocated_by_capture) != {item.capture_id for item in capture.objects}:
+            raise ValueError("Workspace snapshot transfer allocation is invalid")
+
+        registered_objects: list[dict[str, Any]] = []
+        for item in capture.objects:
+            allocated = allocated_by_capture[item.capture_id]
+            transfer_id = str(allocated.get("transfer_id") or "").strip()
+            if not transfer_id:
+                raise ValueError("Workspace snapshot transfer allocation is invalid")
+            status = str(allocated.get("status") or "").strip()
+            if status == "ready":
+                if (
+                    allocated.get("sha256") != item.sha256
+                    or allocated.get("size_bytes") != item.size_bytes
+                ):
+                    raise ValueError("Workspace snapshot ready transfer does not match capture")
+            elif status == "queued":
+                uploaded = client.upload_transfer(
+                    transfer_id,
+                    item.path,
+                    content_type="application/octet-stream",
+                    filename=item.path.name,
+                    modified_at=_modified_at(item.path),
+                )
+                if (
+                    uploaded.get("status") != "ready"
+                    or uploaded.get("sha256") != item.sha256
+                    or uploaded.get("size_bytes") != item.size_bytes
+                ):
+                    raise ValueError("Workspace snapshot upload does not match capture")
+            else:
+                raise ValueError("Workspace snapshot transfer is not uploadable")
+            registered_objects.append(
+                {
+                    "object_id": transfer_id,
+                    "kind": item.kind,
+                    "sha256": item.sha256,
+                    "size_bytes": item.size_bytes,
+                    **(
+                        {
+                            "relative_path": item.relative_path,
+                            "file_ref_id": file_ref_ids[item.capture_id],
+                        }
+                        if item.kind == "untracked_file"
+                        else {}
+                    ),
+                }
+            )
+
+        registered = client.register_workspace_snapshot(
+            required["project_id"],
+            {
+                "mutation_id": f"{job_id}:register",
+                "repository_ref_id": required["repository_ref_id"],
+                "source_workspace_binding_id": required[
+                    "source_workspace_binding_id"
+                ],
+                "handoff_id": required["handoff_id"],
+                "source_execution_link_id": required["source_execution_link_id"],
+                "expected_version": expected_version,
+                "base_commit": capture.base_commit,
+                "head_commit": capture.head_commit,
+                "objects": registered_objects,
+            },
+        )
+        snapshot_id = str(registered.get("snapshot_id") or "").strip()
+        manifest_sha256 = str(registered.get("manifest_sha256") or "").strip()
+        if not snapshot_id or len(manifest_sha256) != 64:
+            raise ValueError("Workspace snapshot registration response is invalid")
+        return _json_result(
+            {
+                "snapshot_id": snapshot_id,
+                "manifest_sha256": manifest_sha256,
+            }
+        )
+
+
+def _execute_workspace_snapshot_apply(
+    job: dict[str, Any], *, client: Any | None
+) -> str:
+    required_methods = (
+        "get_workspace_snapshot_pull_tickets",
+        "get_workspace_snapshot_object_pull_ticket",
+        "download_workspace_snapshot_object",
+        "acknowledge_workspace_snapshot",
+        "acknowledge_work_handoff",
+    )
+    if client is None or any(
+        not callable(getattr(client, method, None)) for method in required_methods
+    ):
+        raise ValueError("Worker client does not support workspace snapshots")
+    payload = _payload(job)
+    required = {
+        name: str(payload.get(name) or "").strip()
+        for name in (
+            "project_id",
+            "snapshot_id",
+            "handoff_id",
+            "handoff_envelope_sha256",
+            "receiver_workspace_binding_id",
+            "base_commit",
+        )
+    }
+    if any(not value for value in required.values()):
+        raise ValueError("Workspace snapshot job identity is incomplete")
+    snapshot_version = payload.get("snapshot_version")
+    if type(snapshot_version) is not int or snapshot_version < 1:
+        raise ValueError("Workspace snapshot version is invalid")
+    job_id = str(job.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("Workspace snapshot job id is required")
+    destination = _workspace_root(job)
+    pull = client.get_workspace_snapshot_pull_tickets(
+        required["snapshot_id"],
+        required["receiver_workspace_binding_id"],
+        snapshot_version,
+    )
+    try:
+        envelope = parse_workspace_snapshot_manifest(
+            pull["canonical_manifest_json"],
+            expected_manifest_sha256=pull["manifest_sha256"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Workspace snapshot pull contract is invalid") from exc
+    if envelope.base_commit != required["base_commit"]:
+        raise ValueError("Workspace snapshot base does not match receiver job")
+    ticket_items = pull.get("objects")
+    if not isinstance(ticket_items, list):
+        raise ValueError("Workspace snapshot pull contract is invalid")
+    tickets: dict[str, dict[str, Any]] = {}
+    for ticket in ticket_items:
+        if not isinstance(ticket, dict):
+            raise ValueError("Workspace snapshot pull contract is invalid")
+        object_id = str(ticket.get("object_id") or "").strip()
+        if not object_id or object_id in tickets:
+            raise ValueError("Workspace snapshot pull contract is invalid")
+        tickets[object_id] = ticket
+    expected_objects = {item.object_id: item for item in envelope.objects}
+    if set(tickets) != set(expected_objects):
+        raise ValueError("Workspace snapshot pull object set is invalid")
+
+    with tempfile.TemporaryDirectory(prefix="agenthub-snapshot-pull-") as temp_dir:
+        object_paths: dict[str, Path] = {}
+        observations: list[dict[str, Any]] = []
+        for index, item in enumerate(envelope.objects):
+            fresh_pull = client.get_workspace_snapshot_object_pull_ticket(
+                required["snapshot_id"],
+                item.object_id,
+                required["receiver_workspace_binding_id"],
+                snapshot_version,
+            )
+            if fresh_pull.get("manifest_sha256") != envelope.manifest_sha256:
+                raise ValueError("Workspace snapshot object pull contract is invalid")
+            ticket = fresh_pull.get("object")
+            if not isinstance(ticket, dict) or ticket.get("object_id") != item.object_id:
+                raise ValueError("Workspace snapshot object pull contract is invalid")
+            if (
+                ticket.get("sha256") != item.sha256
+                or ticket.get("size_bytes") != item.size_bytes
+            ):
+                raise ValueError("Workspace snapshot pull object metadata is invalid")
+            download_url = str(ticket.get("download_url") or "").strip()
+            if not download_url:
+                raise ValueError("Workspace snapshot pull ticket is invalid")
+            target = Path(temp_dir) / f"{index:04d}.snapshot-object"
+            observed = client.download_workspace_snapshot_object(
+                download_url,
+                target,
+                expected_sha256=item.sha256,
+                expected_size_bytes=item.size_bytes,
+            )
+            if (
+                observed.get("sha256") != item.sha256
+                or observed.get("size_bytes") != item.size_bytes
+            ):
+                raise ValueError("Workspace snapshot downloaded object is invalid")
+            object_paths[item.object_id] = target
+            observations.append(
+                {
+                    "object_id": item.object_id,
+                    "sha256": item.sha256,
+                    "size_bytes": item.size_bytes,
+                    "complete": True,
+                }
+            )
+        restore_workspace_snapshot(
+            envelope=envelope,
+            expected_manifest_sha256=envelope.manifest_sha256,
+            destination=destination,
+            object_paths=object_paths,
+        )
+        client.acknowledge_workspace_snapshot(
+            required["project_id"],
+            {
+                "mutation_id": f"{job_id}:snapshot-receipt",
+                "snapshot_id": required["snapshot_id"],
+                "handoff_id": required["handoff_id"],
+                "receiver_workspace_binding_id": required[
+                    "receiver_workspace_binding_id"
+                ],
+                "expected_version": snapshot_version,
+                "observed_manifest_sha256": envelope.manifest_sha256,
+                "receiver_base_commit": envelope.base_commit,
+                "observations": observations,
+            },
+        )
+        if payload.get("acknowledge_handoff") is not False:
+            client.acknowledge_work_handoff(
+                required["handoff_id"],
+                {
+                    "mutation_id": f"{job_id}:handoff-ack",
+                    "observed_envelope_sha256": required[
+                        "handoff_envelope_sha256"
+                    ],
+                    "decision": "accepted",
+                    "reason_classification": "workspace_snapshot_verified",
+                    "receiver_runtime_id": None,
+                    "receiver_runtime_generation": None,
+                },
+            )
+    return _json_result(
+        {
+            "snapshot_id": required["snapshot_id"],
+            "handoff_id": required["handoff_id"],
+            "manifest_sha256": envelope.manifest_sha256,
+        }
+    )
 
 
 def _execute_file_transfer_apply(job: dict[str, Any], *, client: Any | None) -> str:
@@ -2349,6 +2689,10 @@ def execute_job(
         return _execute_file_read(job)
     if kind == "file_transfer_prepare":
         return _execute_file_transfer_prepare(job, client=client)
+    if kind == "workspace_snapshot_prepare":
+        return _execute_workspace_snapshot_prepare(job, client=client)
+    if kind == "workspace_snapshot_apply":
+        return _execute_workspace_snapshot_apply(job, client=client)
     if kind == "file_transfer_apply":
         return _execute_file_transfer_apply(job, client=client)
     if kind == "file_write":

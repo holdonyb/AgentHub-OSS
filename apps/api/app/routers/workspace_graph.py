@@ -26,9 +26,11 @@ from app.schemas import (
     WorkspaceBindingCreateIn,
     WorkspaceSnapshotAcknowledgeIn,
     WorkspaceSnapshotRegisterIn,
+    WorkspaceSnapshotTransferAllocateIn,
 )
 from app.workspace_graph_service import (
     AcknowledgeWorkspaceSnapshotCommand,
+    AllocateWorkspaceSnapshotTransfersCommand,
     BindWorkspaceCommand,
     CaptureFileRefCommand,
     CreateRepositoryRefCommand,
@@ -36,6 +38,7 @@ from app.workspace_graph_service import (
     WorkspaceGraphActor,
     WorkspaceGraphService,
     WorkspaceGraphServiceError,
+    WorkspaceSnapshotTransferSpec,
 )
 
 
@@ -341,6 +344,60 @@ def capture_file_ref(
     return {"schema": "workspace-graph.file-ref.v1", **asdict(result)}
 
 
+@worker_router.post(
+    "/api/internal/work-graph/v2/projects/{project_id}/snapshot-transfer-allocations"
+)
+@worker_router.post(
+    "/api/worker/work-graph/v2/projects/{project_id}/snapshot-transfer-allocations"
+)
+def allocate_workspace_snapshot_transfers(
+    project_id: str,
+    payload: WorkspaceSnapshotTransferAllocateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    settings = request.app.state.settings
+    try:
+        result = WorkspaceGraphService(
+            db,
+            transfer_ttl_seconds=settings.file_transfer_ttl_seconds,
+            max_transfer_bytes=settings.max_file_transfer_bytes,
+        ).allocate_workspace_snapshot_transfers(
+            _actor(actor),
+            AllocateWorkspaceSnapshotTransfersCommand(
+                payload.mutation_id,
+                project_id,
+                payload.repository_ref_id,
+                payload.source_workspace_binding_id,
+                payload.handoff_id,
+                payload.source_execution_link_id,
+                payload.expected_version,
+                tuple(
+                    WorkspaceSnapshotTransferSpec(
+                        capture_id=item.capture_id,
+                        kind=item.kind,
+                        sha256=item.sha256,
+                        size_bytes=item.size_bytes,
+                        relative_path=item.relative_path,
+                        file_ref_id=item.file_ref_id,
+                    )
+                    for item in payload.objects
+                ),
+            ),
+        )
+        db.commit()
+    except WorkspaceGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return {
+        "schema": "workspace-graph.snapshot-transfer-allocation.v1",
+        "handoff_id": result.handoff_id,
+        "objects": [asdict(item) for item in result.objects],
+    }
+
+
 @worker_router.post("/api/internal/work-graph/v2/projects/{project_id}/snapshots")
 @worker_router.post("/api/worker/work-graph/v2/projects/{project_id}/snapshots")
 def register_workspace_snapshot(
@@ -448,14 +505,19 @@ def get_workspace_snapshot_pull_tickets(
 ):
     _require_api(request)
     try:
-        plan = WorkspaceGraphService(db).get_workspace_snapshot_pull_objects(
+        plan = WorkspaceGraphService(
+            db,
+            transfer_ttl_seconds=request.app.state.settings.file_transfer_ttl_seconds,
+        ).get_workspace_snapshot_pull_objects(
             _actor(actor),
             snapshot_id,
             receiver_workspace_binding_id,
             expected_version,
         )
     except WorkspaceGraphServiceError as error:
+        db.rollback()
         _raise_domain_error(error)
+    db.commit()
     tickets = []
     for item in plan.objects:
         transfer = (
@@ -484,6 +546,61 @@ def get_workspace_snapshot_pull_tickets(
         "canonical_manifest_json": plan.canonical_manifest_json,
         "manifest_sha256": plan.manifest_sha256,
         "objects": tickets,
+    }
+
+
+@worker_router.get(
+    "/api/internal/work-graph/v2/snapshots/{snapshot_id}/objects/{object_id}/pull-ticket"
+)
+@worker_router.get(
+    "/api/worker/work-graph/v2/snapshots/{snapshot_id}/objects/{object_id}/pull-ticket"
+)
+def get_workspace_snapshot_object_pull_ticket(
+    snapshot_id: str,
+    object_id: str,
+    receiver_workspace_binding_id: str,
+    expected_version: int,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    _require_api(request)
+    try:
+        plan = WorkspaceGraphService(
+            db,
+            transfer_ttl_seconds=request.app.state.settings.file_transfer_ttl_seconds,
+        ).get_workspace_snapshot_pull_objects(
+            _actor(actor),
+            snapshot_id,
+            receiver_workspace_binding_id,
+            expected_version,
+            object_id,
+        )
+    except WorkspaceGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    db.commit()
+    item = plan.objects[0]
+    transfer = (
+        db.query(FileTransfer)
+        .filter(
+            FileTransfer.space_id == actor.space_id,
+            FileTransfer.transfer_id == item.transfer_id,
+        )
+        .one()
+    )
+    return {
+        "schema": "workspace-graph.workspace-snapshot-object-pull.v1",
+        "snapshot_id": plan.snapshot_id,
+        "manifest_sha256": plan.manifest_sha256,
+        "object": {
+            "object_id": item.transfer_id,
+            "sha256": item.sha256,
+            "size_bytes": item.size_bytes,
+            **transfer_download_ticket(
+                transfer, request, use_transfer_expiry=True
+            ),
+        },
     }
 
 

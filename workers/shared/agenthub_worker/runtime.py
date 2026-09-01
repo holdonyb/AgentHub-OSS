@@ -82,6 +82,18 @@ class WorkerClient(Protocol):
 
     def download_transfer(self, transfer_id: str, destination: Path) -> dict[str, Any]: ...
 
+    def capture_workspace_file_ref(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]: ...
+
+    def allocate_workspace_snapshot_transfers(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]: ...
+
+    def acknowledge_work_handoff(
+        self, handoff_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]: ...
+
 
 class _RuntimeAwareClient:
     def __init__(self, runtime: "WorkerRuntime") -> None:

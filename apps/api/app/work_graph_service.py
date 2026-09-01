@@ -44,6 +44,8 @@ from app.models import (
     WorkTaskHead,
     WorkTaskRelation,
     WorkTaskRevision,
+    Worker,
+    WorkspaceBinding,
     WorkspaceSnapshot,
     WorkspaceSnapshotReceipt,
     new_id,
@@ -2750,6 +2752,89 @@ class WorkGraphService:
             ))
             if referenced_artifacts != artifact_ref_ids:
                 raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
+        workspace_context = (
+            command.workspace_context
+            if isinstance(command.workspace_context, dict)
+            else {}
+        )
+        receiver_worker = command.receiver_worker_selector
+        source_binding_id = workspace_context.get("source_workspace_binding_id")
+        receiver_binding_id = workspace_context.get("receiver_workspace_binding_id")
+        repository_ref_id = workspace_context.get("repository_ref_id")
+        snapshot_required = workspace_context.get("workspace_snapshot_required") is True
+        is_cross_worker = (
+            isinstance(receiver_worker, str)
+            and bool(receiver_worker)
+            and receiver_worker != actor.actor_id
+        )
+        if snapshot_required and not is_cross_worker:
+            raise WorkGraphServiceError("WORK_GRAPH_WORKSPACE_ROUTE_REQUIRED")
+        source_binding = None
+        if is_cross_worker:
+            if (
+                not isinstance(source_binding_id, str)
+                or not source_binding_id
+                or not isinstance(receiver_binding_id, str)
+                or not receiver_binding_id
+                or not isinstance(repository_ref_id, str)
+                or not repository_ref_id
+            ):
+                raise WorkGraphServiceError("WORK_GRAPH_WORKSPACE_ROUTE_REQUIRED")
+            source_binding = self.db.scalar(
+                select(WorkspaceBinding).where(
+                    WorkspaceBinding.space_id == actor.space_id,
+                    WorkspaceBinding.project_id == run.project_id,
+                    WorkspaceBinding.repository_ref_id == repository_ref_id,
+                    WorkspaceBinding.workspace_binding_id == source_binding_id,
+                    WorkspaceBinding.worker_id == actor.actor_id,
+                    WorkspaceBinding.state == "active",
+                )
+            )
+            if source_binding is None:
+                raise WorkGraphServiceError("WORK_GRAPH_WORKSPACE_BINDING_INVALID")
+            receiver_binding = self.db.scalar(
+                select(WorkspaceBinding).where(
+                    WorkspaceBinding.space_id == actor.space_id,
+                    WorkspaceBinding.project_id == run.project_id,
+                    WorkspaceBinding.repository_ref_id == repository_ref_id,
+                    WorkspaceBinding.workspace_binding_id == receiver_binding_id,
+                    WorkspaceBinding.worker_id == receiver_worker,
+                    WorkspaceBinding.state == "active",
+                )
+            )
+            if (
+                receiver_binding is None
+                or receiver_binding.remote_fingerprint
+                != source_binding.remote_fingerprint
+                or receiver_binding.observed_base_commit
+                != source_binding.observed_base_commit
+            ):
+                raise WorkGraphServiceError("WORK_GRAPH_WORKSPACE_BINDING_INVALID")
+            workers = {
+                worker.worker_id: worker
+                for worker in self.db.scalars(
+                    select(Worker).where(
+                        Worker.space_id == actor.space_id,
+                        Worker.worker_id.in_((actor.actor_id, receiver_worker)),
+                    )
+                )
+            }
+            for required_worker_id in (actor.actor_id, receiver_worker):
+                worker = workers.get(required_worker_id)
+                try:
+                    capabilities = (
+                        {} if worker is None else json.loads(worker.capabilities_json)
+                    )
+                except (TypeError, ValueError):
+                    capabilities = {}
+                if (
+                    not isinstance(capabilities, dict)
+                    or capabilities.get("file_transfer_v2") is not True
+                    or capabilities.get("workspace_snapshot_v1") is not True
+                ):
+                    raise WorkGraphServiceError(
+                        "WORK_GRAPH_WORKSPACE_SNAPSHOT_UNSUPPORTED"
+                    )
         envelope = {
             key: value for key, value in command.to_canonical_request().items()
             if not key.startswith("expected_")
@@ -2808,6 +2893,41 @@ class WorkGraphService:
             operation="create_handoff", request_sha256=request_sha256,
             result=result, target_type="handoff",
         )
+        if is_cross_worker:
+            assert source_binding is not None
+            assert isinstance(repository_ref_id, str)
+            snapshot_job_id = (
+                "job_"
+                + hashlib.sha256(
+                    f"workspace-snapshot:{handoff.handoff_id}".encode("utf-8")
+                ).hexdigest()[:32]
+            )
+            snapshot_payload = {
+                "project_id": run.project_id,
+                "repository_ref_id": repository_ref_id,
+                "source_workspace_binding_id": source_binding.workspace_binding_id,
+                "receiver_workspace_binding_id": receiver_binding.workspace_binding_id,
+                "handoff_id": handoff.handoff_id,
+                "source_execution_link_id": link.execution_link_id,
+                "expected_version": source_binding.version,
+                "base_commit": source_binding.observed_base_commit,
+            }
+            self.db.add(
+                Job(
+                    job_id=snapshot_job_id,
+                    space_id=actor.space_id,
+                    kind="workspace_snapshot_prepare",
+                    worker_id=actor.actor_id,
+                    workspace_root=source_binding.workspace_root,
+                    namespace="default",
+                    status="queued",
+                    payload_json=_canonical_json(
+                        snapshot_payload, self.limits.max_handoff_bytes
+                    )[0],
+                    created_by=actor.actor_id,
+                )
+            )
+            self.db.flush()
         write_event(
             self.db, space_id=actor.space_id, actor_type=actor.actor_class,
             actor_id=actor.actor_id, source_type="work_handoff",
@@ -2893,6 +3013,12 @@ class WorkGraphService:
                 WorkMutationReceipt.actor_class == "worker",
             )
         )
+        if (
+            handoff.receiver_worker_selector is None
+            and handoff_source is not None
+            and handoff_source.actor_id != actor.actor_id
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_WORKSPACE_ROUTE_REQUIRED")
         snapshot_required = snapshot_required or (
             handoff_source is not None
             and handoff_source.actor_id != actor.actor_id

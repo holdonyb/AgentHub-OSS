@@ -48,10 +48,12 @@
 - [x] Implement bounded transfer tickets using the existing worker pull model; do not open inbound Worker ports.
 - [x] Bind snapshot receipt and handoff acknowledgement to the exact manifest digest before a later scheduler may grant a lease.
 
-This task completes the protocol, persistence, API, pull, receipt, and receiver-restore
-primitives. Automatic producer capture, transfer allocation, and job/orchestrator wiring
-remain the next independently accepted slice; this checkpoint does not claim that the
-full cross-Worker loop runs without an explicit caller.
+The automatic slice is also complete: handoff creation queues a source capture job,
+snapshot registration queues the uniquely bound receiver restore job, internal jobs
+retry boundedly with exact mutation replay, pending snapshot objects survive ordinary
+transfer expiry, and capture fails on concurrent workspace drift. Agent/runtime identity
+assignment remains gated on the later Step Lease scheduler rather than being impersonated
+by the snapshot sidecar.
 
 ### Task 5: Compatibility and holistic acceptance
 

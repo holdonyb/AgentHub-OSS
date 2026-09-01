@@ -5,6 +5,56 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from conftest import auth_headers, bootstrap_owner, create_worker, login
+from app.models import Job
+
+
+def test_snapshot_jobs_retry_after_ack_loss_before_terminal_failure(
+    client: TestClient,
+) -> None:
+    bootstrap_owner(client)
+    worker = create_worker(client, "snapshot-retry-worker")
+    worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
+    with client.app.state.SessionLocal() as db:
+        db.add(
+            Job(
+                job_id="job-snapshot-retry",
+                space_id=worker["worker"]["space_id"],
+                kind="workspace_snapshot_prepare",
+                worker_id="snapshot-retry-worker",
+                workspace_root="E:/work/attempt",
+                status="queued",
+                payload_json='{"handoff_id":"who-retry"}',
+                created_by="worker-source",
+            )
+        )
+        db.commit()
+
+    for attempt in range(1, 6):
+        claimed = client.post(
+            "/api/internal/jobs/claim",
+            headers=worker_headers,
+            json={"worker_id": "snapshot-retry-worker"},
+        )
+        assert claimed.status_code == 200, claimed.text
+        assert claimed.json()["job"]["job_id"] == "job-snapshot-retry"
+        failed = client.post(
+            "/api/internal/jobs/job-snapshot-retry/fail",
+            headers=worker_headers,
+            json={
+                "worker_id": "snapshot-retry-worker",
+                "error_text": "simulated lost acknowledgement",
+            },
+        )
+        assert failed.status_code == 200, failed.text
+        expected_status = "queued" if attempt < 5 else "failed"
+        assert failed.json()["job"]["status"] == expected_status
+
+    empty = client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "snapshot-retry-worker"},
+    )
+    assert empty.status_code == 204, empty.text
 
 
 def test_discovered_timeline_is_queryable_and_updates_session_tail(client: TestClient) -> None:

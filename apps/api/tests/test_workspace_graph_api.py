@@ -182,6 +182,7 @@ def test_workspace_api_rejects_stale_digest_without_creating_file_ref(
 @pytest.mark.parametrize(
     "path",
     [
+        "/api/worker/work-graph/v2/projects/project/snapshot-transfer-allocations",
         "/api/worker/work-graph/v2/projects/project/snapshots",
         "/api/internal/work-graph/v2/projects/project/snapshot-receipts",
     ],

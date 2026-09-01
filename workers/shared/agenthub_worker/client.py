@@ -170,6 +170,34 @@ class AgentHubClient:
             raise ValueError("Workspace snapshot pull contract is invalid") from exc
         return payload
 
+    def get_workspace_snapshot_object_pull_ticket(
+        self,
+        snapshot_id: str,
+        object_id: str,
+        receiver_workspace_binding_id: str,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = (
+            f"{prefix}/snapshots/{quote(snapshot_id, safe='')}/objects/"
+            f"{quote(object_id, safe='')}/pull-ticket"
+        )
+        response = self._client.get(
+            f"{self.base_url}{path}",
+            params={
+                "receiver_workspace_binding_id": receiver_workspace_binding_id,
+                "expected_version": expected_version,
+            },
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("object"), dict):
+            raise ValueError("Workspace snapshot object pull contract is invalid")
+        return payload
+
     def register_workspace_snapshot(
         self, project_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
@@ -182,6 +210,33 @@ class AgentHubClient:
         result = response.json()
         return result if isinstance(result, dict) else {}
 
+    def capture_workspace_file_ref(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/projects/{quote(project_id, safe='')}/file-refs"
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def allocate_workspace_snapshot_transfers(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = (
+            f"{prefix}/projects/{quote(project_id, safe='')}"
+            "/snapshot-transfer-allocations"
+        )
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
     def acknowledge_workspace_snapshot(
         self, project_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
@@ -189,6 +244,18 @@ class AgentHubClient:
             "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
         )
         path = f"{prefix}/projects/{quote(project_id, safe='')}/snapshot-receipts"
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def acknowledge_work_handoff(
+        self, handoff_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/handoffs/{quote(handoff_id, safe='')}/ack"
         response = self._post(path, json=payload)
         response.raise_for_status()
         result = response.json()

@@ -111,6 +111,17 @@ def test_receiver_restores_commit_patch_and_untracked_file_atomically(
     assert (destination / "README.md").read_text(encoding="utf-8") == "committed\npatched\n"
     assert (destination / "reports" / "result.txt").read_text(encoding="utf-8") == "verified\n"
 
+    replay = workspace_materialization.restore_workspace_snapshot(
+        envelope=envelope,
+        expected_manifest_sha256=envelope.manifest_sha256,
+        destination=destination,
+        object_paths=object_paths,
+    )
+
+    assert replay == result
+    assert _git("rev-parse", "HEAD", cwd=destination) == envelope.head_commit
+    assert (destination / "README.md").read_text(encoding="utf-8") == "committed\npatched\n"
+
 
 def test_receiver_digest_failure_leaves_base_workspace_unchanged(tmp_path: Path) -> None:
     envelope, destination, object_paths = _snapshot_fixture(tmp_path)

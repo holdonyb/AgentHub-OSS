@@ -12,6 +12,10 @@ from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_r
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import secret_value_hash
 from app.core.session_state import set_session_status
+from app.core.snapshot_job_retry import (
+    SNAPSHOT_JOB_MAX_ATTEMPTS,
+    schedule_snapshot_job_retry,
+)
 from app.models import AgentPermission, AgentSession, AgentTimeline, Job, Schedule, Worker, utcnow
 from app.routers.sessions import upsert_session
 from app.runtime_fabric_service import (
@@ -51,6 +55,8 @@ SIDECAR_JOB_KINDS = {
     "file_rename",
     "file_transfer_prepare",
     "file_transfer_apply",
+    "workspace_snapshot_prepare",
+    "workspace_snapshot_apply",
     "session_btw",
     "session_fast_state_refresh",
     "session_fast_toggle",
@@ -521,6 +527,7 @@ def complete_job(
         raise HTTPException(status_code=409, detail={"message": "Job is not running", "code": "JOB_STATE_INVALID"})
     job.status = "succeeded"
     job.result_text = payload.result_text
+    job.error_text = None
     now = utcnow()
     job.completed_at = now
     job.updated_at = now
@@ -586,9 +593,30 @@ def fail_job(
         raise HTTPException(status_code=403, detail={"message": "Job is not claimed by this worker", "code": "JOB_WORKER_MISMATCH"})
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Job is not running", "code": "JOB_STATE_INVALID"})
+    now = utcnow()
+    should_retry, retry_attempt = schedule_snapshot_job_retry(
+        job, error_text=payload.error_text, at=now
+    )
+    if should_retry:
+        write_event(
+            db,
+            space_id=worker.space_id,
+            actor_type="worker",
+            actor_id=worker.worker_id,
+            source_type="job",
+            source_id=job.job_id,
+            event_type="job.retry_scheduled",
+            level="warning",
+            payload={
+                "error": payload.error_text,
+                "attempt": retry_attempt,
+                "max_attempts": SNAPSHOT_JOB_MAX_ATTEMPTS,
+            },
+        )
+        db.commit()
+        return {"job": job_out(job)}
     job.status = "failed"
     job.error_text = payload.error_text
-    now = utcnow()
     job.completed_at = now
     job.updated_at = now
     if job.target_session_id and _job_updates_runtime_metadata(job):

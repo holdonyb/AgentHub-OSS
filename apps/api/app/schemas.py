@@ -95,6 +95,27 @@ class WorkspaceSnapshotObjectIn(WorkGraphStrictModel):
     file_ref_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class WorkspaceSnapshotTransferSpecIn(WorkGraphStrictModel):
+    capture_id: str = Field(min_length=1, max_length=128)
+    kind: Literal["commit_bundle", "patch_bundle", "untracked_file"]
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    relative_path: str | None = Field(default=None, min_length=1, max_length=4096)
+    file_ref_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class WorkspaceSnapshotTransferAllocateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    source_workspace_binding_id: str = Field(min_length=1, max_length=64)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    source_execution_link_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    objects: list[WorkspaceSnapshotTransferSpecIn] = Field(
+        min_length=1, max_length=4096
+    )
+
+
 class WorkspaceSnapshotRegisterIn(WorkGraphStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     repository_ref_id: str = Field(min_length=1, max_length=64)

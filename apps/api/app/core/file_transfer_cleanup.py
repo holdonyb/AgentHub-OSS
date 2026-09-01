@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import logging
+import json
 from pathlib import Path
 from threading import Event as ThreadEvent, Thread
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.models import FileTransfer, utcnow
+from app.models import (
+    FileTransfer,
+    Job,
+    WorkspaceSnapshot,
+    utcnow,
+)
 
 
 logger = logging.getLogger("agenthub.file-transfers")
@@ -49,9 +55,50 @@ def cleanup_expired_file_transfers(
     if space_id is not None:
         query = query.filter(FileTransfer.space_id == space_id)
     expired = query.order_by(FileTransfer.expires_at).limit(max(1, limit)).all()
+    protected_transfer_ids: set[str] = set()
+    spaces = {item.space_id for item in expired if item.space_id is not None}
+    if spaces:
+        completed_snapshot_ids: set[str] = set()
+        completed_apply_jobs = db.query(Job.payload_json).filter(
+            Job.space_id.in_(spaces),
+            Job.kind == "workspace_snapshot_apply",
+            Job.status.in_(("succeeded", "failed", "cancelled")),
+        ).all()
+        for (payload_json,) in completed_apply_jobs:
+            try:
+                payload = json.loads(payload_json)
+                snapshot_id = payload.get("snapshot_id")
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if isinstance(snapshot_id, str) and snapshot_id:
+                completed_snapshot_ids.add(snapshot_id)
+        snapshots = db.query(WorkspaceSnapshot).filter(
+            WorkspaceSnapshot.space_id.in_(spaces)
+        ).all()
+        candidate_ids = {item.transfer_id for item in expired}
+        for snapshot in snapshots:
+            if snapshot.snapshot_id in completed_snapshot_ids:
+                continue
+            try:
+                manifest = json.loads(snapshot.manifest_json)
+                objects = manifest.get("objects", [])
+            except (AttributeError, TypeError, ValueError):
+                logger.warning(
+                    "Unable to inspect snapshot manifest %s during transfer cleanup",
+                    snapshot.snapshot_id,
+                )
+                continue
+            for item in objects if isinstance(objects, list) else ():
+                object_id = item.get("object_id") if isinstance(item, dict) else None
+                if object_id in candidate_ids:
+                    protected_transfer_ids.add(object_id)
+    removed = 0
     for transfer in expired:
+        if transfer.transfer_id in protected_transfer_ids:
+            continue
         expire_file_transfer(transfer, storage_dir=storage_dir)
-    return len(expired)
+        removed += 1
+    return removed
 
 
 class FileTransferCleanupWorker:
