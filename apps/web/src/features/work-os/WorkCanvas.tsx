@@ -258,7 +258,6 @@ export function WorkCanvas({
           fitViewOptions={{ padding: 0.22, maxZoom: 1 }}
           minZoom={0.4}
           maxZoom={1.35}
-          proOptions={{ hideAttribution: true }}
         >
           <Background color="var(--ah-border)" gap={28} size={1} />
           <Controls showInteractive={false} />

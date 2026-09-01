@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { WorkInboxLens, WorkStepV2, WorkTaskDetailV2 } from '@agenthub/protocol';
 import {
+  ArrowLeft,
   Bot,
   Brain,
   BriefcaseBusiness,
@@ -80,6 +81,12 @@ function useCompactLayout(override?: boolean) {
 function commandTargets(command: string, detail: WorkTaskDetailV2 | null) {
   if (!detail || !command.trim()) return [];
   const normalized = command.toLocaleLowerCase();
+  const includesTerm = (term: string) => {
+    const normalizedTerm = term.toLocaleLowerCase();
+    if (!/^[a-z0-9_-]+$/.test(normalizedTerm)) return normalized.includes(normalizedTerm);
+    const escaped = normalizedTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(normalized);
+  };
   const kindKeywords: Record<WorkStepV2['kind'], string[]> = {
     plan: ['plan', 'planner', '计划', '規劃'],
     research: ['research', 'researcher', '调研', '研究'],
@@ -93,8 +100,8 @@ function commandTargets(command: string, detail: WorkTaskDetailV2 | null) {
     .filter((step) => {
       const direct = `${step.key} ${step.title}`.toLocaleLowerCase();
       return normalized.includes(direct)
-        || direct.split(/\s+/).some((token) => token.length > 2 && normalized.includes(token))
-        || kindKeywords[step.kind].some((keyword) => normalized.includes(keyword));
+        || direct.split(/\s+/).some((token) => token.length > 2 && includesTerm(token))
+        || kindKeywords[step.kind].some(includesTerm);
     })
     .map((step) => step.step_id);
 }
@@ -123,6 +130,7 @@ function Navigation({
           <button
             type="button"
             key={item}
+            aria-label={`${lensLabel(item, locale)} · ${counts?.[item] ?? 0}`}
             aria-current={item === lens ? 'page' : undefined}
             onClick={() => onLens(item)}
           >
@@ -133,16 +141,16 @@ function Navigation({
         ))}
       </div>
       <div className="work-os-nav__secondary">
-        <button type="button" disabled title={pickLocale(locale, '项目中心即将开放', 'Project center is coming soon', '項目中心即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, '项目', 'Projects', '項目')} disabled title={pickLocale(locale, '项目中心即将开放', 'Project center is coming soon', '項目中心即將開放')}>
           <FolderKanban aria-hidden="true" /><span>{pickLocale(locale, '项目', 'Projects', '項目')}</span>
         </button>
-        <button type="button" disabled title={pickLocale(locale, 'Agent Pool 即将开放', 'Agent Pool is coming soon', 'Agent Pool 即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')} disabled title={pickLocale(locale, 'Agent Pool 即将开放', 'Agent Pool is coming soon', 'Agent Pool 即將開放')}>
           <Bot aria-hidden="true" /><span>{pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')}</span>
         </button>
-        <button type="button" disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
           <Brain aria-hidden="true" /><span>{pickLocale(locale, '知识', 'Knowledge', '知識')}</span>
         </button>
-        <button type="button" disabled={!onOpenSessions} onClick={onOpenSessions}>
+        <button type="button" aria-label={pickLocale(locale, '会话', 'Sessions', '工作階段')} disabled={!onOpenSessions} onClick={onOpenSessions}>
           <TerminalSquare aria-hidden="true" /><span>{pickLocale(locale, '会话', 'Sessions', '工作階段')}</span>
         </button>
       </div>
@@ -154,10 +162,12 @@ function WorkQueue({
   locale,
   lens,
   data,
+  onOpenWork,
 }: {
   locale: LocaleCode;
   lens: WorkInboxLens;
   data: ReturnType<typeof useWorkOs>;
+  onOpenWork?: (taskHeadId: string) => void;
 }) {
   return (
     <aside className="work-os-queue" aria-label={pickLocale(locale, '工作队列', 'Work queue', '工作佇列')}>
@@ -196,7 +206,10 @@ function WorkQueue({
               key={item.task_head_id}
               className={`work-os-work-card tone-${stateTone(item.attention_state || item.execution_state)}`}
               aria-current={item.task_head_id === data.selectedTaskHeadId ? 'true' : undefined}
-              onClick={() => data.selectWork(item.task_head_id)}
+              onClick={() => {
+                data.selectWork(item.task_head_id);
+                onOpenWork?.(item.task_head_id);
+              }}
             >
               <span className="work-os-work-card__meta">
                 <span>{item.project_name}</span>
@@ -341,6 +354,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   const [view, setView] = useState<WorkView>('overview');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [command, setCommand] = useState('');
+  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
   const data = useWorkOs({ spaceId, lens });
   const compact = useCompactLayout(compactOverride);
 
@@ -351,13 +365,27 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
 
   const selectedStep = data.detail?.steps.find((step) => step.step_id === selectedStepId) ?? null;
   const previewStepIds = useMemo(() => commandTargets(command, data.detail), [command, data.detail]);
+  const openLens = (nextLens: WorkInboxLens) => {
+    setLens(nextLens);
+    if (compact) setMobilePane('list');
+  };
 
   return (
-    <div className={`work-os-shell${compact ? ' is-compact' : ''}`}>
-      <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={setLens} onOpenSessions={onOpenSessions} />
-      <WorkQueue locale={locale} lens={lens} data={data} />
+    <div className={`work-os-shell${compact ? ' is-compact' : ''}${compact && mobilePane === 'list' ? ' is-mobile-list' : ''}${view === 'canvas' ? ' is-canvas-view' : ''}`}>
+      <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions} />
+      <WorkQueue locale={locale} lens={lens} data={data} onOpenWork={() => setMobilePane('detail')} />
       <main className="work-os-main">
         <header className="work-os-topbar">
+          {compact ? (
+            <button
+              className="work-os-mobile-back"
+              type="button"
+              aria-label={pickLocale(locale, '返回工作列表', 'Back to Work list', '返回工作列表')}
+              onClick={() => setMobilePane('list')}
+            >
+              <ArrowLeft aria-hidden="true" />
+            </button>
+          ) : null}
           <div>
             <BriefcaseBusiness aria-hidden="true" />
             <span>

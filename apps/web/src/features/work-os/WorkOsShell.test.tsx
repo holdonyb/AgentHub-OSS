@@ -133,6 +133,7 @@ describe('WorkOsShell', () => {
 
     expect(screen.getByRole('heading', { name: 'Mission Control' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-label', 'My Work · 2');
     expect(screen.getByRole('button', { name: /Needs attention/ })).toHaveTextContent('1');
     expect(screen.getByRole('button', { name: 'Projects' })).toBeDisabled();
     expect(screen.getByRole('heading', { name: 'Release Work Graph' })).toBeInTheDocument();
@@ -146,12 +147,19 @@ describe('WorkOsShell', () => {
   });
 
   it('shares Step selection and command impact between Canvas and Inspector', () => {
-    mockedUseWorkOs.mockReturnValue(dataState());
+    const detail = workDetail();
+    detail.steps.splice(1, 0, {
+      step_id: 'step-implement', key: 'implement', kind: 'implement', title: 'Implement release',
+      objective_markdown: 'Write the production code.', version: 1,
+      sequence_hint: 15, execution_state: 'succeeded',
+    });
+    mockedUseWorkOs.mockReturnValue(dataState({ detail }));
     render(
       <WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" />,
     );
 
     fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
+    expect(document.querySelector('.work-os-shell')).toHaveClass('is-canvas-view');
     const command = screen.getByRole('textbox', { name: 'Command Work' });
     fireEvent.change(command, { target: { value: 'Reassign test to OpenCode' } });
     expect(screen.getByText('1 Step will be highlighted. No changes have been made.')).toBeInTheDocument();
@@ -178,6 +186,19 @@ describe('WorkOsShell', () => {
     expect(screen.getByText('Graph verification')).toBeInTheDocument();
     expect(screen.getByText('Focused tests pass')).toBeInTheDocument();
     expect(screen.getByText('Missing evidence')).toBeInTheDocument();
+  });
+
+  it('uses a mobile Work list before opening detail and provides an explicit back action', () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    render(
+      <WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" compact />,
+    );
+
+    expect(document.querySelector('.work-os-shell')).toHaveClass('is-mobile-list');
+    fireEvent.click(screen.getByRole('button', { name: /Release Work Graph/ }));
+    expect(document.querySelector('.work-os-shell')).not.toHaveClass('is-mobile-list');
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Work list' }));
+    expect(document.querySelector('.work-os-shell')).toHaveClass('is-mobile-list');
   });
 
   it('uses final loading, empty, and recoverable error states', () => {
