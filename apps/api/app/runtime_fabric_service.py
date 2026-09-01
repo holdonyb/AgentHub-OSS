@@ -236,35 +236,49 @@ class RuntimeFabricService:
                     "Provider and compatibility identities resolve to different conversations",
                 )
             if conversation is None and compat_conversation is not None:
-                legacy_runtime = self.db.scalar(
-                    select(RuntimeInstance).where(
-                        RuntimeInstance.space_id == command.space_id,
-                        RuntimeInstance.conversation_id == compat_conversation.conversation_id,
-                        RuntimeInstance.lifecycle_state == "active",
-                    )
-                )
-                can_adopt_legacy_shadow = (
+                compat_matches_provider = (
                     compat_conversation.provider == provider
-                    and legacy_runtime is not None
-                    and legacy_runtime.adapter_name == "legacy-compat"
-                    and legacy_runtime.owner_worker_id == command.worker_id
+                    and compat_conversation.provider_scope_ref == command.provider_scope_ref
+                    and compat_conversation.provider_conversation_ref
+                    == command.provider_conversation_ref
                 )
-                if not can_adopt_legacy_shadow:
-                    self._reject_open(
-                        command,
-                        "RUNTIME_CONVERSATION_IDENTITY_CONFLICT",
-                        "Compatibility identity is already bound to another provider conversation",
+                if compat_matches_provider:
+                    # Under PostgreSQL READ COMMITTED, a concurrent opener can
+                    # promote the compatibility row between the provider lookup
+                    # and this compatibility lookup. Continue with the now-
+                    # canonical row so the normal generation/idempotency checks
+                    # decide the race.
+                    conversation = compat_conversation
+                else:
+                    legacy_runtime = self.db.scalar(
+                        select(RuntimeInstance).where(
+                            RuntimeInstance.space_id == command.space_id,
+                            RuntimeInstance.conversation_id == compat_conversation.conversation_id,
+                            RuntimeInstance.lifecycle_state == "active",
+                        )
                     )
-                conversation = compat_conversation
-                # The synthetic legacy scope is deliberately conservative. Once
-                # the same authenticated worker proves the same compatibility
-                # session through a structured adapter, promote the canonical
-                # identity in place. The structured ref can intentionally be an
-                # opaque worker-local digest while legacy discovery still holds a
-                # local path;
-                # the legacy runtime is fenced below and its ledger stays intact.
-                conversation.provider_scope_ref = command.provider_scope_ref
-                conversation.provider_conversation_ref = command.provider_conversation_ref
+                    can_adopt_legacy_shadow = (
+                        compat_conversation.provider == provider
+                        and legacy_runtime is not None
+                        and legacy_runtime.adapter_name == "legacy-compat"
+                        and legacy_runtime.owner_worker_id == command.worker_id
+                    )
+                    if not can_adopt_legacy_shadow:
+                        self._reject_open(
+                            command,
+                            "RUNTIME_CONVERSATION_IDENTITY_CONFLICT",
+                            "Compatibility identity is already bound to another provider conversation",
+                        )
+                    conversation = compat_conversation
+                    # The synthetic legacy scope is deliberately conservative. Once
+                    # the same authenticated worker proves the same compatibility
+                    # session through a structured adapter, promote the canonical
+                    # identity in place. The structured ref can intentionally be an
+                    # opaque worker-local digest while legacy discovery still holds a
+                    # local path;
+                    # the legacy runtime is fenced below and its ledger stays intact.
+                    conversation.provider_scope_ref = command.provider_scope_ref
+                    conversation.provider_conversation_ref = command.provider_conversation_ref
             now = self.clock()
             if conversation is None:
                 conversation = RuntimeConversation(
