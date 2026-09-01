@@ -1,6 +1,6 @@
 # Work OS Mission Control and Canvas Web Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Checked items record the accepted implementation.
 
 **Goal:** Deliver a default-off, canonical Work Graph-powered Mission Control shell with a synchronized Work Canvas, Work-first inboxes and evidence-oriented task detail while preserving the existing Workbench when V2 is disabled.
 
@@ -18,7 +18,7 @@
 - Modify: `apps/api/tests/test_control_plane.py`
 - Modify: `apps/web/src/App.tsx`
 
-- [ ] **Step 1: Write the failing API settings test**
+- [x] **Step 1: Write the failing API settings test**
 
 Add an assertion to the authenticated settings test:
 
@@ -29,7 +29,7 @@ assert baseline.json()["features"] == {
 }
 ```
 
-- [ ] **Step 2: Run the focused API test and verify the missing field failure**
+- [x] **Step 2: Run the focused API test and verify the missing field failure**
 
 Run:
 
@@ -39,7 +39,7 @@ npm run api:test -- --no-cov apps/api/tests/test_control_plane.py -k settings
 
 Expected: FAIL because `features` is absent.
 
-- [ ] **Step 3: Add the typed capability field**
+- [x] **Step 3: Add the typed capability field**
 
 Extend `SettingsOut`:
 
@@ -63,11 +63,11 @@ features={
 
 Extend `AgentHubSettings` with the same optional booleans so older servers remain compatible.
 
-- [ ] **Step 4: Run the focused test and verify it passes**
+- [x] **Step 4: Run the focused test and verify it passes**
 
 Run the command from Step 2. Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/api/app/schemas.py apps/api/app/routers/settings.py apps/api/tests/test_control_plane.py apps/web/src/App.tsx
@@ -81,7 +81,7 @@ git commit -m "feat(settings): advertise Work OS capabilities"
 - Modify: `apps/api/app/routers/work_graph.py`
 - Modify: `apps/api/tests/test_work_graph_api.py`
 
-- [ ] **Step 1: Write failing inbox tests**
+- [x] **Step 1: Write failing inbox tests**
 
 Cover:
 
@@ -98,7 +98,7 @@ assert response.json()["counts"]["needs_attention"] == 1
 
 Create a second Space and assert its task IDs never appear in the first Space response. Add a bound test asserting `limit=501` returns 422 and `truncated` becomes true when `limit + 1` rows exist.
 
-- [ ] **Step 2: Run the focused tests and verify 404/route failure**
+- [x] **Step 2: Run the focused tests and verify 404/route failure**
 
 ```powershell
 npm run api:test -- --no-cov apps/api/tests/test_work_graph_api.py -k inbox
@@ -106,7 +106,7 @@ npm run api:test -- --no-cov apps/api/tests/test_work_graph_api.py -k inbox
 
 Expected: FAIL because `/inbox` does not exist.
 
-- [ ] **Step 3: Add shared inbox contracts**
+- [x] **Step 3: Add shared inbox contracts**
 
 ```ts
 export type WorkInboxLens = 'my_work' | 'needs_attention' | 'needs_review' | 'team_queue';
@@ -126,7 +126,7 @@ export interface WorkInboxV2 {
 }
 ```
 
-- [ ] **Step 4: Implement the endpoint**
+- [x] **Step 4: Implement the endpoint**
 
 Add `GET /api/work-graph/v2/inbox` before the dynamic task route. It must:
 
@@ -140,7 +140,7 @@ Add `GET /api/work-graph/v2/inbox` before the dynamic task route. It must:
 - fetch `limit + 1`, return at most `limit`, and set `truncated`;
 - return project name and current brief without exposing local workspace paths.
 
-- [ ] **Step 5: Run API and protocol tests**
+- [x] **Step 5: Run API and protocol tests**
 
 ```powershell
 npm run api:test -- --no-cov apps/api/tests/test_work_graph_api.py -k inbox
@@ -149,7 +149,7 @@ npm run client:core:test
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```powershell
 git add packages/protocol/ts/src/index.ts apps/api/app/routers/work_graph.py apps/api/tests/test_work_graph_api.py
@@ -162,7 +162,7 @@ git commit -m "feat(work-graph): add tenant-scoped Work inbox"
 - Create: `apps/web/src/features/work-os/workOsModel.ts`
 - Create: `apps/web/src/features/work-os/workOsModel.test.ts`
 
-- [ ] **Step 1: Write failing model tests**
+- [x] **Step 1: Write failing model tests**
 
 Test deterministic attention labels, ordered Steps, evidence grouped by criterion, abbreviated hashes, missing evidence and DAG layering:
 
@@ -176,13 +176,13 @@ expect(shortHash('a'.repeat(64))).toBe('aaaaaaaaaaaa');
 expect(buildCanvasGraph(detail).nodes.map((node) => node.depth)).toEqual([0, 1, 1]);
 ```
 
-- [ ] **Step 2: Run the focused test and verify module-not-found failure**
+- [x] **Step 2: Run the focused test and verify module-not-found failure**
 
 ```powershell
 npm run web:test -- --run apps/web/src/features/work-os/workOsModel.test.ts
 ```
 
-- [ ] **Step 3: Implement pure helpers**
+- [x] **Step 3: Implement pure helpers**
 
 Export:
 
@@ -196,11 +196,11 @@ export function shortHash(value: string): string;
 
 Criteria accept `key`, `title` or `description` fields from the current generic contract. Unknown shapes render a stable `criterion-N` key and human-readable fallback instead of being discarded. `buildCanvasGraph` performs deterministic topological layering, preserves `sequence_hint` ordering inside a layer, marks cyclic input as invalid and still returns the ordered text alternative.
 
-- [ ] **Step 4: Run focused tests**
+- [x] **Step 4: Run focused tests**
 
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/web/src/features/work-os/workOsModel.ts apps/web/src/features/work-os/workOsModel.test.ts
@@ -213,7 +213,7 @@ git commit -m "feat(web): add Work OS view models"
 - Create: `apps/web/src/features/work-os/useWorkOs.ts`
 - Create: `apps/web/src/features/work-os/useWorkOs.test.tsx`
 
-- [ ] **Step 1: Write failing hook tests**
+- [x] **Step 1: Write failing hook tests**
 
 Verify the hook:
 
@@ -223,13 +223,13 @@ Verify the hook:
 - ignores a late response from the previous lens/Space;
 - exposes retry without retaining stale detail.
 
-- [ ] **Step 2: Run the focused hook tests and verify failure**
+- [x] **Step 2: Run the focused hook tests and verify failure**
 
 ```powershell
 npm run web:test -- --run apps/web/src/features/work-os/useWorkOs.test.tsx
 ```
 
-- [ ] **Step 3: Implement the hook**
+- [x] **Step 3: Implement the hook**
 
 ```ts
 export function useWorkOs({ spaceId, initialLens = 'needs_attention' }: UseWorkOsOptions) {
@@ -241,11 +241,11 @@ export function useWorkOs({ spaceId, initialLens = 'needs_attention' }: UseWorkO
 
 Use `apiGet` only; do not add mutation behavior in this slice.
 
-- [ ] **Step 4: Run the focused tests**
+- [x] **Step 4: Run the focused tests**
 
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/web/src/features/work-os/useWorkOs.ts apps/web/src/features/work-os/useWorkOs.test.tsx
@@ -261,7 +261,7 @@ git commit -m "feat(web): add fenced Work OS data loader"
 - Create: `apps/web/src/features/work-os/WorkCanvas.test.tsx`
 - Create: `apps/web/src/features/work-os/work-canvas.css`
 
-- [ ] **Step 1: Install the pinned graph renderer**
+- [x] **Step 1: Install the pinned graph renderer**
 
 ```powershell
 npm install @xyflow/react@12.11.5 --workspace @agenthub/web
@@ -269,7 +269,7 @@ npm install @xyflow/react@12.11.5 --workspace @agenthub/web
 
 Expected: the Web workspace and root lockfile record exactly `12.11.5`.
 
-- [ ] **Step 2: Write failing Canvas tests**
+- [x] **Step 2: Write failing Canvas tests**
 
 Test that the Canvas:
 
@@ -280,13 +280,13 @@ Test that the Canvas:
 - renders a vertical dependency-aware Step chain when `compact=true`;
 - shows the text alternative plus retry copy when layout is invalid.
 
-- [ ] **Step 3: Run the focused test and verify component-not-found failure**
+- [x] **Step 3: Run the focused test and verify component-not-found failure**
 
 ```powershell
 npm run web:test -- --run apps/web/src/features/work-os/WorkCanvas.test.tsx
 ```
 
-- [ ] **Step 4: Implement the Canvas**
+- [x] **Step 4: Implement the Canvas**
 
 ```ts
 interface WorkCanvasProps {
@@ -299,11 +299,11 @@ interface WorkCanvasProps {
 
 Use `ReactFlow` for desktop pan, zoom and fit-to-view. Use semantic buttons in the custom Step node, the existing Lucide icon family, and the pure layout from Task 3. `compact=true` must render the vertical HTML Step chain instead of initializing a two-dimensional canvas. The ordered text alternative remains available in both modes.
 
-- [ ] **Step 5: Run the focused tests**
+- [x] **Step 5: Run the focused tests**
 
 Expected: PASS without uncaught ResizeObserver or canvas warnings.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```powershell
 git add apps/web/package.json package-lock.json apps/web/src/features/work-os/WorkCanvas.tsx apps/web/src/features/work-os/WorkCanvas.test.tsx apps/web/src/features/work-os/work-canvas.css
@@ -317,7 +317,7 @@ git commit -m "feat(web): add accessible Work Canvas"
 - Create: `apps/web/src/features/work-os/WorkOsShell.test.tsx`
 - Create: `apps/web/src/features/work-os/work-os.css`
 
-- [ ] **Step 1: Write failing component tests**
+- [x] **Step 1: Write failing component tests**
 
 Test final visible copy and semantics:
 
@@ -333,13 +333,13 @@ expect(screen.queryByText(/transcript/i)).not.toBeInTheDocument();
 
 Also cover loading, empty, retryable error and 390 px mobile detail-back behavior.
 
-- [ ] **Step 2: Run the focused tests and verify failure**
+- [x] **Step 2: Run the focused tests and verify failure**
 
 ```powershell
 npm run web:test -- --run apps/web/src/features/work-os/WorkOsShell.test.tsx
 ```
 
-- [ ] **Step 3: Implement the semantic component**
+- [x] **Step 3: Implement the semantic component**
 
 The component accepts only:
 
@@ -352,11 +352,11 @@ interface WorkOsShellProps {
 
 Use Lucide icons already installed by the Web app. Render navigation, lens counts, Work rows, Work Contract, attention summary, Handoff/Checkpoint recovery summary and criterion evidence. Overview, Canvas and Evidence use one selected Step state; switching views preserves it. Sessions is visible as a disabled diagnostic destination until the high-level router callback is added.
 
-- [ ] **Step 4: Implement responsive styles**
+- [x] **Step 4: Implement responsive styles**
 
 Desktop uses `220px minmax(320px, 380px) minmax(0, 1fr)`. The Canvas consumes the operating surface and the selected Step Inspector docks to its right without adding a fourth global column. At 900 px, the navigation becomes a horizontal lens strip. At 760 px, list and detail become mutually exclusive screens, Canvas becomes the vertical Step chain, and all controls have 44 px touch targets with no horizontal page overflow.
 
-- [ ] **Step 5: Run focused tests and stylesheet checks**
+- [x] **Step 5: Run focused tests and stylesheet checks**
 
 ```powershell
 npm run web:test -- --run apps/web/src/features/work-os/WorkOsShell.test.tsx apps/web/src/styles.test.ts
@@ -364,7 +364,7 @@ npm run web:test -- --run apps/web/src/features/work-os/WorkOsShell.test.tsx app
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```powershell
 git add apps/web/src/features/work-os/WorkOsShell.tsx apps/web/src/features/work-os/WorkOsShell.test.tsx apps/web/src/features/work-os/work-os.css
@@ -377,20 +377,20 @@ git commit -m "feat(web): render Work OS mission control"
 - Modify: `apps/web/src/App.tsx`
 - Modify: `apps/web/src/App.test.tsx`
 
-- [ ] **Step 1: Write failing integration tests**
+- [x] **Step 1: Write failing integration tests**
 
 Add two tests:
 
 1. `features.work_graph_v2_api_enabled=false` renders the existing `任务收件箱` and never calls `/api/work-graph/v2/inbox`.
 2. The flag enabled renders Work OS, calls the inbox endpoint and makes Workbench the primary stored mode for an installation without `agenthub.appMode`.
 
-- [ ] **Step 2: Run focused integration tests and verify failure**
+- [x] **Step 2: Run focused integration tests and verify failure**
 
 ```powershell
 npm run web:test -- --run apps/web/src/App.test.tsx -t "Work OS capability"
 ```
 
-- [ ] **Step 3: Add the narrow integration**
+- [x] **Step 3: Add the narrow integration**
 
 Import the feature module and stylesheet. In the Workbench branch:
 
@@ -404,7 +404,7 @@ Import the feature module and stylesheet. In the Workbench branch:
 
 Do not move unrelated App state or alter Session mode behavior.
 
-- [ ] **Step 4: Run integration and complete Web tests**
+- [x] **Step 4: Run integration and complete Web tests**
 
 ```powershell
 npm run web:test
@@ -413,7 +413,7 @@ npm run web:build
 
 Expected: all tests pass; production build succeeds with only existing chunk-size warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/web/src/App.tsx apps/web/src/App.test.tsx
@@ -426,7 +426,7 @@ git commit -m "feat(web): gate Work OS mission control"
 - Create: `docs/next/2026-09-01-work-os-mission-control-local-acceptance.md`
 - Modify: `docs/superpowers/plans/2026-09-01-work-os-mission-control-web.md`
 
-- [ ] **Step 1: Run focused backend and frontend validation**
+- [x] **Step 1: Run focused backend and frontend validation**
 
 ```powershell
 npm run api:test -- --no-cov apps/api/tests/test_control_plane.py apps/api/tests/test_work_graph_api.py
@@ -436,7 +436,7 @@ npm run web:build
 git diff --check
 ```
 
-- [ ] **Step 2: Run local visual QA**
+- [x] **Step 2: Run local visual QA**
 
 Start a disposable V2-enabled local API/Web instance, seed at least one blocked Work and one review-required Work, and capture:
 
@@ -448,11 +448,11 @@ Start a disposable V2-enabled local API/Web instance, seed at least one blocked 
 
 Inspect each capture for clipped controls, spacing, typography, contrast, empty/error copy and horizontal overflow. Compare against the audited current Workbench at the same viewport.
 
-- [ ] **Step 3: Record exact evidence**
+- [x] **Step 3: Record exact evidence**
 
 Write the commands, pass counts, screenshots inspected, known warnings and feature-flag rollback behavior in the acceptance document. Do not claim complete visual QA without inspected captures.
 
-- [ ] **Step 4: Mark completed checkboxes and commit**
+- [x] **Step 4: Mark completed checkboxes and commit**
 
 ```powershell
 git add docs/next/2026-09-01-work-os-mission-control-local-acceptance.md docs/superpowers/plans/2026-09-01-work-os-mission-control-web.md
