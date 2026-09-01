@@ -512,6 +512,7 @@ export interface WorkStepV2 {
 export interface WorkArtifactEvidenceV2 {
   artifact_evidence_id: string;
   artifact_id: string;
+  step_id?: string | null;
   title: string;
   content_kind: string;
   mime_type: string;

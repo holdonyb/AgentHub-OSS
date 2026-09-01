@@ -615,6 +615,7 @@ def get_task_detail(
         evidence_items.append({
             "artifact_evidence_id": item.artifact_evidence_id,
             "artifact_id": item.artifact_id,
+            "step_id": item.step_id,
             "title": artifact.title if artifact is not None else "",
             "content_kind": item.content_kind,
             "mime_type": item.mime_type,
