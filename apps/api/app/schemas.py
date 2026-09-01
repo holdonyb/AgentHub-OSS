@@ -599,6 +599,7 @@ class WorkerRuntimeSettingsIn(BaseModel):
 class SettingsOut(BaseModel):
     preferences: UserPreferencesOut
     worker_runtime_defaults: WorkerRuntimeSettingsOut
+    features: dict[str, bool] = Field(default_factory=dict)
     options: dict[str, Any] = Field(default_factory=dict)
     limits: dict[str, Any] = Field(default_factory=dict)
 

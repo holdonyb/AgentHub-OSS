@@ -20,6 +20,10 @@ def get_settings_view(db: DbSession, actor: Actor = Depends(require_space_user))
     return SettingsOut(
         preferences=effective.preferences,
         worker_runtime_defaults=effective.worker_runtime_defaults,
+        features={
+            "work_graph_v2_api_enabled": app_settings.work_graph_v2_api_enabled,
+            "work_graph_v2_canonical_writes_enabled": app_settings.work_graph_v2_canonical_writes_enabled,
+        },
         options={
             "locales": [
                 {"value": "zh-CN", "label": "简体中文"},

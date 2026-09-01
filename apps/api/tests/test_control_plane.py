@@ -1408,6 +1408,10 @@ def test_settings_default_and_updates_round_trip(client: TestClient) -> None:
         "job_poll_interval_seconds": 5.0,
         "heartbeat_interval_seconds": 30.0,
     }
+    assert baseline_payload["features"] == {
+        "work_graph_v2_api_enabled": False,
+        "work_graph_v2_canonical_writes_enabled": False,
+    }
 
     pref_patch = client.patch(
         "/api/settings/preferences",

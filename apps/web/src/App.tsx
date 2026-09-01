@@ -255,6 +255,10 @@ type WorkerWithRuntimeSettings = Worker & {
 interface AgentHubSettings {
   preferences: UserPreferences;
   worker_runtime_defaults: WorkerRuntimeDefaults;
+  features?: {
+    work_graph_v2_api_enabled?: boolean;
+    work_graph_v2_canonical_writes_enabled?: boolean;
+  };
   options: {
     locales: Array<{ value: LocaleCode; label: string }>;
     theme_modes: Array<{ value: ThemeMode; label: string }>;
@@ -1766,6 +1770,10 @@ function defaultSettings(): AgentHubSettings {
       max_concurrent_jobs: 2,
       job_poll_interval_seconds: 5,
       heartbeat_interval_seconds: 30,
+    },
+    features: {
+      work_graph_v2_api_enabled: false,
+      work_graph_v2_canonical_writes_enabled: false,
     },
     options: {
       locales: [
