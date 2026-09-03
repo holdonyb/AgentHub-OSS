@@ -17,6 +17,7 @@ from app.models import (
     AgentSession,
     AgentTask,
     AgentTaskExecution,
+    Event,
     Job,
     RepositoryRef,
     RuntimeConversation,
@@ -600,6 +601,101 @@ def test_run_readiness_recovers_a_queued_step_only_without_live_execution(
         assert acquired.step_id == "wst-lease"
         assert after.ready_step_ids == ()
         assert after.steps[0].status == "in_progress"
+
+
+def test_run_readiness_materializes_expired_attempt_once_and_blocks_work(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        acquired = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-expiring-attempt"),
+        )
+        lease = db.get(WorkStepLease, acquired.lease_id)
+        assert lease is not None
+        lease.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+
+        readiness = service.get_run_readiness(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        expired_step = next(
+            item for item in readiness.steps if item.step_id == "wst-lease"
+        )
+        assert expired_step.execution_state == "blocked"
+        assert expired_step.status == "ready"
+
+        stored_lease = db.get(WorkStepLease, acquired.lease_id)
+        job = db.query(Job).filter(Job.job_id == acquired.job_id).one()
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.execution_id == acquired.execution_id)
+            .one()
+        )
+        step = db.get(WorkStep, "wst-lease")
+        head = db.get(WorkTaskHead, "wth-lease")
+        task = db.query(AgentTask).filter(AgentTask.task_id == "tsk-lease").one()
+        session = (
+            db.query(AgentSession)
+            .filter(AgentSession.session_id == "session-lease")
+            .one()
+        )
+        assert stored_lease is not None and step is not None and head is not None
+        assert (stored_lease.state, stored_lease.terminal_reason, stored_lease.version) == (
+            "expired",
+            "lease_expired",
+            2,
+        )
+        assert (job.status, execution.status) == ("failed", "failed")
+        assert job.error_text == "Work Step lease expired before completion"
+        assert (step.execution_state, step.terminal_reason, step.version) == (
+            "blocked",
+            "lease_expired",
+            3,
+        )
+        assert (head.execution_state, head.attention_state, head.projection_revision) == (
+            "blocked",
+            "blocked",
+            2,
+        )
+        assert task.status == "blocked"
+        assert session.status == "failed"
+        events = (
+            db.query(Event)
+            .filter(Event.event_type == "orchestration.step_lease.expired")
+            .all()
+        )
+        assert len(events) == 1
+        first_snapshot = (
+            stored_lease.version,
+            step.version,
+            head.projection_revision,
+            job.updated_at,
+        )
+
+        repeated = service.get_run_readiness(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        db.refresh(stored_lease)
+        db.refresh(step)
+        db.refresh(head)
+        db.refresh(job)
+        assert next(
+            item for item in repeated.steps if item.step_id == "wst-lease"
+        ).status == "ready"
+        assert (
+            stored_lease.version,
+            step.version,
+            head.projection_revision,
+            job.updated_at,
+        ) == first_snapshot
+        assert (
+            db.query(Event)
+            .filter(Event.event_type == "orchestration.step_lease.expired")
+            .count()
+        ) == 1
 
 
 def test_run_control_start_pause_resume_is_idempotent_and_fenced(
@@ -1198,6 +1294,53 @@ def test_run_dispatch_respects_pause_and_control_version(
                     lease_ttl_seconds=300,
                 ),
             )
+
+
+def test_run_dispatch_materializes_expired_attempt_before_retry_decision(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-timeout-dispatch-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        acquired = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-timeout-dispatch-attempt"),
+        )
+        lease = db.get(WorkStepLease, acquired.lease_id)
+        assert lease is not None
+        lease.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-timeout-dispatch",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=8,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert (result.state, result.ready_step_count, result.dispatched_count) == (
+            "blocked",
+            1,
+            0,
+        )
+        assert result.decisions[0].reason_codes == ("retry_requires_handoff",)
+        db.refresh(lease)
+        assert (lease.state, lease.terminal_reason) == ("expired", "lease_expired")
 
 
 def test_concurrent_run_dispatch_replay_converges_to_one_attempt(

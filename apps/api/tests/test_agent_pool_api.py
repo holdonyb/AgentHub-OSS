@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from app.models import (
     AgentSession,
     AgentTask,
     AgentTaskExecution,
+    Event,
     Job,
     RepositoryRef,
     RuntimeConversation,
@@ -1016,6 +1018,67 @@ def test_worker_claim_and_completion_require_and_release_step_lease(
         lease = db.get(WorkStepLease, created.json()["lease_id"])
         assert step is not None and lease is not None
         assert (step.version, execution.status, lease.version, lease.state) == terminal_snapshot
+
+
+def test_late_worker_completion_materializes_expired_lease_and_fails_closed(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client, auth["space"]["space_id"], auth["user"]["id"]
+    )
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-expired-worker-attempt"),
+    )
+    assert created.status_code == 200, created.text
+    worker_headers = {"Authorization": "Bearer lease-api-worker-token"}
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 200, claimed.text
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        assert lease is not None
+        lease.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+
+    completed = agent_pool_client.post(
+        f"/api/internal/jobs/{created.json()['job_id']}/complete",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api", "result_text": "Too late"},
+    )
+    assert completed.status_code == 409
+    assert completed.json()["detail"]["code"] == "STEP_LEASE_INACTIVE"
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        job = db.query(Job).filter(Job.job_id == created.json()["job_id"]).one()
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.job_id == created.json()["job_id"])
+            .one()
+        )
+        step = db.get(WorkStep, "wst-lease-api")
+        head = db.get(WorkTaskHead, "wth-lease-api")
+        assert lease is not None and step is not None and head is not None
+        assert (lease.state, lease.terminal_reason) == ("expired", "lease_expired")
+        assert (job.status, execution.status) == ("failed", "failed")
+        assert (step.execution_state, step.terminal_reason) == (
+            "blocked",
+            "lease_expired",
+        )
+        assert (head.execution_state, head.attention_state) == ("blocked", "blocked")
+        assert (
+            db.query(Event)
+            .filter(Event.event_type == "orchestration.step_lease.expired")
+            .count()
+        ) == 1
 
 
 def test_runtime_generation_replacement_fences_queued_work_job(

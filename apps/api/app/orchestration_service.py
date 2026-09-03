@@ -18,7 +18,12 @@ from app.core.orchestration import (
     evaluate_run_readiness,
 )
 from app.core.session_state import set_session_status
-from app.core.work_graph import canonical_sha256, project_legacy_task_status
+from app.core.work_graph import (
+    canonical_sha256,
+    derive_attention,
+    project_legacy_task_status,
+    project_run_execution,
+)
 from app.models import (
     AgentGrant,
     AgentProfile,
@@ -685,6 +690,7 @@ class WorkStepLeaseService:
         if run.state != "active":
             raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
 
+        self._materialize_expired_run(space_id=space_id, run_id=run_id)
         readiness = self._evaluate_run_readiness(space_id=space_id, run=run)
         selected_step_ids = readiness.ready_step_ids[: command.max_steps]
         steps: dict[str, WorkStep] = {}
@@ -864,6 +870,11 @@ class WorkStepLeaseService:
         if replay is not None:
             return WorkStepLeaseResult.from_payload(replay)
 
+        if self._materialize_expired(
+            space_id=space_id, step_id=command.step_id
+        ):
+            self.db.commit()
+
         try:
             lease, result = self._acquire_core(
                 space_id=space_id, actor_id=actor_id, command=command
@@ -941,6 +952,9 @@ class WorkStepLeaseService:
         )
         if run is None:
             raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_FOUND")
+        changed = self._materialize_expired_run(space_id=space_id, run_id=run_id)
+        if changed:
+            self.db.commit()
         return self._evaluate_run_readiness(space_id=space_id, run=run)
 
     def preview_reassignment(
@@ -1203,6 +1217,7 @@ class WorkStepLeaseService:
         if not isinstance(lease_id, str):
             raise OrchestrationServiceError("STEP_LEASE_JOB_ENVELOPE_INVALID")
         lease = self._require_lease(space_id, lease_id)
+        self._materialize_expired(space_id=space_id, step_id=lease.step_id)
         exact = {
             "run_id": lease.run_id,
             "step_id": lease.step_id,
@@ -1415,7 +1430,9 @@ class WorkStepLeaseService:
         if replay is not None:
             return WorkStepLeaseResult.from_payload(replay)
         lease = self._require_lease(space_id, lease_id)
-        self._materialize_expired(space_id=space_id, step_id=lease.step_id)
+        if self._materialize_expired(space_id=space_id, step_id=lease.step_id):
+            self.db.commit()
+            lease = self._require_lease(space_id, lease_id)
         if lease.version != command.expected_version:
             raise OrchestrationServiceError("STEP_LEASE_STALE_LEASE_VERSION")
         if lease.state != "active":
@@ -1467,7 +1484,9 @@ class WorkStepLeaseService:
         if replay is not None:
             return WorkStepLeaseResult.from_payload(replay)
         source = self._require_lease(space_id, lease_id)
-        self._materialize_expired(space_id=space_id, step_id=source.step_id)
+        if self._materialize_expired(space_id=space_id, step_id=source.step_id):
+            self.db.commit()
+            source = self._require_lease(space_id, lease_id)
         if source.version != command.expected_version:
             raise OrchestrationServiceError("STEP_LEASE_STALE_LEASE_VERSION")
         if source.state != "active":
@@ -2388,8 +2407,40 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_NOT_FOUND")
         return lease
 
-    def _materialize_expired(self, *, space_id: str, step_id: str) -> bool:
+    def _materialize_expired_run(self, *, space_id: str, run_id: str) -> bool:
         now = utcnow()
+        step_ids = [
+            step_id
+            for (step_id,) in self.db.query(WorkStepLease.step_id)
+            .filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.run_id == run_id,
+                WorkStepLease.state == "active",
+                WorkStepLease.expires_at <= now,
+            )
+            .distinct()
+            .order_by(WorkStepLease.step_id.asc())
+            .all()
+        ]
+        changed = False
+        for step_id in step_ids:
+            changed = self._materialize_expired(
+                space_id=space_id, step_id=step_id, at=now
+            ) or changed
+        return changed
+
+    def _materialize_expired(
+        self, *, space_id: str, step_id: str, at: datetime | None = None
+    ) -> bool:
+        now = at or utcnow()
+        step = (
+            self.db.query(WorkStep)
+            .filter(WorkStep.space_id == space_id, WorkStep.step_id == step_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if step is None:
+            return False
         expired = (
             self.db.query(WorkStepLease)
             .filter(
@@ -2398,16 +2449,162 @@ class WorkStepLeaseService:
                 WorkStepLease.state == "active",
                 WorkStepLease.expires_at <= now,
             )
+            .with_for_update()
             .all()
         )
+        if not expired:
+            return False
+
+        attempt_numbers = [lease.attempt_number for lease in expired]
+        links = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.step_id == step_id,
+                WorkExecutionLink.attempt_number.in_(attempt_numbers),
+            )
+            .all()
+        )
+        job_ids = [link.job_id for link in links if link.job_id is not None]
+        jobs = (
+            self.db.query(Job)
+            .filter(Job.space_id == space_id, Job.job_id.in_(job_ids))
+            .with_for_update()
+            .all()
+            if job_ids
+            else []
+        )
+        job_by_id = {job.job_id: job for job in jobs}
+        link_by_attempt = {link.attempt_number: link for link in links}
+        executions = (
+            self.db.query(AgentTaskExecution)
+            .filter(
+                AgentTaskExecution.space_id == space_id,
+                AgentTaskExecution.job_id.in_(job_ids),
+            )
+            .all()
+            if job_ids
+            else []
+        )
+        timed_out_job_ids: set[str] = set()
         for lease in expired:
             lease.state = "expired"
             lease.terminal_reason = "lease_expired"
             lease.version += 1
             lease.updated_at = now
-        if expired:
-            self.db.flush()
-        return bool(expired)
+            link = link_by_attempt.get(lease.attempt_number)
+            job = (
+                job_by_id.get(link.job_id)
+                if link is not None and link.job_id
+                else None
+            )
+            if job is not None and job.status in {"queued", "running"}:
+                job.status = "failed"
+                job.error_text = "Work Step lease expired before completion"
+                job.completed_at = now
+                job.updated_at = now
+                timed_out_job_ids.add(job.job_id)
+            write_event(
+                self.db,
+                space_id=space_id,
+                actor_type="system",
+                actor_id="orchestration-timeout",
+                source_type="work_step_lease",
+                source_id=lease.lease_id,
+                event_type="orchestration.step_lease.expired",
+                level="warning",
+                payload={
+                    "run_id": lease.run_id,
+                    "step_id": lease.step_id,
+                    "attempt_number": lease.attempt_number,
+                    "job_id": link.job_id if link is not None else None,
+                    "reason": "lease_expired",
+                },
+            )
+        for execution in executions:
+            if (
+                execution.job_id in timed_out_job_ids
+                and execution.status in {"queued", "running"}
+            ):
+                execution.status = "failed"
+                execution.updated_at = now
+        for job in jobs:
+            if (
+                job.job_id not in timed_out_job_ids
+                or job.target_session_id is None
+                or job.kind != "session_input"
+            ):
+                continue
+            session = (
+                self.db.query(AgentSession)
+                .filter(
+                    AgentSession.space_id == space_id,
+                    AgentSession.session_id == job.target_session_id,
+                )
+                .one_or_none()
+            )
+            if session is not None:
+                set_session_status(
+                    session, "failed", source="orchestration_timeout", at=now
+                )
+                session.updated_at = now
+
+        step_changed = step.execution_state in {"not_started", "queued", "running"}
+        if step_changed:
+            step.execution_state = "blocked"
+            step.terminal_reason = "lease_expired"
+            step.version += 1
+            step.updated_at = now
+            self.db.flush([step])
+            run = (
+                self.db.query(WorkRun)
+                .filter(WorkRun.space_id == space_id, WorkRun.run_id == step.run_id)
+                .one_or_none()
+            )
+            head = (
+                self.db.query(WorkTaskHead)
+                .filter(
+                    WorkTaskHead.space_id == space_id,
+                    WorkTaskHead.task_head_id == run.task_head_id,
+                    WorkTaskHead.current_run_id == run.run_id,
+                )
+                .with_for_update()
+                .one_or_none()
+                if run is not None
+                else None
+            )
+            if head is not None:
+                states = tuple(
+                    state
+                    for (state,) in self.db.query(WorkStep.execution_state)
+                    .filter(
+                        WorkStep.space_id == space_id,
+                        WorkStep.run_id == step.run_id,
+                    )
+                    .all()
+                )
+                head.execution_state = project_run_execution(states)
+                head.attention_state = derive_attention(head.review_state, states)
+                head.projection_revision += 1
+                head.updated_at = now
+                legacy = (
+                    self.db.query(AgentTask)
+                    .filter(
+                        AgentTask.space_id == space_id,
+                        AgentTask.task_id == run.task_id,
+                    )
+                    .one_or_none()
+                )
+                if legacy is not None:
+                    legacy.status = project_legacy_task_status(
+                        head.lifecycle_state,
+                        head.execution_state,
+                        head.review_state,
+                        head.attention_state,
+                    )
+                    legacy.updated_at = now
+        self.db.flush()
+        return True
 
     def _require_authorization(
         self,
