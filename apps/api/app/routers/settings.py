@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from app.core.audit import write_event
-from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_min_role, require_space_user
 from app.core.settings_store import get_effective_settings, set_preferences, set_worker_runtime_defaults
 from app.schemas import SettingsOut, UserPreferencesIn, WorkerRuntimeSettingsIn
@@ -12,11 +11,15 @@ router = APIRouter()
 
 
 @router.get("/api/settings")
-def get_settings_view(db: DbSession, actor: Actor = Depends(require_space_user)):
+def get_settings_view(
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_space_user),
+):
     assert actor.user is not None
     assert actor.space_id is not None
     effective = get_effective_settings(db, user_id=actor.user.id, space_id=actor.space_id)
-    app_settings = get_settings()
+    app_settings = request.app.state.settings
     return SettingsOut(
         preferences=effective.preferences,
         worker_runtime_defaults=effective.worker_runtime_defaults,

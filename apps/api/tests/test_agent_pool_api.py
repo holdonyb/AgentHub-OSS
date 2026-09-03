@@ -22,6 +22,7 @@ from app.models import (
     RuntimeConversation,
     RuntimeInstance,
     Space,
+    SpaceMembership,
     WorkCheckpoint,
     WorkExecutionLink,
     WorkHandoff,
@@ -740,6 +741,7 @@ def test_worker_claim_and_completion_require_and_release_step_lease(
         json={"worker_id": "worker-lease-api"},
     )
     assert claimed.status_code == 200, claimed.text
+
     assert claimed.json()["job"]["job_id"] == created.json()["job_id"]
     assert claimed.json()["job"]["payload"]["work_execution"]["lease_epoch"] == 1
 
@@ -1007,6 +1009,16 @@ def test_reassign_cancels_old_job_and_fences_late_completion(
     )
     assert claimed.status_code == 200, claimed.text
 
+    before_handoff = agent_pool_client.get(
+        f"/api/orchestration/v1/work-step-leases/{source.json()['lease_id']}/reassignment-preview",
+        headers=headers,
+    )
+    assert before_handoff.status_code == 200, before_handoff.text
+    assert before_handoff.json()["can_reassign"] is False
+    assert before_handoff.json()["candidates"][0]["reason_codes"] == [
+        "handoff_not_acknowledged"
+    ]
+
     handoff_sha = "8" * 64
     with agent_pool_client.app.state.SessionLocal() as db:
         link = (
@@ -1080,6 +1092,30 @@ def test_reassign_cancels_old_job_and_fences_late_completion(
         )
         db.commit()
 
+    preview = agent_pool_client.get(
+        f"/api/orchestration/v1/work-step-leases/{source.json()['lease_id']}/reassignment-preview",
+        headers=headers,
+    )
+    assert preview.status_code == 200, preview.text
+    preview_body = preview.json()
+    assert preview_body["schema"] == "orchestration.reassignment-preview.v1"
+    assert preview_body["can_reassign"] is True
+    assert preview_body["impact"] == {
+        "cancel_source_job": True,
+        "preserve_work_step_identity": True,
+        "create_attempt_number": 2,
+        "requires_exact_handoff_ack": True,
+    }
+    candidate = preview_body["candidates"][0]
+    assert candidate["profile_id"] == "apf-lease-api"
+    assert candidate["display_name"] == "Codex API Builder"
+    assert candidate["worker_id"] == "worker-lease-api"
+    assert candidate["runtime_id"] == "rtm-lease-api"
+    assert candidate["runtime_generation"] == 3
+    assert candidate["session_id"] == "session-lease-api"
+    assert candidate["handoff_id"] == "who-lease-api-reassign"
+    assert candidate["reason_codes"] == []
+
     replacement = agent_pool_client.post(
         f"/api/orchestration/v1/work-step-leases/{source.json()['lease_id']}/reassign",
         headers=headers,
@@ -1127,6 +1163,48 @@ def test_reassign_cancels_old_job_and_fences_late_completion(
     )
     assert next_claim.status_code == 200, next_claim.text
     assert next_claim.json()["job"]["job_id"] == replacement.json()["job_id"]
+
+
+def test_foreign_space_member_cannot_preview_source_lease(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    primary_headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client,
+        auth["space"]["space_id"],
+        auth["user"]["id"],
+    )
+    source = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=primary_headers,
+        json=_lease_payload("mut-cross-space-preview-source"),
+    )
+    assert source.status_code == 200, source.text
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        db.add(Space(space_id="spc-preview-other", name="Other", slug="preview-other"))
+        db.flush()
+        db.add(
+            SpaceMembership(
+                space_id="spc-preview-other",
+                user_id=auth["user"]["id"],
+                role="owner",
+            )
+        )
+        db.commit()
+
+    foreign_headers = {
+        **primary_headers,
+        "X-AgentHub-Space": "spc-preview-other",
+    }
+    response = agent_pool_client.get(
+        f"/api/orchestration/v1/work-step-leases/{source.json()['lease_id']}/reassignment-preview",
+        headers=foreign_headers,
+    )
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "STEP_LEASE_NOT_FOUND"
+    assert source.json()["worker_id"] not in response.text
 
 
 def test_wrong_worker_cannot_claim_or_complete_leased_job(

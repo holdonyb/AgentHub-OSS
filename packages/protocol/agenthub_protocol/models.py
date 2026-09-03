@@ -421,6 +421,46 @@ class WorkStepLeaseListV1(BaseModel):
     items: list[WorkStepLeaseV1] = Field(default_factory=list)
 
 
+class ReassignmentCandidateV1(BaseModel):
+    profile_id: str
+    display_name: str
+    provider: Literal["codex", "claude", "opencode"]
+    eligible: bool
+    score: int | None
+    worker_id: str | None
+    runtime_id: str | None
+    runtime_generation: int | None
+    session_id: str | None
+    authorization_scope: Literal["space", "project", "work"] | None
+    handoff_id: str | None
+    handoff_sha256: str | None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
+class ReassignmentImpactV1(BaseModel):
+    cancel_source_job: bool
+    preserve_work_step_identity: bool
+    create_attempt_number: int = Field(ge=2)
+    requires_exact_handoff_ack: bool
+
+
+class WorkStepReassignmentPreviewV1(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["orchestration.reassignment-preview.v1"] = Field(alias="schema")
+    source_lease_id: str
+    source_lease_version: int = Field(ge=1)
+    step_id: str
+    step_version: int = Field(ge=1)
+    next_attempt_number: int = Field(ge=2)
+    role: Literal["planner", "implementer", "verifier", "reviewer"]
+    required_capabilities: list[str] = Field(default_factory=list)
+    selected_profile_id: str | None
+    can_reassign: bool
+    impact: ReassignmentImpactV1
+    candidates: list[ReassignmentCandidateV1] = Field(default_factory=list)
+
+
 class WorkStepDependencyV2(BaseModel):
     step_dependency_id: str
     prerequisite_step_id: str

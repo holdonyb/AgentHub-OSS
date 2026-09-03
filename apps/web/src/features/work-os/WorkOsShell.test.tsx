@@ -1,13 +1,19 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { WorkInboxV2, WorkTaskDetailV2 } from '@agenthub/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useWorkOs, type WorkOsDataState } from './useWorkOs';
+import {
+  useStepOrchestration,
+  type StepOrchestrationState,
+} from './useStepOrchestration';
 import { WorkOsShell } from './WorkOsShell';
 
 vi.mock('./useWorkOs', () => ({ useWorkOs: vi.fn() }));
+vi.mock('./useStepOrchestration', () => ({ useStepOrchestration: vi.fn() }));
 
 const mockedUseWorkOs = vi.mocked(useWorkOs);
+const mockedUseStepOrchestration = vi.mocked(useStepOrchestration);
 
 function workDetail(): WorkTaskDetailV2 {
   return {
@@ -116,8 +122,20 @@ function dataState(overrides: Partial<WorkOsDataState> = {}): WorkOsDataState {
   };
 }
 
+function orchestrationState(overrides: Partial<StepOrchestrationState> = {}): StepOrchestrationState {
+  return {
+    leases: [], activeLease: null, preview: null, loading: false, error: null,
+    reassigningProfileId: null, reassignError: null, retry: vi.fn(), reassign: vi.fn(),
+    ...overrides,
+  };
+}
+
 describe('WorkOsShell', () => {
-  beforeEach(() => mockedUseWorkOs.mockReset());
+  beforeEach(() => {
+    mockedUseWorkOs.mockReset();
+    mockedUseStepOrchestration.mockReset();
+    mockedUseStepOrchestration.mockReturnValue(orchestrationState());
+  });
 
   it('combines daily Mission Control lenses with the Work detail workspace', () => {
     mockedUseWorkOs.mockReturnValue(dataState());
@@ -186,6 +204,115 @@ describe('WorkOsShell', () => {
     expect(screen.getByText('Graph verification')).toBeInTheDocument();
     expect(screen.getByText('Focused tests pass')).toBeInTheDocument();
     expect(screen.getByText('Missing evidence')).toBeInTheDocument();
+  });
+
+  it('shows exact lease identity and requires an impact preview before reassignment', async () => {
+    const reassign = vi.fn().mockResolvedValue(undefined);
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseStepOrchestration.mockReturnValue(orchestrationState({
+      activeLease: {
+        schema: 'orchestration.work-step-lease.v1', lease_id: 'lease-1', run_id: 'run-1',
+        step_id: 'step-plan', attempt_number: 1, profile_id: 'profile-current',
+        worker_id: 'worker-a', runtime_id: 'runtime-codex', runtime_generation: 3,
+        role: 'planner', lease_epoch: 7, acquired_step_version: 1,
+        resulting_step_version: 2, handoff_id: null, state: 'active',
+        terminal_reason: null, version: 1, issued_at: '2026-09-03T00:00:00Z',
+        expires_at: '2026-09-03T00:05:00Z',
+      },
+      preview: {
+        schema: 'orchestration.reassignment-preview.v1', source_lease_id: 'lease-1',
+        source_lease_version: 1, step_id: 'step-plan', step_version: 2,
+        next_attempt_number: 2, role: 'planner', required_capabilities: ['plan'],
+        selected_profile_id: 'profile-claude', can_reassign: true,
+        impact: { cancel_source_job: true, preserve_work_step_identity: true, create_attempt_number: 2, requires_exact_handoff_ack: true },
+        candidates: [
+          {
+            profile_id: 'profile-current', display_name: 'Codex Planner', provider: 'codex',
+            eligible: false, score: 150, worker_id: 'worker-a', runtime_id: 'runtime-codex',
+            runtime_generation: 3, session_id: 'session-1', authorization_scope: 'space',
+            handoff_id: null, handoff_sha256: null, reason_codes: ['handoff_not_acknowledged'],
+          },
+          {
+            profile_id: 'profile-claude', display_name: 'Claude Planner', provider: 'claude',
+            eligible: true, score: 200, worker_id: 'worker-b', runtime_id: 'runtime-claude',
+            runtime_generation: 4, session_id: 'session-2', authorization_scope: 'space',
+            handoff_id: 'handoff-2', handoff_sha256: 'f'.repeat(64), reason_codes: [],
+          },
+        ],
+      },
+      reassign,
+    }));
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" csrfToken="csrf-1" orchestrationEnabled orchestrationWritable />);
+
+    expect(screen.getByText('Epoch 7')).toBeInTheDocument();
+    expect(screen.getAllByText('Codex Planner')).toHaveLength(2);
+    expect(screen.getByText('Target Agent has not acknowledged the Handoff')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Confirm reassignment' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('Reassign to Claude Planner');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Cancel current Attempt 1');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Preserve Work and Step identity with full history');
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm reassignment' }));
+    await waitFor(() => expect(reassign).toHaveBeenCalledWith(expect.objectContaining({ profile_id: 'profile-claude' })));
+  });
+
+  it('hides assignment controls when orchestration is unavailable', () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    render(
+      <WorkOsShell
+        spaceId="space-1"
+        spaceName="Design partners"
+        locale="en-US"
+        orchestrationEnabled={false}
+      />,
+    );
+
+    expect(screen.queryByRole('heading', { name: 'Assignment' })).not.toBeInTheDocument();
+    expect(mockedUseStepOrchestration).toHaveBeenCalledWith(expect.objectContaining({ stepId: null }));
+  });
+
+  it('shows assignment reasoning without mutation controls on a read-only server', () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseStepOrchestration.mockReturnValue(orchestrationState({
+      activeLease: {
+        schema: 'orchestration.work-step-lease.v1', lease_id: 'lease-readonly', run_id: 'run-1',
+        step_id: 'step-plan', attempt_number: 1, profile_id: 'profile-current',
+        worker_id: 'worker-a', runtime_id: 'runtime-codex', runtime_generation: 3,
+        role: 'planner', lease_epoch: 7, acquired_step_version: 1,
+        resulting_step_version: 2, handoff_id: null, state: 'active',
+        terminal_reason: null, version: 1, issued_at: '2026-09-03T00:00:00Z',
+        expires_at: '2026-09-03T00:05:00Z',
+      },
+      preview: {
+        schema: 'orchestration.reassignment-preview.v1', source_lease_id: 'lease-readonly',
+        source_lease_version: 1, step_id: 'step-plan', step_version: 2,
+        next_attempt_number: 2, role: 'planner', required_capabilities: ['plan'],
+        selected_profile_id: 'profile-claude', can_reassign: true,
+        impact: { cancel_source_job: true, preserve_work_step_identity: true, create_attempt_number: 2, requires_exact_handoff_ack: true },
+        candidates: [{
+          profile_id: 'profile-claude', display_name: 'Claude Planner', provider: 'claude',
+          eligible: true, score: 200, worker_id: 'worker-b', runtime_id: 'runtime-claude',
+          runtime_generation: 4, session_id: 'session-2', authorization_scope: 'space',
+          handoff_id: 'handoff-2', handoff_sha256: 'f'.repeat(64), reason_codes: [],
+        }],
+      },
+    }));
+    render(
+      <WorkOsShell
+        spaceId="space-1"
+        spaceName="Design partners"
+        locale="en-US"
+        orchestrationEnabled
+        orchestrationWritable={false}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { name: 'Assignment' })).toBeInTheDocument();
+    expect(screen.getByText('Claude Planner')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Read only' })).toBeDisabled();
+    expect(screen.getByText(/orchestration as read-only/)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('uses a mobile Work list before opening detail and provides an explicit back action', () => {

@@ -8,6 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.agent_pool_service import AgentPoolService
 from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.json import loads_json
@@ -247,6 +248,247 @@ class WorkStepLeaseService:
         if changed:
             self.db.commit()
         return [self._result(lease) for lease in leases]
+
+    def preview_reassignment(
+        self,
+        *,
+        space_id: str,
+        viewer_user_id: str,
+        lease_id: str,
+    ) -> dict[str, object]:
+        source = self._require_lease(space_id, lease_id)
+        if self._materialize_expired(space_id=space_id, step_id=source.step_id):
+            self.db.commit()
+            source = self._require_lease(space_id, lease_id)
+        step = (
+            self.db.query(WorkStep)
+            .filter(
+                WorkStep.space_id == space_id,
+                WorkStep.step_id == source.step_id,
+            )
+            .one_or_none()
+        )
+        run = (
+            self.db.query(WorkRun)
+            .filter(
+                WorkRun.space_id == space_id,
+                WorkRun.run_id == source.run_id,
+            )
+            .one_or_none()
+        )
+        if step is None or run is None:
+            raise OrchestrationServiceError("STEP_LEASE_STEP_NOT_FOUND")
+        reachable_worker_ids = [
+            worker_id
+            for (worker_id,) in self.db.query(Worker.worker_id)
+            .filter(Worker.space_id == space_id, Worker.status == "online")
+            .order_by(Worker.worker_id.asc())
+            .all()
+        ]
+        explanation = AgentPoolService(self.db).explain_project_assignment(
+            space_id=space_id,
+            project_id=run.project_id,
+            task_head_id=run.task_head_id,
+            role=source.role,
+            required_capabilities=loads_json(step.required_capabilities_json, []),
+            reachable_worker_ids=reachable_worker_ids,
+            preferred_providers=[],
+            viewer_user_id=viewer_user_id,
+            excluded_active_lease_id=source.lease_id,
+        )
+        profiles = {
+            profile.profile_id: profile
+            for profile in self.db.query(AgentProfile)
+            .filter(AgentProfile.space_id == space_id)
+            .all()
+        }
+        source_link = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.step_id == source.step_id,
+                WorkExecutionLink.attempt_number == source.attempt_number,
+            )
+            .one_or_none()
+        )
+        handoffs = (
+            self.db.query(WorkHandoff)
+            .filter(
+                WorkHandoff.space_id == space_id,
+                WorkHandoff.step_id == source.step_id,
+                WorkHandoff.run_id == source.run_id,
+                WorkHandoff.step_version == step.version,
+                WorkHandoff.execution_link_id
+                == (source_link.execution_link_id if source_link is not None else ""),
+            )
+            .order_by(WorkHandoff.created_at.desc(), WorkHandoff.handoff_id.asc())
+            .all()
+        )
+        accepted_receipts = {
+            (
+                receipt.handoff_id,
+                receipt.receiver_worker_id,
+                receipt.receiver_provider,
+                receipt.receiver_runtime_id,
+                receipt.receiver_runtime_generation,
+                receipt.observed_envelope_sha256,
+            )
+            for receipt in self.db.query(WorkHandoffReceipt)
+            .filter(
+                WorkHandoffReceipt.space_id == space_id,
+                WorkHandoffReceipt.handoff_id.in_(
+                    [handoff.handoff_id for handoff in handoffs]
+                ),
+                WorkHandoffReceipt.decision == "accepted",
+            )
+            .all()
+        } if handoffs else set()
+
+        candidates: list[dict[str, object]] = []
+        for explained in explanation.candidates:
+            profile = profiles.get(explained.profile_id)
+            reasons = list(explained.reason_codes)
+            target_worker_id = explained.selected_worker_id
+            runtime: RuntimeInstance | None = None
+            conversation: RuntimeConversation | None = None
+            session: AgentSession | None = None
+            handoff: WorkHandoff | None = None
+            if explained.eligible and profile is not None and target_worker_id is not None:
+                bindings = (
+                    self.db.query(WorkspaceBinding)
+                    .filter(
+                        WorkspaceBinding.space_id == space_id,
+                        WorkspaceBinding.project_id == run.project_id,
+                        WorkspaceBinding.worker_id == target_worker_id,
+                        WorkspaceBinding.state == "active",
+                    )
+                    .order_by(WorkspaceBinding.workspace_binding_id.asc())
+                    .all()
+                )
+                if not bindings:
+                    reasons.append("workspace_unavailable")
+                elif len(bindings) > 1:
+                    reasons.append("workspace_ambiguous")
+                else:
+                    target = (
+                        self.db.query(
+                            RuntimeInstance,
+                            RuntimeConversation,
+                            AgentSession,
+                        )
+                        .join(
+                            RuntimeConversation,
+                            RuntimeConversation.conversation_id
+                            == RuntimeInstance.conversation_id,
+                        )
+                        .join(
+                            AgentSession,
+                            (AgentSession.space_id == RuntimeConversation.space_id)
+                            & (
+                                AgentSession.session_id
+                                == RuntimeConversation.compat_session_id
+                            ),
+                        )
+                        .filter(
+                            RuntimeInstance.space_id == space_id,
+                            RuntimeInstance.owner_worker_id == target_worker_id,
+                            RuntimeInstance.lifecycle_state == "active",
+                            RuntimeInstance.generation
+                            == RuntimeConversation.active_generation,
+                            RuntimeConversation.provider == profile.provider,
+                            AgentSession.worker_id == target_worker_id,
+                            AgentSession.backend == profile.provider,
+                            AgentSession.workspace_root == bindings[0].workspace_root,
+                            AgentSession.archived_at.is_(None),
+                        )
+                        .order_by(
+                            RuntimeInstance.last_seen_at.desc(),
+                            RuntimeInstance.runtime_id.asc(),
+                        )
+                        .first()
+                    )
+                    if target is None:
+                        reasons.append("runtime_unavailable")
+                    else:
+                        runtime, conversation, session = target
+                        handoff = next(
+                            (
+                                item
+                                for item in handoffs
+                                if (
+                                    item.handoff_id,
+                                    target_worker_id,
+                                    profile.provider,
+                                    runtime.runtime_id,
+                                    runtime.generation,
+                                    item.envelope_sha256,
+                                )
+                                in accepted_receipts
+                            ),
+                            None,
+                        )
+                        if handoff is None:
+                            reasons.append("handoff_not_acknowledged")
+            eligible = (
+                explained.eligible
+                and source.state == "active"
+                and profile is not None
+                and target_worker_id is not None
+                and runtime is not None
+                and conversation is not None
+                and session is not None
+                and handoff is not None
+                and not reasons
+            )
+            if source.state != "active" and "source_lease_inactive" not in reasons:
+                reasons.append("source_lease_inactive")
+            candidates.append(
+                {
+                    "profile_id": explained.profile_id,
+                    "display_name": (
+                        profile.display_name if profile is not None else explained.profile_id
+                    ),
+                    "provider": explained.provider,
+                    "eligible": eligible,
+                    "score": explained.score,
+                    "worker_id": target_worker_id,
+                    "runtime_id": runtime.runtime_id if runtime is not None else None,
+                    "runtime_generation": (
+                        runtime.generation if runtime is not None else None
+                    ),
+                    "session_id": session.session_id if session is not None else None,
+                    "authorization_scope": explained.authorization_scope,
+                    "handoff_id": handoff.handoff_id if handoff is not None else None,
+                    "handoff_sha256": (
+                        handoff.envelope_sha256 if handoff is not None else None
+                    ),
+                    "reason_codes": reasons,
+                }
+            )
+        selected = next((item for item in candidates if item["eligible"]), None)
+        return {
+            "schema": "orchestration.reassignment-preview.v1",
+            "source_lease_id": source.lease_id,
+            "source_lease_version": source.version,
+            "step_id": step.step_id,
+            "step_version": step.version,
+            "next_attempt_number": source.attempt_number + 1,
+            "role": source.role,
+            "required_capabilities": loads_json(
+                step.required_capabilities_json, []
+            ),
+            "selected_profile_id": (
+                selected["profile_id"] if selected is not None else None
+            ),
+            "can_reassign": selected is not None,
+            "impact": {
+                "cancel_source_job": True,
+                "preserve_work_step_identity": True,
+                "create_attempt_number": source.attempt_number + 1,
+                "requires_exact_handoff_ack": True,
+            },
+            "candidates": candidates,
+        }
 
     def validate_job_lease(
         self,

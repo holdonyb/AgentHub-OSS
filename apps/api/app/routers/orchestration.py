@@ -522,6 +522,23 @@ def revoke_work_step_lease(
         _raise_lease_service_error(error)
 
 
+@router.get("/work-step-leases/{lease_id}/reassignment-preview")
+def preview_work_step_lease_reassignment(
+    lease_id: str,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        return WorkStepLeaseService(db).preview_reassignment(
+            space_id=actor.space_id,
+            viewer_user_id=actor.user.id,
+            lease_id=lease_id,
+        )
+    except OrchestrationServiceError as error:
+        _raise_lease_service_error(error)
+
+
 @router.post("/work-step-leases/{lease_id}/reassign")
 def reassign_work_step_lease(
     lease_id: str,

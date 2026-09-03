@@ -260,6 +260,8 @@ interface AgentHubSettings {
   features?: {
     work_graph_v2_api_enabled?: boolean;
     work_graph_v2_canonical_writes_enabled?: boolean;
+    orchestration_v1_api_enabled?: boolean;
+    orchestration_v1_writes_enabled?: boolean;
   };
   options: {
     locales: Array<{ value: LocaleCode; label: string }>;
@@ -1785,6 +1787,8 @@ function defaultSettings(): AgentHubSettings {
     features: {
       work_graph_v2_api_enabled: false,
       work_graph_v2_canonical_writes_enabled: false,
+      orchestration_v1_api_enabled: false,
+      orchestration_v1_writes_enabled: false,
     },
     options: {
       locales: [
@@ -7347,6 +7351,9 @@ function App() {
               spaceId={activeSpace.space_id}
               spaceName={activeSpace.name}
               locale={locale}
+              csrfToken={csrfToken}
+              orchestrationEnabled={Boolean(settings.features?.orchestration_v1_api_enabled)}
+              orchestrationWritable={Boolean(settings.features?.orchestration_v1_writes_enabled)}
               onOpenSessions={() => setAppMode('session')}
             />
           </Suspense>

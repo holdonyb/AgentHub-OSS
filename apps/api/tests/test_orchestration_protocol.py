@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from agenthub_protocol import WorkStepLeaseListV1, WorkStepLeaseV1
+from agenthub_protocol import (
+    WorkStepLeaseListV1,
+    WorkStepLeaseV1,
+    WorkStepReassignmentPreviewV1,
+)
 
 
 def test_work_step_lease_protocol_round_trips_public_payload() -> None:
@@ -37,3 +41,45 @@ def test_work_step_lease_protocol_round_trips_public_payload() -> None:
     assert lease.runtime_generation == 3
     assert envelope.items == [lease]
     assert lease.model_dump(by_alias=True, mode="json") == payload
+
+
+def test_reassignment_preview_protocol_keeps_impact_and_fencing_identity() -> None:
+    payload = {
+        "schema": "orchestration.reassignment-preview.v1",
+        "source_lease_id": "wsl-source",
+        "source_lease_version": 1,
+        "step_id": "wst-protocol",
+        "step_version": 5,
+        "next_attempt_number": 2,
+        "role": "implementer",
+        "required_capabilities": ["code", "git"],
+        "selected_profile_id": "apf-codex",
+        "can_reassign": True,
+        "impact": {
+            "cancel_source_job": True,
+            "preserve_work_step_identity": True,
+            "create_attempt_number": 2,
+            "requires_exact_handoff_ack": True,
+        },
+        "candidates": [
+            {
+                "profile_id": "apf-codex",
+                "display_name": "Codex Builder",
+                "provider": "codex",
+                "eligible": True,
+                "score": 195,
+                "worker_id": "worker-a",
+                "runtime_id": "rtm-a",
+                "runtime_generation": 3,
+                "session_id": "session-a",
+                "authorization_scope": "space",
+                "handoff_id": "who-a",
+                "handoff_sha256": "a" * 64,
+                "reason_codes": [],
+            }
+        ],
+    }
+    preview = WorkStepReassignmentPreviewV1.model_validate(payload)
+    assert preview.can_reassign is True
+    assert preview.candidates[0].runtime_generation == 3
+    assert preview.model_dump(by_alias=True, mode="json") == payload

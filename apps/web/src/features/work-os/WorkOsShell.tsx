@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { WorkInboxLens, WorkStepV2, WorkTaskDetailV2 } from '@agenthub/protocol';
+import type {
+  ReassignmentCandidateV1,
+  WorkInboxLens,
+  WorkStepV2,
+  WorkTaskDetailV2,
+} from '@agenthub/protocol';
 import {
   ArrowLeft,
   Bot,
@@ -16,14 +21,20 @@ import {
   Network,
   RotateCcw,
   Search,
+  ShieldCheck,
   TerminalSquare,
   UsersRound,
+  X,
 } from 'lucide-react';
 
 import { pickLocale, type LocaleCode } from '../../i18n';
 import { WorkCanvas } from './WorkCanvas';
 import { attentionLabel, buildCriterionEvidence, orderSteps, shortHash } from './workOsModel';
 import { useWorkOs } from './useWorkOs';
+import {
+  useStepOrchestration,
+  type StepOrchestrationState,
+} from './useStepOrchestration';
 
 import './work-os.css';
 
@@ -35,6 +46,9 @@ interface WorkOsShellProps {
   locale: LocaleCode;
   onOpenSessions?: () => void;
   compact?: boolean;
+  csrfToken?: string;
+  orchestrationEnabled?: boolean;
+  orchestrationWritable?: boolean;
 }
 
 const lensOrder: WorkInboxLens[] = ['my_work', 'needs_attention', 'needs_review', 'team_queue'];
@@ -229,7 +243,126 @@ function WorkQueue({
   );
 }
 
-function Inspector({ detail, step, locale }: { detail: WorkTaskDetailV2; step: WorkStepV2 | null; locale: LocaleCode }) {
+function assignmentReason(code: string, locale: LocaleCode) {
+  if (code === 'not_authorized') return pickLocale(locale, '未授权用于这项工作', 'Not authorized for this Work', '未授權用於這項工作');
+  if (code === 'role_not_allowed') return pickLocale(locale, '不支持所需角色', 'Required role is not allowed', '不支援所需角色');
+  if (code === 'capacity_exhausted') return pickLocale(locale, '并发容量已满', 'Concurrency capacity is full', '並行容量已滿');
+  if (code === 'worker_unreachable') return pickLocale(locale, '没有可用 Worker', 'No reachable Worker', '沒有可用 Worker');
+  if (code === 'workspace_unavailable') return pickLocale(locale, '项目工作区不可用', 'Project workspace is unavailable', '專案工作區不可用');
+  if (code === 'workspace_ambiguous') return pickLocale(locale, '存在多个工作区绑定，需要先处理冲突', 'Multiple workspace bindings need attention', '存在多個工作區綁定，需要先處理衝突');
+  if (code === 'runtime_unavailable') return pickLocale(locale, '没有兼容的活动 Runtime', 'No compatible active Runtime', '沒有相容的活動 Runtime');
+  if (code === 'handoff_not_acknowledged') return pickLocale(locale, '目标 Agent 尚未确认交接', 'Target Agent has not acknowledged the Handoff', '目標 Agent 尚未確認交接');
+  if (code === 'source_lease_inactive') return pickLocale(locale, '当前租约已失效，请刷新', 'Current lease is no longer active', '目前租約已失效，請重新整理');
+  if (code.startsWith('missing_capability:')) return pickLocale(locale, `缺少能力：${code.slice(19)}`, `Missing capability: ${code.slice(19)}`, `缺少能力：${code.slice(19)}`);
+  if (code.startsWith('profile_status:')) return pickLocale(locale, `Agent 状态：${code.slice(15)}`, `Agent status: ${code.slice(15)}`, `Agent 狀態：${code.slice(15)}`);
+  return code.replaceAll('_', ' ');
+}
+
+function AssignmentControl({
+  orchestration,
+  locale,
+  writable,
+}: {
+  orchestration: StepOrchestrationState;
+  locale: LocaleCode;
+  writable: boolean;
+}) {
+  const [candidate, setCandidate] = useState<ReassignmentCandidateV1 | null>(null);
+  const active = orchestration.activeLease;
+  const preview = orchestration.preview;
+  const currentProfile = preview?.candidates.find((item) => item.profile_id === active?.profile_id);
+
+  useEffect(() => setCandidate(null), [active?.lease_id]);
+
+  if (orchestration.loading && !active) {
+    return <div className="work-os-assignment-state" role="status"><RotateCcw className="is-spinning" aria-hidden="true" />{pickLocale(locale, '正在验证分配状态…', 'Verifying assignment…', '正在驗證分配狀態…')}</div>;
+  }
+  if (orchestration.error && !active) {
+    return (
+      <div className="work-os-assignment-state is-error" role="alert">
+        <CircleAlert aria-hidden="true" />
+        <span>{pickLocale(locale, '无法验证当前分配。重新载入后才能改派。', 'The current assignment could not be verified. Reload before reassigning.', '無法驗證目前分配。重新載入後才能改派。')}</span>
+        <button type="button" onClick={orchestration.retry}>{pickLocale(locale, '重新载入', 'Reload', '重新載入')}</button>
+      </div>
+    );
+  }
+  if (!active) {
+    return <p className="work-os-inspector__empty">{pickLocale(locale, '当前没有活动分配。', 'There is no active assignment.', '目前沒有活動分配。')}</p>;
+  }
+
+  return (
+    <div className="work-os-assignment">
+      <article className="work-os-assignment__current">
+        <header><span><ShieldCheck aria-hidden="true" />{pickLocale(locale, '活动租约', 'Active lease', '活動租約')}</span><strong>{pickLocale(locale, `纪元 ${active.lease_epoch}`, `Epoch ${active.lease_epoch}`, `紀元 ${active.lease_epoch}`)}</strong></header>
+        <h4>{currentProfile?.display_name ?? active.profile_id}</h4>
+        <dl>
+          <div><dt>Agent</dt><dd>{currentProfile?.provider ?? active.profile_id}</dd></div>
+          <div><dt>Worker</dt><dd>{active.worker_id}</dd></div>
+          <div><dt>Runtime</dt><dd>{active.runtime_id} · g{active.runtime_generation}</dd></div>
+          <div><dt>{pickLocale(locale, '尝试', 'Attempt', '嘗試')}</dt><dd>{active.attempt_number}</dd></div>
+        </dl>
+      </article>
+      {orchestration.loading ? <div className="work-os-assignment-state" role="status"><RotateCcw className="is-spinning" aria-hidden="true" />{pickLocale(locale, '正在评估改派候选…', 'Evaluating reassignment candidates…', '正在評估改派候選…')}</div> : null}
+      {orchestration.error ? (
+        <div className="work-os-assignment-state is-error" role="alert">
+          <CircleAlert aria-hidden="true" />
+          <span>{pickLocale(locale, '当前租约仍可查看，但改派条件无法验证。', 'The active lease is still visible, but reassignment conditions could not be verified.', '目前租約仍可檢視，但改派條件無法驗證。')}</span>
+          <button type="button" onClick={orchestration.retry}>{pickLocale(locale, '重试验证', 'Retry verification', '重試驗證')}</button>
+        </div>
+      ) : null}
+      {preview ? (
+        <div className="work-os-assignment__candidates">
+          <div className="work-os-assignment__explain">
+            <strong>{pickLocale(locale, '改派候选', 'Reassignment candidates', '改派候選')}</strong>
+            <span>{pickLocale(locale, '按授权、能力、容量、工作区和 Runtime 确定性评估。', 'Deterministically evaluated by authorization, capability, capacity, workspace, and Runtime.', '按授權、能力、容量、工作區和 Runtime 確定性評估。')}</span>
+          </div>
+          {preview.candidates.map((item) => (
+            <article className={`work-os-assignment__candidate${item.eligible ? ' is-eligible' : ''}`} key={item.profile_id}>
+              <div>
+                <span>{item.provider}</span>
+                <strong>{item.display_name}</strong>
+                <small>{item.worker_id ? `${item.worker_id}${item.runtime_generation ? ` · g${item.runtime_generation}` : ''}` : assignmentReason(item.reason_codes[0] ?? 'runtime_unavailable', locale)}</small>
+              </div>
+              <button type="button" disabled={!item.eligible || !writable} onClick={() => setCandidate(item)}>
+                {item.eligible && writable ? pickLocale(locale, '预览改派', 'Preview', '預覽改派') : item.eligible ? pickLocale(locale, '只读', 'Read only', '唯讀') : pickLocale(locale, '不可用', 'Unavailable', '不可用')}
+              </button>
+              {item.reason_codes.length ? <ul>{item.reason_codes.map((reason) => <li key={reason}>{assignmentReason(reason, locale)}</li>)}</ul> : null}
+            </article>
+          ))}
+        </div>
+      ) : null}
+      {preview?.can_reassign && !writable ? <p className="work-os-assignment__readonly">{pickLocale(locale, '当前服务器仅开放编排查看，改派操作尚未启用。', 'This server currently exposes orchestration as read-only. Reassignment is not enabled.', '目前伺服器僅開放編排檢視，改派操作尚未啟用。')}</p> : null}
+      {candidate && preview ? (
+        <div className="work-os-reassign-preview" role="dialog" aria-labelledby="work-os-reassign-title">
+          <header>
+            <div><span>{pickLocale(locale, '影响预览', 'Impact preview', '影響預覽')}</span><h4 id="work-os-reassign-title">{pickLocale(locale, `改派给 ${candidate.display_name}`, `Reassign to ${candidate.display_name}`, `改派給 ${candidate.display_name}`)}</h4></div>
+            <button type="button" aria-label={pickLocale(locale, '关闭改派预览', 'Close reassignment preview', '關閉改派預覽')} onClick={() => setCandidate(null)}><X aria-hidden="true" /></button>
+          </header>
+          <ul>
+            <li>{pickLocale(locale, `取消当前尝试 ${active.attempt_number}`, `Cancel current Attempt ${active.attempt_number}`, `取消目前嘗試 ${active.attempt_number}`)}</li>
+            <li>{pickLocale(locale, `创建尝试 ${preview.next_attempt_number}`, `Create Attempt ${preview.next_attempt_number}`, `建立嘗試 ${preview.next_attempt_number}`)}</li>
+            <li>{pickLocale(locale, '保留 Work 与 Step 身份及全部历史', 'Preserve Work and Step identity with full history', '保留 Work 與 Step 身份及全部歷史')}</li>
+            <li>{pickLocale(locale, '使用已由目标 Runtime 确认的交接摘要', 'Use the Handoff acknowledged by the target Runtime', '使用已由目標 Runtime 確認的交接摘要')}</li>
+          </ul>
+          <div className="work-os-reassign-preview__target"><strong>{candidate.worker_id}</strong><span>{candidate.runtime_id} · g{candidate.runtime_generation}</span></div>
+          {orchestration.reassignError ? <p role="alert">{pickLocale(locale, '改派未执行。分配状态可能已变化，请重新载入后再试。', 'Reassignment was not applied. The assignment may have changed; reload and try again.', '改派未執行。分配狀態可能已變更，請重新載入後再試。')}</p> : null}
+          <footer>
+            <button type="button" onClick={() => setCandidate(null)}>{pickLocale(locale, '返回', 'Back', '返回')}</button>
+            <button
+              type="button"
+              disabled={orchestration.reassigningProfileId !== null}
+              onClick={() => void orchestration.reassign(candidate).then(() => setCandidate(null)).catch(() => undefined)}
+            >
+              {orchestration.reassigningProfileId === candidate.profile_id ? pickLocale(locale, '正在改派…', 'Reassigning…', '正在改派…') : pickLocale(locale, '确认改派', 'Confirm reassignment', '確認改派')}
+            </button>
+          </footer>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function Inspector({ detail, step, locale, orchestration, showAssignment, assignmentWritable }: { detail: WorkTaskDetailV2; step: WorkStepV2 | null; locale: LocaleCode; orchestration: StepOrchestrationState; showAssignment: boolean; assignmentWritable: boolean }) {
   if (!step) {
     return (
       <aside className="work-os-inspector work-os-state">
@@ -250,6 +383,10 @@ function Inspector({ detail, step, locale }: { detail: WorkTaskDetailV2; step: W
         <h2>{step.title}</h2>
         <p>{step.objective_markdown}</p>
       </header>
+      {showAssignment ? <section>
+        <h3>{pickLocale(locale, '当前分配', 'Assignment', '目前分配')}</h3>
+        <AssignmentControl orchestration={orchestration} locale={locale} writable={assignmentWritable} />
+      </section> : null}
       <section>
         <h3>{pickLocale(locale, '执行尝试', 'Attempts', '執行嘗試')} <span>{attempts.length}</span></h3>
         {attempts.length ? attempts.map((attempt) => (
@@ -349,7 +486,7 @@ function EvidencePack({ detail, locale }: { detail: WorkTaskDetailV2; locale: Lo
   );
 }
 
-export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride }: WorkOsShellProps) {
+export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false }: WorkOsShellProps) {
   const [lens, setLens] = useState<WorkInboxLens>('my_work');
   const [view, setView] = useState<WorkView>('overview');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
@@ -364,6 +501,12 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   }, [data.detail?.task.task_head_id]);
 
   const selectedStep = data.detail?.steps.find((step) => step.step_id === selectedStepId) ?? null;
+  const orchestration = useStepOrchestration({
+    spaceId,
+    stepId: orchestrationEnabled ? selectedStepId : null,
+    csrfToken,
+    onReassigned: data.retryDetail,
+  });
   const previewStepIds = useMemo(() => commandTargets(command, data.detail), [command, data.detail]);
   const openLens = (nextLens: WorkInboxLens) => {
     setLens(nextLens);
@@ -438,7 +581,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
                 {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} onSelectStep={setSelectedStepId} compact={compact} /> : null}
                 {view === 'evidence' ? <EvidencePack detail={data.detail} locale={locale} /> : null}
               </section>
-              <Inspector detail={data.detail} step={selectedStep} locale={locale} />
+              <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable} />
             </div>
           </>
         ) : (

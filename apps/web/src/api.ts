@@ -6,8 +6,8 @@ export function apiGet<T>(url: string, options?: RequestOptions): Promise<T> {
   return client.get<T>(url, options);
 }
 
-export function apiPost<T>(url: string, body: unknown, csrfToken?: string): Promise<T> {
-  return client.post<T>(url, body, { csrfToken });
+export function apiPost<T>(url: string, body: unknown, csrfToken?: string, options?: RequestOptions): Promise<T> {
+  return client.post<T>(url, body, { ...options, csrfToken: csrfToken ?? options?.csrfToken });
 }
 
 export function apiPatch<T>(url: string, body: unknown, csrfToken?: string): Promise<T> {

@@ -700,3 +700,41 @@ export interface WorkStepLeaseListV1 {
   schema: 'orchestration.work-step-lease-list.v1';
   items: WorkStepLeaseV1[];
 }
+
+export interface ReassignmentCandidateV1 {
+  profile_id: string;
+  display_name: string;
+  provider: OrchestrationAgentProvider;
+  eligible: boolean;
+  score: number | null;
+  worker_id: string | null;
+  runtime_id: string | null;
+  runtime_generation: number | null;
+  session_id: string | null;
+  authorization_scope: 'space' | 'project' | 'work' | null;
+  handoff_id: string | null;
+  handoff_sha256: string | null;
+  reason_codes: string[];
+}
+
+export interface ReassignmentImpactV1 {
+  cancel_source_job: boolean;
+  preserve_work_step_identity: boolean;
+  create_attempt_number: number;
+  requires_exact_handoff_ack: boolean;
+}
+
+export interface WorkStepReassignmentPreviewV1 {
+  schema: 'orchestration.reassignment-preview.v1';
+  source_lease_id: string;
+  source_lease_version: number;
+  step_id: string;
+  step_version: number;
+  next_attempt_number: number;
+  role: OrchestrationAgentRole;
+  required_capabilities: string[];
+  selected_profile_id: string | null;
+  can_reassign: boolean;
+  impact: ReassignmentImpactV1;
+  candidates: ReassignmentCandidateV1[];
+}

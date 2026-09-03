@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
@@ -21,6 +21,7 @@ from app.models import (
     AgentProfile,
     ProjectGrant,
     SpaceMembership,
+    WorkStepLease,
     WorkMutationReceipt,
     WorkProject,
     WorkTaskHead,
@@ -558,6 +559,7 @@ class AgentPoolService:
         reachable_worker_ids: list[str],
         preferred_providers: list[str],
         viewer_user_id: str,
+        excluded_active_lease_id: str | None = None,
     ) -> AssignmentExplanation:
         self._require_project(space_id, project_id)
         now = utcnow()
@@ -575,6 +577,24 @@ class AgentPoolService:
                 AgentGrant.state == "active",
             )
             .all()
+        )
+        active_lease_query = (
+            self.db.query(
+                WorkStepLease.profile_id,
+                func.count(WorkStepLease.lease_id),
+            )
+            .filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.state == "active",
+                WorkStepLease.expires_at > now,
+            )
+        )
+        if excluded_active_lease_id is not None:
+            active_lease_query = active_lease_query.filter(
+                WorkStepLease.lease_id != excluded_active_lease_id
+            )
+        active_counts = dict(
+            active_lease_query.group_by(WorkStepLease.profile_id).all()
         )
         candidates: list[AssignmentCandidate] = []
         for profile in profiles:
@@ -618,7 +638,7 @@ class AgentPoolService:
                     capabilities=frozenset(loads_json(profile.capabilities_json, [])),
                     worker_ids=frozenset(worker_ids),
                     max_concurrency=profile.max_concurrency,
-                    active_assignments=0,
+                    active_assignments=int(active_counts.get(profile.profile_id, 0)),
                     authorization_scope=authorization_scope,
                     cost_priority=profile.cost_priority,
                 )
