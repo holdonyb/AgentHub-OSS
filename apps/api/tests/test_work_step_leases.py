@@ -1343,6 +1343,136 @@ def test_run_dispatch_materializes_expired_attempt_before_retry_decision(
         assert (lease.state, lease.terminal_reason) == ("expired", "lease_expired")
 
 
+def test_run_dispatch_retries_from_exact_acknowledged_handoff(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-handoff-retry-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        first = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-handoff-retry-first"),
+        )
+        _seed_accepted_handoff(db, step_version=first.resulting_step_version)
+        source = db.get(WorkStepLease, first.lease_id)
+        assert source is not None
+        source.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+
+        command = DispatchWorkRunCommand(
+            mutation_id="mut-handoff-retry-dispatch",
+            expected_run_version=1,
+            expected_control_version=1,
+            max_steps=8,
+            lease_ttl_seconds=300,
+        )
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=command,
+        )
+        assert service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=command,
+        ) == result
+        assert (result.state, result.ready_step_count, result.dispatched_count) == (
+            "dispatched",
+            1,
+            1,
+        )
+        decision = result.decisions[0]
+        assert decision.state == "dispatched"
+        assert decision.selected_profile_id == "apf-space-codex"
+        assert decision.lease_id is not None
+
+        replacement = db.get(WorkStepLease, decision.lease_id)
+        replacement_link = (
+            db.query(WorkExecutionLink)
+            .filter(WorkExecutionLink.step_id == "wst-lease")
+            .filter(WorkExecutionLink.attempt_number == 2)
+            .one()
+        )
+        source_link = (
+            db.query(WorkExecutionLink)
+            .filter(WorkExecutionLink.step_id == "wst-lease")
+            .filter(WorkExecutionLink.attempt_number == 1)
+            .one()
+        )
+        assert replacement is not None
+        assert (
+            replacement.attempt_number,
+            replacement.lease_epoch,
+            replacement.handoff_id,
+            replacement.handoff_sha256,
+        ) == (2, 2, "who-reassign-source", "a" * 64)
+        assert replacement_link.link_reason == "automatic_retry"
+        assert (
+            replacement_link.predecessor_execution_link_id
+            == source_link.execution_link_id
+        )
+        db.refresh(source)
+        assert source.state == "expired"
+        assert db.query(WorkStepLease).count() == 2
+
+
+def test_run_dispatch_rejects_handoff_acknowledged_by_stale_runtime_generation(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-stale-handoff-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        first = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-stale-handoff-first"),
+        )
+        _seed_accepted_handoff(db, step_version=first.resulting_step_version)
+        receipt = db.get(WorkHandoffReceipt, "whr-reassign-source")
+        source = db.get(WorkStepLease, first.lease_id)
+        assert receipt is not None and source is not None
+        receipt.receiver_runtime_generation = 1
+        source.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-stale-handoff-dispatch",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=8,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert result.state == "blocked"
+        assert result.decisions[0].reason_codes == ("retry_requires_handoff",)
+        assert db.query(WorkStepLease).count() == 1
+
+
 def test_concurrent_run_dispatch_replay_converges_to_one_attempt(
     lease_session_factory: sessionmaker[Session],
 ) -> None:

@@ -719,33 +719,29 @@ class WorkStepLeaseService:
                     raise OrchestrationServiceError(
                         "ORCHESTRATION_RUN_GRAPH_INVALID"
                     )
-                previous_attempt = (
-                    self.db.query(func.max(WorkStepLease.attempt_number))
+                source_lease = (
+                    self.db.query(WorkStepLease)
                     .filter(
                         WorkStepLease.space_id == space_id,
                         WorkStepLease.step_id == step.step_id,
                     )
-                    .scalar()
-                    or 0
+                    .order_by(WorkStepLease.attempt_number.desc())
+                    .first()
                 )
-                if previous_attempt:
-                    decisions.append(
-                        self._dispatch_decision(
-                            step=step,
-                            role=role,
-                            state="unassigned",
-                            reason_codes=("retry_requires_handoff",),
-                        )
-                    )
-                    continue
                 assignment, reason_codes = self._resolve_automatic_assignment(
                     space_id=space_id,
                     actor_id=actor_id,
                     run=run,
                     step=step,
                     role=role,
+                    source_lease=source_lease,
                 )
                 if assignment is None:
+                    if (
+                        source_lease is not None
+                        and "handoff_not_acknowledged" in reason_codes
+                    ):
+                        reason_codes = ("retry_requires_handoff",)
                     decisions.append(
                         self._dispatch_decision(
                             step=step,
@@ -759,19 +755,37 @@ class WorkStepLeaseService:
                     mutation_id=f"{command.mutation_id}:{step.step_id}",
                     step_id=step.step_id,
                     expected_step_version=step.version,
-                    attempt_number=1,
+                    attempt_number=(
+                        source_lease.attempt_number + 1
+                        if source_lease is not None
+                        else 1
+                    ),
                     profile_id=assignment["profile_id"],
                     worker_id=assignment["worker_id"],
                     runtime_id=assignment["runtime_id"],
                     runtime_generation=assignment["runtime_generation"],
                     role=role,
                     lease_ttl_seconds=command.lease_ttl_seconds,
+                    handoff_id=(
+                        str(assignment["handoff_id"])
+                        if "handoff_id" in assignment
+                        else None
+                    ),
+                    observed_handoff_sha256=(
+                        str(assignment["handoff_sha256"])
+                        if "handoff_sha256" in assignment
+                        else None
+                    ),
                 )
                 lease, _ = self._acquire_core(
                     space_id=space_id,
                     actor_id=actor_id,
                     command=acquire_command,
-                    link_reason="automatic_dispatch",
+                    link_reason=(
+                        "automatic_retry"
+                        if source_lease is not None
+                        else "automatic_dispatch"
+                    ),
                 )
                 dispatched.append(lease)
                 decisions.append(
@@ -2015,6 +2029,7 @@ class WorkStepLeaseService:
         run: WorkRun,
         step: WorkStep,
         role: str,
+        source_lease: WorkStepLease | None = None,
     ) -> tuple[dict[str, str | int] | None, tuple[str, ...]]:
         reachable_worker_ids = [
             worker_id
@@ -2130,16 +2145,105 @@ class WorkStepLeaseService:
                     raise
                 reject("authority_exceeded")
                 continue
-            return (
-                {
-                    "profile_id": profile.profile_id,
-                    "worker_id": worker_id,
-                    "runtime_id": runtime.runtime_id,
-                    "runtime_generation": runtime.generation,
-                },
-                (),
-            )
+            assignment: dict[str, str | int] = {
+                "profile_id": profile.profile_id,
+                "worker_id": worker_id,
+                "runtime_id": runtime.runtime_id,
+                "runtime_generation": runtime.generation,
+            }
+            if source_lease is not None:
+                handoff = self._accepted_handoff_for_receiver(
+                    space_id=space_id,
+                    step=step,
+                    source_lease=source_lease,
+                    role=role,
+                    worker_id=worker_id,
+                    provider=profile.provider,
+                    runtime=runtime,
+                )
+                if handoff is None:
+                    reject("handoff_not_acknowledged")
+                    continue
+                assignment["handoff_id"] = handoff.handoff_id
+                assignment["handoff_sha256"] = handoff.envelope_sha256
+            return assignment, ()
         return None, tuple(["no_eligible_agent", *rejected_reasons])
+
+    def _accepted_handoff_for_receiver(
+        self,
+        *,
+        space_id: str,
+        step: WorkStep,
+        source_lease: WorkStepLease,
+        role: str,
+        worker_id: str,
+        provider: str,
+        runtime: RuntimeInstance,
+    ) -> WorkHandoff | None:
+        version_is_recoverable = (
+            step.version == source_lease.resulting_step_version
+            or (
+                source_lease.state in {"expired", "revoked"}
+                and step.execution_state == "blocked"
+                and step.terminal_reason == source_lease.terminal_reason
+                and step.version == source_lease.resulting_step_version + 1
+            )
+        )
+        if not version_is_recoverable:
+            return None
+        source_link = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.step_id == step.step_id,
+                WorkExecutionLink.attempt_number == source_lease.attempt_number,
+            )
+            .one_or_none()
+        )
+        if source_link is None:
+            return None
+        handoffs = (
+            self.db.query(WorkHandoff)
+            .filter(
+                WorkHandoff.space_id == space_id,
+                WorkHandoff.run_id == step.run_id,
+                WorkHandoff.step_id == step.step_id,
+                WorkHandoff.execution_link_id == source_link.execution_link_id,
+                WorkHandoff.step_version == source_lease.resulting_step_version,
+                WorkHandoff.requested_role == role,
+            )
+            .order_by(WorkHandoff.created_at.desc(), WorkHandoff.handoff_id.asc())
+            .all()
+        )
+        expected_capabilities = set(loads_json(step.required_capabilities_json, []))
+        expected_authority = loads_json(step.authority_policy_json, {})
+        for handoff in handoffs:
+            if (
+                set(loads_json(handoff.required_capabilities_json, []))
+                != expected_capabilities
+                or loads_json(handoff.authority_policy_json, {})
+                != expected_authority
+            ):
+                continue
+            receipt = (
+                self.db.query(WorkHandoffReceipt.handoff_receipt_id)
+                .filter(
+                    WorkHandoffReceipt.space_id == space_id,
+                    WorkHandoffReceipt.handoff_id == handoff.handoff_id,
+                    WorkHandoffReceipt.receiver_worker_id == worker_id,
+                    WorkHandoffReceipt.receiver_provider == provider,
+                    WorkHandoffReceipt.receiver_runtime_id == runtime.runtime_id,
+                    WorkHandoffReceipt.receiver_runtime_generation
+                    == runtime.generation,
+                    WorkHandoffReceipt.observed_envelope_sha256
+                    == handoff.envelope_sha256,
+                    WorkHandoffReceipt.decision == "accepted",
+                )
+                .one_or_none()
+            )
+            if receipt is not None:
+                return handoff
+        return None
 
     @staticmethod
     def _dispatch_decision(
@@ -2682,13 +2786,38 @@ class WorkStepLeaseService:
             )
             .one_or_none()
         )
+        source_lease = (
+            self.db.query(WorkStepLease)
+            .filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.step_id == step.step_id,
+                WorkStepLease.attempt_number == command.attempt_number - 1,
+            )
+            .one_or_none()
+        )
+        source_step_version = (
+            source_lease.resulting_step_version
+            if source_lease is not None
+            else command.expected_step_version
+        )
+        recovered_after_terminal_attempt = (
+            source_lease is not None
+            and source_lease.state in {"expired", "revoked"}
+            and step.execution_state == "blocked"
+            and step.terminal_reason == source_lease.terminal_reason
+            and command.expected_step_version == source_step_version + 1
+        )
         handoff_capabilities = set(
             loads_json(handoff.required_capabilities_json, [])
         )
         step_capabilities = set(loads_json(step.required_capabilities_json, []))
         if (
             source_link is None
-            or handoff.step_version != command.expected_step_version
+            or handoff.step_version != source_step_version
+            or not (
+                command.expected_step_version == source_step_version
+                or recovered_after_terminal_attempt
+            )
             or handoff.requested_role != command.role
             or handoff_capabilities != step_capabilities
             or loads_json(handoff.authority_policy_json, {})

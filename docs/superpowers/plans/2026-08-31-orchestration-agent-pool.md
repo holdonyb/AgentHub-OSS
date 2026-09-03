@@ -29,7 +29,7 @@
 - [x] Define `WorkStepLease` with step, attempt number, AgentProfile, Worker, Runtime generation, lease epoch, expiry, state, and terminal reason.
 - [ ] Add failing tests for ready-step calculation, dependency gating, authorization, capability matching, workspace reachability, cost/load scoring, tie-breaking, concurrency, budget, timeout, and manual override. (Deterministic graph readiness/dependency gating, authorization/capability/reachability/cost/capacity/tie-breaking explanation, preview-first manual reassignment, bounded automatic ready-Step dispatch, and atomic Lease-timeout materialization are complete; budgets remain.)
 - [x] Implement one transactionally claimed lease per attempt and create the existing Job/Execution plus immutable WorkExecutionLink.
-- [x] Require an acknowledged Handoff digest before a receiver can acquire a successor lease.
+- [x] Require an acknowledged Handoff digest before a receiver can acquire a successor lease, including deterministic automatic retry after timeout or fencing.
 - [x] Add idempotent start, pause, resume, cancel, reassign, and explain-assignment APIs.
 
 ### Task 4: Complete three Runtime Adapters
