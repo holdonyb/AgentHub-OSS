@@ -885,6 +885,70 @@ def test_foreign_space_member_cannot_read_or_mutate_run_control(
     assert started.json()["control_id"] not in paused.text
 
 
+def test_run_dispatch_api_assigns_ready_step_without_client_runtime_ids(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client,
+        auth["space"]["space_id"],
+        auth["user"]["id"],
+    )
+    started = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/start",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-auto-dispatch-start",
+            "expected_run_version": 1,
+            "expected_version": 0,
+        },
+    )
+    assert started.status_code == 200, started.text
+    payload = {
+        "mutation_id": "mut-api-auto-dispatch",
+        "expected_run_version": 1,
+        "expected_control_version": 1,
+        "max_steps": 8,
+        "lease_ttl_seconds": 300,
+    }
+    response = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/dispatch",
+        headers=headers,
+        json=payload,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (
+        body["schema"],
+        body["state"],
+        body["ready_step_count"],
+        body["evaluated_step_count"],
+        body["dispatched_count"],
+    ) == ("orchestration.run-dispatch.v1", "dispatched", 1, 1, 1)
+    assert body["decisions"] == [
+        {
+            "step_id": "wst-lease-api",
+            "step_version": 2,
+            "role": "implementer",
+            "state": "dispatched",
+            "selected_profile_id": "apf-lease-api",
+            "selected_worker_id": "worker-lease-api",
+            "selected_runtime_id": "rtm-lease-api",
+            "selected_runtime_generation": 3,
+            "lease_id": body["decisions"][0]["lease_id"],
+            "reason_codes": [],
+        }
+    ]
+    replay = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/dispatch",
+        headers=headers,
+        json=payload,
+    )
+    assert replay.status_code == 200
+    assert replay.json() == body
+
+
 def test_worker_claim_and_completion_require_and_release_step_lease(
     agent_pool_client: TestClient,
 ) -> None:

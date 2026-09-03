@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
@@ -40,6 +42,7 @@ from app.models import (
 )
 from app.orchestration_service import (
     AcquireWorkStepLeaseCommand,
+    DispatchWorkRunCommand,
     OrchestrationServiceError,
     ReassignWorkStepLeaseCommand,
     RevokeWorkStepLeaseCommand,
@@ -802,6 +805,444 @@ def test_run_control_is_tenant_scoped(
                     reason="foreign_space",
                 ),
             )
+
+
+def test_run_dispatch_selects_runtime_and_is_idempotent(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-dispatch-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        command = DispatchWorkRunCommand(
+            mutation_id="mut-dispatch-ready",
+            expected_run_version=1,
+            expected_control_version=1,
+            max_steps=8,
+            lease_ttl_seconds=300,
+        )
+        dispatched = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=command,
+        )
+        assert service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=command,
+        ) == dispatched
+        assert (
+            dispatched.state,
+            dispatched.ready_step_count,
+            dispatched.evaluated_step_count,
+            dispatched.dispatched_count,
+        ) == ("dispatched", 1, 1, 1)
+        decision = dispatched.decisions[0]
+        assert (
+            decision.step_id,
+            decision.step_version,
+            decision.role,
+            decision.state,
+            decision.selected_profile_id,
+            decision.selected_worker_id,
+            decision.selected_runtime_id,
+            decision.selected_runtime_generation,
+        ) == (
+            "wst-lease",
+            2,
+            "implementer",
+            "dispatched",
+            "apf-space-codex",
+            "worker-a",
+            "rtm-lease",
+            2,
+        )
+        assert decision.lease_id is not None
+        link = (
+            db.query(WorkExecutionLink)
+            .filter(WorkExecutionLink.step_id == "wst-lease")
+            .one()
+        )
+        assert link.link_reason == "automatic_dispatch"
+        assert db.query(WorkStepLease).count() == 1
+        assert db.query(Job).count() == 1
+
+
+def test_run_dispatch_reports_unavailable_agents_without_partial_rows(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        profile = db.get(AgentProfile, "apf-space-codex")
+        assert profile is not None
+        profile.status = "paused"
+        db.commit()
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-blocked-dispatch-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-blocked-dispatch",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=8,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert (
+            result.state,
+            result.ready_step_count,
+            result.evaluated_step_count,
+            result.dispatched_count,
+        ) == (
+            "blocked",
+            1,
+            1,
+            0,
+        )
+        assert result.decisions[0].reason_codes == (
+            "no_eligible_agent",
+            "profile_status:paused",
+        )
+        assert db.query(WorkStepLease).count() == 0
+        assert db.query(Job).count() == 0
+
+
+def test_run_dispatch_falls_back_when_higher_scored_profile_has_no_runtime(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        db.add(
+            AgentProfile(
+                profile_id="apf-space-claude",
+                space_id="spc-lease",
+                display_name="Claude without runtime",
+                owner_type="space",
+                provider="claude",
+                worker_selector_json='{"worker_ids":["worker-a"]}',
+                capabilities_json='["code","git"]',
+                allowed_roles_json='["implementer"]',
+                max_concurrency=1,
+                cost_priority=0,
+                status="ready",
+                created_by="usr-owner",
+            )
+        )
+        db.commit()
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-runtime-fallback-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-runtime-fallback",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=1,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert result.state == "dispatched"
+        assert result.decisions[0].selected_profile_id == "apf-space-codex"
+        assert result.decisions[0].selected_runtime_id == "rtm-lease"
+
+
+def test_run_dispatch_does_not_select_grant_beyond_authority_ceiling(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        db.add(
+            AgentProfile(
+                profile_id="apf-private-low-authority",
+                space_id="spc-lease",
+                display_name="Private read-only Codex",
+                owner_type="user",
+                owner_user_id="usr-private",
+                provider="codex",
+                worker_selector_json='{"worker_ids":["worker-a"]}',
+                capabilities_json='["code","git"]',
+                allowed_roles_json='["implementer"]',
+                max_concurrency=1,
+                cost_priority=0,
+                status="ready",
+                created_by="usr-private",
+            )
+        )
+        db.flush()
+        db.add(
+            AgentGrant(
+                grant_id="agr-private-low-authority",
+                space_id="spc-lease",
+                profile_id="apf-private-low-authority",
+                project_id="wpr-lease",
+                scope_type="work",
+                scope_key="work:wth-lease",
+                task_head_id="wth-lease",
+                allowed_roles_json='["implementer"]',
+                authority_ceiling="read_workspace",
+                state="active",
+                created_by="usr-owner",
+            )
+        )
+        db.commit()
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-authority-fallback-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-authority-fallback",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=1,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert result.state == "dispatched"
+        assert result.decisions[0].selected_profile_id == "apf-space-codex"
+
+
+@pytest.mark.parametrize(
+    ("step_kind", "expected_role"),
+    (("plan", "planner"), ("test", "verifier"), ("review", "reviewer")),
+)
+def test_run_dispatch_uses_default_role_chain(
+    lease_session_factory: sessionmaker[Session],
+    step_kind: str,
+    expected_role: str,
+) -> None:
+    with lease_session_factory() as db:
+        step = db.get(WorkStep, "wst-lease")
+        profile = db.get(AgentProfile, "apf-space-codex")
+        assert step is not None and profile is not None
+        step.kind = step_kind
+        profile.allowed_roles_json = json.dumps([expected_role])
+        db.commit()
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id=f"mut-role-{step_kind}-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id=f"mut-role-{step_kind}",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=1,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert result.decisions[0].role == expected_role
+        assert result.decisions[0].state == "dispatched"
+
+
+def test_run_dispatch_respects_stable_step_order_and_batch_limit(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        db.add(
+            WorkStep(
+                step_id="wst-lease-later",
+                space_id="spc-lease",
+                run_id="wrn-lease",
+                key="implement-later",
+                kind="implement",
+                title="Implement later",
+                objective_markdown="Implement the second independent branch",
+                sequence_hint=10,
+                required_capabilities_json='["code","git"]',
+                authority_policy_json='{"ceiling":"write_workspace"}',
+                execution_state="not_started",
+            )
+        )
+        db.commit()
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-limited-dispatch-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        result = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-limited-dispatch",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=1,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert (
+            result.state,
+            result.ready_step_count,
+            result.evaluated_step_count,
+            result.dispatched_count,
+        ) == ("partial", 2, 1, 1)
+        assert [item.step_id for item in result.decisions] == ["wst-lease"]
+        readiness = service.get_run_readiness(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        assert readiness.ready_step_ids == ("wst-lease-later",)
+
+
+def test_run_dispatch_respects_pause_and_control_version(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-paused-dispatch-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        paused = service.update_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=UpdateWorkRunControlCommand(
+                mutation_id="mut-paused-dispatch-pause",
+                expected_version=1,
+                action="pause",
+                reason="operator_pause",
+            ),
+        )
+        with pytest.raises(
+            OrchestrationServiceError, match="ORCHESTRATION_RUN_PAUSED"
+        ):
+            service.dispatch_run(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=DispatchWorkRunCommand(
+                    mutation_id="mut-paused-dispatch",
+                    expected_run_version=1,
+                    expected_control_version=paused.version,
+                    max_steps=8,
+                    lease_ttl_seconds=300,
+                ),
+            )
+        with pytest.raises(
+            OrchestrationServiceError,
+            match="ORCHESTRATION_RUN_CONTROL_STALE_VERSION",
+        ):
+            service.dispatch_run(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=DispatchWorkRunCommand(
+                    mutation_id="mut-stale-dispatch-control",
+                    expected_run_version=1,
+                    expected_control_version=1,
+                    max_steps=8,
+                    lease_ttl_seconds=300,
+                ),
+            )
+
+
+def test_concurrent_run_dispatch_replay_converges_to_one_attempt(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        WorkStepLeaseService(db).start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-concurrent-dispatch-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+    command = DispatchWorkRunCommand(
+        mutation_id="mut-concurrent-dispatch",
+        expected_run_version=1,
+        expected_control_version=1,
+        max_steps=1,
+        lease_ttl_seconds=300,
+    )
+    start = Barrier(2)
+
+    def dispatch_once() -> str:
+        with lease_session_factory() as db:
+            start.wait()
+            result = WorkStepLeaseService(db).dispatch_run(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=command,
+            )
+            assert result.decisions[0].lease_id is not None
+            return result.decisions[0].lease_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lease_ids = list(pool.map(lambda _index: dispatch_once(), range(2)))
+
+    assert len(set(lease_ids)) == 1
+    with lease_session_factory() as db:
+        assert db.query(WorkStepLease).count() == 1
+        assert db.query(WorkExecutionLink).count() == 1
+        assert db.query(Job).count() == 1
 
 
 def test_run_control_cancel_atomically_fences_active_execution(

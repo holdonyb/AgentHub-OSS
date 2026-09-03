@@ -771,3 +771,28 @@ export interface WorkRunControlV1 {
   resumed_at: string | null;
   cancelled_at: string | null;
 }
+
+export interface WorkRunDispatchDecisionV1 {
+  step_id: string;
+  step_version: number;
+  role: OrchestrationAgentRole;
+  state: 'dispatched' | 'unassigned';
+  selected_profile_id: string | null;
+  selected_worker_id: string | null;
+  selected_runtime_id: string | null;
+  selected_runtime_generation: number | null;
+  lease_id: string | null;
+  reason_codes: string[];
+}
+
+export interface WorkRunDispatchV1 {
+  schema: 'orchestration.run-dispatch.v1';
+  run_id: string;
+  run_version: number;
+  control_version: number;
+  state: 'idle' | 'blocked' | 'partial' | 'dispatched';
+  ready_step_count: number;
+  evaluated_step_count: number;
+  dispatched_count: number;
+  decisions: WorkRunDispatchDecisionV1[];
+}

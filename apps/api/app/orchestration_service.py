@@ -163,6 +163,25 @@ class UpdateWorkRunControlCommand:
 
 
 @dataclass(frozen=True)
+class DispatchWorkRunCommand:
+    mutation_id: str
+    expected_run_version: int
+    expected_control_version: int
+    max_steps: int
+    lease_ttl_seconds: int
+
+    def canonical_request(self, run_id: str) -> dict[str, object]:
+        return {
+            "schema": "orchestration.dispatch-work-run.v1",
+            "run_id": run_id,
+            "expected_run_version": self.expected_run_version,
+            "expected_control_version": self.expected_control_version,
+            "max_steps": self.max_steps,
+            "lease_ttl_seconds": self.lease_ttl_seconds,
+        }
+
+
+@dataclass(frozen=True)
 class WorkRunControlResult:
     control_id: str
     run_id: str
@@ -182,6 +201,79 @@ class WorkRunControlResult:
         body = dict(value)
         if body.pop("schema", None) != "orchestration.run-control.v1":
             raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_RECEIPT_INVALID")
+        return cls(**body)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True)
+class WorkRunDispatchDecisionResult:
+    step_id: str
+    step_version: int
+    role: str
+    state: str
+    selected_profile_id: str | None
+    selected_worker_id: str | None
+    selected_runtime_id: str | None
+    selected_runtime_generation: int | None
+    lease_id: str | None
+    reason_codes: tuple[str, ...]
+
+    def payload(self) -> dict[str, object]:
+        return {
+            **self.__dict__,
+            "reason_codes": list(self.reason_codes),
+        }
+
+    @classmethod
+    def from_payload(
+        cls, value: dict[str, object]
+    ) -> "WorkRunDispatchDecisionResult":
+        body = dict(value)
+        reason_codes = body.get("reason_codes")
+        if not isinstance(reason_codes, list) or not all(
+            isinstance(item, str) for item in reason_codes
+        ):
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_DISPATCH_RECEIPT_INVALID")
+        body["reason_codes"] = tuple(reason_codes)
+        return cls(**body)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True)
+class WorkRunDispatchResult:
+    run_id: str
+    run_version: int
+    control_version: int
+    state: str
+    ready_step_count: int
+    evaluated_step_count: int
+    dispatched_count: int
+    decisions: tuple[WorkRunDispatchDecisionResult, ...]
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "orchestration.run-dispatch.v1",
+            "run_id": self.run_id,
+            "run_version": self.run_version,
+            "control_version": self.control_version,
+            "state": self.state,
+            "ready_step_count": self.ready_step_count,
+            "evaluated_step_count": self.evaluated_step_count,
+            "dispatched_count": self.dispatched_count,
+            "decisions": [item.payload() for item in self.decisions],
+        }
+
+    @classmethod
+    def from_payload(cls, value: dict[str, object]) -> "WorkRunDispatchResult":
+        body = dict(value)
+        if body.pop("schema", None) != "orchestration.run-dispatch.v1":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_DISPATCH_RECEIPT_INVALID")
+        decisions = body.get("decisions")
+        if not isinstance(decisions, list) or not all(
+            isinstance(item, dict) for item in decisions
+        ):
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_DISPATCH_RECEIPT_INVALID")
+        body["decisions"] = tuple(
+            WorkRunDispatchDecisionResult.from_payload(item) for item in decisions
+        )
         return cls(**body)  # type: ignore[arg-type]
 
 
@@ -269,6 +361,16 @@ _AUTHORITY_RANK = {
     "write_workspace": 20,
     "elevated": 30,
     "external_publish": 40,
+}
+
+_DEFAULT_STEP_ROLES = {
+    "plan": "planner",
+    "research": "planner",
+    "implement": "implementer",
+    "test": "verifier",
+    "review": "reviewer",
+    "release": "implementer",
+    "custom": "implementer",
 }
 
 
@@ -492,6 +594,18 @@ class WorkStepLeaseService:
             )
             self.db.commit()
             return result
+        except OrchestrationServiceError:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunControlResult.from_payload(replay)
+            raise
         except IntegrityError as error:
             self.db.rollback()
             replay = self._load_run_control_replay(
@@ -506,6 +620,237 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError(
                 "ORCHESTRATION_RUN_CONTROL_STALE_VERSION"
             ) from error
+
+    def dispatch_run(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        run_id: str,
+        command: DispatchWorkRunCommand,
+    ) -> WorkRunDispatchResult:
+        if not 1 <= command.max_steps <= 32:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_DISPATCH_LIMIT_INVALID")
+        if not 1 <= command.lease_ttl_seconds <= 86_400:
+            raise OrchestrationServiceError("STEP_LEASE_TTL_INVALID")
+        request = command.canonical_request(run_id)
+        operation = "dispatch_work_run"
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation=operation,
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunDispatchResult.from_payload(replay)
+
+        control = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.space_id == space_id,
+                WorkRunControl.run_id == run_id,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if control is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_NOT_FOUND")
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation=operation,
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunDispatchResult.from_payload(replay)
+        if control.version != command.expected_control_version:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STALE_VERSION")
+        if control.state == "paused":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_PAUSED")
+        if control.state != "running":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
+
+        run = (
+            self.db.query(WorkRun)
+            .filter(WorkRun.space_id == space_id, WorkRun.run_id == run_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if run is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_FOUND")
+        if run.version != command.expected_run_version:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_STALE_VERSION")
+        if run.state != "active":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
+
+        readiness = self._evaluate_run_readiness(space_id=space_id, run=run)
+        selected_step_ids = readiness.ready_step_ids[: command.max_steps]
+        steps: dict[str, WorkStep] = {}
+        if selected_step_ids:
+            steps = {
+                step.step_id: step
+                for step in self.db.query(WorkStep)
+                .filter(
+                    WorkStep.space_id == space_id,
+                    WorkStep.run_id == run_id,
+                    WorkStep.step_id.in_(selected_step_ids),
+                )
+                .all()
+            }
+        decisions: list[WorkRunDispatchDecisionResult] = []
+        dispatched: list[WorkStepLease] = []
+        try:
+            for step_id in selected_step_ids:
+                step = steps.get(step_id)
+                if step is None:
+                    raise OrchestrationServiceError(
+                        "ORCHESTRATION_RUN_GRAPH_INVALID"
+                    )
+                role = _DEFAULT_STEP_ROLES.get(step.kind)
+                if role is None:
+                    raise OrchestrationServiceError(
+                        "ORCHESTRATION_RUN_GRAPH_INVALID"
+                    )
+                previous_attempt = (
+                    self.db.query(func.max(WorkStepLease.attempt_number))
+                    .filter(
+                        WorkStepLease.space_id == space_id,
+                        WorkStepLease.step_id == step.step_id,
+                    )
+                    .scalar()
+                    or 0
+                )
+                if previous_attempt:
+                    decisions.append(
+                        self._dispatch_decision(
+                            step=step,
+                            role=role,
+                            state="unassigned",
+                            reason_codes=("retry_requires_handoff",),
+                        )
+                    )
+                    continue
+                assignment, reason_codes = self._resolve_automatic_assignment(
+                    space_id=space_id,
+                    actor_id=actor_id,
+                    run=run,
+                    step=step,
+                    role=role,
+                )
+                if assignment is None:
+                    decisions.append(
+                        self._dispatch_decision(
+                            step=step,
+                            role=role,
+                            state="unassigned",
+                            reason_codes=reason_codes,
+                        )
+                    )
+                    continue
+                acquire_command = AcquireWorkStepLeaseCommand(
+                    mutation_id=f"{command.mutation_id}:{step.step_id}",
+                    step_id=step.step_id,
+                    expected_step_version=step.version,
+                    attempt_number=1,
+                    profile_id=assignment["profile_id"],
+                    worker_id=assignment["worker_id"],
+                    runtime_id=assignment["runtime_id"],
+                    runtime_generation=assignment["runtime_generation"],
+                    role=role,
+                    lease_ttl_seconds=command.lease_ttl_seconds,
+                )
+                lease, _ = self._acquire_core(
+                    space_id=space_id,
+                    actor_id=actor_id,
+                    command=acquire_command,
+                    link_reason="automatic_dispatch",
+                )
+                dispatched.append(lease)
+                decisions.append(
+                    self._dispatch_decision(
+                        step=step,
+                        role=role,
+                        state="dispatched",
+                        assignment=assignment,
+                        lease_id=lease.lease_id,
+                    )
+                )
+                self._write_acquired_event(space_id, actor_id, lease)
+
+            dispatched_count = len(dispatched)
+            ready_count = len(readiness.ready_step_ids)
+            evaluated_count = len(selected_step_ids)
+            state = (
+                "idle"
+                if ready_count == 0
+                else "blocked"
+                if dispatched_count == 0
+                else "dispatched"
+                if dispatched_count == ready_count == evaluated_count
+                else "partial"
+            )
+            result = WorkRunDispatchResult(
+                run_id=run.run_id,
+                run_version=run.version,
+                control_version=control.version,
+                state=state,
+                ready_step_count=ready_count,
+                evaluated_step_count=evaluated_count,
+                dispatched_count=dispatched_count,
+                decisions=tuple(decisions),
+            )
+            self._store_dispatch_receipt(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                request=request,
+                result=result,
+            )
+            write_event(
+                self.db,
+                space_id=space_id,
+                actor_type="user",
+                actor_id=actor_id,
+                source_type="work_run_control",
+                source_id=control.control_id,
+                event_type="orchestration.run.dispatch_evaluated",
+                payload={
+                    "run_id": run.run_id,
+                    "state": state,
+                    "ready_step_count": ready_count,
+                    "evaluated_step_count": evaluated_count,
+                    "dispatched_count": dispatched_count,
+                    "step_ids": [item.step_id for item in decisions],
+                },
+            )
+            self.db.commit()
+            return result
+        except OrchestrationServiceError:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunDispatchResult.from_payload(replay)
+            raise
+        except IntegrityError as error:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunDispatchResult.from_payload(replay)
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_DISPATCH_CONFLICT") from error
 
     def acquire(
         self,
@@ -1643,6 +1988,173 @@ class WorkStepLeaseService:
             ),
         )
 
+    def _resolve_automatic_assignment(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        run: WorkRun,
+        step: WorkStep,
+        role: str,
+    ) -> tuple[dict[str, str | int] | None, tuple[str, ...]]:
+        reachable_worker_ids = [
+            worker_id
+            for (worker_id,) in self.db.query(Worker.worker_id)
+            .filter(Worker.space_id == space_id, Worker.status == "online")
+            .order_by(Worker.worker_id.asc())
+            .all()
+        ]
+        explanation = AgentPoolService(self.db).explain_project_assignment(
+            space_id=space_id,
+            project_id=run.project_id,
+            task_head_id=run.task_head_id,
+            role=role,
+            required_capabilities=loads_json(step.required_capabilities_json, []),
+            reachable_worker_ids=reachable_worker_ids,
+            preferred_providers=[],
+            viewer_user_id=actor_id,
+        )
+        profiles = {
+            profile.profile_id: profile
+            for profile in self.db.query(AgentProfile)
+            .filter(AgentProfile.space_id == space_id)
+            .all()
+        }
+        rejected_reasons: list[str] = []
+
+        def reject(reason: str) -> None:
+            if reason not in rejected_reasons:
+                rejected_reasons.append(reason)
+
+        for explained in explanation.candidates:
+            for reason in explained.reason_codes:
+                reject(reason)
+            if not explained.eligible or explained.selected_worker_id is None:
+                continue
+            profile = profiles.get(explained.profile_id)
+            if profile is None:
+                reject("profile_unavailable")
+                continue
+            worker_id = explained.selected_worker_id
+            bindings = (
+                self.db.query(WorkspaceBinding)
+                .filter(
+                    WorkspaceBinding.space_id == space_id,
+                    WorkspaceBinding.project_id == run.project_id,
+                    WorkspaceBinding.worker_id == worker_id,
+                    WorkspaceBinding.state == "active",
+                )
+                .order_by(WorkspaceBinding.workspace_binding_id.asc())
+                .all()
+            )
+            if not bindings:
+                reject("workspace_unavailable")
+                continue
+            if len(bindings) > 1:
+                reject("workspace_ambiguous")
+                continue
+            target = (
+                self.db.query(RuntimeInstance, RuntimeConversation, AgentSession)
+                .join(
+                    RuntimeConversation,
+                    RuntimeConversation.conversation_id
+                    == RuntimeInstance.conversation_id,
+                )
+                .join(
+                    AgentSession,
+                    (AgentSession.space_id == RuntimeConversation.space_id)
+                    & (AgentSession.session_id == RuntimeConversation.compat_session_id),
+                )
+                .filter(
+                    RuntimeInstance.space_id == space_id,
+                    RuntimeInstance.owner_worker_id == worker_id,
+                    RuntimeInstance.lifecycle_state == "active",
+                    RuntimeInstance.generation == RuntimeConversation.active_generation,
+                    RuntimeConversation.provider == profile.provider,
+                    AgentSession.worker_id == worker_id,
+                    AgentSession.backend == profile.provider,
+                    AgentSession.workspace_root == bindings[0].workspace_root,
+                    AgentSession.archived_at.is_(None),
+                )
+                .order_by(
+                    RuntimeInstance.last_seen_at.desc(),
+                    RuntimeInstance.runtime_id.asc(),
+                )
+                .first()
+            )
+            if target is None:
+                reject("runtime_unavailable")
+                continue
+            runtime, _, _ = target
+            authorization_command = AcquireWorkStepLeaseCommand(
+                mutation_id="automatic-assignment-validation",
+                step_id=step.step_id,
+                expected_step_version=step.version,
+                attempt_number=1,
+                profile_id=profile.profile_id,
+                worker_id=worker_id,
+                runtime_id=runtime.runtime_id,
+                runtime_generation=runtime.generation,
+                role=role,
+                lease_ttl_seconds=1,
+            )
+            try:
+                self._require_authorization(
+                    space_id=space_id,
+                    profile=profile,
+                    run=run,
+                    step=step,
+                    command=authorization_command,
+                )
+            except OrchestrationServiceError as error:
+                if str(error) != "STEP_LEASE_AGENT_NOT_AUTHORIZED":
+                    raise
+                reject("authority_exceeded")
+                continue
+            return (
+                {
+                    "profile_id": profile.profile_id,
+                    "worker_id": worker_id,
+                    "runtime_id": runtime.runtime_id,
+                    "runtime_generation": runtime.generation,
+                },
+                (),
+            )
+        return None, tuple(["no_eligible_agent", *rejected_reasons])
+
+    @staticmethod
+    def _dispatch_decision(
+        *,
+        step: WorkStep,
+        role: str,
+        state: str,
+        reason_codes: tuple[str, ...] = (),
+        assignment: dict[str, str | int] | None = None,
+        lease_id: str | None = None,
+    ) -> WorkRunDispatchDecisionResult:
+        assignment = assignment or {}
+        runtime_generation = assignment.get("runtime_generation")
+        return WorkRunDispatchDecisionResult(
+            step_id=step.step_id,
+            step_version=step.version,
+            role=role,
+            state=state,
+            selected_profile_id=(
+                str(assignment["profile_id"]) if "profile_id" in assignment else None
+            ),
+            selected_worker_id=(
+                str(assignment["worker_id"]) if "worker_id" in assignment else None
+            ),
+            selected_runtime_id=(
+                str(assignment["runtime_id"]) if "runtime_id" in assignment else None
+            ),
+            selected_runtime_generation=(
+                int(runtime_generation) if runtime_generation is not None else None
+            ),
+            lease_id=lease_id,
+            reason_codes=reason_codes,
+        )
+
     def _create_execution(
         self,
         *,
@@ -2134,6 +2646,41 @@ class WorkStepLeaseService:
         )
         self.db.flush()
 
+    def _store_dispatch_receipt(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        mutation_id: str,
+        request: dict[str, object],
+        result: WorkRunDispatchResult,
+    ) -> None:
+        response_json = json.dumps(
+            result.payload(), sort_keys=True, separators=(",", ":")
+        )
+        if len(response_json.encode("utf-8")) > 64 * 1024:
+            raise OrchestrationServiceError(
+                "ORCHESTRATION_RUN_DISPATCH_RECEIPT_TOO_LARGE"
+            )
+        self.db.add(
+            WorkMutationReceipt(
+                receipt_id=new_id("wmr"),
+                space_id=space_id,
+                mutation_id=mutation_id,
+                actor_class="user",
+                actor_id=actor_id,
+                operation="dispatch_work_run",
+                request_sha256=canonical_sha256(request),
+                response_json=response_json,
+                response_bytes=len(response_json.encode("utf-8")),
+                http_status=200,
+                target_type="work_run",
+                target_id=result.run_id,
+                target_version=result.run_version,
+            )
+        )
+        self.db.flush()
+
     @staticmethod
     def _run_control_result(control: WorkRunControl) -> WorkRunControlResult:
         return WorkRunControlResult(
@@ -2182,12 +2729,15 @@ class WorkStepLeaseService:
 
 __all__ = [
     "AcquireWorkStepLeaseCommand",
+    "DispatchWorkRunCommand",
     "OrchestrationServiceError",
     "ReassignWorkStepLeaseCommand",
     "RevokeWorkStepLeaseCommand",
     "StartWorkRunControlCommand",
     "UpdateWorkRunControlCommand",
     "WorkRunControlResult",
+    "WorkRunDispatchDecisionResult",
+    "WorkRunDispatchResult",
     "WorkRunReadinessResult",
     "WorkStepLeaseResult",
     "WorkStepLeaseService",

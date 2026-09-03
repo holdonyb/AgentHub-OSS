@@ -6,6 +6,7 @@ from agenthub_protocol import (
     WorkStepReassignmentPreviewV1,
     WorkRunReadinessV1,
     WorkRunControlV1,
+    WorkRunDispatchV1,
 )
 
 
@@ -137,3 +138,49 @@ def test_run_control_protocol_keeps_versioned_scheduling_state() -> None:
     control = WorkRunControlV1.model_validate(payload)
     assert (control.state, control.version) == ("paused", 2)
     assert control.model_dump(by_alias=True, mode="json") == payload
+
+
+def test_run_dispatch_protocol_keeps_explainable_assignment_identity() -> None:
+    payload = {
+        "schema": "orchestration.run-dispatch.v1",
+        "run_id": "wrn-protocol",
+        "run_version": 3,
+        "control_version": 2,
+        "state": "partial",
+        "ready_step_count": 2,
+        "evaluated_step_count": 2,
+        "dispatched_count": 1,
+        "decisions": [
+            {
+                "step_id": "wst-plan",
+                "step_version": 2,
+                "role": "planner",
+                "state": "dispatched",
+                "selected_profile_id": "apf-claude",
+                "selected_worker_id": "worker-a",
+                "selected_runtime_id": "rtm-claude",
+                "selected_runtime_generation": 4,
+                "lease_id": "wsl-plan",
+                "reason_codes": [],
+            },
+            {
+                "step_id": "wst-review",
+                "step_version": 1,
+                "role": "reviewer",
+                "state": "unassigned",
+                "selected_profile_id": None,
+                "selected_worker_id": None,
+                "selected_runtime_id": None,
+                "selected_runtime_generation": None,
+                "lease_id": None,
+                "reason_codes": ["no_eligible_agent", "role_not_allowed"],
+            },
+        ],
+    }
+    dispatch = WorkRunDispatchV1.model_validate(payload)
+    assert dispatch.decisions[0].selected_runtime_generation == 4
+    assert dispatch.decisions[1].reason_codes == [
+        "no_eligible_agent",
+        "role_not_allowed",
+    ]
+    assert dispatch.model_dump(by_alias=True, mode="json") == payload

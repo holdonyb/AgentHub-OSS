@@ -14,6 +14,7 @@ from app.agent_pool_service import (
 from app.core.deps import ROLE_RANK, Actor, DbSession, require_min_role
 from app.orchestration_service import (
     AcquireWorkStepLeaseCommand,
+    DispatchWorkRunCommand,
     OrchestrationServiceError,
     ReassignWorkStepLeaseCommand,
     RevokeWorkStepLeaseCommand,
@@ -162,6 +163,14 @@ class WorkRunControlMutationIn(OrchestrationStrictModel):
     reason: str = Field(min_length=1, max_length=120)
 
 
+class WorkRunDispatchIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_run_version: int = Field(ge=1)
+    expected_control_version: int = Field(ge=1)
+    max_steps: int = Field(default=8, ge=1, le=32)
+    lease_ttl_seconds: int = Field(default=300, ge=1, le=86_400)
+
+
 _CONFLICT_CODES = {
     "AGENT_PROFILE_STALE_VERSION",
     "AGENT_GRANT_STALE_VERSION",
@@ -182,6 +191,7 @@ _CONFLICT_CODES = {
     "ORCHESTRATION_RUN_NOT_ACTIVE",
     "ORCHESTRATION_RUN_PAUSED",
     "ORCHESTRATION_RUN_STALE_VERSION",
+    "ORCHESTRATION_RUN_DISPATCH_CONFLICT",
 }
 _NOT_FOUND_CODES = {
     "AGENT_PROFILE_NOT_FOUND",
@@ -513,6 +523,32 @@ def start_work_run_control(
                 mutation_id=payload.mutation_id,
                 expected_run_version=payload.expected_run_version,
                 expected_version=payload.expected_version,
+            ),
+        ).payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-runs/{run_id}/dispatch")
+def dispatch_work_run(
+    run_id: str,
+    payload: WorkRunDispatchIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        return WorkStepLeaseService(db).dispatch_run(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            run_id=run_id,
+            command=DispatchWorkRunCommand(
+                mutation_id=payload.mutation_id,
+                expected_run_version=payload.expected_run_version,
+                expected_control_version=payload.expected_control_version,
+                max_steps=payload.max_steps,
+                lease_ttl_seconds=payload.lease_ttl_seconds,
             ),
         ).payload()
     except OrchestrationServiceError as error:

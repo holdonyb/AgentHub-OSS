@@ -502,6 +502,33 @@ class WorkRunControlV1(BaseModel):
     cancelled_at: datetime | None
 
 
+class WorkRunDispatchDecisionV1(BaseModel):
+    step_id: str
+    step_version: int = Field(ge=1)
+    role: Literal["planner", "implementer", "verifier", "reviewer"]
+    state: Literal["dispatched", "unassigned"]
+    selected_profile_id: str | None
+    selected_worker_id: str | None
+    selected_runtime_id: str | None
+    selected_runtime_generation: int | None
+    lease_id: str | None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
+class WorkRunDispatchV1(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["orchestration.run-dispatch.v1"] = Field(alias="schema")
+    run_id: str
+    run_version: int = Field(ge=1)
+    control_version: int = Field(ge=1)
+    state: Literal["idle", "blocked", "partial", "dispatched"]
+    ready_step_count: int = Field(ge=0)
+    evaluated_step_count: int = Field(ge=0)
+    dispatched_count: int = Field(ge=0)
+    decisions: list[WorkRunDispatchDecisionV1] = Field(default_factory=list)
+
+
 class WorkStepDependencyV2(BaseModel):
     step_dependency_id: str
     prerequisite_step_id: str
