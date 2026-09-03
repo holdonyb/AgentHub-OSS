@@ -24,6 +24,7 @@ interface WorkCanvasProps {
   locale: LocaleCode;
   selectedStepId: string | null;
   previewStepIds?: string[];
+  readyStepIds?: string[];
   onSelectStep: (stepId: string) => void;
   compact?: boolean;
 }
@@ -33,6 +34,7 @@ interface StepNodeData extends Record<string, unknown> {
   locale: LocaleCode;
   dimmed: boolean;
   previewed: boolean;
+  ready: boolean;
   onSelect: (stepId: string) => void;
 }
 
@@ -82,13 +84,16 @@ function WorkStepNode({ data, selected }: NodeProps<StepFlowNode>) {
         selected ? 'is-selected' : '',
         data.dimmed ? 'is-dimmed' : '',
         data.previewed ? 'is-command-preview' : '',
+        data.ready ? 'is-ready' : '',
       ].filter(Boolean).join(' ')}
     >
       <Handle type="target" position={Position.Left} />
       <button type="button" onClick={() => data.onSelect(view.step.step_id)}>
         <span className="work-canvas-node__eyebrow">
           <span>{roleLabel(view.step.kind, locale)}</span>
-          <span className="work-canvas-node__state">{stateLabel(view.step.execution_state, locale)}</span>
+          <span className="work-canvas-node__state">
+            {data.ready ? pickLocale(locale, '可调度', 'Ready', '可調度') : stateLabel(view.step.execution_state, locale)}
+          </span>
         </span>
         <strong>{view.step.title}</strong>
         <span className="work-canvas-node__runtime"><Bot size={13} aria-hidden="true" />{runtimeLabel(view, locale)}</span>
@@ -172,11 +177,13 @@ export function WorkCanvas({
   locale,
   selectedStepId,
   previewStepIds = [],
+  readyStepIds = [],
   onSelectStep,
   compact = false,
 }: WorkCanvasProps) {
   const graph = useMemo(() => buildCanvasGraph(detail), [detail]);
   const previewed = useMemo(() => new Set(previewStepIds), [previewStepIds]);
+  const ready = useMemo(() => new Set(readyStepIds), [readyStepIds]);
   const related = useMemo(() => relatedSteps(selectedStepId, detail), [detail, selectedStepId]);
   const nodes = useMemo<StepFlowNode[]>(() => graph.nodes.map((view) => ({
     id: view.step.step_id,
@@ -189,9 +196,10 @@ export function WorkCanvas({
       locale,
       dimmed: Boolean(selectedStepId && !related.has(view.step.step_id)),
       previewed: previewed.has(view.step.step_id),
+      ready: ready.has(view.step.step_id),
       onSelect: onSelectStep,
     },
-  })), [graph.nodes, locale, onSelectStep, previewed, related, selectedStepId]);
+  })), [graph.nodes, locale, onSelectStep, previewed, ready, related, selectedStepId]);
   const edges = useMemo<Edge[]>(() => graph.edges.map((edge) => {
     const emphasized = related.has(edge.source) && related.has(edge.target);
     return {
@@ -224,13 +232,14 @@ export function WorkCanvas({
               className={[
                 view.step.step_id === selectedStepId ? 'is-selected' : '',
                 previewed.has(view.step.step_id) ? 'is-command-preview' : '',
+                ready.has(view.step.step_id) ? 'is-ready' : '',
               ].filter(Boolean).join(' ')}
               key={view.step.step_id}
             >
               <button className="work-step-chain__head" type="button" onClick={() => onSelectStep(view.step.step_id)}>
                 <span className="work-step-chain__index">{String(view.depth + 1).padStart(2, '0')}</span>
                 <span>
-                  <small>{roleLabel(view.step.kind, locale)} · {stateLabel(view.step.execution_state, locale)}</small>
+                  <small>{roleLabel(view.step.kind, locale)} · {ready.has(view.step.step_id) ? pickLocale(locale, '可调度', 'Ready', '可調度') : stateLabel(view.step.execution_state, locale)}</small>
                   <strong>{view.step.title}</strong>
                   <span>{view.step.objective_markdown}</span>
                 </span>
@@ -267,7 +276,10 @@ export function WorkCanvas({
         <ol>
           {graph.nodes.map((view) => (
             <li
-              className={previewed.has(view.step.step_id) ? 'is-command-preview' : ''}
+              className={[
+                previewed.has(view.step.step_id) ? 'is-command-preview' : '',
+                ready.has(view.step.step_id) ? 'is-ready' : '',
+              ].filter(Boolean).join(' ')}
               key={view.step.step_id}
             >
               <button
@@ -275,7 +287,7 @@ export function WorkCanvas({
                 aria-current={view.step.step_id === selectedStepId ? 'step' : undefined}
                 onClick={() => onSelectStep(view.step.step_id)}
               >
-                {view.step.title} · {stateLabel(view.step.execution_state, locale)} · {view.attemptCount} {pickLocale(locale, '次尝试', 'attempts', '次嘗試')} · {view.evidenceCount} {pickLocale(locale, '项证据', 'evidence', '項證據')}
+                {view.step.title} · {ready.has(view.step.step_id) ? pickLocale(locale, '可调度', 'Ready', '可調度') : stateLabel(view.step.execution_state, locale)} · {view.attemptCount} {pickLocale(locale, '次尝试', 'attempts', '次嘗試')} · {view.evidenceCount} {pickLocale(locale, '项证据', 'evidence', '項證據')}
               </button>
             </li>
           ))}

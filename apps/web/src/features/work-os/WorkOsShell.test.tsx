@@ -1,5 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import type { WorkInboxV2, WorkTaskDetailV2 } from '@agenthub/protocol';
+import type {
+  WorkInboxV2,
+  WorkRunControlV1,
+  WorkRunReadinessV1,
+  WorkTaskDetailV2,
+} from '@agenthub/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useWorkOs, type WorkOsDataState } from './useWorkOs';
@@ -7,13 +12,19 @@ import {
   useStepOrchestration,
   type StepOrchestrationState,
 } from './useStepOrchestration';
+import {
+  useRunOrchestration,
+  type RunOrchestrationState,
+} from './useRunOrchestration';
 import { WorkOsShell } from './WorkOsShell';
 
 vi.mock('./useWorkOs', () => ({ useWorkOs: vi.fn() }));
 vi.mock('./useStepOrchestration', () => ({ useStepOrchestration: vi.fn() }));
+vi.mock('./useRunOrchestration', () => ({ useRunOrchestration: vi.fn() }));
 
 const mockedUseWorkOs = vi.mocked(useWorkOs);
 const mockedUseStepOrchestration = vi.mocked(useStepOrchestration);
+const mockedUseRunOrchestration = vi.mocked(useRunOrchestration);
 
 function workDetail(): WorkTaskDetailV2 {
   return {
@@ -130,11 +141,44 @@ function orchestrationState(overrides: Partial<StepOrchestrationState> = {}): St
   };
 }
 
+const runningControl: WorkRunControlV1 = {
+  schema: 'orchestration.run-control.v1', control_id: 'control-1', run_id: 'run-1',
+  state: 'running', version: 1, last_transition_reason: 'operator_started',
+  started_at: '2026-09-03T10:00:00Z', paused_at: null, resumed_at: null, cancelled_at: null,
+};
+
+const readyRun: WorkRunReadinessV1 = {
+  schema: 'orchestration.run-readiness.v1', run_id: 'run-1', run_version: 3,
+  run_state: 'active', dispatchable: true, reason_codes: [], ready_step_ids: ['step-test'],
+  steps: [
+    {
+      step_id: 'step-plan', step_version: 2, execution_state: 'succeeded', status: 'terminal',
+      reason_codes: [], blocking_step_ids: [],
+    },
+    {
+      step_id: 'step-test', step_version: 3, execution_state: 'not_started', status: 'ready',
+      reason_codes: [], blocking_step_ids: [],
+    },
+  ],
+};
+
+function runOrchestrationState(overrides: Partial<RunOrchestrationState> = {}): RunOrchestrationState {
+  return {
+    control: null, readiness: null, lastDispatch: null, loading: false, error: null,
+    activeAction: null, actionError: null, retry: vi.fn(), start: vi.fn().mockResolvedValue(undefined),
+    pause: vi.fn().mockResolvedValue(undefined), resume: vi.fn().mockResolvedValue(undefined),
+    cancel: vi.fn().mockResolvedValue(undefined), dispatch: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
 describe('WorkOsShell', () => {
   beforeEach(() => {
     mockedUseWorkOs.mockReset();
     mockedUseStepOrchestration.mockReset();
+    mockedUseRunOrchestration.mockReset();
     mockedUseStepOrchestration.mockReturnValue(orchestrationState());
+    mockedUseRunOrchestration.mockReturnValue(runOrchestrationState());
   });
 
   it('combines daily Mission Control lenses with the Work detail workspace', () => {
@@ -313,6 +357,72 @@ describe('WorkOsShell', () => {
     expect(screen.getByRole('button', { name: 'Read only' })).toBeDisabled();
     expect(screen.getByText(/orchestration as read-only/)).toBeInTheDocument();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('starts a Run from its canonical not-started state', async () => {
+    const start = vi.fn().mockResolvedValue(undefined);
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseRunOrchestration.mockReturnValue(runOrchestrationState({ readiness: readyRun, start }));
+
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" orchestrationEnabled orchestrationWritable />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Run' }));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('Not started')).toBeInTheDocument();
+  });
+
+  it('dispatches ready Steps and shares readiness with Canvas and Inspector', async () => {
+    const dispatch = vi.fn().mockResolvedValue(undefined);
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseRunOrchestration.mockReturnValue(runOrchestrationState({
+      control: runningControl,
+      readiness: readyRun,
+      dispatch,
+    }));
+
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" orchestrationEnabled orchestrationWritable />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dispatch 1 ready' }));
+    await waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
+    const outline = screen.getByRole('navigation', { name: 'Work graph outline' });
+    expect(within(outline).getByRole('button', { name: /Run release verification · Ready/ }).closest('li')).toHaveClass('is-ready');
+    fireEvent.click(within(outline).getByRole('button', { name: /Run release verification · Ready/ }));
+    expect(screen.getAllByText('Ready').length).toBeGreaterThan(0);
+  });
+
+  it('resumes a paused Run and confirms cancellation before applying it', async () => {
+    const resume = vi.fn().mockResolvedValue(undefined);
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseRunOrchestration.mockReturnValue(runOrchestrationState({
+      control: { ...runningControl, state: 'paused', version: 2, paused_at: '2026-09-03T10:05:00Z' },
+      readiness: readyRun,
+      resume,
+      cancel,
+    }));
+
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" orchestrationEnabled orchestrationWritable />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(cancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toHaveTextContent('Cancel this Run?');
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm cancel Run' }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+  });
+
+  it('shows Run readiness without mutation actions when orchestration is read-only', () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseRunOrchestration.mockReturnValue(runOrchestrationState({ control: runningControl, readiness: readyRun }));
+
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" orchestrationEnabled orchestrationWritable={false} />);
+
+    expect(screen.getByText('Read-only orchestration')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Dispatch/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
   });
 
   it('uses a mobile Work list before opening detail and provides an explicit back action', () => {

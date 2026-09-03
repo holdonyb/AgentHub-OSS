@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ReassignmentCandidateV1,
   WorkInboxLens,
+  WorkRunReadinessV1,
+  WorkStepReadinessV1,
   WorkStepV2,
   WorkTaskDetailV2,
 } from '@agenthub/protocol';
@@ -19,6 +21,10 @@ import {
   Inbox,
   LayoutDashboard,
   Network,
+  OctagonX,
+  Pause,
+  Play,
+  Rocket,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -35,6 +41,10 @@ import {
   useStepOrchestration,
   type StepOrchestrationState,
 } from './useStepOrchestration';
+import {
+  useRunOrchestration,
+  type RunOrchestrationState,
+} from './useRunOrchestration';
 
 import './work-os.css';
 
@@ -253,9 +263,146 @@ function assignmentReason(code: string, locale: LocaleCode) {
   if (code === 'runtime_unavailable') return pickLocale(locale, '没有兼容的活动 Runtime', 'No compatible active Runtime', '沒有相容的活動 Runtime');
   if (code === 'handoff_not_acknowledged') return pickLocale(locale, '目标 Agent 尚未确认交接', 'Target Agent has not acknowledged the Handoff', '目標 Agent 尚未確認交接');
   if (code === 'source_lease_inactive') return pickLocale(locale, '当前租约已失效，请刷新', 'Current lease is no longer active', '目前租約已失效，請重新整理');
+  if (code === 'no_eligible_agent') return pickLocale(locale, '没有符合条件的 Agent', 'No eligible Agent', '沒有符合條件的 Agent');
+  if (code === 'authority_exceeded') return pickLocale(locale, '授权范围不足', 'Authority ceiling is too low', '授權範圍不足');
+  if (code === 'retry_requires_handoff') return pickLocale(locale, '再次执行前需要确认交接', 'An acknowledged Handoff is required before retry', '再次執行前需要確認交接');
   if (code.startsWith('missing_capability:')) return pickLocale(locale, `缺少能力：${code.slice(19)}`, `Missing capability: ${code.slice(19)}`, `缺少能力：${code.slice(19)}`);
   if (code.startsWith('profile_status:')) return pickLocale(locale, `Agent 状态：${code.slice(15)}`, `Agent status: ${code.slice(15)}`, `Agent 狀態：${code.slice(15)}`);
   return code.replaceAll('_', ' ');
+}
+
+function readinessLabel(status: WorkStepReadinessV1['status'], locale: LocaleCode) {
+  if (status === 'ready') return pickLocale(locale, '可调度', 'Ready', '可調度');
+  if (status === 'waiting') return pickLocale(locale, '等待依赖', 'Waiting', '等待相依項目');
+  if (status === 'in_progress') return pickLocale(locale, '执行中', 'Active', '執行中');
+  if (status === 'blocked') return pickLocale(locale, '已阻塞', 'Blocked', '已阻塞');
+  return pickLocale(locale, '已结束', 'Terminal', '已結束');
+}
+
+function RunControlBar({
+  orchestration,
+  locale,
+  writable,
+}: {
+  orchestration: RunOrchestrationState;
+  locale: LocaleCode;
+  writable: boolean;
+}) {
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const control = orchestration.control;
+  const readiness = orchestration.readiness;
+  const readyCount = readiness?.ready_step_ids.length ?? 0;
+  const inProgressCount = readiness?.steps.filter((step) => step.status === 'in_progress').length ?? 0;
+  const blockedCount = readiness?.steps.filter((step) => step.status === 'blocked').length ?? 0;
+  const busy = orchestration.activeAction !== null;
+  const runLabel = !control
+    ? pickLocale(locale, '尚未启动', 'Not started', '尚未啟動')
+    : control.state === 'running'
+      ? pickLocale(locale, '运行中', 'Running', '執行中')
+      : control.state === 'paused'
+        ? pickLocale(locale, '已暂停', 'Paused', '已暫停')
+        : pickLocale(locale, '已取消', 'Cancelled', '已取消');
+
+  useEffect(() => {
+    if (!confirmCancel) return undefined;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) setConfirmCancel(false);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [busy, confirmCancel]);
+
+  if (orchestration.loading && !readiness) {
+    return (
+      <section className="work-os-run-control is-loading" role="status">
+        <RotateCcw className="is-spinning" aria-hidden="true" />
+        <span>{pickLocale(locale, '正在读取运行状态…', 'Loading Run status…', '正在讀取執行狀態…')}</span>
+      </section>
+    );
+  }
+  if (orchestration.error) {
+    return (
+      <section className="work-os-run-control is-error" role="alert">
+        <CircleAlert aria-hidden="true" />
+        <span>{pickLocale(locale, '运行状态暂时不可用。刷新后再执行调度操作。', 'Run status is temporarily unavailable. Reload before scheduling.', '執行狀態暫時不可用。重新整理後再執行調度操作。')}</span>
+        <button type="button" onClick={orchestration.retry}>{pickLocale(locale, '重新载入', 'Reload', '重新載入')}</button>
+      </section>
+    );
+  }
+
+  const invoke = (action: () => Promise<void>) => void action().catch(() => undefined);
+  return (
+    <section className="work-os-run-control" aria-label={pickLocale(locale, '运行控制', 'Run controls', '執行控制')}>
+      <div className="work-os-run-control__state">
+        <span className={`work-os-run-control__pulse is-${control?.state ?? 'idle'}`} aria-hidden="true" />
+        <span>
+          <small>Run</small>
+          <strong>{runLabel}</strong>
+        </span>
+      </div>
+      <dl className="work-os-run-control__metrics">
+        <div><dt>{pickLocale(locale, '可调度', 'Ready', '可調度')}</dt><dd>{readyCount}</dd></div>
+        <div><dt>{pickLocale(locale, '执行中', 'Active', '執行中')}</dt><dd>{inProgressCount}</dd></div>
+        <div><dt>{pickLocale(locale, '已阻塞', 'Blocked', '已阻塞')}</dt><dd>{blockedCount}</dd></div>
+      </dl>
+      <div className="work-os-run-control__actions">
+        {!writable ? <span>{pickLocale(locale, '只读编排', 'Read-only orchestration', '唯讀編排')}</span> : null}
+        {writable && !control ? (
+          <button className="is-primary" type="button" disabled={busy} onClick={() => invoke(orchestration.start)}>
+            <Play aria-hidden="true" />
+            {orchestration.activeAction === 'start' ? pickLocale(locale, '正在启动…', 'Starting…', '正在啟動…') : pickLocale(locale, '启动 Run', 'Start Run', '啟動 Run')}
+          </button>
+        ) : null}
+        {writable && control?.state === 'running' ? (
+          <>
+            <button className="is-primary" type="button" disabled={busy || readyCount === 0} onClick={() => invoke(orchestration.dispatch)}>
+              <Rocket aria-hidden="true" />
+              {orchestration.activeAction === 'dispatch'
+                ? pickLocale(locale, '正在调度…', 'Dispatching…', '正在調度…')
+                : readyCount > 0
+                  ? pickLocale(locale, `调度 ${readyCount} 个步骤`, `Dispatch ${readyCount} ready`, `調度 ${readyCount} 個步驟`)
+                  : pickLocale(locale, '没有可调度步骤', 'No ready Steps', '沒有可調度步驟')}
+            </button>
+            <button type="button" disabled={busy} onClick={() => invoke(orchestration.pause)}><Pause aria-hidden="true" />{pickLocale(locale, '暂停', 'Pause', '暫停')}</button>
+            <button className="is-danger" type="button" disabled={busy} onClick={() => setConfirmCancel(true)}><OctagonX aria-hidden="true" />{pickLocale(locale, '取消', 'Cancel', '取消')}</button>
+          </>
+        ) : null}
+        {writable && control?.state === 'paused' ? (
+          <>
+            <button className="is-primary" type="button" disabled={busy} onClick={() => invoke(orchestration.resume)}><Play aria-hidden="true" />{pickLocale(locale, '继续', 'Resume', '繼續')}</button>
+            <button className="is-danger" type="button" disabled={busy} onClick={() => setConfirmCancel(true)}><OctagonX aria-hidden="true" />{pickLocale(locale, '取消', 'Cancel', '取消')}</button>
+          </>
+        ) : null}
+      </div>
+      {orchestration.lastDispatch ? (
+        <div className={`work-os-run-control__result is-${orchestration.lastDispatch.state}`} role="status">
+          <strong>{pickLocale(
+            locale,
+            `已调度 ${orchestration.lastDispatch.dispatched_count}/${orchestration.lastDispatch.ready_step_count} 个可执行步骤`,
+            `${orchestration.lastDispatch.dispatched_count} of ${orchestration.lastDispatch.ready_step_count} ready Steps dispatched`,
+            `已調度 ${orchestration.lastDispatch.dispatched_count}/${orchestration.lastDispatch.ready_step_count} 個可執行步驟`,
+          )}</strong>
+          {orchestration.lastDispatch.decisions.filter((decision) => decision.state === 'unassigned').map((decision) => (
+            <span key={decision.step_id}>{assignmentReason(decision.reason_codes[0] ?? 'no_eligible_agent', locale)}</span>
+          ))}
+        </div>
+      ) : null}
+      {orchestration.actionError ? <p className="work-os-run-control__error" role="alert">{pickLocale(locale, '操作未执行，运行状态可能已经变化。请刷新后重试。', 'The action was not applied because Run state may have changed. Reload and try again.', '操作未執行，執行狀態可能已變更。請重新整理後重試。')}</p> : null}
+      {confirmCancel ? (
+        <div className="work-os-run-cancel" role="dialog" aria-modal="true" aria-labelledby="work-os-cancel-title" aria-describedby="work-os-cancel-description">
+          <div>
+            <span>{pickLocale(locale, '高风险操作', 'High-impact action', '高風險操作')}</span>
+            <h3 id="work-os-cancel-title">{pickLocale(locale, '取消整个 Run？', 'Cancel this Run?', '取消整個 Run？')}</h3>
+            <p id="work-os-cancel-description">{pickLocale(locale, '活动租约和未完成的执行将被取消，尚未完成的步骤会标记为已取消。历史、证据和审查记录会保留。', 'Active leases and unfinished execution will be cancelled, and unfinished Steps will be marked cancelled. History, evidence, and review records remain.', '活動租約和未完成的執行將被取消，尚未完成的步驟會標記為已取消。歷史、證據和審查記錄會保留。')}</p>
+            <footer>
+              <button type="button" autoFocus onClick={() => setConfirmCancel(false)}>{pickLocale(locale, '返回', 'Back', '返回')}</button>
+              <button className="is-danger" type="button" disabled={busy} onClick={() => invoke(async () => { await orchestration.cancel(); setConfirmCancel(false); })}>{pickLocale(locale, '确认取消 Run', 'Confirm cancel Run', '確認取消 Run')}</button>
+            </footer>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
 }
 
 function AssignmentControl({
@@ -362,7 +509,7 @@ function AssignmentControl({
   );
 }
 
-function Inspector({ detail, step, locale, orchestration, showAssignment, assignmentWritable }: { detail: WorkTaskDetailV2; step: WorkStepV2 | null; locale: LocaleCode; orchestration: StepOrchestrationState; showAssignment: boolean; assignmentWritable: boolean }) {
+function Inspector({ detail, step, locale, orchestration, readiness, showAssignment, assignmentWritable }: { detail: WorkTaskDetailV2; step: WorkStepV2 | null; locale: LocaleCode; orchestration: StepOrchestrationState; readiness: WorkRunReadinessV1 | null; showAssignment: boolean; assignmentWritable: boolean }) {
   if (!step) {
     return (
       <aside className="work-os-inspector work-os-state">
@@ -376,12 +523,22 @@ function Inspector({ detail, step, locale, orchestration, showAssignment, assign
   const checkpoints = detail.checkpoints.filter((item) => item.step_id === step.step_id);
   const handoffs = detail.handoffs.filter((item) => item.step_id === step.step_id);
   const evidence = detail.evidence.filter((item) => item.step_id === step.step_id);
+  const stepReadiness = readiness?.steps.find((item) => item.step_id === step.step_id) ?? null;
+  const blockingSteps = stepReadiness?.blocking_step_ids
+    .map((stepId) => detail.steps.find((item) => item.step_id === stepId)?.title ?? stepId) ?? [];
   return (
     <aside className="work-os-inspector" aria-label={pickLocale(locale, '步骤检查器', 'Step inspector', '步驟檢查器')}>
       <header>
         <span>{step.kind}</span>
         <h2>{step.title}</h2>
         <p>{step.objective_markdown}</p>
+        {stepReadiness ? (
+          <div className={`work-os-inspector__readiness is-${stepReadiness.status}`}>
+            <strong>{readinessLabel(stepReadiness.status, locale)}</strong>
+            {blockingSteps.length ? <span>{pickLocale(locale, `等待：${blockingSteps.join('、')}`, `Waiting for: ${blockingSteps.join(', ')}`, `等待：${blockingSteps.join('、')}`)}</span> : null}
+            {!blockingSteps.length && stepReadiness.reason_codes.length ? <span>{assignmentReason(stepReadiness.reason_codes[0], locale)}</span> : null}
+          </div>
+        ) : null}
       </header>
       {showAssignment ? <section>
         <h3>{pickLocale(locale, '当前分配', 'Assignment', '目前分配')}</h3>
@@ -427,13 +584,15 @@ function Inspector({ detail, step, locale, orchestration, showAssignment, assign
   );
 }
 
-function Overview({ detail, selectedStepId, onSelectStep, locale }: {
+function Overview({ detail, selectedStepId, onSelectStep, locale, readiness }: {
   detail: WorkTaskDetailV2;
   selectedStepId: string | null;
   onSelectStep: (stepId: string) => void;
   locale: LocaleCode;
+  readiness: WorkRunReadinessV1 | null;
 }) {
   const completed = detail.steps.filter((step) => step.execution_state === 'succeeded').length;
+  const readinessByStep = new Map(readiness?.steps.map((item) => [item.step_id, item]) ?? []);
   return (
     <div className="work-os-overview">
       <section className="work-os-overview__brief">
@@ -449,7 +608,7 @@ function Overview({ detail, selectedStepId, onSelectStep, locale }: {
               <button type="button" onClick={() => onSelectStep(step.step_id)}>
                 <span className={`work-os-step-dot tone-${stateTone(step.execution_state)}`} />
                 <span><small>{step.kind}</small><strong>{step.title}</strong></span>
-                <span>{step.execution_state.replaceAll('_', ' ')}</span>
+                <span>{readinessByStep.has(step.step_id) ? readinessLabel(readinessByStep.get(step.step_id)!.status, locale) : step.execution_state.replaceAll('_', ' ')}</span>
               </button>
             </li>
           ))}
@@ -501,6 +660,24 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   }, [data.detail?.task.task_head_id]);
 
   const selectedStep = data.detail?.steps.find((step) => step.step_id === selectedStepId) ?? null;
+  const selectedRun = useMemo(() => {
+    if (!data.detail) return null;
+    return data.detail.runs.find((run) => run.run_id === data.detail?.task.current_run_id)
+      ?? data.detail.runs.find((run) => run.state === 'active')
+      ?? null;
+  }, [data.detail]);
+  const handleRunChanged = useCallback(() => {
+    data.retryDetail();
+    data.retryInbox();
+  }, [data.retryDetail, data.retryInbox]);
+  const runOrchestration = useRunOrchestration({
+    spaceId,
+    run: selectedRun,
+    csrfToken,
+    enabled: orchestrationEnabled,
+    writable: orchestrationWritable,
+    onChanged: handleRunChanged,
+  });
   const orchestration = useStepOrchestration({
     spaceId,
     stepId: orchestrationEnabled ? selectedStepId : null,
@@ -568,6 +745,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               <div><span>{data.inbox?.items.find((item) => item.task_head_id === data.detail?.task.task_head_id)?.project_name ?? pickLocale(locale, '项目', 'Project', '項目')}</span><h1>{data.detail.task.title}</h1></div>
               <span className={`work-os-status tone-${stateTone(data.detail.task.attention_state || data.detail.task.execution_state)}`}>{attentionLabel(data.detail.task, locale)}</span>
             </section>
+            {orchestrationEnabled && selectedRun ? <RunControlBar orchestration={runOrchestration} locale={locale} writable={orchestrationWritable} /> : null}
             <div className="work-os-tabs" role="tablist" aria-label={pickLocale(locale, '工作视图', 'Work views', '工作檢視')}>
               {(['overview', 'canvas', 'evidence'] as WorkView[]).map((item) => (
                 <button key={item} type="button" role="tab" aria-selected={view === item} onClick={() => setView(item)}>
@@ -577,11 +755,11 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
             </div>
             <div className="work-os-workspace">
               <section className="work-os-stage">
-                {view === 'overview' ? <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} /> : null}
-                {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} onSelectStep={setSelectedStepId} compact={compact} /> : null}
+                {view === 'overview' ? <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
+                {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} /> : null}
                 {view === 'evidence' ? <EvidencePack detail={data.detail} locale={locale} /> : null}
               </section>
-              <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable} />
+              <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable} />
             </div>
           </>
         ) : (

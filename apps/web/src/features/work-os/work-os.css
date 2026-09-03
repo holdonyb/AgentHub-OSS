@@ -258,11 +258,169 @@
 
 .work-os-main {
   display: grid;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto auto auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
+
+.work-os-run-control {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  padding: 9px 22px;
+  border-top: 1px solid var(--ah-border-soft);
+  border-bottom: 1px solid var(--ah-border-soft);
+  background: color-mix(in srgb, var(--ah-surface) 78%, var(--ah-bg));
+}
+
+.work-os-run-control__state,
+.work-os-run-control__actions,
+.work-os-run-control__metrics {
+  display: flex;
+  align-items: center;
+}
+
+.work-os-run-control__state {
+  gap: 9px;
+}
+
+.work-os-run-control__state > span:last-child {
+  display: grid;
+  gap: 1px;
+}
+
+.work-os-run-control__state small,
+.work-os-run-control__metrics dt {
+  color: var(--ah-muted);
+  font-size: 8px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.work-os-run-control__state strong {
+  font-size: 11px;
+}
+
+.work-os-run-control__pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--ah-status-idle);
+  box-shadow: 0 0 0 4px var(--ah-status-idle-bg);
+}
+
+.work-os-run-control__pulse.is-running { background: var(--ah-status-running); box-shadow: 0 0 0 4px var(--ah-accent-soft); }
+.work-os-run-control__pulse.is-paused { background: var(--ah-status-approval); box-shadow: 0 0 0 4px var(--ah-status-approval-bg); }
+.work-os-run-control__pulse.is-cancelled { background: var(--ah-status-failed); box-shadow: 0 0 0 4px var(--ah-status-failed-bg); }
+
+.work-os-run-control__metrics {
+  gap: 13px;
+  margin: 0;
+}
+
+.work-os-run-control__metrics > div {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.work-os-run-control__metrics dd {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.work-os-run-control__actions {
+  min-width: 0;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.work-os-run-control__actions > span {
+  color: var(--ah-muted);
+  font-size: 9px;
+}
+
+.work-os-run-control button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  gap: 5px;
+  padding: 6px 9px;
+  color: var(--ah-muted-strong);
+  font-size: 10px;
+  font-weight: 750;
+  border: 1px solid var(--ah-border);
+  border-radius: 8px;
+  background: var(--ah-surface);
+}
+
+.work-os-run-control button svg { width: 13px; height: 13px; }
+.work-os-run-control button.is-primary { color: #fff; border-color: var(--ah-accent); background: var(--ah-accent); }
+.work-os-run-control button.is-danger { color: var(--ah-status-failed); border-color: color-mix(in srgb, var(--ah-status-failed) 35%, var(--ah-border)); }
+.work-os-run-control button:disabled { cursor: not-allowed; opacity: 0.48; }
+
+.work-os-run-control.is-loading,
+.work-os-run-control.is-error {
+  display: flex;
+  color: var(--ah-muted-strong);
+  font-size: 10px;
+}
+
+.work-os-run-control.is-loading svg,
+.work-os-run-control.is-error svg { width: 14px; }
+.work-os-run-control.is-error { color: var(--ah-status-failed); background: var(--ah-status-failed-bg); }
+
+.work-os-run-control__result,
+.work-os-run-control__error {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 9px;
+}
+
+.work-os-run-control__result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  color: var(--ah-muted-strong);
+}
+
+.work-os-run-control__result span,
+.work-os-run-control__error { color: var(--ah-status-failed); }
+
+.work-os-run-cancel {
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  display: grid;
+  padding: 20px;
+  background: rgba(2, 8, 18, 0.72);
+  backdrop-filter: blur(5px);
+  place-items: center;
+}
+
+.work-os-run-cancel > div {
+  width: min(100%, 430px);
+  padding: 20px;
+  border: 1px solid color-mix(in srgb, var(--ah-status-failed) 38%, var(--ah-border));
+  border-radius: 14px;
+  background: var(--ah-bg-elevated);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.38);
+}
+
+.work-os-run-cancel > div > span { color: var(--ah-status-failed); font-size: 9px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
+.work-os-run-cancel h3 { margin: 7px 0; font-size: 18px; }
+.work-os-run-cancel p { margin: 0; color: var(--ah-muted-strong); font-size: 11px; line-height: 1.55; }
+.work-os-run-cancel footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.work-os-run-cancel footer button { min-height: 40px; }
+.work-os-run-cancel footer button.is-danger { color: #fff; border-color: var(--ah-status-failed); background: var(--ah-status-failed); }
 
 .work-os-topbar {
   display: flex;
@@ -418,6 +576,7 @@
 
 .work-os-workspace {
   display: grid;
+  grid-row: -2 / -1;
   grid-template-columns: minmax(0, 1fr) 288px;
   min-height: 0;
   overflow: hidden;
@@ -450,6 +609,21 @@
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
+
+.work-os-inspector__readiness {
+  display: grid;
+  gap: 2px;
+  padding: 8px 9px;
+  margin-top: 11px;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: 8px;
+  background: var(--ah-surface);
+}
+
+.work-os-inspector__readiness strong { color: var(--ah-muted-strong); font-size: 10px; }
+.work-os-inspector__readiness span { color: var(--ah-muted); font-size: 9px; line-height: 1.4; }
+.work-os-inspector__readiness.is-ready { border-color: color-mix(in srgb, var(--ah-accent) 45%, var(--ah-border)); box-shadow: inset 3px 0 0 var(--ah-accent); }
+.work-os-inspector__readiness.is-blocked { border-color: color-mix(in srgb, var(--ah-status-failed) 35%, var(--ah-border)); }
 
 .work-os-inspector h2 {
   margin: 5px 0 6px;
@@ -1032,6 +1206,7 @@
 }
 
 .work-os-detail-state {
+  grid-row: 2 / -1;
   min-height: 260px;
 }
 
@@ -1173,6 +1348,34 @@
 
   .work-os-tabs {
     padding: 0 14px;
+  }
+
+  .work-os-run-control {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 9px 12px;
+    padding: 10px 14px;
+  }
+
+  .work-os-run-control__metrics {
+    justify-content: flex-end;
+    gap: 9px;
+  }
+
+  .work-os-run-control__actions {
+    grid-column: 1 / -1;
+    justify-content: stretch;
+    overflow-x: auto;
+  }
+
+  .work-os-run-control__actions button {
+    min-width: 86px;
+    min-height: 44px;
+    flex: 1 0 auto;
+  }
+
+  .work-os-run-control__result,
+  .work-os-run-control__error {
+    grid-column: 1 / -1;
   }
 
   .work-os-workspace {

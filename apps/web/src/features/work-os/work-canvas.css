@@ -73,6 +73,11 @@
   box-shadow: 0 0 0 3px var(--ah-status-approval-bg);
 }
 
+.work-canvas-node.is-ready:not(.is-selected, .is-command-preview) {
+  border-color: color-mix(in srgb, var(--ah-accent) 58%, var(--ah-border));
+  box-shadow: inset 3px 0 0 var(--ah-accent), 0 12px 30px rgba(4, 12, 22, 0.12);
+}
+
 .work-canvas-node.is-dimmed {
   opacity: 0.36;
 }
@@ -233,6 +238,11 @@
 .work-step-chain > ol > li.is-command-preview {
   border-color: var(--ah-status-approval);
   box-shadow: inset 3px 0 0 var(--ah-status-approval);
+}
+
+.work-step-chain > ol > li.is-ready:not(.is-selected, .is-command-preview) {
+  border-color: color-mix(in srgb, var(--ah-accent) 58%, var(--ah-border-soft));
+  box-shadow: inset 3px 0 0 var(--ah-accent);
 }
 
 .work-step-chain__head {
