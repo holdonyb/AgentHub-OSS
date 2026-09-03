@@ -9,7 +9,7 @@ import { AgentHubApiError } from '@agenthub/client-core';
 
 import { apiGet, apiPost } from '../../api';
 
-type RunAction = 'start' | 'pause' | 'resume' | 'cancel' | 'dispatch';
+type RunAction = 'start' | 'pause' | 'resume' | 'cancel' | 'dispatch' | 'budget';
 
 interface UseRunOrchestrationOptions {
   spaceId: string;
@@ -34,6 +34,7 @@ export interface RunOrchestrationState {
   resume: () => Promise<void>;
   cancel: () => Promise<void>;
   dispatch: () => Promise<void>;
+  updateBudget: (maxAttempts: number, maxCostUnits: number) => Promise<void>;
 }
 
 function asError(error: unknown): Error {
@@ -213,6 +214,35 @@ export function useRunOrchestration({
     }
   }, [control, csrfToken, finishMutation, requireMutation, spaceId]);
 
+  const updateBudget = useCallback(async (maxAttempts: number, maxCostUnits: number) => {
+    const target = requireMutation();
+    if (!control) throw new Error('RUN_CONTROL_MISSING');
+    setActiveAction('budget');
+    setActionError(null);
+    try {
+      const next = await apiPost<WorkRunControlV1>(
+        `/api/orchestration/v1/work-runs/${encodeURIComponent(target.runId)}/budget`,
+        {
+          mutation_id: mutationId('budget'),
+          expected_version: control.version,
+          max_attempts: maxAttempts,
+          max_cost_units: maxCostUnits,
+          reason: 'operator_adjusted_run_budget',
+        },
+        csrfToken,
+        requestOptions(spaceId),
+      );
+      setControl(next);
+      finishMutation();
+    } catch (caught: unknown) {
+      const nextError = asError(caught);
+      setActionError(nextError);
+      throw nextError;
+    } finally {
+      setActiveAction(null);
+    }
+  }, [control, csrfToken, finishMutation, requireMutation, spaceId]);
+
   return {
     control,
     readiness,
@@ -227,5 +257,6 @@ export function useRunOrchestration({
     resume: () => transition('resume'),
     cancel: () => transition('cancel'),
     dispatch,
+    updateBudget,
   };
 }

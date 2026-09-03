@@ -685,6 +685,7 @@ export interface WorkStepLeaseV1 {
   acquired_step_version: number;
   resulting_step_version: number;
   handoff_id: string | null;
+  budget_cost_units?: number;
   state: WorkStepLeaseState;
   terminal_reason: string | null;
   version: number;
@@ -765,6 +766,11 @@ export interface WorkRunControlV1 {
   run_id: string;
   state: 'running' | 'paused' | 'cancelled';
   version: number;
+  max_attempts?: number | null;
+  max_cost_units?: number | null;
+  reserved_attempts?: number;
+  reserved_cost_units?: number;
+  budget_revision?: number;
   last_transition_reason: string | null;
   started_at: string;
   paused_at: string | null;

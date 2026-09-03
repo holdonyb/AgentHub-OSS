@@ -48,6 +48,7 @@ from app.orchestration_service import (
     ReassignWorkStepLeaseCommand,
     RevokeWorkStepLeaseCommand,
     StartWorkRunControlCommand,
+    UpdateWorkRunBudgetCommand,
     UpdateWorkRunControlCommand,
     WorkStepLeaseService,
 )
@@ -721,6 +722,13 @@ def test_run_control_start_pause_resume_is_idempotent_and_fenced(
             command=start,
         ) == started
         assert (started.state, started.version) == ("running", 1)
+        assert (
+            started.max_attempts,
+            started.max_cost_units,
+            started.reserved_attempts,
+            started.reserved_cost_units,
+            started.budget_revision,
+        ) == (8, 8000, 0, 0, 0)
         active_attempt = service.acquire(
             space_id="spc-lease",
             actor_id="usr-owner",
@@ -780,6 +788,230 @@ def test_run_control_start_pause_resume_is_idempotent_and_fenced(
             ),
         )
         assert (resumed.state, resumed.version) == ("running", 3)
+
+
+def test_run_budget_blocks_retry_until_human_raises_the_frozen_limits(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        started = service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-budget-start",
+                expected_run_version=1,
+                expected_version=0,
+                max_attempts=1,
+                max_cost_units=10,
+            ),
+        )
+        first_dispatch = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-budget-first-dispatch",
+                expected_run_version=1,
+                expected_control_version=started.version,
+                max_steps=8,
+                lease_ttl_seconds=300,
+            ),
+        )
+        first_lease = db.get(
+            WorkStepLease, first_dispatch.decisions[0].lease_id
+        )
+        assert first_lease is not None
+        assert first_lease.budget_cost_units == 10
+        after_first = service.get_run_control(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        assert (
+            after_first.version,
+            after_first.reserved_attempts,
+            after_first.reserved_cost_units,
+            after_first.budget_revision,
+        ) == (1, 1, 10, 1)
+
+        _seed_accepted_handoff(db, step_version=first_lease.resulting_step_version)
+        first_lease.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+        blocked = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-budget-blocked-dispatch",
+                expected_run_version=1,
+                expected_control_version=1,
+                max_steps=8,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert blocked.state == "blocked"
+        assert blocked.decisions[0].reason_codes == ("budget_exhausted",)
+        assert db.query(WorkStepLease).count() == 1
+        assert db.query(Job).count() == 1
+
+        update = UpdateWorkRunBudgetCommand(
+            mutation_id="mut-budget-raise",
+            expected_version=1,
+            max_attempts=2,
+            max_cost_units=20,
+            reason="owner_approved_one_retry",
+        )
+        raised = service.update_run_budget(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=update,
+        )
+        assert service.update_run_budget(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=update,
+        ) == raised
+        assert (
+            raised.version,
+            raised.max_attempts,
+            raised.max_cost_units,
+            raised.reserved_attempts,
+            raised.reserved_cost_units,
+            raised.budget_revision,
+        ) == (2, 2, 20, 1, 10, 2)
+
+        replacement = service.dispatch_run(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=DispatchWorkRunCommand(
+                mutation_id="mut-budget-retry-dispatch",
+                expected_run_version=1,
+                expected_control_version=raised.version,
+                max_steps=8,
+                lease_ttl_seconds=300,
+            ),
+        )
+        assert replacement.state == "dispatched"
+        assert db.query(WorkStepLease).count() == 2
+        final = service.get_run_control(space_id="spc-lease", run_id="wrn-lease")
+        assert (
+            final.reserved_attempts,
+            final.reserved_cost_units,
+            final.budget_revision,
+        ) == (2, 20, 3)
+        assert (
+            db.query(Event)
+            .filter(Event.event_type == "orchestration.run.budget_updated")
+            .count()
+        ) == 1
+
+
+def test_direct_acquire_fails_closed_without_consuming_budget_or_creating_execution(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-budget-direct-start",
+                expected_run_version=1,
+                expected_version=0,
+                max_attempts=1,
+                max_cost_units=9,
+            ),
+        )
+        with pytest.raises(
+            OrchestrationServiceError, match="STEP_LEASE_BUDGET_EXCEEDED"
+        ):
+            service.acquire(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                command=_command("mut-budget-direct-acquire"),
+            )
+        control = service.get_run_control(space_id="spc-lease", run_id="wrn-lease")
+        assert (
+            control.reserved_attempts,
+            control.reserved_cost_units,
+            control.budget_revision,
+        ) == (0, 0, 0)
+        assert db.query(WorkStepLease).count() == 0
+        assert db.query(Job).count() == 0
+
+
+def test_concurrent_step_acquisitions_cannot_oversubscribe_one_attempt_budget(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        profile = db.get(AgentProfile, "apf-space-codex")
+        assert profile is not None
+        profile.max_concurrency = 2
+        db.add(
+            WorkStep(
+                step_id="wst-budget-parallel",
+                space_id="spc-lease",
+                run_id="wrn-lease",
+                key="parallel",
+                kind="implement",
+                title="Parallel implementation",
+                objective_markdown="Compete for the same budget",
+                required_capabilities_json='["code","git"]',
+                authority_policy_json='{"ceiling":"write_workspace"}',
+                execution_state="not_started",
+                sequence_hint=2,
+            )
+        )
+        db.commit()
+        WorkStepLeaseService(db).start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-budget-concurrent-start",
+                expected_run_version=1,
+                expected_version=0,
+                max_attempts=1,
+                max_cost_units=10,
+            ),
+        )
+
+    barrier = Barrier(2)
+
+    def acquire_once(step_id: str) -> str:
+        with lease_session_factory() as db:
+            barrier.wait()
+            try:
+                WorkStepLeaseService(db).acquire(
+                    space_id="spc-lease",
+                    actor_id="usr-owner",
+                    command=_command(
+                        f"mut-budget-concurrent-{step_id}",
+                        step_id=step_id,
+                    ),
+                )
+                return "acquired"
+            except OrchestrationServiceError as error:
+                return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(
+            pool.map(acquire_once, ("wst-lease", "wst-budget-parallel"))
+        )
+    assert sorted(outcomes) == ["STEP_LEASE_BUDGET_EXCEEDED", "acquired"]
+    with lease_session_factory() as db:
+        control = db.query(WorkRunControl).one()
+        assert (
+            control.reserved_attempts,
+            control.reserved_cost_units,
+            control.budget_revision,
+        ) == (1, 10, 1)
+        assert db.query(WorkStepLease).count() == 1
+        assert db.query(Job).count() == 1
 
 
 def test_run_control_rejects_stale_versions_and_invalid_transitions(

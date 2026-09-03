@@ -19,6 +19,7 @@ from app.orchestration_service import (
     ReassignWorkStepLeaseCommand,
     RevokeWorkStepLeaseCommand,
     StartWorkRunControlCommand,
+    UpdateWorkRunBudgetCommand,
     UpdateWorkRunControlCommand,
     WorkStepLeaseService,
 )
@@ -155,6 +156,18 @@ class WorkRunControlStartIn(OrchestrationStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     expected_run_version: int = Field(ge=1)
     expected_version: Literal[0]
+    max_attempts: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_cost_units: int | None = Field(
+        default=None, ge=0, le=1_000_000_000_000_000
+    )
+
+
+class WorkRunBudgetMutationIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    max_attempts: int = Field(ge=1, le=1_000_000)
+    max_cost_units: int = Field(ge=0, le=1_000_000_000_000_000)
+    reason: str = Field(min_length=1, max_length=120)
 
 
 class WorkRunControlMutationIn(OrchestrationStrictModel):
@@ -192,6 +205,8 @@ _CONFLICT_CODES = {
     "ORCHESTRATION_RUN_PAUSED",
     "ORCHESTRATION_RUN_STALE_VERSION",
     "ORCHESTRATION_RUN_DISPATCH_CONFLICT",
+    "ORCHESTRATION_RUN_BUDGET_BELOW_RESERVED",
+    "STEP_LEASE_BUDGET_EXCEEDED",
 }
 _NOT_FOUND_CODES = {
     "AGENT_PROFILE_NOT_FOUND",
@@ -523,6 +538,8 @@ def start_work_run_control(
                 mutation_id=payload.mutation_id,
                 expected_run_version=payload.expected_run_version,
                 expected_version=payload.expected_version,
+                max_attempts=payload.max_attempts,
+                max_cost_units=payload.max_cost_units,
             ),
         ).payload()
     except OrchestrationServiceError as error:
@@ -549,6 +566,32 @@ def dispatch_work_run(
                 expected_control_version=payload.expected_control_version,
                 max_steps=payload.max_steps,
                 lease_ttl_seconds=payload.lease_ttl_seconds,
+            ),
+        ).payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-runs/{run_id}/budget")
+def update_work_run_budget(
+    run_id: str,
+    payload: WorkRunBudgetMutationIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        return WorkStepLeaseService(db).update_run_budget(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            run_id=run_id,
+            command=UpdateWorkRunBudgetCommand(
+                mutation_id=payload.mutation_id,
+                expected_version=payload.expected_version,
+                max_attempts=payload.max_attempts,
+                max_cost_units=payload.max_cost_units,
+                reason=payload.reason,
             ),
         ).payload()
     except OrchestrationServiceError as error:

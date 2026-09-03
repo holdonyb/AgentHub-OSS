@@ -144,6 +144,8 @@ function orchestrationState(overrides: Partial<StepOrchestrationState> = {}): St
 const runningControl: WorkRunControlV1 = {
   schema: 'orchestration.run-control.v1', control_id: 'control-1', run_id: 'run-1',
   state: 'running', version: 1, last_transition_reason: 'operator_started',
+  max_attempts: 8, max_cost_units: 8000, reserved_attempts: 1,
+  reserved_cost_units: 10, budget_revision: 1,
   started_at: '2026-09-03T10:00:00Z', paused_at: null, resumed_at: null, cancelled_at: null,
 };
 
@@ -168,6 +170,7 @@ function runOrchestrationState(overrides: Partial<RunOrchestrationState> = {}): 
     activeAction: null, actionError: null, retry: vi.fn(), start: vi.fn().mockResolvedValue(undefined),
     pause: vi.fn().mockResolvedValue(undefined), resume: vi.fn().mockResolvedValue(undefined),
     cancel: vi.fn().mockResolvedValue(undefined), dispatch: vi.fn().mockResolvedValue(undefined),
+    updateBudget: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -389,6 +392,37 @@ describe('WorkOsShell', () => {
     expect(within(outline).getByRole('button', { name: /Run release verification · Ready/ }).closest('li')).toHaveClass('is-ready');
     fireEvent.click(within(outline).getByRole('button', { name: /Run release verification · Ready/ }));
     expect(screen.getAllByText('Ready').length).toBeGreaterThan(0);
+  });
+
+  it('shows budget consumption and previews a safe human-approved increase', async () => {
+    const updateBudget = vi.fn().mockResolvedValue(undefined);
+    mockedUseWorkOs.mockReturnValue(dataState());
+    mockedUseRunOrchestration.mockReturnValue(runOrchestrationState({
+      control: { ...runningControl, max_attempts: 1, max_cost_units: 10 },
+      readiness: readyRun,
+      lastDispatch: {
+        schema: 'orchestration.run-dispatch.v1', run_id: 'run-1', run_version: 3,
+        control_version: 1, state: 'blocked', ready_step_count: 1,
+        evaluated_step_count: 1, dispatched_count: 0,
+        decisions: [{
+          step_id: 'step-test', step_version: 3, role: 'verifier', state: 'unassigned',
+          selected_profile_id: null, selected_worker_id: null, selected_runtime_id: null,
+          selected_runtime_generation: null, lease_id: null, reason_codes: ['budget_exhausted'],
+        }],
+      },
+      updateBudget,
+    }));
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" orchestrationEnabled orchestrationWritable />);
+
+    expect(screen.getByText('1/1')).toBeInTheDocument();
+    expect(screen.getByText('10/10')).toBeInTheDocument();
+    expect(screen.getByText(/Run budget is exhausted/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Adjust Run budget' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('apply only after confirmation');
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Attempt limit' }), { target: { value: '2' } });
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Cost unit limit' }), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm new budget' }));
+    await waitFor(() => expect(updateBudget).toHaveBeenCalledWith(2, 20));
   });
 
   it('resumes a paused Run and confirms cancellation before applying it', async () => {

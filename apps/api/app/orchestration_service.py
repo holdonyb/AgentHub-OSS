@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -140,6 +140,8 @@ class StartWorkRunControlCommand:
     mutation_id: str
     expected_run_version: int
     expected_version: int
+    max_attempts: int | None = None
+    max_cost_units: int | None = None
 
     def canonical_request(self, run_id: str) -> dict[str, object]:
         return {
@@ -147,6 +149,27 @@ class StartWorkRunControlCommand:
             "run_id": run_id,
             "expected_run_version": self.expected_run_version,
             "expected_version": self.expected_version,
+            "max_attempts": self.max_attempts,
+            "max_cost_units": self.max_cost_units,
+        }
+
+
+@dataclass(frozen=True)
+class UpdateWorkRunBudgetCommand:
+    mutation_id: str
+    expected_version: int
+    max_attempts: int
+    max_cost_units: int
+    reason: str
+
+    def canonical_request(self, run_id: str) -> dict[str, object]:
+        return {
+            "schema": "orchestration.update-work-run-budget.v1",
+            "run_id": run_id,
+            "expected_version": self.expected_version,
+            "max_attempts": self.max_attempts,
+            "max_cost_units": self.max_cost_units,
+            "reason": self.reason,
         }
 
 
@@ -192,6 +215,11 @@ class WorkRunControlResult:
     run_id: str
     state: str
     version: int
+    max_attempts: int | None
+    max_cost_units: int | None
+    reserved_attempts: int
+    reserved_cost_units: int
+    budget_revision: int
     last_transition_reason: str | None
     started_at: str
     paused_at: str | None
@@ -206,6 +234,11 @@ class WorkRunControlResult:
         body = dict(value)
         if body.pop("schema", None) != "orchestration.run-control.v1":
             raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_RECEIPT_INVALID")
+        body.setdefault("max_attempts", None)
+        body.setdefault("max_cost_units", None)
+        body.setdefault("reserved_attempts", 0)
+        body.setdefault("reserved_cost_units", 0)
+        body.setdefault("budget_revision", 0)
         return cls(**body)  # type: ignore[arg-type]
 
 
@@ -297,6 +330,7 @@ class WorkStepLeaseResult:
     acquired_step_version: int
     resulting_step_version: int
     handoff_id: str | None
+    budget_cost_units: int
     state: str
     terminal_reason: str | None
     version: int
@@ -315,6 +349,7 @@ class WorkStepLeaseResult:
         body = dict(value)
         if body.pop("schema", None) != "orchestration.work-step-lease.v1":
             raise OrchestrationServiceError("STEP_LEASE_RECEIPT_INVALID")
+        body.setdefault("budget_cost_units", 0)
         return cls(**body)  # type: ignore[arg-type]
 
 
@@ -406,6 +441,14 @@ class WorkStepLeaseService:
         run_id: str,
         command: StartWorkRunControlCommand,
     ) -> WorkRunControlResult:
+        if (
+            command.max_attempts is not None
+            and not 1 <= command.max_attempts <= 1_000_000
+        ) or (
+            command.max_cost_units is not None
+            and not 0 <= command.max_cost_units <= 1_000_000_000_000_000
+        ):
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_BUDGET_INVALID")
         request = command.canonical_request(run_id)
         replay = self._load_run_control_replay(
             space_id=space_id,
@@ -449,6 +492,21 @@ class WorkStepLeaseService:
         )
         if existing is not None:
             raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_EXISTS")
+        step_count = (
+            self.db.query(func.count(WorkStep.step_id))
+            .filter(
+                WorkStep.space_id == space_id,
+                WorkStep.run_id == run_id,
+            )
+            .scalar()
+            or 0
+        )
+        max_attempts = command.max_attempts or max(8, int(step_count) * 3)
+        max_cost_units = (
+            command.max_cost_units
+            if command.max_cost_units is not None
+            else max_attempts * 1000
+        )
         now = utcnow()
         control = WorkRunControl(
             control_id=new_id("wrc"),
@@ -456,6 +514,11 @@ class WorkStepLeaseService:
             run_id=run_id,
             state="running",
             version=1,
+            max_attempts=max_attempts,
+            max_cost_units=max_cost_units,
+            reserved_attempts=0,
+            reserved_cost_units=0,
+            budget_revision=0,
             last_transition_reason="operator_started",
             started_at=now,
             created_by_actor_id=actor_id,
@@ -483,7 +546,12 @@ class WorkStepLeaseService:
                 source_type="work_run_control",
                 source_id=control.control_id,
                 event_type="orchestration.run.started",
-                payload={"run_id": run_id, "version": control.version},
+                payload={
+                    "run_id": run_id,
+                    "version": control.version,
+                    "max_attempts": control.max_attempts,
+                    "max_cost_units": control.max_cost_units,
+                },
             )
             self.db.commit()
         except IntegrityError as error:
@@ -626,6 +694,129 @@ class WorkStepLeaseService:
                 "ORCHESTRATION_RUN_CONTROL_STALE_VERSION"
             ) from error
 
+    def update_run_budget(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        run_id: str,
+        command: UpdateWorkRunBudgetCommand,
+    ) -> WorkRunControlResult:
+        if (
+            not 1 <= command.max_attempts <= 1_000_000
+            or not 0 <= command.max_cost_units <= 1_000_000_000_000_000
+            or not command.reason
+            or len(command.reason) > 120
+        ):
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_BUDGET_INVALID")
+        operation = "update_work_run_budget"
+        request = command.canonical_request(run_id)
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation=operation,
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunControlResult.from_payload(replay)
+        control = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.space_id == space_id,
+                WorkRunControl.run_id == run_id,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if control is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_NOT_FOUND")
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation=operation,
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunControlResult.from_payload(replay)
+        if control.version != command.expected_version:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STALE_VERSION")
+        if control.state == "cancelled":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
+        if (
+            command.max_attempts < control.reserved_attempts
+            or command.max_cost_units < control.reserved_cost_units
+        ):
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_BUDGET_BELOW_RESERVED")
+
+        now = utcnow()
+        control.max_attempts = command.max_attempts
+        control.max_cost_units = command.max_cost_units
+        control.budget_revision += 1
+        control.version += 1
+        control.last_transition_reason = command.reason
+        control.updated_by_actor_id = actor_id
+        control.updated_at = now
+        try:
+            self.db.flush([control])
+            result = self._run_control_result(control)
+            self._store_run_control_receipt(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+                result=result,
+            )
+            write_event(
+                self.db,
+                space_id=space_id,
+                actor_type="user",
+                actor_id=actor_id,
+                source_type="work_run_control",
+                source_id=control.control_id,
+                event_type="orchestration.run.budget_updated",
+                payload={
+                    "run_id": run_id,
+                    "version": control.version,
+                    "budget_revision": control.budget_revision,
+                    "max_attempts": control.max_attempts,
+                    "max_cost_units": control.max_cost_units,
+                    "reserved_attempts": control.reserved_attempts,
+                    "reserved_cost_units": control.reserved_cost_units,
+                    "reason": command.reason,
+                },
+            )
+            self.db.commit()
+            return result
+        except OrchestrationServiceError:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunControlResult.from_payload(replay)
+            raise
+        except IntegrityError as error:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunControlResult.from_payload(replay)
+            raise OrchestrationServiceError(
+                "ORCHESTRATION_RUN_CONTROL_STALE_VERSION"
+            ) from error
+
     def dispatch_run(
         self,
         *,
@@ -734,6 +925,7 @@ class WorkStepLeaseService:
                     run=run,
                     step=step,
                     role=role,
+                    run_control=control,
                     source_lease=source_lease,
                 )
                 if assignment is None:
@@ -905,6 +1097,7 @@ class WorkStepLeaseService:
             self.db.commit()
             return result
         except OrchestrationServiceError as error:
+            self.db.rollback()
             if str(error) == "STEP_LEASE_ATTEMPT_EXISTS":
                 replay = self._load_replay(
                     space_id, actor_id, command.mutation_id, request
@@ -1759,6 +1952,7 @@ class WorkStepLeaseService:
                 WorkRunControl.space_id == space_id,
                 WorkRunControl.run_id == run.run_id,
             )
+            .with_for_update()
             .one_or_none()
         )
         if run_control is not None and run_control.state == "paused":
@@ -1872,6 +2066,11 @@ class WorkStepLeaseService:
         self._require_handoff(
             space_id, command, step, receiver_provider=profile.provider
         )
+        budget_cost_units = self._reserve_run_budget(
+            control=run_control,
+            profile=profile,
+            actor_id=actor_id,
+        )
 
         previous_epoch = (
             self.db.query(func.max(WorkStepLease.lease_epoch))
@@ -1903,6 +2102,7 @@ class WorkStepLeaseService:
             resulting_step_version=step.version,
             handoff_id=command.handoff_id,
             handoff_sha256=command.observed_handoff_sha256,
+            budget_cost_units=budget_cost_units,
             state="active",
             version=1,
             issued_at=now,
@@ -2029,8 +2229,15 @@ class WorkStepLeaseService:
         run: WorkRun,
         step: WorkStep,
         role: str,
+        run_control: WorkRunControl | None = None,
         source_lease: WorkStepLease | None = None,
     ) -> tuple[dict[str, str | int] | None, tuple[str, ...]]:
+        if (
+            run_control is not None
+            and run_control.max_attempts is not None
+            and run_control.reserved_attempts >= run_control.max_attempts
+        ):
+            return None, ("budget_exhausted",)
         reachable_worker_ids = [
             worker_id
             for (worker_id,) in self.db.query(Worker.worker_id)
@@ -2068,6 +2275,14 @@ class WorkStepLeaseService:
             profile = profiles.get(explained.profile_id)
             if profile is None:
                 reject("profile_unavailable")
+                continue
+            if (
+                run_control is not None
+                and run_control.max_cost_units is not None
+                and run_control.reserved_cost_units + profile.cost_priority
+                > run_control.max_cost_units
+            ):
+                reject("budget_cost_exceeded")
                 continue
             worker_id = explained.selected_worker_id
             bindings = (
@@ -2167,6 +2382,8 @@ class WorkStepLeaseService:
                 assignment["handoff_id"] = handoff.handoff_id
                 assignment["handoff_sha256"] = handoff.envelope_sha256
             return assignment, ()
+        if "budget_cost_exceeded" in rejected_reasons:
+            return None, ("budget_exhausted",)
         return None, tuple(["no_eligible_agent", *rejected_reasons])
 
     def _accepted_handoff_for_receiver(
@@ -2495,6 +2712,7 @@ class WorkStepLeaseService:
                 "runtime_id": lease.runtime_id,
                 "runtime_generation": lease.runtime_generation,
                 "lease_epoch": lease.lease_epoch,
+                "budget_cost_units": lease.budget_cost_units,
             },
         )
 
@@ -2710,6 +2928,52 @@ class WorkStepLeaseService:
         self.db.flush()
         return True
 
+    def _reserve_run_budget(
+        self,
+        *,
+        control: WorkRunControl | None,
+        profile: AgentProfile,
+        actor_id: str,
+    ) -> int:
+        if control is None:
+            return 0
+        cost_units = profile.cost_priority
+        now = utcnow()
+        updated = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.control_id == control.control_id,
+                WorkRunControl.space_id == control.space_id,
+                or_(
+                    WorkRunControl.max_attempts.is_(None),
+                    WorkRunControl.reserved_attempts < WorkRunControl.max_attempts,
+                ),
+                or_(
+                    WorkRunControl.max_cost_units.is_(None),
+                    WorkRunControl.reserved_cost_units + cost_units
+                    <= WorkRunControl.max_cost_units,
+                ),
+            )
+            .update(
+                {
+                    WorkRunControl.reserved_attempts:
+                        WorkRunControl.reserved_attempts + 1,
+                    WorkRunControl.reserved_cost_units:
+                        WorkRunControl.reserved_cost_units + cost_units,
+                    WorkRunControl.budget_revision:
+                        WorkRunControl.budget_revision + 1,
+                    WorkRunControl.updated_by_actor_id: actor_id,
+                    WorkRunControl.updated_at: now,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated != 1:
+            raise OrchestrationServiceError("STEP_LEASE_BUDGET_EXCEEDED")
+        self.db.expire(control)
+        self.db.flush()
+        return cost_units
+
     def _require_authorization(
         self,
         *,
@@ -2866,6 +3130,7 @@ class WorkStepLeaseService:
             acquired_step_version=lease.acquired_step_version,
             resulting_step_version=lease.resulting_step_version,
             handoff_id=lease.handoff_id,
+            budget_cost_units=lease.budget_cost_units,
             state=lease.state,
             terminal_reason=lease.terminal_reason,
             version=lease.version,
@@ -3014,6 +3279,11 @@ class WorkStepLeaseService:
             run_id=control.run_id,
             state=control.state,
             version=control.version,
+            max_attempts=control.max_attempts,
+            max_cost_units=control.max_cost_units,
+            reserved_attempts=control.reserved_attempts,
+            reserved_cost_units=control.reserved_cost_units,
+            budget_revision=control.budget_revision,
             last_transition_reason=control.last_transition_reason,
             started_at=control.started_at.isoformat(),
             paused_at=control.paused_at.isoformat() if control.paused_at else None,
@@ -3060,6 +3330,7 @@ __all__ = [
     "ReassignWorkStepLeaseCommand",
     "RevokeWorkStepLeaseCommand",
     "StartWorkRunControlCommand",
+    "UpdateWorkRunBudgetCommand",
     "UpdateWorkRunControlCommand",
     "WorkRunControlResult",
     "WorkRunDispatchDecisionResult",

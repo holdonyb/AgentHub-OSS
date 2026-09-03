@@ -1464,6 +1464,26 @@ class WorkRunControl(Base):
     __table_args__ = (
         CheckConstraint("version >= 1", name="ck_work_run_controls_version"),
         CheckConstraint(
+            "max_attempts IS NULL OR max_attempts >= 1",
+            name="ck_work_run_controls_max_attempts",
+        ),
+        CheckConstraint(
+            "max_cost_units IS NULL OR max_cost_units >= 0",
+            name="ck_work_run_controls_max_cost_units",
+        ),
+        CheckConstraint(
+            "reserved_attempts >= 0 AND reserved_cost_units >= 0 AND budget_revision >= 0",
+            name="ck_work_run_controls_budget_counters",
+        ),
+        CheckConstraint(
+            "max_attempts IS NULL OR reserved_attempts <= max_attempts",
+            name="ck_work_run_controls_attempt_budget",
+        ),
+        CheckConstraint(
+            "max_cost_units IS NULL OR reserved_cost_units <= max_cost_units",
+            name="ck_work_run_controls_cost_budget",
+        ),
+        CheckConstraint(
             "state IN ('running', 'paused', 'cancelled')",
             name="ck_work_run_controls_state",
         ),
@@ -1495,6 +1515,17 @@ class WorkRunControl(Base):
     run_id: Mapped[str] = mapped_column(String(64), nullable=False)
     state: Mapped[str] = mapped_column(String(16), default="running", nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    max_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_cost_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reserved_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    reserved_cost_units: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    budget_revision: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     last_transition_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -2031,6 +2062,9 @@ class WorkStepLease(Base):
         CheckConstraint("runtime_generation >= 1", name="ck_work_step_leases_generation"),
         CheckConstraint("version >= 1", name="ck_work_step_leases_version"),
         CheckConstraint(
+            "budget_cost_units >= 0", name="ck_work_step_leases_budget_cost"
+        ),
+        CheckConstraint(
             "state IN ('active', 'released', 'expired', 'revoked')",
             name="ck_work_step_leases_state",
         ),
@@ -2106,6 +2140,9 @@ class WorkStepLease(Base):
     resulting_step_version: Mapped[int] = mapped_column(Integer, nullable=False)
     handoff_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     handoff_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    budget_cost_units: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     state: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
     terminal_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)

@@ -28,6 +28,7 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   TerminalSquare,
   UsersRound,
   X,
@@ -266,6 +267,7 @@ function assignmentReason(code: string, locale: LocaleCode) {
   if (code === 'no_eligible_agent') return pickLocale(locale, '没有符合条件的 Agent', 'No eligible Agent', '沒有符合條件的 Agent');
   if (code === 'authority_exceeded') return pickLocale(locale, '授权范围不足', 'Authority ceiling is too low', '授權範圍不足');
   if (code === 'retry_requires_handoff') return pickLocale(locale, '再次执行前需要确认交接', 'An acknowledged Handoff is required before retry', '再次執行前需要確認交接');
+  if (code === 'budget_exhausted') return pickLocale(locale, 'Run 预算已用尽，需要授权用户调整后才能继续', 'Run budget is exhausted and must be adjusted by an authorized user', 'Run 預算已用盡，需要授權使用者調整後才能繼續');
   if (code.startsWith('missing_capability:')) return pickLocale(locale, `缺少能力：${code.slice(19)}`, `Missing capability: ${code.slice(19)}`, `缺少能力：${code.slice(19)}`);
   if (code.startsWith('profile_status:')) return pickLocale(locale, `Agent 状态：${code.slice(15)}`, `Agent status: ${code.slice(15)}`, `Agent 狀態：${code.slice(15)}`);
   return code.replaceAll('_', ' ');
@@ -289,12 +291,23 @@ function RunControlBar({
   writable: boolean;
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [editBudget, setEditBudget] = useState(false);
+  const [maxAttempts, setMaxAttempts] = useState('');
+  const [maxCostUnits, setMaxCostUnits] = useState('');
   const control = orchestration.control;
   const readiness = orchestration.readiness;
   const readyCount = readiness?.ready_step_ids.length ?? 0;
   const inProgressCount = readiness?.steps.filter((step) => step.status === 'in_progress').length ?? 0;
   const blockedCount = readiness?.steps.filter((step) => step.status === 'blocked').length ?? 0;
   const busy = orchestration.activeAction !== null;
+  const reservedAttempts = control?.reserved_attempts ?? 0;
+  const reservedCostUnits = control?.reserved_cost_units ?? 0;
+  const attemptLimit = control?.max_attempts ?? null;
+  const costLimit = control?.max_cost_units ?? null;
+  const budgetExhausted = Boolean(control && (
+    (attemptLimit !== null && reservedAttempts >= attemptLimit)
+    || (costLimit !== null && reservedCostUnits >= costLimit)
+  ));
   const runLabel = !control
     ? pickLocale(locale, '尚未启动', 'Not started', '尚未啟動')
     : control.state === 'running'
@@ -304,13 +317,16 @@ function RunControlBar({
         : pickLocale(locale, '已取消', 'Cancelled', '已取消');
 
   useEffect(() => {
-    if (!confirmCancel) return undefined;
+    if (!confirmCancel && !editBudget) return undefined;
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) setConfirmCancel(false);
+      if (event.key === 'Escape' && !busy) {
+        setConfirmCancel(false);
+        setEditBudget(false);
+      }
     };
     window.addEventListener('keydown', closeOnEscape);
     return () => window.removeEventListener('keydown', closeOnEscape);
-  }, [busy, confirmCancel]);
+  }, [busy, confirmCancel, editBudget]);
 
   if (orchestration.loading && !readiness) {
     return (
@@ -331,6 +347,19 @@ function RunControlBar({
   }
 
   const invoke = (action: () => Promise<void>) => void action().catch(() => undefined);
+  const openBudget = () => {
+    setMaxAttempts(String(attemptLimit ?? Math.max(8, reservedAttempts + 1)));
+    setMaxCostUnits(String(costLimit ?? Math.max(1000, reservedCostUnits + 1000)));
+    setEditBudget(true);
+  };
+  const parsedMaxAttempts = Number(maxAttempts);
+  const parsedMaxCostUnits = Number(maxCostUnits);
+  const budgetDraftInvalid = (
+    !Number.isSafeInteger(parsedMaxAttempts)
+    || parsedMaxAttempts < Math.max(1, reservedAttempts)
+    || !Number.isSafeInteger(parsedMaxCostUnits)
+    || parsedMaxCostUnits < reservedCostUnits
+  );
   return (
     <section className="work-os-run-control" aria-label={pickLocale(locale, '运行控制', 'Run controls', '執行控制')}>
       <div className="work-os-run-control__state">
@@ -344,9 +373,17 @@ function RunControlBar({
         <div><dt>{pickLocale(locale, '可调度', 'Ready', '可調度')}</dt><dd>{readyCount}</dd></div>
         <div><dt>{pickLocale(locale, '执行中', 'Active', '執行中')}</dt><dd>{inProgressCount}</dd></div>
         <div><dt>{pickLocale(locale, '已阻塞', 'Blocked', '已阻塞')}</dt><dd>{blockedCount}</dd></div>
+        {control ? <div className={budgetExhausted ? 'is-exhausted' : undefined}><dt>{pickLocale(locale, '尝试预算', 'Attempts', '嘗試預算')}</dt><dd>{reservedAttempts}/{attemptLimit ?? '∞'}</dd></div> : null}
+        {control ? <div className={budgetExhausted ? 'is-exhausted' : undefined}><dt>{pickLocale(locale, '成本单位', 'Cost units', '成本單位')}</dt><dd>{reservedCostUnits}/{costLimit ?? '∞'}</dd></div> : null}
       </dl>
       <div className="work-os-run-control__actions">
         {!writable ? <span>{pickLocale(locale, '只读编排', 'Read-only orchestration', '唯讀編排')}</span> : null}
+        {writable && control && control.state !== 'cancelled' ? (
+          <button type="button" disabled={busy} onClick={openBudget} aria-label={pickLocale(locale, '调整 Run 预算', 'Adjust Run budget', '調整 Run 預算')}>
+            <SlidersHorizontal aria-hidden="true" />
+            {budgetExhausted ? pickLocale(locale, '预算已用尽', 'Budget exhausted', '預算已用盡') : pickLocale(locale, '预算', 'Budget', '預算')}
+          </button>
+        ) : null}
         {writable && !control ? (
           <button className="is-primary" type="button" disabled={busy} onClick={() => invoke(orchestration.start)}>
             <Play aria-hidden="true" />
@@ -388,6 +425,23 @@ function RunControlBar({
         </div>
       ) : null}
       {orchestration.actionError ? <p className="work-os-run-control__error" role="alert">{pickLocale(locale, '操作未执行，运行状态可能已经变化。请刷新后重试。', 'The action was not applied because Run state may have changed. Reload and try again.', '操作未執行，執行狀態可能已變更。請重新整理後重試。')}</p> : null}
+      {editBudget && control ? (
+        <div className="work-os-run-cancel is-budget" role="dialog" aria-modal="true" aria-labelledby="work-os-budget-title" aria-describedby="work-os-budget-description">
+          <div>
+            <span>{pickLocale(locale, '人工门禁', 'Human gate', '人工閘門')}</span>
+            <h3 id="work-os-budget-title">{pickLocale(locale, '调整 Run 预算', 'Adjust Run budget', '調整 Run 預算')}</h3>
+            <p id="work-os-budget-description">{pickLocale(locale, `已预留 ${reservedAttempts} 次尝试与 ${reservedCostUnits} 个成本单位。新的上限不能低于已预留用量，确认后后续调度才会使用新预算。`, `${reservedAttempts} Attempts and ${reservedCostUnits} cost units are already reserved. New limits cannot be lower than reserved usage and apply only after confirmation.`, `已預留 ${reservedAttempts} 次嘗試與 ${reservedCostUnits} 個成本單位。新的上限不能低於已預留用量，確認後後續調度才會使用新預算。`)}</p>
+            <div className="work-os-run-budget-fields">
+              <label><span>{pickLocale(locale, '尝试上限', 'Attempt limit', '嘗試上限')}</span><input aria-label={pickLocale(locale, '尝试上限', 'Attempt limit', '嘗試上限')} type="number" min={Math.max(1, reservedAttempts)} step="1" value={maxAttempts} onChange={(event) => setMaxAttempts(event.target.value)} /></label>
+              <label><span>{pickLocale(locale, '成本单位上限', 'Cost unit limit', '成本單位上限')}</span><input aria-label={pickLocale(locale, '成本单位上限', 'Cost unit limit', '成本單位上限')} type="number" min={reservedCostUnits} step="1" value={maxCostUnits} onChange={(event) => setMaxCostUnits(event.target.value)} /></label>
+            </div>
+            <footer>
+              <button type="button" autoFocus onClick={() => setEditBudget(false)}>{pickLocale(locale, '返回', 'Back', '返回')}</button>
+              <button className="is-primary" type="button" disabled={busy || budgetDraftInvalid} onClick={() => invoke(async () => { await orchestration.updateBudget(parsedMaxAttempts, parsedMaxCostUnits); setEditBudget(false); })}>{orchestration.activeAction === 'budget' ? pickLocale(locale, '正在更新…', 'Updating…', '正在更新…') : pickLocale(locale, '确认新预算', 'Confirm new budget', '確認新預算')}</button>
+            </footer>
+          </div>
+        </div>
+      ) : null}
       {confirmCancel ? (
         <div className="work-os-run-cancel" role="dialog" aria-modal="true" aria-labelledby="work-os-cancel-title" aria-describedby="work-os-cancel-description">
           <div>

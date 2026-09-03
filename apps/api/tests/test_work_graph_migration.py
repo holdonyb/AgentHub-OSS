@@ -653,7 +653,7 @@ def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_work_run_controls_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_run_budget_v1"
             assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
     finally:
         engine.dispose()
@@ -732,7 +732,7 @@ def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_work_run_controls_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_run_budget_v1"
     finally:
         engine.dispose()
 
@@ -1219,7 +1219,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_work_run_controls_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_run_budget_v1"
     finally:
         engine.dispose()
 

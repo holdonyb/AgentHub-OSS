@@ -319,6 +319,7 @@
 .work-os-run-control__pulse.is-cancelled { background: var(--ah-status-failed); box-shadow: 0 0 0 4px var(--ah-status-failed-bg); }
 
 .work-os-run-control__metrics {
+  flex-wrap: wrap;
   gap: 13px;
   margin: 0;
 }
@@ -334,6 +335,11 @@
   margin: 0;
   font-size: 12px;
   font-weight: 800;
+}
+
+.work-os-run-control__metrics > div.is-exhausted dt,
+.work-os-run-control__metrics > div.is-exhausted dd {
+  color: var(--ah-status-failed);
 }
 
 .work-os-run-control__actions {
@@ -421,6 +427,48 @@
 .work-os-run-cancel footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .work-os-run-cancel footer button { min-height: 40px; }
 .work-os-run-cancel footer button.is-danger { color: #fff; border-color: var(--ah-status-failed); background: var(--ah-status-failed); }
+
+.work-os-run-cancel.is-budget > div {
+  border-color: color-mix(in srgb, var(--ah-accent) 42%, var(--ah-border));
+}
+
+.work-os-run-cancel.is-budget > div > span { color: var(--ah-accent); }
+
+.work-os-run-budget-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.work-os-run-budget-fields label {
+  display: grid;
+  gap: 6px;
+  color: var(--ah-muted);
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.work-os-run-budget-fields input {
+  min-width: 0;
+  height: 40px;
+  padding: 0 10px;
+  color: var(--ah-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 750;
+  border: 1px solid var(--ah-border);
+  border-radius: 8px;
+  outline: 0;
+  background: var(--ah-surface);
+}
+
+.work-os-run-budget-fields input:focus {
+  border-color: var(--ah-accent);
+  box-shadow: 0 0 0 3px var(--ah-accent-soft);
+}
 
 .work-os-topbar {
   display: flex;

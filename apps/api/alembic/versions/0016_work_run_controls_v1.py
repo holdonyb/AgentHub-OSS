@@ -37,6 +37,20 @@ _CHECKS = {
     "ck_work_run_controls_version",
     "ck_work_run_controls_state",
 }
+_SUCCESSOR_COLUMNS = {
+    "max_attempts",
+    "max_cost_units",
+    "reserved_attempts",
+    "reserved_cost_units",
+    "budget_revision",
+}
+_SUCCESSOR_CHECKS = {
+    "ck_work_run_controls_max_attempts",
+    "ck_work_run_controls_max_cost_units",
+    "ck_work_run_controls_budget_counters",
+    "ck_work_run_controls_attempt_budget",
+    "ck_work_run_controls_cost_budget",
+}
 _INDEXES = {
     "uq_work_run_controls_space_control": (("space_id", "control_id"), True),
     "uq_work_run_controls_space_run": (("space_id", "run_id"), True),
@@ -58,7 +72,14 @@ def _adopt_existing_schema() -> bool:
         )
         for index in inspector.get_indexes(_TABLE)
     }
-    if columns != _COLUMNS or checks != _CHECKS or indexes != _INDEXES:
+    schema_matches = (frozenset(columns), frozenset(checks)) in {
+        (frozenset(_COLUMNS), frozenset(_CHECKS)),
+        (
+            frozenset(_COLUMNS | _SUCCESSOR_COLUMNS),
+            frozenset(_CHECKS | _SUCCESSOR_CHECKS),
+        ),
+    }
+    if not schema_matches or indexes != _INDEXES:
         raise RuntimeError("refused incompatible Work Run Control schema")
     return True
 

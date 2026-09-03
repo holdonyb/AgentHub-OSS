@@ -50,6 +50,11 @@ const control: WorkRunControlV1 = {
   run_id: 'run-1',
   state: 'running',
   version: 1,
+  max_attempts: 8,
+  max_cost_units: 8000,
+  reserved_attempts: 1,
+  reserved_cost_units: 100,
+  budget_revision: 1,
   last_transition_reason: 'operator_started',
   started_at: '2026-09-03T10:00:00Z',
   paused_at: null,
@@ -176,5 +181,38 @@ describe('useRunOrchestration', () => {
     expect(mockedApiPost.mock.calls[0]?.[1]).not.toHaveProperty('profile_id');
     expect(result.current.lastDispatch).toEqual(dispatchResult);
     expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates Run budget through an explicit versioned human action', async () => {
+    const updated = { ...control, version: 2, max_attempts: 12, max_cost_units: 12000, budget_revision: 2 };
+    mockedApiGet
+      .mockResolvedValueOnce(control)
+      .mockResolvedValueOnce(readiness)
+      .mockResolvedValueOnce(updated)
+      .mockResolvedValueOnce(readiness);
+    mockedApiPost.mockResolvedValueOnce(updated);
+    const { result } = renderHook(() => useRunOrchestration({
+      spaceId: 'space-1',
+      run,
+      csrfToken: 'csrf-1',
+      enabled: true,
+      writable: true,
+    }));
+    await waitFor(() => expect(result.current.control).toEqual(control));
+
+    await act(async () => result.current.updateBudget(12, 12000));
+
+    expect(mockedApiPost).toHaveBeenCalledWith(
+      '/api/orchestration/v1/work-runs/run-1/budget',
+      expect.objectContaining({
+        mutation_id: expect.stringMatching(/^web-run-budget-/),
+        expected_version: 1,
+        max_attempts: 12,
+        max_cost_units: 12000,
+        reason: 'operator_adjusted_run_budget',
+      }),
+      'csrf-1',
+      expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }),
+    );
   });
 });

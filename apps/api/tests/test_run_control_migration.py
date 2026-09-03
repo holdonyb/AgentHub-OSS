@@ -14,7 +14,8 @@ from app.core.database import Base, create_db_engine
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-HEAD = "0016_work_run_controls_v1"
+HEAD = "0017_run_budget_v1"
+RUN_CONTROL_REVISION = "0016_work_run_controls_v1"
 PREVIOUS = "0015_work_step_leases_v1"
 
 
@@ -36,7 +37,7 @@ def test_work_run_control_migration_round_trips_empty_schema(
         assert {
             "ck_work_run_controls_version",
             "ck_work_run_controls_state",
-        } == {
+        } <= {
             item["name"]
             for item in inspector.get_check_constraints("work_run_controls")
         }
@@ -134,6 +135,6 @@ def test_work_run_control_migration_refuses_populated_downgrade(
         with engine.connect() as connection:
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == HEAD
+            ).scalar_one() == RUN_CONTROL_REVISION
     finally:
         engine.dispose()

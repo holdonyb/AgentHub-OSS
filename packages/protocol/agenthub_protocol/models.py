@@ -403,6 +403,7 @@ class WorkStepLeaseV1(BaseModel):
     acquired_step_version: int = Field(ge=1)
     resulting_step_version: int = Field(ge=1)
     handoff_id: str | None
+    budget_cost_units: int = Field(default=0, ge=0)
     state: Literal["active", "released", "expired", "revoked"]
     terminal_reason: str | None
     version: int = Field(ge=1)
@@ -495,6 +496,11 @@ class WorkRunControlV1(BaseModel):
     run_id: str
     state: Literal["running", "paused", "cancelled"]
     version: int = Field(ge=1)
+    max_attempts: int | None = Field(default=None, ge=1)
+    max_cost_units: int | None = Field(default=None, ge=0)
+    reserved_attempts: int = Field(default=0, ge=0)
+    reserved_cost_units: int = Field(default=0, ge=0)
+    budget_revision: int = Field(default=0, ge=0)
     last_transition_reason: str | None
     started_at: datetime
     paused_at: datetime | None

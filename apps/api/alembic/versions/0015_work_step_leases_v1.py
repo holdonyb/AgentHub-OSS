@@ -48,6 +48,8 @@ _CHECKS = {
     "ck_work_step_leases_state",
     "ck_work_step_leases_handoff",
 }
+_SUCCESSOR_COLUMNS = {"budget_cost_units"}
+_SUCCESSOR_CHECKS = {"ck_work_step_leases_budget_cost"}
 _INDEXES = {
     "uq_work_step_leases_space_lease": (("space_id", "lease_id"), True),
     "uq_work_step_leases_attempt": (
@@ -80,7 +82,14 @@ def _adopt_existing_schema() -> bool:
         )
         for index in inspector.get_indexes(_TABLE)
     }
-    if columns != _COLUMNS or checks != _CHECKS or indexes != _INDEXES:
+    schema_matches = (frozenset(columns), frozenset(checks)) in {
+        (frozenset(_COLUMNS), frozenset(_CHECKS)),
+        (
+            frozenset(_COLUMNS | _SUCCESSOR_COLUMNS),
+            frozenset(_CHECKS | _SUCCESSOR_CHECKS),
+        ),
+    }
+    if not schema_matches or indexes != _INDEXES:
         raise RuntimeError("refused incompatible Work Step Lease schema")
     return True
 

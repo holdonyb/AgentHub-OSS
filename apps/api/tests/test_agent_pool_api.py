@@ -778,6 +778,22 @@ def test_run_control_api_starts_pauses_resumes_and_cancels(
     )
     assert started.status_code == 200, started.text
     assert started.json()["state"] == "running"
+    assert {
+        key: started.json()[key]
+        for key in (
+            "max_attempts",
+            "max_cost_units",
+            "reserved_attempts",
+            "reserved_cost_units",
+            "budget_revision",
+        )
+    } == {
+        "max_attempts": 8,
+        "max_cost_units": 8000,
+        "reserved_attempts": 0,
+        "reserved_cost_units": 0,
+        "budget_revision": 0,
+    }
     replay = agent_pool_client.post(
         "/api/orchestration/v1/work-runs/wrn-lease-api/start",
         headers=headers,
@@ -828,6 +844,93 @@ def test_run_control_api_starts_pauses_resumes_and_cancels(
         "cancelled",
         4,
     )
+
+
+def test_run_budget_api_requires_versioned_human_update_before_overage(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client,
+        auth["space"]["space_id"],
+        auth["user"]["id"],
+    )
+    started = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/start",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-budget-start",
+            "expected_run_version": 1,
+            "expected_version": 0,
+            "max_attempts": 1,
+            "max_cost_units": 0,
+        },
+    )
+    assert started.status_code == 200, started.text
+    blocked = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/dispatch",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-budget-blocked",
+            "expected_run_version": 1,
+            "expected_control_version": 1,
+            "max_steps": 1,
+            "lease_ttl_seconds": 300,
+        },
+    )
+    assert blocked.status_code == 200, blocked.text
+    assert blocked.json()["decisions"][0]["reason_codes"] == ["budget_exhausted"]
+
+    update_payload = {
+        "mutation_id": "mut-api-budget-approve",
+        "expected_version": 1,
+        "max_attempts": 1,
+        "max_cost_units": 10,
+        "reason": "owner_approved_initial_attempt",
+    }
+    updated = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/budget",
+        headers=headers,
+        json=update_payload,
+    )
+    assert updated.status_code == 200, updated.text
+    assert (
+        updated.json()["version"],
+        updated.json()["max_cost_units"],
+        updated.json()["budget_revision"],
+    ) == (2, 10, 1)
+    replay = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/budget",
+        headers=headers,
+        json=update_payload,
+    )
+    assert replay.status_code == 200
+    assert replay.json() == updated.json()
+
+    dispatched = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/dispatch",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-budget-dispatch",
+            "expected_run_version": 1,
+            "expected_control_version": 2,
+            "max_steps": 1,
+            "lease_ttl_seconds": 300,
+        },
+    )
+    assert dispatched.status_code == 200, dispatched.text
+    assert dispatched.json()["state"] == "dispatched"
+    current = agent_pool_client.get(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/control",
+        headers=headers,
+    )
+    assert current.status_code == 200
+    assert (
+        current.json()["reserved_attempts"],
+        current.json()["reserved_cost_units"],
+        current.json()["budget_revision"],
+    ) == (1, 10, 2)
 
 
 def test_foreign_space_member_cannot_read_or_mutate_run_control(
@@ -885,6 +988,20 @@ def test_foreign_space_member_cannot_read_or_mutate_run_control(
     assert paused.status_code == 404
     assert paused.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
     assert started.json()["control_id"] not in paused.text
+    budget = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/budget",
+        headers=foreign_headers,
+        json={
+            "mutation_id": "mut-api-run-tenant-budget",
+            "expected_version": 1,
+            "max_attempts": 9,
+            "max_cost_units": 9000,
+            "reason": "foreign_space",
+        },
+    )
+    assert budget.status_code == 404
+    assert budget.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+    assert started.json()["control_id"] not in budget.text
 
 
 def test_run_dispatch_api_assigns_ready_step_without_client_runtime_ids(
