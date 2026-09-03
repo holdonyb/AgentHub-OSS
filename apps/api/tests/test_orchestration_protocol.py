@@ -5,6 +5,7 @@ from agenthub_protocol import (
     WorkStepLeaseV1,
     WorkStepReassignmentPreviewV1,
     WorkRunReadinessV1,
+    WorkRunControlV1,
 )
 
 
@@ -118,3 +119,21 @@ def test_run_readiness_protocol_keeps_dependency_explanation() -> None:
     assert readiness.ready_step_ids == ["wst-plan"]
     assert readiness.steps[1].blocking_step_ids == ["wst-plan"]
     assert readiness.model_dump(by_alias=True, mode="json") == payload
+
+
+def test_run_control_protocol_keeps_versioned_scheduling_state() -> None:
+    payload = {
+        "schema": "orchestration.run-control.v1",
+        "control_id": "wrc-protocol",
+        "run_id": "wrn-protocol",
+        "state": "paused",
+        "version": 2,
+        "last_transition_reason": "operator_pause",
+        "started_at": "2026-09-03T10:00:00",
+        "paused_at": "2026-09-03T10:05:00",
+        "resumed_at": None,
+        "cancelled_at": None,
+    }
+    control = WorkRunControlV1.model_validate(payload)
+    assert (control.state, control.version) == ("paused", 2)
+    assert control.model_dump(by_alias=True, mode="json") == payload

@@ -17,6 +17,8 @@ from app.orchestration_service import (
     OrchestrationServiceError,
     ReassignWorkStepLeaseCommand,
     RevokeWorkStepLeaseCommand,
+    StartWorkRunControlCommand,
+    UpdateWorkRunControlCommand,
     WorkStepLeaseService,
 )
 
@@ -148,6 +150,18 @@ class WorkStepLeaseReassignIn(OrchestrationStrictModel):
     reason: str = Field(min_length=1, max_length=120)
 
 
+class WorkRunControlStartIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_run_version: int = Field(ge=1)
+    expected_version: Literal[0]
+
+
+class WorkRunControlMutationIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=120)
+
+
 _CONFLICT_CODES = {
     "AGENT_PROFILE_STALE_VERSION",
     "AGENT_GRANT_STALE_VERSION",
@@ -162,6 +176,12 @@ _CONFLICT_CODES = {
     "STEP_LEASE_CAPACITY_EXHAUSTED",
     "STEP_LEASE_DEPENDENCIES_NOT_READY",
     "STEP_LEASE_WORKER_UNAVAILABLE",
+    "ORCHESTRATION_RUN_CONTROL_EXISTS",
+    "ORCHESTRATION_RUN_CONTROL_STALE_VERSION",
+    "ORCHESTRATION_RUN_CONTROL_STATE_INVALID",
+    "ORCHESTRATION_RUN_NOT_ACTIVE",
+    "ORCHESTRATION_RUN_PAUSED",
+    "ORCHESTRATION_RUN_STALE_VERSION",
 }
 _NOT_FOUND_CODES = {
     "AGENT_PROFILE_NOT_FOUND",
@@ -172,6 +192,7 @@ _NOT_FOUND_CODES = {
     "STEP_LEASE_STEP_NOT_FOUND",
     "STEP_LEASE_NOT_FOUND",
     "ORCHESTRATION_RUN_NOT_FOUND",
+    "ORCHESTRATION_RUN_CONTROL_NOT_FOUND",
 }
 _FORBIDDEN_CODES = {
     "AGENT_PROFILE_MANAGE_FORBIDDEN",
@@ -457,6 +478,71 @@ def get_work_run_readiness(
             space_id=actor.space_id, run_id=run_id
         ).payload()
     except OrchestrationServiceError as error:
+        _raise_lease_service_error(error)
+
+
+@router.get("/work-runs/{run_id}/control")
+def get_work_run_control(
+    run_id: str,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    assert actor.space_id is not None
+    try:
+        return WorkStepLeaseService(db).get_run_control(
+            space_id=actor.space_id, run_id=run_id
+        ).payload()
+    except OrchestrationServiceError as error:
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-runs/{run_id}/start")
+def start_work_run_control(
+    run_id: str,
+    payload: WorkRunControlStartIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        return WorkStepLeaseService(db).start_run_control(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            run_id=run_id,
+            command=StartWorkRunControlCommand(
+                mutation_id=payload.mutation_id,
+                expected_run_version=payload.expected_run_version,
+                expected_version=payload.expected_version,
+            ),
+        ).payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-runs/{run_id}/{action}")
+def update_work_run_control(
+    run_id: str,
+    action: Literal["pause", "resume", "cancel"],
+    payload: WorkRunControlMutationIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        return WorkStepLeaseService(db).update_run_control(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            run_id=run_id,
+            command=UpdateWorkRunControlCommand(
+                mutation_id=payload.mutation_id,
+                expected_version=payload.expected_version,
+                action=action,
+                reason=payload.reason,
+            ),
+        ).payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
         _raise_lease_service_error(error)
 
 

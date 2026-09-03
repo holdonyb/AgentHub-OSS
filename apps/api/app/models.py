@@ -1459,6 +1459,53 @@ class WorkRun(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
+class WorkRunControl(Base):
+    __tablename__ = "work_run_controls"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_work_run_controls_version"),
+        CheckConstraint(
+            "state IN ('running', 'paused', 'cancelled')",
+            name="ck_work_run_controls_state",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "run_id"],
+            ["work_runs.space_id", "work_runs.run_id"],
+            name="fk_work_run_controls_run",
+        ),
+        Index(
+            "uq_work_run_controls_space_control",
+            "space_id",
+            "control_id",
+            unique=True,
+        ),
+        Index(
+            "uq_work_run_controls_space_run",
+            "space_id",
+            "run_id",
+            unique=True,
+        ),
+    )
+
+    control_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("wrc")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="running", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    last_transition_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    updated_by_actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class WorkStep(Base):
     __tablename__ = "work_steps"
     __table_args__ = (

@@ -487,6 +487,21 @@ class WorkRunReadinessV1(BaseModel):
     steps: list[WorkStepReadinessV1] = Field(default_factory=list)
 
 
+class WorkRunControlV1(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["orchestration.run-control.v1"] = Field(alias="schema")
+    control_id: str
+    run_id: str
+    state: Literal["running", "paused", "cancelled"]
+    version: int = Field(ge=1)
+    last_transition_reason: str | None
+    started_at: datetime
+    paused_at: datetime | None
+    resumed_at: datetime | None
+    cancelled_at: datetime | None
+
+
 class WorkStepDependencyV2(BaseModel):
     step_dependency_id: str
     prerequisite_step_id: str

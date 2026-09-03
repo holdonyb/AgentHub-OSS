@@ -758,3 +758,16 @@ export interface WorkRunReadinessV1 {
   ready_step_ids: string[];
   steps: WorkStepReadinessV1[];
 }
+
+export interface WorkRunControlV1 {
+  schema: 'orchestration.run-control.v1';
+  control_id: string;
+  run_id: string;
+  state: 'running' | 'paused' | 'cancelled';
+  version: number;
+  last_transition_reason: string | null;
+  started_at: string;
+  paused_at: string | null;
+  resumed_at: string | null;
+  cancelled_at: string | null;
+}

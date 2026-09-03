@@ -881,7 +881,7 @@ def _database_default_digest(inspector: sa.Inspector, dialect: sa.Dialect) -> st
     })
 
 
-_KNOWN_LATER_WORK_TABLES = {"work_step_leases"}
+_KNOWN_LATER_WORK_TABLES = {"work_run_controls", "work_step_leases"}
 
 
 def _legacy_0010_upgrade_should_never_run_here() -> bool:

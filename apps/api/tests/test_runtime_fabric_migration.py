@@ -624,7 +624,7 @@ def test_migration_upgrades_from_0008_is_repeatable_and_downgrades_cleanly(
         ) == "provider_event_id IS NOT NULL"
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0015_work_step_leases_v1"
+                "0016_work_run_controls_v1"
             )
     finally:
         engine.dispose()
@@ -723,7 +723,7 @@ def test_migration_adopts_complete_compatibility_bootstrap(
     try:
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0015_work_step_leases_v1"
+                "0016_work_run_controls_v1"
             )
     finally:
         engine.dispose()

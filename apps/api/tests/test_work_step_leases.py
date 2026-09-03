@@ -28,6 +28,7 @@ from app.models import (
     WorkMutationReceipt,
     WorkProject,
     WorkRun,
+    WorkRunControl,
     WorkStep,
     WorkStepDependency,
     WorkStepLease,
@@ -42,6 +43,8 @@ from app.orchestration_service import (
     OrchestrationServiceError,
     ReassignWorkStepLeaseCommand,
     RevokeWorkStepLeaseCommand,
+    StartWorkRunControlCommand,
+    UpdateWorkRunControlCommand,
     WorkStepLeaseService,
 )
 
@@ -594,6 +597,285 @@ def test_run_readiness_recovers_a_queued_step_only_without_live_execution(
         assert acquired.step_id == "wst-lease"
         assert after.ready_step_ids == ()
         assert after.steps[0].status == "in_progress"
+
+
+def test_run_control_start_pause_resume_is_idempotent_and_fenced(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        start = StartWorkRunControlCommand(
+            mutation_id="mut-run-start",
+            expected_run_version=1,
+            expected_version=0,
+        )
+        started = service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=start,
+        )
+        assert service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=start,
+        ) == started
+        assert (started.state, started.version) == ("running", 1)
+        active_attempt = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-run-active-at-pause"),
+        )
+
+        paused = service.update_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=UpdateWorkRunControlCommand(
+                mutation_id="mut-run-pause",
+                expected_version=1,
+                action="pause",
+                reason="operator_pause",
+            ),
+        )
+        assert (paused.state, paused.version) == ("paused", 2)
+        stored_lease = db.get(WorkStepLease, active_attempt.lease_id)
+        active_job = (
+            db.query(Job).filter(Job.job_id == active_attempt.job_id).one_or_none()
+        )
+        active_execution = (
+            db.query(AgentTaskExecution)
+            .filter(
+                AgentTaskExecution.execution_id == active_attempt.execution_id
+            )
+            .one_or_none()
+        )
+        assert stored_lease is not None
+        assert active_job is not None and active_execution is not None
+        assert (
+            stored_lease.state,
+            active_job.status,
+            active_execution.status,
+        ) == ("active", "queued", "queued")
+        with pytest.raises(OrchestrationServiceError, match="ORCHESTRATION_RUN_PAUSED"):
+            service.acquire(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                command=_command(
+                    "mut-acquire-while-paused",
+                    expected_step_version=2,
+                    attempt_number=2,
+                ),
+            )
+
+        resumed = service.update_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=UpdateWorkRunControlCommand(
+                mutation_id="mut-run-resume",
+                expected_version=2,
+                action="resume",
+                reason="operator_resume",
+            ),
+        )
+        assert (resumed.state, resumed.version) == ("running", 3)
+
+
+def test_run_control_rejects_stale_versions_and_invalid_transitions(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        with pytest.raises(
+            OrchestrationServiceError, match="ORCHESTRATION_RUN_STALE_VERSION"
+        ):
+            service.start_run_control(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=StartWorkRunControlCommand(
+                    mutation_id="mut-run-stale-start",
+                    expected_run_version=2,
+                    expected_version=0,
+                ),
+            )
+        started = service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-run-valid-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        with pytest.raises(
+            OrchestrationServiceError,
+            match="ORCHESTRATION_RUN_CONTROL_STALE_VERSION",
+        ):
+            service.update_run_control(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=UpdateWorkRunControlCommand(
+                    mutation_id="mut-run-stale-pause",
+                    expected_version=started.version + 1,
+                    action="pause",
+                    reason="stale_operator_view",
+                ),
+            )
+        with pytest.raises(
+            OrchestrationServiceError,
+            match="ORCHESTRATION_RUN_CONTROL_STATE_INVALID",
+        ):
+            service.update_run_control(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=UpdateWorkRunControlCommand(
+                    mutation_id="mut-run-resume-running",
+                    expected_version=started.version,
+                    action="resume",
+                    reason="already_running",
+                ),
+            )
+        paused = service.update_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=UpdateWorkRunControlCommand(
+                mutation_id="mut-run-valid-pause",
+                expected_version=started.version,
+                action="pause",
+                reason="operator_pause",
+            ),
+        )
+        with pytest.raises(
+            OrchestrationServiceError,
+            match="ORCHESTRATION_RUN_CONTROL_STATE_INVALID",
+        ):
+            service.update_run_control(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=UpdateWorkRunControlCommand(
+                    mutation_id="mut-run-pause-paused",
+                    expected_version=paused.version,
+                    action="pause",
+                    reason="already_paused",
+                ),
+            )
+
+
+def test_run_control_is_tenant_scoped(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-run-tenant-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        with pytest.raises(
+            OrchestrationServiceError, match="ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+        ):
+            service.get_run_control(space_id="spc-other", run_id="wrn-lease")
+        with pytest.raises(
+            OrchestrationServiceError, match="ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+        ):
+            service.update_run_control(
+                space_id="spc-other",
+                actor_id="usr-owner",
+                run_id="wrn-lease",
+                command=UpdateWorkRunControlCommand(
+                    mutation_id="mut-run-tenant-pause",
+                    expected_version=1,
+                    action="pause",
+                    reason="foreign_space",
+                ),
+            )
+
+
+def test_run_control_cancel_atomically_fences_active_execution(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        service = WorkStepLeaseService(db)
+        service.start_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=StartWorkRunControlCommand(
+                mutation_id="mut-run-cancel-start",
+                expected_run_version=1,
+                expected_version=0,
+            ),
+        )
+        lease = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-run-cancel-lease"),
+        )
+        cancel_command = UpdateWorkRunControlCommand(
+            mutation_id="mut-run-cancel",
+            expected_version=1,
+            action="cancel",
+            reason="operator_cancelled",
+        )
+        cancelled = service.update_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=cancel_command,
+        )
+        assert (cancelled.state, cancelled.version) == ("cancelled", 2)
+        assert service.update_run_control(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            run_id="wrn-lease",
+            command=cancel_command,
+        ) == cancelled
+
+        control = db.get(WorkRunControl, cancelled.control_id)
+        run = db.get(WorkRun, "wrn-lease")
+        step = db.get(WorkStep, "wst-lease")
+        stored_lease = db.get(WorkStepLease, lease.lease_id)
+        job = db.query(Job).filter(Job.job_id == lease.job_id).one_or_none()
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.execution_id == lease.execution_id)
+            .one_or_none()
+        )
+        head = db.get(WorkTaskHead, "wth-lease")
+        task = (
+            db.query(AgentTask)
+            .filter(AgentTask.task_id == "tsk-lease")
+            .one_or_none()
+        )
+        assert control is not None and run is not None and step is not None
+        assert stored_lease is not None and job is not None and execution is not None
+        assert head is not None and task is not None
+        assert (run.state, step.execution_state) == ("cancelled", "cancelled")
+        assert (stored_lease.state, job.status, execution.status) == (
+            "revoked",
+            "cancelled",
+            "cancelled",
+        )
+        assert (head.execution_state, task.status) == ("cancelled", "cancelled")
+        assert (control.version, run.version, step.version, head.projection_revision) == (
+            2,
+            2,
+            3,
+            2,
+        )
 
 
 def test_acquire_rolls_back_lease_and_dispatch_when_workspace_is_unavailable(

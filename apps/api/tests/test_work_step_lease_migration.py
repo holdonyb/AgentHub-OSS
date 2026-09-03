@@ -14,7 +14,8 @@ from app.core.database import Base, create_db_engine
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-HEAD = "0015_work_step_leases_v1"
+HEAD = "0016_work_run_controls_v1"
+LEASE_REVISION = "0015_work_step_leases_v1"
 PREVIOUS = "0014_agent_pool_v1"
 
 
@@ -133,6 +134,6 @@ def test_work_step_lease_migration_refuses_populated_downgrade(
         with engine.connect() as connection:
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == HEAD
+            ).scalar_one() == LEASE_REVISION
     finally:
         engine.dispose()

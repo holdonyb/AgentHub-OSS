@@ -754,6 +754,137 @@ def test_run_readiness_api_exposes_server_owned_dependency_state(
     assert "/work/agenthub" not in response.text
 
 
+def test_run_control_api_starts_pauses_resumes_and_cancels(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client,
+        auth["space"]["space_id"],
+        auth["user"]["id"],
+    )
+    start_payload = {
+        "mutation_id": "mut-api-run-start",
+        "expected_run_version": 1,
+        "expected_version": 0,
+    }
+    started = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/start",
+        headers=headers,
+        json=start_payload,
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["state"] == "running"
+    replay = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/start",
+        headers=headers,
+        json=start_payload,
+    )
+    assert replay.status_code == 200
+    assert replay.json() == started.json()
+
+    paused = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/pause",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-run-pause",
+            "expected_version": 1,
+            "reason": "operator_pause",
+        },
+    )
+    assert paused.status_code == 200, paused.text
+    assert (paused.json()["state"], paused.json()["version"]) == ("paused", 2)
+    current = agent_pool_client.get(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/control",
+        headers=headers,
+    )
+    assert current.status_code == 200
+    assert current.json() == paused.json()
+
+    resumed = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/resume",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-run-resume",
+            "expected_version": 2,
+            "reason": "operator_resume",
+        },
+    )
+    assert resumed.status_code == 200, resumed.text
+    cancelled = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/cancel",
+        headers=headers,
+        json={
+            "mutation_id": "mut-api-run-cancel",
+            "expected_version": 3,
+            "reason": "operator_cancelled",
+        },
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert (cancelled.json()["state"], cancelled.json()["version"]) == (
+        "cancelled",
+        4,
+    )
+
+
+def test_foreign_space_member_cannot_read_or_mutate_run_control(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    primary_headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client,
+        auth["space"]["space_id"],
+        auth["user"]["id"],
+    )
+    started = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/start",
+        headers=primary_headers,
+        json={
+            "mutation_id": "mut-api-run-tenant-start",
+            "expected_run_version": 1,
+            "expected_version": 0,
+        },
+    )
+    assert started.status_code == 200, started.text
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        db.add(Space(space_id="spc-control-other", name="Other", slug="control-other"))
+        db.flush()
+        db.add(
+            SpaceMembership(
+                space_id="spc-control-other",
+                user_id=auth["user"]["id"],
+                role="owner",
+            )
+        )
+        db.commit()
+
+    foreign_headers = {
+        **primary_headers,
+        "X-AgentHub-Space": "spc-control-other",
+    }
+    current = agent_pool_client.get(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/control",
+        headers=foreign_headers,
+    )
+    assert current.status_code == 404
+    assert current.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+    paused = agent_pool_client.post(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/pause",
+        headers=foreign_headers,
+        json={
+            "mutation_id": "mut-api-run-tenant-pause",
+            "expected_version": 1,
+            "reason": "foreign_space",
+        },
+    )
+    assert paused.status_code == 404
+    assert paused.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+    assert started.json()["control_id"] not in paused.text
+
+
 def test_worker_claim_and_completion_require_and_release_step_lease(
     agent_pool_client: TestClient,
 ) -> None:

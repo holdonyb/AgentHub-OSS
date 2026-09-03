@@ -18,7 +18,7 @@ from app.core.orchestration import (
     evaluate_run_readiness,
 )
 from app.core.session_state import set_session_status
-from app.core.work_graph import canonical_sha256
+from app.core.work_graph import canonical_sha256, project_legacy_task_status
 from app.models import (
     AgentGrant,
     AgentProfile,
@@ -33,9 +33,11 @@ from app.models import (
     WorkExecutionLink,
     WorkMutationReceipt,
     WorkRun,
+    WorkRunControl,
     WorkStep,
     WorkStepDependency,
     WorkStepLease,
+    WorkTaskHead,
     WorkTaskRevision,
     Worker,
     WorkspaceBinding,
@@ -129,6 +131,61 @@ class ReassignWorkStepLeaseCommand:
 
 
 @dataclass(frozen=True)
+class StartWorkRunControlCommand:
+    mutation_id: str
+    expected_run_version: int
+    expected_version: int
+
+    def canonical_request(self, run_id: str) -> dict[str, object]:
+        return {
+            "schema": "orchestration.start-work-run.v1",
+            "run_id": run_id,
+            "expected_run_version": self.expected_run_version,
+            "expected_version": self.expected_version,
+        }
+
+
+@dataclass(frozen=True)
+class UpdateWorkRunControlCommand:
+    mutation_id: str
+    expected_version: int
+    action: str
+    reason: str
+
+    def canonical_request(self, run_id: str) -> dict[str, object]:
+        return {
+            "schema": "orchestration.update-work-run-control.v1",
+            "run_id": run_id,
+            "expected_version": self.expected_version,
+            "action": self.action,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class WorkRunControlResult:
+    control_id: str
+    run_id: str
+    state: str
+    version: int
+    last_transition_reason: str | None
+    started_at: str
+    paused_at: str | None
+    resumed_at: str | None
+    cancelled_at: str | None
+
+    def payload(self) -> dict[str, object]:
+        return {"schema": "orchestration.run-control.v1", **self.__dict__}
+
+    @classmethod
+    def from_payload(cls, value: dict[str, object]) -> "WorkRunControlResult":
+        body = dict(value)
+        if body.pop("schema", None) != "orchestration.run-control.v1":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_RECEIPT_INVALID")
+        return cls(**body)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True)
 class WorkStepLeaseResult:
     lease_id: str
     run_id: str
@@ -218,6 +275,237 @@ _AUTHORITY_RANK = {
 class WorkStepLeaseService:
     def __init__(self, db: Session):
         self.db = db
+
+    def get_run_control(
+        self, *, space_id: str, run_id: str
+    ) -> WorkRunControlResult:
+        control = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.space_id == space_id,
+                WorkRunControl.run_id == run_id,
+            )
+            .one_or_none()
+        )
+        if control is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_NOT_FOUND")
+        return self._run_control_result(control)
+
+    def start_run_control(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        run_id: str,
+        command: StartWorkRunControlCommand,
+    ) -> WorkRunControlResult:
+        request = command.canonical_request(run_id)
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation="start_work_run_control",
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunControlResult.from_payload(replay)
+        if command.expected_version != 0:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STALE_VERSION")
+        run = (
+            self.db.query(WorkRun)
+            .filter(WorkRun.space_id == space_id, WorkRun.run_id == run_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if run is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_FOUND")
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation="start_work_run_control",
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunControlResult.from_payload(replay)
+        if run.version != command.expected_run_version:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_STALE_VERSION")
+        if run.state != "active":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
+        existing = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.space_id == space_id,
+                WorkRunControl.run_id == run_id,
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_EXISTS")
+        now = utcnow()
+        control = WorkRunControl(
+            control_id=new_id("wrc"),
+            space_id=space_id,
+            run_id=run_id,
+            state="running",
+            version=1,
+            last_transition_reason="operator_started",
+            started_at=now,
+            created_by_actor_id=actor_id,
+            updated_by_actor_id=actor_id,
+            created_at=now,
+            updated_at=now,
+        )
+        try:
+            self.db.add(control)
+            self.db.flush()
+            result = self._run_control_result(control)
+            self._store_run_control_receipt(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation="start_work_run_control",
+                request=request,
+                result=result,
+            )
+            write_event(
+                self.db,
+                space_id=space_id,
+                actor_type="user",
+                actor_id=actor_id,
+                source_type="work_run_control",
+                source_id=control.control_id,
+                event_type="orchestration.run.started",
+                payload={"run_id": run_id, "version": control.version},
+            )
+            self.db.commit()
+        except IntegrityError as error:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation="start_work_run_control",
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunControlResult.from_payload(replay)
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_EXISTS") from error
+        return result
+
+    def update_run_control(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        run_id: str,
+        command: UpdateWorkRunControlCommand,
+    ) -> WorkRunControlResult:
+        request = command.canonical_request(run_id)
+        operation = f"{command.action}_work_run_control"
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation=operation,
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunControlResult.from_payload(replay)
+        control = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.space_id == space_id,
+                WorkRunControl.run_id == run_id,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if control is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_NOT_FOUND")
+        replay = self._load_run_control_replay(
+            space_id=space_id,
+            actor_id=actor_id,
+            mutation_id=command.mutation_id,
+            operation=operation,
+            request=request,
+        )
+        if replay is not None:
+            return WorkRunControlResult.from_payload(replay)
+        if control.version != command.expected_version:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STALE_VERSION")
+        allowed_source = {
+            "pause": "running",
+            "resume": "paused",
+            "cancel": control.state if control.state in {"running", "paused"} else None,
+        }.get(command.action)
+        if allowed_source is None or control.state != allowed_source:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STATE_INVALID")
+        try:
+            now = utcnow()
+            if command.action == "pause":
+                control.state = "paused"
+                control.paused_at = now
+            elif command.action == "resume":
+                control.state = "running"
+                control.resumed_at = now
+            else:
+                self._cancel_run(
+                    space_id=space_id,
+                    run_id=run_id,
+                    reason=command.reason,
+                    at=now,
+                )
+                control.state = "cancelled"
+                control.cancelled_at = now
+            control.version += 1
+            control.last_transition_reason = command.reason
+            control.updated_by_actor_id = actor_id
+            control.updated_at = now
+            self.db.flush()
+            result = self._run_control_result(control)
+            self._store_run_control_receipt(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+                result=result,
+            )
+            write_event(
+                self.db,
+                space_id=space_id,
+                actor_type="user",
+                actor_id=actor_id,
+                source_type="work_run_control",
+                source_id=control.control_id,
+                event_type={
+                    "pause": "orchestration.run.paused",
+                    "resume": "orchestration.run.resumed",
+                    "cancel": "orchestration.run.cancelled",
+                }[command.action],
+                payload={
+                    "run_id": run_id,
+                    "version": control.version,
+                    "reason": command.reason,
+                },
+            )
+            self.db.commit()
+            return result
+        except IntegrityError as error:
+            self.db.rollback()
+            replay = self._load_run_control_replay(
+                space_id=space_id,
+                actor_id=actor_id,
+                mutation_id=command.mutation_id,
+                operation=operation,
+                request=request,
+            )
+            if replay is not None:
+                return WorkRunControlResult.from_payload(replay)
+            raise OrchestrationServiceError(
+                "ORCHESTRATION_RUN_CONTROL_STALE_VERSION"
+            ) from error
 
     def acquire(
         self,
@@ -933,6 +1221,133 @@ class WorkStepLeaseService:
             execution.updated_at = at
         self.db.flush()
 
+    def _cancel_run(
+        self, *, space_id: str, run_id: str, reason: str, at: datetime
+    ) -> None:
+        run = (
+            self.db.query(WorkRun)
+            .filter(WorkRun.space_id == space_id, WorkRun.run_id == run_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if run is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_FOUND")
+        if run.state != "active":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
+
+        leases = (
+            self.db.query(WorkStepLease)
+            .filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.run_id == run_id,
+                WorkStepLease.state == "active",
+            )
+            .with_for_update()
+            .all()
+        )
+        for lease in leases:
+            lease.state = "revoked"
+            lease.terminal_reason = "run_cancelled"
+            lease.version += 1
+            lease.updated_at = at
+
+        job_ids = [
+            job_id
+            for (job_id,) in self.db.query(WorkExecutionLink.job_id)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.run_id == run_id,
+                WorkExecutionLink.job_id.is_not(None),
+            )
+            .all()
+            if job_id is not None
+        ]
+        if job_ids:
+            jobs = (
+                self.db.query(Job)
+                .filter(
+                    Job.space_id == space_id,
+                    Job.job_id.in_(job_ids),
+                    Job.status.in_(("queued", "running")),
+                )
+                .with_for_update()
+                .all()
+            )
+            cancelled_job_ids = [job.job_id for job in jobs]
+            for job in jobs:
+                job.status = "cancelled"
+                job.error_text = f"Work Run cancelled: {reason}"[:500]
+                job.completed_at = at
+                job.updated_at = at
+            if cancelled_job_ids:
+                executions = (
+                    self.db.query(AgentTaskExecution)
+                    .filter(
+                        AgentTaskExecution.space_id == space_id,
+                        AgentTaskExecution.job_id.in_(cancelled_job_ids),
+                    )
+                    .all()
+                )
+                for execution in executions:
+                    execution.status = "cancelled"
+                    execution.updated_at = at
+
+        steps = (
+            self.db.query(WorkStep)
+            .filter(
+                WorkStep.space_id == space_id,
+                WorkStep.run_id == run_id,
+                WorkStep.execution_state.not_in(
+                    ("succeeded", "failed", "cancelled")
+                ),
+            )
+            .with_for_update()
+            .all()
+        )
+        for step in steps:
+            step.execution_state = "cancelled"
+            step.terminal_reason = reason
+            step.version += 1
+            step.updated_at = at
+
+        run.state = "cancelled"
+        run.terminal_reason = reason
+        run.terminal_at = at
+        run.version += 1
+        run.updated_at = at
+        head = (
+            self.db.query(WorkTaskHead)
+            .filter(
+                WorkTaskHead.space_id == space_id,
+                WorkTaskHead.task_head_id == run.task_head_id,
+                WorkTaskHead.current_run_id == run_id,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if head is not None:
+            head.execution_state = "cancelled"
+            head.attention_state = "none"
+            head.projection_revision += 1
+            head.updated_at = at
+            legacy = (
+                self.db.query(AgentTask)
+                .filter(
+                    AgentTask.space_id == space_id,
+                    AgentTask.task_id == run.task_id,
+                )
+                .one_or_none()
+            )
+            if legacy is not None:
+                legacy.status = project_legacy_task_status(
+                    head.lifecycle_state,
+                    head.execution_state,
+                    head.review_state,
+                    head.attention_state,
+                )
+                legacy.updated_at = at
+        self.db.flush()
+
     def _acquire_core(
         self,
         *,
@@ -959,6 +1374,18 @@ class WorkStepLeaseService:
             .one_or_none()
         )
         if run is None or run.state != "active":
+            raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
+        run_control = (
+            self.db.query(WorkRunControl)
+            .filter(
+                WorkRunControl.space_id == space_id,
+                WorkRunControl.run_id == run.run_id,
+            )
+            .one_or_none()
+        )
+        if run_control is not None and run_control.state == "paused":
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_PAUSED")
+        if run_control is not None and run_control.state == "cancelled":
             raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
         if command.attempt_number < 1:
             raise OrchestrationServiceError("STEP_LEASE_ATTEMPT_INVALID")
@@ -1642,6 +2069,87 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_RECEIPT_INVALID")
         return value
 
+    def _load_run_control_replay(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        mutation_id: str,
+        operation: str,
+        request: dict[str, object],
+    ) -> dict[str, object] | None:
+        receipt = (
+            self.db.query(WorkMutationReceipt)
+            .filter(
+                WorkMutationReceipt.space_id == space_id,
+                WorkMutationReceipt.mutation_id == mutation_id,
+            )
+            .one_or_none()
+        )
+        if receipt is None:
+            return None
+        if (
+            receipt.actor_class != "user"
+            or receipt.actor_id != actor_id
+            or receipt.operation != operation
+            or receipt.request_sha256 != canonical_sha256(request)
+        ):
+            raise OrchestrationServiceError("ORCHESTRATION_MUTATION_ID_REUSED")
+        value = json.loads(receipt.response_json)
+        if not isinstance(value, dict):
+            raise OrchestrationServiceError(
+                "ORCHESTRATION_RUN_CONTROL_RECEIPT_INVALID"
+            )
+        return value
+
+    def _store_run_control_receipt(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        mutation_id: str,
+        operation: str,
+        request: dict[str, object],
+        result: WorkRunControlResult,
+    ) -> None:
+        response_json = json.dumps(
+            result.payload(), sort_keys=True, separators=(",", ":")
+        )
+        self.db.add(
+            WorkMutationReceipt(
+                receipt_id=new_id("wmr"),
+                space_id=space_id,
+                mutation_id=mutation_id,
+                actor_class="user",
+                actor_id=actor_id,
+                operation=operation,
+                request_sha256=canonical_sha256(request),
+                response_json=response_json,
+                response_bytes=len(response_json.encode("utf-8")),
+                http_status=200,
+                target_type="work_run_control",
+                target_id=result.control_id,
+                target_version=result.version,
+            )
+        )
+        self.db.flush()
+
+    @staticmethod
+    def _run_control_result(control: WorkRunControl) -> WorkRunControlResult:
+        return WorkRunControlResult(
+            control_id=control.control_id,
+            run_id=control.run_id,
+            state=control.state,
+            version=control.version,
+            last_transition_reason=control.last_transition_reason,
+            started_at=control.started_at.isoformat(),
+            paused_at=control.paused_at.isoformat() if control.paused_at else None,
+            resumed_at=control.resumed_at.isoformat() if control.resumed_at else None,
+            cancelled_at=(
+                control.cancelled_at.isoformat() if control.cancelled_at else None
+            ),
+        )
+
     def _store_receipt(
         self,
         space_id: str,
@@ -1677,6 +2185,9 @@ __all__ = [
     "OrchestrationServiceError",
     "ReassignWorkStepLeaseCommand",
     "RevokeWorkStepLeaseCommand",
+    "StartWorkRunControlCommand",
+    "UpdateWorkRunControlCommand",
+    "WorkRunControlResult",
     "WorkRunReadinessResult",
     "WorkStepLeaseResult",
     "WorkStepLeaseService",
