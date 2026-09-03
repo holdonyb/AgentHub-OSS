@@ -160,6 +160,7 @@ _CONFLICT_CODES = {
     "STEP_LEASE_ATTEMPT_EXISTS",
     "STEP_LEASE_NOT_ACTIVE",
     "STEP_LEASE_CAPACITY_EXHAUSTED",
+    "STEP_LEASE_DEPENDENCIES_NOT_READY",
     "STEP_LEASE_WORKER_UNAVAILABLE",
 }
 _NOT_FOUND_CODES = {
@@ -170,6 +171,7 @@ _NOT_FOUND_CODES = {
     "PROJECT_GRANT_SUBJECT_NOT_FOUND",
     "STEP_LEASE_STEP_NOT_FOUND",
     "STEP_LEASE_NOT_FOUND",
+    "ORCHESTRATION_RUN_NOT_FOUND",
 }
 _FORBIDDEN_CODES = {
     "AGENT_PROFILE_MANAGE_FORBIDDEN",
@@ -441,6 +443,21 @@ def explain_project_assignment(
         return assignment_payload(explanation)
     except AgentPoolServiceError as error:
         _raise_service_error(error)
+
+
+@router.get("/work-runs/{run_id}/readiness")
+def get_work_run_readiness(
+    run_id: str,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    assert actor.space_id is not None
+    try:
+        return WorkStepLeaseService(db).get_run_readiness(
+            space_id=actor.space_id, run_id=run_id
+        ).payload()
+    except OrchestrationServiceError as error:
+        _raise_lease_service_error(error)
 
 
 @router.get("/work-steps/{step_id}/leases")

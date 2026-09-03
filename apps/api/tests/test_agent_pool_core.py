@@ -3,6 +3,9 @@ from __future__ import annotations
 from app.core.orchestration import (
     AssignmentCandidate,
     AssignmentRequest,
+    StepDependencyInput,
+    StepReadinessInput,
+    evaluate_run_readiness,
     explain_assignment,
 )
 
@@ -122,3 +125,62 @@ def test_assignment_fails_closed_for_capacity_authorization_and_reachability() -
         "apf-private": ("not_authorized",),
         "apf-remote": ("worker_unreachable",),
     }
+
+
+def test_run_readiness_is_dependency_gated_and_deterministically_ordered() -> None:
+    readiness = evaluate_run_readiness(
+        run_state="active",
+        steps=[
+            StepReadinessInput("step-review", 40, "not_started"),
+            StepReadinessInput("step-plan", 10, "succeeded"),
+            StepReadinessInput("step-test", 30, "not_started"),
+            StepReadinessInput("step-implement", 20, "not_started"),
+        ],
+        dependencies=[
+            StepDependencyInput("step-implement", "step-test"),
+            StepDependencyInput("step-test", "step-review"),
+            StepDependencyInput("step-plan", "step-implement"),
+        ],
+    )
+
+    assert readiness.dispatchable is True
+    assert readiness.ready_step_ids == ("step-implement",)
+    assert [item.step_id for item in readiness.steps] == [
+        "step-plan",
+        "step-implement",
+        "step-test",
+        "step-review",
+    ]
+    by_id = {item.step_id: item for item in readiness.steps}
+    assert by_id["step-plan"].status == "terminal"
+    assert by_id["step-implement"].status == "ready"
+    assert by_id["step-test"].reason_codes == ("dependencies_incomplete",)
+    assert by_id["step-test"].blocking_step_ids == ("step-implement",)
+
+
+def test_run_readiness_fails_closed_for_terminal_dependency_and_inactive_run() -> None:
+    steps = [
+        StepReadinessInput("step-plan", 10, "failed"),
+        StepReadinessInput("step-implement", 20, "not_started"),
+    ]
+    dependencies = [StepDependencyInput("step-plan", "step-implement")]
+
+    active = evaluate_run_readiness(
+        run_state="active",
+        steps=steps,
+        dependencies=dependencies,
+    )
+    dependent = next(item for item in active.steps if item.step_id == "step-implement")
+    assert active.ready_step_ids == ()
+    assert dependent.status == "blocked"
+    assert dependent.reason_codes == ("dependency_failed",)
+    assert dependent.blocking_step_ids == ("step-plan",)
+
+    draft = evaluate_run_readiness(
+        run_state="draft",
+        steps=steps,
+        dependencies=dependencies,
+    )
+    assert draft.dispatchable is False
+    assert draft.ready_step_ids == ()
+    assert draft.reason_codes == ("run_not_active:draft",)

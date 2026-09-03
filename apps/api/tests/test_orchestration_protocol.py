@@ -4,6 +4,7 @@ from agenthub_protocol import (
     WorkStepLeaseListV1,
     WorkStepLeaseV1,
     WorkStepReassignmentPreviewV1,
+    WorkRunReadinessV1,
 )
 
 
@@ -83,3 +84,37 @@ def test_reassignment_preview_protocol_keeps_impact_and_fencing_identity() -> No
     assert preview.can_reassign is True
     assert preview.candidates[0].runtime_generation == 3
     assert preview.model_dump(by_alias=True, mode="json") == payload
+
+
+def test_run_readiness_protocol_keeps_dependency_explanation() -> None:
+    payload = {
+        "schema": "orchestration.run-readiness.v1",
+        "run_id": "wrn-protocol",
+        "run_version": 3,
+        "run_state": "active",
+        "dispatchable": True,
+        "reason_codes": [],
+        "ready_step_ids": ["wst-plan"],
+        "steps": [
+            {
+                "step_id": "wst-plan",
+                "step_version": 2,
+                "execution_state": "not_started",
+                "status": "ready",
+                "reason_codes": [],
+                "blocking_step_ids": [],
+            },
+            {
+                "step_id": "wst-implement",
+                "step_version": 1,
+                "execution_state": "not_started",
+                "status": "waiting",
+                "reason_codes": ["dependencies_incomplete"],
+                "blocking_step_ids": ["wst-plan"],
+            },
+        ],
+    }
+    readiness = WorkRunReadinessV1.model_validate(payload)
+    assert readiness.ready_step_ids == ["wst-plan"]
+    assert readiness.steps[1].blocking_step_ids == ["wst-plan"]
+    assert readiness.model_dump(by_alias=True, mode="json") == payload

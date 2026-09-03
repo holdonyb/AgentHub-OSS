@@ -461,6 +461,32 @@ class WorkStepReassignmentPreviewV1(BaseModel):
     candidates: list[ReassignmentCandidateV1] = Field(default_factory=list)
 
 
+class WorkStepReadinessV1(BaseModel):
+    step_id: str
+    step_version: int = Field(ge=1)
+    execution_state: Literal[
+        "not_started", "queued", "running", "blocked", "succeeded", "failed", "cancelled"
+    ]
+    status: Literal["ready", "waiting", "in_progress", "terminal", "blocked"]
+    reason_codes: list[str] = Field(default_factory=list)
+    blocking_step_ids: list[str] = Field(default_factory=list)
+
+
+class WorkRunReadinessV1(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["orchestration.run-readiness.v1"] = Field(alias="schema")
+    run_id: str
+    run_version: int = Field(ge=1)
+    run_state: Literal[
+        "draft", "active", "succeeded", "failed", "cancelled", "superseded"
+    ]
+    dispatchable: bool
+    reason_codes: list[str] = Field(default_factory=list)
+    ready_step_ids: list[str] = Field(default_factory=list)
+    steps: list[WorkStepReadinessV1] = Field(default_factory=list)
+
+
 class WorkStepDependencyV2(BaseModel):
     step_dependency_id: str
     prerequisite_step_id: str

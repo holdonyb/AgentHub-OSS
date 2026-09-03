@@ -43,6 +43,37 @@ class AssignmentExplanation:
     candidates: tuple[AssignmentCandidateExplanation, ...]
 
 
+@dataclass(frozen=True)
+class StepReadinessInput:
+    step_id: str
+    sequence_hint: int
+    execution_state: str
+
+
+@dataclass(frozen=True)
+class StepDependencyInput:
+    prerequisite_step_id: str
+    dependent_step_id: str
+
+
+@dataclass(frozen=True)
+class StepReadinessExplanation:
+    step_id: str
+    execution_state: str
+    status: str
+    reason_codes: tuple[str, ...]
+    blocking_step_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RunReadinessExplanation:
+    run_state: str
+    dispatchable: bool
+    reason_codes: tuple[str, ...]
+    ready_step_ids: tuple[str, ...]
+    steps: tuple[StepReadinessExplanation, ...]
+
+
 _AUTHORIZATION_SCORE = {"space": 100, "project": 200, "work": 300}
 
 
@@ -131,10 +162,100 @@ def explain_assignment(
     )
 
 
+def evaluate_run_readiness(
+    *,
+    run_state: str,
+    steps: list[StepReadinessInput],
+    dependencies: list[StepDependencyInput],
+) -> RunReadinessExplanation:
+    ordered_steps = sorted(steps, key=lambda item: (item.sequence_hint, item.step_id))
+    step_by_id = {item.step_id: item for item in ordered_steps}
+    if len(step_by_id) != len(ordered_steps):
+        raise ValueError("duplicate Step identity")
+
+    prerequisites: dict[str, set[str]] = {item.step_id: set() for item in ordered_steps}
+    for edge in dependencies:
+        if (
+            edge.prerequisite_step_id not in step_by_id
+            or edge.dependent_step_id not in step_by_id
+        ):
+            raise ValueError("dependency references an unknown Step")
+        prerequisites[edge.dependent_step_id].add(edge.prerequisite_step_id)
+
+    order_key = {
+        item.step_id: (item.sequence_hint, item.step_id) for item in ordered_steps
+    }
+    explanations: list[StepReadinessExplanation] = []
+    for step in ordered_steps:
+        blocker_ids = sorted(
+            prerequisites[step.step_id], key=lambda step_id: order_key[step_id]
+        )
+        if step.execution_state in {"queued", "running"}:
+            status = "in_progress"
+            reasons = (f"step_{step.execution_state}",)
+            blocking = ()
+        elif step.execution_state in {"succeeded", "failed", "cancelled"}:
+            status = "terminal"
+            reasons = (f"step_{step.execution_state}",)
+            blocking = ()
+        elif step.execution_state in {"not_started", "blocked"}:
+            failed_dependencies = tuple(
+                step_id
+                for step_id in blocker_ids
+                if step_by_id[step_id].execution_state in {"failed", "cancelled"}
+            )
+            waiting_dependencies = tuple(
+                step_id
+                for step_id in blocker_ids
+                if step_by_id[step_id].execution_state != "succeeded"
+            )
+            if failed_dependencies:
+                status = "blocked"
+                reasons = ("dependency_failed",)
+                blocking = failed_dependencies
+            elif waiting_dependencies:
+                status = "waiting"
+                reasons = ("dependencies_incomplete",)
+                blocking = waiting_dependencies
+            else:
+                status = "ready"
+                reasons = ()
+                blocking = ()
+        else:
+            raise ValueError(f"unknown Step execution state: {step.execution_state}")
+        explanations.append(
+            StepReadinessExplanation(
+                step_id=step.step_id,
+                execution_state=step.execution_state,
+                status=status,
+                reason_codes=reasons,
+                blocking_step_ids=blocking,
+            )
+        )
+
+    dispatchable = run_state == "active"
+    return RunReadinessExplanation(
+        run_state=run_state,
+        dispatchable=dispatchable,
+        reason_codes=() if dispatchable else (f"run_not_active:{run_state}",),
+        ready_step_ids=(
+            tuple(item.step_id for item in explanations if item.status == "ready")
+            if dispatchable
+            else ()
+        ),
+        steps=tuple(explanations),
+    )
+
+
 __all__ = [
     "AssignmentCandidate",
     "AssignmentCandidateExplanation",
     "AssignmentExplanation",
     "AssignmentRequest",
+    "RunReadinessExplanation",
+    "StepDependencyInput",
+    "StepReadinessExplanation",
+    "StepReadinessInput",
+    "evaluate_run_readiness",
     "explain_assignment",
 ]

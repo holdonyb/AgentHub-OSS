@@ -27,7 +27,7 @@
 ### Task 3: Implement deterministic scheduling
 
 - [x] Define `WorkStepLease` with step, attempt number, AgentProfile, Worker, Runtime generation, lease epoch, expiry, state, and terminal reason.
-- [ ] Add failing tests for ready-step calculation, dependency gating, authorization, capability matching, workspace reachability, cost/load scoring, tie-breaking, concurrency, budget, timeout, and manual override. (Deterministic authorization/capability/reachability/cost/capacity/tie-breaking explanation and preview-first manual reassignment are complete; graph readiness, budgets, and timeouts remain.)
+- [ ] Add failing tests for ready-step calculation, dependency gating, authorization, capability matching, workspace reachability, cost/load scoring, tie-breaking, concurrency, budget, timeout, and manual override. (Deterministic graph readiness/dependency gating, authorization/capability/reachability/cost/capacity/tie-breaking explanation, and preview-first manual reassignment are complete; budgets and timeouts remain.)
 - [x] Implement one transactionally claimed lease per attempt and create the existing Job/Execution plus immutable WorkExecutionLink.
 - [x] Require an acknowledged Handoff digest before a receiver can acquire a successor lease.
 - [ ] Add idempotent start, pause, resume, cancel, reassign, and explain-assignment APIs.

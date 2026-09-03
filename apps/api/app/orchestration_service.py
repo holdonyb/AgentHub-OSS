@@ -12,6 +12,11 @@ from app.agent_pool_service import AgentPoolService
 from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.json import loads_json
+from app.core.orchestration import (
+    StepDependencyInput,
+    StepReadinessInput,
+    evaluate_run_readiness,
+)
 from app.core.session_state import set_session_status
 from app.core.work_graph import canonical_sha256
 from app.models import (
@@ -29,6 +34,7 @@ from app.models import (
     WorkMutationReceipt,
     WorkRun,
     WorkStep,
+    WorkStepDependency,
     WorkStepLease,
     WorkTaskRevision,
     Worker,
@@ -158,6 +164,49 @@ class WorkStepLeaseResult:
         return cls(**body)  # type: ignore[arg-type]
 
 
+@dataclass(frozen=True)
+class WorkStepReadinessResult:
+    step_id: str
+    step_version: int
+    execution_state: str
+    status: str
+    reason_codes: tuple[str, ...]
+    blocking_step_ids: tuple[str, ...]
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "step_id": self.step_id,
+            "step_version": self.step_version,
+            "execution_state": self.execution_state,
+            "status": self.status,
+            "reason_codes": list(self.reason_codes),
+            "blocking_step_ids": list(self.blocking_step_ids),
+        }
+
+
+@dataclass(frozen=True)
+class WorkRunReadinessResult:
+    run_id: str
+    run_version: int
+    run_state: str
+    dispatchable: bool
+    reason_codes: tuple[str, ...]
+    ready_step_ids: tuple[str, ...]
+    steps: tuple[WorkStepReadinessResult, ...]
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "orchestration.run-readiness.v1",
+            "run_id": self.run_id,
+            "run_version": self.run_version,
+            "run_state": self.run_state,
+            "dispatchable": self.dispatchable,
+            "reason_codes": list(self.reason_codes),
+            "ready_step_ids": list(self.ready_step_ids),
+            "steps": [item.payload() for item in self.steps],
+        }
+
+
 _AUTHORITY_RANK = {
     "read_workspace": 10,
     "write_workspace": 20,
@@ -248,6 +297,18 @@ class WorkStepLeaseService:
         if changed:
             self.db.commit()
         return [self._result(lease) for lease in leases]
+
+    def get_run_readiness(
+        self, *, space_id: str, run_id: str
+    ) -> WorkRunReadinessResult:
+        run = (
+            self.db.query(WorkRun)
+            .filter(WorkRun.space_id == space_id, WorkRun.run_id == run_id)
+            .one_or_none()
+        )
+        if run is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_FOUND")
+        return self._evaluate_run_readiness(space_id=space_id, run=run)
 
     def preview_reassignment(
         self,
@@ -916,6 +977,19 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_STALE_VERSION")
         if step.execution_state not in {"not_started", "queued", "blocked"}:
             raise OrchestrationServiceError("STEP_LEASE_STEP_NOT_READY")
+        readiness = self._evaluate_run_readiness(space_id=space_id, run=run)
+        selected_readiness = next(
+            (item for item in readiness.steps if item.step_id == step.step_id), None
+        )
+        if selected_readiness is None:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_GRAPH_INVALID")
+        if selected_readiness.status != "ready":
+            if selected_readiness.reason_codes and selected_readiness.reason_codes[0] in {
+                "dependencies_incomplete",
+                "dependency_failed",
+            }:
+                raise OrchestrationServiceError("STEP_LEASE_DEPENDENCIES_NOT_READY")
+            raise OrchestrationServiceError("STEP_LEASE_STEP_NOT_READY")
 
         profile = (
             self.db.query(AgentProfile)
@@ -1044,6 +1118,103 @@ class WorkStepLeaseService:
         )
         result = self._result(lease)
         return lease, result
+
+    def _evaluate_run_readiness(
+        self, *, space_id: str, run: WorkRun
+    ) -> WorkRunReadinessResult:
+        steps = (
+            self.db.query(WorkStep)
+            .filter(WorkStep.space_id == space_id, WorkStep.run_id == run.run_id)
+            .order_by(WorkStep.sequence_hint.asc(), WorkStep.step_id.asc())
+            .all()
+        )
+        dependencies = (
+            self.db.query(WorkStepDependency)
+            .filter(
+                WorkStepDependency.space_id == space_id,
+                WorkStepDependency.run_id == run.run_id,
+            )
+            .order_by(
+                WorkStepDependency.prerequisite_step_id.asc(),
+                WorkStepDependency.dependent_step_id.asc(),
+            )
+            .all()
+        )
+        active_lease_step_ids = {
+            step_id
+            for (step_id,) in self.db.query(WorkStepLease.step_id)
+            .filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.run_id == run.run_id,
+                WorkStepLease.state == "active",
+                WorkStepLease.expires_at > utcnow(),
+            )
+            .all()
+        }
+        active_job_step_ids = {
+            step_id
+            for (step_id,) in self.db.query(WorkExecutionLink.step_id)
+            .join(Job, Job.job_id == WorkExecutionLink.job_id)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.run_id == run.run_id,
+                Job.space_id == space_id,
+                Job.status.in_(("queued", "running")),
+            )
+            .all()
+        }
+        active_execution_step_ids = active_lease_step_ids | active_job_step_ids
+        try:
+            explanation = evaluate_run_readiness(
+                run_state=run.state,
+                steps=[
+                    StepReadinessInput(
+                        step_id=item.step_id,
+                        sequence_hint=item.sequence_hint,
+                        execution_state=(
+                            "blocked"
+                            if item.execution_state == "queued"
+                            and item.step_id not in active_execution_step_ids
+                            else item.execution_state
+                        ),
+                    )
+                    for item in steps
+                ],
+                dependencies=[
+                    StepDependencyInput(
+                        prerequisite_step_id=item.prerequisite_step_id,
+                        dependent_step_id=item.dependent_step_id,
+                    )
+                    for item in dependencies
+                ],
+            )
+        except ValueError as error:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_GRAPH_INVALID") from error
+        step_by_id = {item.step_id: item for item in steps}
+        return WorkRunReadinessResult(
+            run_id=run.run_id,
+            run_version=run.version,
+            run_state=explanation.run_state,
+            dispatchable=explanation.dispatchable,
+            reason_codes=explanation.reason_codes,
+            ready_step_ids=explanation.ready_step_ids,
+            steps=tuple(
+                WorkStepReadinessResult(
+                    step_id=item.step_id,
+                    step_version=step_by_id[item.step_id].version,
+                    execution_state=step_by_id[item.step_id].execution_state,
+                    status=item.status,
+                    reason_codes=(
+                        ("orphaned_queue_recovery",)
+                        if step_by_id[item.step_id].execution_state == "queued"
+                        and item.status == "ready"
+                        else item.reason_codes
+                    ),
+                    blocking_step_ids=item.blocking_step_ids,
+                )
+                for item in explanation.steps
+            ),
+        )
 
     def _create_execution(
         self,
@@ -1506,6 +1677,8 @@ __all__ = [
     "OrchestrationServiceError",
     "ReassignWorkStepLeaseCommand",
     "RevokeWorkStepLeaseCommand",
+    "WorkRunReadinessResult",
     "WorkStepLeaseResult",
     "WorkStepLeaseService",
+    "WorkStepReadinessResult",
 ]

@@ -738,3 +738,23 @@ export interface WorkStepReassignmentPreviewV1 {
   impact: ReassignmentImpactV1;
   candidates: ReassignmentCandidateV1[];
 }
+
+export interface WorkStepReadinessV1 {
+  step_id: string;
+  step_version: number;
+  execution_state: WorkExecutionState;
+  status: 'ready' | 'waiting' | 'in_progress' | 'terminal' | 'blocked';
+  reason_codes: string[];
+  blocking_step_ids: string[];
+}
+
+export interface WorkRunReadinessV1 {
+  schema: 'orchestration.run-readiness.v1';
+  run_id: string;
+  run_version: number;
+  run_state: WorkRunState;
+  dispatchable: boolean;
+  reason_codes: string[];
+  ready_step_ids: string[];
+  steps: WorkStepReadinessV1[];
+}

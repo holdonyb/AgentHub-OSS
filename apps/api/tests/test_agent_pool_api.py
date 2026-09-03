@@ -720,6 +720,40 @@ def test_step_lease_api_acquires_lists_replays_and_revokes(
     assert stale.json()["detail"]["code"] == "STEP_LEASE_STALE_LEASE_VERSION"
 
 
+def test_run_readiness_api_exposes_server_owned_dependency_state(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client,
+        auth["space"]["space_id"],
+        auth["user"]["id"],
+    )
+
+    response = agent_pool_client.get(
+        "/api/orchestration/v1/work-runs/wrn-lease-api/readiness",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["schema"] == "orchestration.run-readiness.v1"
+    assert body["run_state"] == "active"
+    assert body["dispatchable"] is True
+    assert body["ready_step_ids"] == ["wst-lease-api"]
+    assert body["steps"] == [
+        {
+            "step_id": "wst-lease-api",
+            "step_version": 1,
+            "execution_state": "not_started",
+            "status": "ready",
+            "reason_codes": [],
+            "blocking_step_ids": [],
+        }
+    ]
+    assert "/work/agenthub" not in response.text
+
+
 def test_worker_claim_and_completion_require_and_release_step_lease(
     agent_pool_client: TestClient,
 ) -> None:

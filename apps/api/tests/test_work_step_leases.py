@@ -29,6 +29,7 @@ from app.models import (
     WorkProject,
     WorkRun,
     WorkStep,
+    WorkStepDependency,
     WorkStepLease,
     WorkTaskHead,
     WorkTaskRevision,
@@ -477,6 +478,122 @@ def test_acquire_replays_pre_dispatch_receipt_with_nullable_execution_identity(
     assert replay.execution_id is None
     assert replay.execution_link_id is None
     assert replay.session_id is None
+
+
+def test_run_readiness_gates_lease_acquisition_on_succeeded_dependencies(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        db.add_all(
+            [
+                WorkStep(
+                    step_id="wst-plan",
+                    space_id="spc-lease",
+                    run_id="wrn-lease",
+                    key="plan",
+                    kind="plan",
+                    title="Plan",
+                    objective_markdown="Freeze the plan",
+                    required_capabilities_json='["code","git"]',
+                    authority_policy_json='{"ceiling":"write_workspace"}',
+                    execution_state="running",
+                    sequence_hint=10,
+                ),
+                WorkStep(
+                    step_id="wst-dependent",
+                    space_id="spc-lease",
+                    run_id="wrn-lease",
+                    key="dependent",
+                    kind="implement",
+                    title="Implement after plan",
+                    objective_markdown="Wait for the frozen plan",
+                    required_capabilities_json='["code","git"]',
+                    authority_policy_json='{"ceiling":"write_workspace"}',
+                    execution_state="not_started",
+                    sequence_hint=20,
+                ),
+            ]
+        )
+        db.flush()
+        db.add(
+            WorkStepDependency(
+                step_dependency_id="wsd-plan-dependent",
+                space_id="spc-lease",
+                run_id="wrn-lease",
+                prerequisite_step_id="wst-plan",
+                dependent_step_id="wst-dependent",
+            )
+        )
+        db.commit()
+
+        service = WorkStepLeaseService(db)
+        readiness = service.get_run_readiness(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        assert readiness.ready_step_ids == ("wst-lease",)
+        dependent = next(
+            item for item in readiness.steps if item.step_id == "wst-dependent"
+        )
+        assert dependent.status == "waiting"
+        assert dependent.blocking_step_ids == ("wst-plan",)
+        with pytest.raises(
+            OrchestrationServiceError, match="STEP_LEASE_DEPENDENCIES_NOT_READY"
+        ):
+            service.acquire(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                command=_command(
+                    "mut-dependent-too-early",
+                    step_id="wst-dependent",
+                    expected_step_version=1,
+                ),
+            )
+
+        plan = db.get(WorkStep, "wst-plan")
+        assert plan is not None
+        plan.execution_state = "succeeded"
+        plan.version += 1
+        db.commit()
+        acquired = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command(
+                "mut-dependent-ready",
+                step_id="wst-dependent",
+                expected_step_version=1,
+            ),
+        )
+        assert acquired.step_id == "wst-dependent"
+
+
+def test_run_readiness_recovers_a_queued_step_only_without_live_execution(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        step = db.get(WorkStep, "wst-lease")
+        assert step is not None
+        step.execution_state = "queued"
+        db.commit()
+
+        service = WorkStepLeaseService(db)
+        readiness = service.get_run_readiness(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        assert readiness.ready_step_ids == ("wst-lease",)
+        assert readiness.steps[0].execution_state == "queued"
+        assert readiness.steps[0].reason_codes == ("orphaned_queue_recovery",)
+
+        acquired = service.acquire(
+            space_id="spc-lease",
+            actor_id="usr-owner",
+            command=_command("mut-orphaned-queue-recovery"),
+        )
+        after = service.get_run_readiness(
+            space_id="spc-lease", run_id="wrn-lease"
+        )
+        assert acquired.step_id == "wst-lease"
+        assert after.ready_step_ids == ()
+        assert after.steps[0].status == "in_progress"
 
 
 def test_acquire_rolls_back_lease_and_dispatch_when_workspace_is_unavailable(
