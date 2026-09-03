@@ -16,7 +16,17 @@ from app.core.snapshot_job_retry import (
     SNAPSHOT_JOB_MAX_ATTEMPTS,
     schedule_snapshot_job_retry,
 )
-from app.models import AgentPermission, AgentSession, AgentTimeline, Job, Schedule, Worker, utcnow
+from app.models import (
+    AgentPermission,
+    AgentSession,
+    AgentTaskExecution,
+    AgentTimeline,
+    Job,
+    Schedule,
+    Worker,
+    utcnow,
+)
+from app.orchestration_service import OrchestrationServiceError, WorkStepLeaseService
 from app.routers.sessions import upsert_session
 from app.runtime_fabric_service import (
     CAPABILITY_SCHEMA,
@@ -247,6 +257,92 @@ def _job_is_claimable(db: DbSession, job: Job) -> bool:
     return True
 
 
+def _work_step_lease_http_error(error: OrchestrationServiceError) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "message": "Work Step lease is no longer valid",
+            "code": str(error),
+        },
+    )
+
+
+def _fence_invalid_work_step_job(
+    db: DbSession, job: Job, worker: Worker, error: OrchestrationServiceError
+) -> None:
+    now = utcnow()
+    code = str(error)
+    job.status = "failed"
+    job.error_text = code
+    job.completed_at = now
+    job.updated_at = now
+    execution = (
+        db.query(AgentTaskExecution)
+        .filter(
+            AgentTaskExecution.space_id == worker.space_id,
+            AgentTaskExecution.job_id == job.job_id,
+        )
+        .one_or_none()
+    )
+    if execution is not None:
+        execution.status = "failed"
+        execution.updated_at = now
+    WorkStepLeaseService(db).fence_job_lease(
+        space_id=str(worker.space_id), job=job, terminal_reason=code
+    )
+    if job.target_session_id and job.kind == "session_input":
+        session = (
+            db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == job.space_id,
+                AgentSession.session_id == job.target_session_id,
+            )
+            .one_or_none()
+        )
+        if session is not None:
+            set_session_status(session, "failed", source="orchestration", at=now)
+            session.updated_at = now
+    write_event(
+        db,
+        space_id=worker.space_id,
+        actor_type="system",
+        actor_id="orchestration",
+        source_type="job",
+        source_id=job.job_id,
+        event_type="orchestration.job.fenced",
+        level="warning",
+        payload={"reason": code, "worker_id": worker.worker_id},
+    )
+    db.flush()
+
+
+def _job_has_valid_work_step_lease(
+    db: DbSession, job: Job, worker: Worker
+) -> bool:
+    service = WorkStepLeaseService(db)
+    try:
+        service.validate_job_lease(
+            space_id=str(worker.space_id), worker_id=worker.worker_id, job=job
+        )
+        return True
+    except OrchestrationServiceError as error:
+        _fence_invalid_work_step_job(db, job, worker, error)
+        return False
+
+
+def _require_valid_work_step_lease(
+    db: DbSession, job: Job, worker: Worker
+) -> None:
+    try:
+        WorkStepLeaseService(db).validate_job_lease(
+            space_id=str(worker.space_id), worker_id=worker.worker_id, job=job
+        )
+    except OrchestrationServiceError as error:
+        _fence_invalid_work_step_job(db, job, worker, error)
+        db.commit()
+        raise _work_step_lease_http_error(error) from error
+
+
 def _job_updates_target_session(job: Job) -> bool:
     return job.kind == "session_input"
 
@@ -473,7 +569,12 @@ def claim_job(
         .all()
     )
     job = next(
-        (candidate for candidate in candidates if _job_is_claimable(db, candidate)),
+        (
+            candidate
+            for candidate in candidates
+            if _job_has_valid_work_step_lease(db, candidate, worker)
+            and _job_is_claimable(db, candidate)
+        ),
         None,
     )
     if job is None:
@@ -525,6 +626,7 @@ def complete_job(
         raise HTTPException(status_code=403, detail={"message": "Job is not claimed by this worker", "code": "JOB_WORKER_MISMATCH"})
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Job is not running", "code": "JOB_STATE_INVALID"})
+    _require_valid_work_step_lease(db, job, worker)
     job.status = "succeeded"
     job.result_text = payload.result_text
     job.error_text = None
@@ -564,6 +666,12 @@ def complete_job(
         work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
         work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
+    WorkStepLeaseService(db).release_job_lease(
+        space_id=str(worker.space_id),
+        worker_id=worker.worker_id,
+        job=job,
+        terminal_reason="job_succeeded",
+    )
     write_event(
         db,
         space_id=worker.space_id,
@@ -593,6 +701,7 @@ def fail_job(
         raise HTTPException(status_code=403, detail={"message": "Job is not claimed by this worker", "code": "JOB_WORKER_MISMATCH"})
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Job is not running", "code": "JOB_STATE_INVALID"})
+    _require_valid_work_step_lease(db, job, worker)
     now = utcnow()
     should_retry, retry_attempt = schedule_snapshot_job_retry(
         job, error_text=payload.error_text, at=now
@@ -655,6 +764,12 @@ def fail_job(
         detail_text=payload.error_text or "",
         work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
         work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
+    )
+    WorkStepLeaseService(db).release_job_lease(
+        space_id=str(worker.space_id),
+        worker_id=worker.worker_id,
+        job=job,
+        terminal_reason="job_failed",
     )
     write_event(
         db,

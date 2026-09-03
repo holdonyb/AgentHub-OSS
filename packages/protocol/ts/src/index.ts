@@ -690,6 +690,10 @@ export interface WorkStepLeaseV1 {
   version: number;
   issued_at: string;
   expires_at: string;
+  job_id?: string | null;
+  execution_id?: string | null;
+  execution_link_id?: string | null;
+  session_id?: string | null;
 }
 
 export interface WorkStepLeaseListV1 {

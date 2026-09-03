@@ -408,6 +408,10 @@ class WorkStepLeaseV1(BaseModel):
     version: int = Field(ge=1)
     issued_at: datetime
     expires_at: datetime
+    job_id: str | None = None
+    execution_id: str | None = None
+    execution_link_id: str | None = None
+    session_id: str | None = None
 
 
 class WorkStepLeaseListV1(BaseModel):

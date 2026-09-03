@@ -2,17 +2,24 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
+from app.core.config import get_settings
 from app.core.json import loads_json
+from app.core.session_state import set_session_status
 from app.core.work_graph import canonical_sha256
 from app.models import (
     AgentGrant,
     AgentProfile,
+    AgentSession,
+    AgentTask,
+    AgentTaskExecution,
+    Job,
     RuntimeConversation,
     RuntimeInstance,
     WorkHandoff,
@@ -22,7 +29,9 @@ from app.models import (
     WorkRun,
     WorkStep,
     WorkStepLease,
+    WorkTaskRevision,
     Worker,
+    WorkspaceBinding,
     new_id,
     utcnow,
 )
@@ -132,6 +141,10 @@ class WorkStepLeaseResult:
     version: int
     issued_at: str
     expires_at: str
+    job_id: str | None = None
+    execution_id: str | None = None
+    execution_link_id: str | None = None
+    session_id: str | None = None
 
     def payload(self) -> dict[str, object]:
         return {"schema": "orchestration.work-step-lease.v1", **self.__dict__}
@@ -168,18 +181,48 @@ class WorkStepLeaseService:
         if replay is not None:
             return WorkStepLeaseResult.from_payload(replay)
 
-        lease, result = self._acquire_core(space_id=space_id, command=command)
-        self._store_receipt(
-            space_id,
-            actor_id,
-            command.mutation_id,
-            "acquire_work_step_lease",
-            request,
-            result,
-        )
-        self._write_acquired_event(space_id, actor_id, lease)
-        self.db.commit()
-        return result
+        try:
+            lease, result = self._acquire_core(
+                space_id=space_id, actor_id=actor_id, command=command
+            )
+            self._store_receipt(
+                space_id,
+                actor_id,
+                command.mutation_id,
+                "acquire_work_step_lease",
+                request,
+                result,
+            )
+            self._write_acquired_event(space_id, actor_id, lease)
+            self.db.commit()
+            return result
+        except OrchestrationServiceError as error:
+            if str(error) == "STEP_LEASE_ATTEMPT_EXISTS":
+                replay = self._load_replay(
+                    space_id, actor_id, command.mutation_id, request
+                )
+                if replay is not None:
+                    return WorkStepLeaseResult.from_payload(replay)
+            raise
+        except IntegrityError as error:
+            self.db.rollback()
+            replay = self._load_replay(
+                space_id, actor_id, command.mutation_id, request
+            )
+            if replay is not None:
+                return WorkStepLeaseResult.from_payload(replay)
+            existing = (
+                self.db.query(WorkStepLease)
+                .filter(
+                    WorkStepLease.space_id == space_id,
+                    WorkStepLease.step_id == command.step_id,
+                    WorkStepLease.attempt_number == command.attempt_number,
+                )
+                .one_or_none()
+            )
+            if existing is not None:
+                raise OrchestrationServiceError("STEP_LEASE_ATTEMPT_EXISTS") from error
+            raise OrchestrationServiceError("STEP_LEASE_CONFLICT") from error
 
     def list_leases(
         self, *, space_id: str, step_id: str
@@ -204,6 +247,218 @@ class WorkStepLeaseService:
         if changed:
             self.db.commit()
         return [self._result(lease) for lease in leases]
+
+    def validate_job_lease(
+        self,
+        *,
+        space_id: str,
+        worker_id: str,
+        job: Job,
+    ) -> WorkStepLease | None:
+        payload = loads_json(job.payload_json, {})
+        if not isinstance(payload, dict) or "work_execution" not in payload:
+            return None
+        envelope = payload.get("work_execution")
+        if not isinstance(envelope, dict) or envelope.get("schema") != (
+            "orchestration.work-execution.v1"
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_ENVELOPE_INVALID")
+        lease_id = envelope.get("lease_id")
+        if not isinstance(lease_id, str):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_ENVELOPE_INVALID")
+        lease = self._require_lease(space_id, lease_id)
+        exact = {
+            "run_id": lease.run_id,
+            "step_id": lease.step_id,
+            "attempt_number": lease.attempt_number,
+            "lease_epoch": lease.lease_epoch,
+            "runtime_id": lease.runtime_id,
+            "runtime_generation": lease.runtime_generation,
+            "profile_id": lease.profile_id,
+            "handoff_id": lease.handoff_id,
+            "handoff_sha256": lease.handoff_sha256,
+        }
+        if (
+            job.space_id != space_id
+            or job.worker_id != worker_id
+            or lease.worker_id != worker_id
+            or any(envelope.get(key) != value for key, value in exact.items())
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        if lease.state != "active" or lease.expires_at <= utcnow():
+            raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
+        link = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.job_id == job.job_id,
+                WorkExecutionLink.step_id == lease.step_id,
+                WorkExecutionLink.attempt_number == lease.attempt_number,
+                WorkExecutionLink.runtime_id == lease.runtime_id,
+                WorkExecutionLink.runtime_generation == lease.runtime_generation,
+            )
+            .one_or_none()
+        )
+        if link is None:
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        execution = (
+            self.db.query(AgentTaskExecution)
+            .filter(
+                AgentTaskExecution.space_id == space_id,
+                AgentTaskExecution.execution_id == link.execution_id,
+                AgentTaskExecution.job_id == job.job_id,
+                AgentTaskExecution.session_id == link.session_id,
+            )
+            .one_or_none()
+        )
+        if (
+            execution is None
+            or job.kind != "session_input"
+            or job.target_session_id != link.session_id
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        runtime = (
+            self.db.query(RuntimeInstance)
+            .filter(
+                RuntimeInstance.space_id == space_id,
+                RuntimeInstance.runtime_id == lease.runtime_id,
+            )
+            .one_or_none()
+        )
+        conversation = (
+            self.db.get(RuntimeConversation, runtime.conversation_id)
+            if runtime is not None
+            else None
+        )
+        if (
+            runtime is None
+            or runtime.lifecycle_state != "active"
+            or runtime.owner_worker_id != worker_id
+            or runtime.generation != lease.runtime_generation
+            or conversation is None
+            or conversation.space_id != space_id
+            or conversation.active_generation != lease.runtime_generation
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_RUNTIME_FENCED")
+        profile = (
+            self.db.query(AgentProfile)
+            .filter(
+                AgentProfile.space_id == space_id,
+                AgentProfile.profile_id == lease.profile_id,
+            )
+            .one_or_none()
+        )
+        run = (
+            self.db.query(WorkRun)
+            .filter(WorkRun.space_id == space_id, WorkRun.run_id == lease.run_id)
+            .one_or_none()
+        )
+        step = (
+            self.db.query(WorkStep)
+            .filter(WorkStep.space_id == space_id, WorkStep.step_id == lease.step_id)
+            .one_or_none()
+        )
+        if (
+            profile is None
+            or profile.status != "ready"
+            or job.backend != profile.provider
+            or run is None
+            or step is None
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_AGENT_UNAVAILABLE")
+        self._require_authorization(
+            space_id=space_id,
+            profile=profile,
+            run=run,
+            step=step,
+            command=AcquireWorkStepLeaseCommand(
+                mutation_id="validation-only",
+                step_id=lease.step_id,
+                expected_step_version=lease.resulting_step_version,
+                attempt_number=lease.attempt_number,
+                profile_id=lease.profile_id,
+                worker_id=lease.worker_id,
+                runtime_id=lease.runtime_id,
+                runtime_generation=lease.runtime_generation,
+                role=lease.role,
+                lease_ttl_seconds=1,
+                handoff_id=lease.handoff_id,
+                observed_handoff_sha256=lease.handoff_sha256,
+            ),
+        )
+        return lease
+
+    def release_job_lease(
+        self,
+        *,
+        space_id: str,
+        worker_id: str,
+        job: Job,
+        terminal_reason: str,
+    ) -> WorkStepLease | None:
+        lease = self.validate_job_lease(
+            space_id=space_id, worker_id=worker_id, job=job
+        )
+        if lease is None:
+            return None
+        lease.state = "released"
+        lease.terminal_reason = terminal_reason
+        lease.version += 1
+        lease.updated_at = utcnow()
+        self.db.flush()
+        return lease
+
+    def fence_job_lease(
+        self, *, space_id: str, job: Job, terminal_reason: str
+    ) -> WorkStepLease | None:
+        payload = loads_json(job.payload_json, {})
+        envelope = payload.get("work_execution") if isinstance(payload, dict) else None
+        lease_id = envelope.get("lease_id") if isinstance(envelope, dict) else None
+        if not isinstance(lease_id, str):
+            return None
+        lease = (
+            self.db.query(WorkStepLease)
+            .join(
+                WorkExecutionLink,
+                (WorkExecutionLink.space_id == WorkStepLease.space_id)
+                & (WorkExecutionLink.step_id == WorkStepLease.step_id)
+                & (
+                    WorkExecutionLink.attempt_number
+                    == WorkStepLease.attempt_number
+                ),
+            )
+            .filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.lease_id == lease_id,
+                WorkExecutionLink.job_id == job.job_id,
+            )
+            .one_or_none()
+        )
+        if lease is None or lease.state != "active":
+            return lease
+        lease.state = "revoked"
+        lease.terminal_reason = terminal_reason[:120]
+        lease.version += 1
+        lease.updated_at = utcnow()
+        step = (
+            self.db.query(WorkStep)
+            .filter(
+                WorkStep.space_id == space_id,
+                WorkStep.step_id == lease.step_id,
+            )
+            .one_or_none()
+        )
+        if step is not None and step.execution_state in {
+            "not_started",
+            "queued",
+            "running",
+        }:
+            step.execution_state = "blocked"
+            step.terminal_reason = terminal_reason[:120]
+            step.version += 1
+            step.updated_at = utcnow()
+        self.db.flush()
+        return lease
 
     def revoke(
         self,
@@ -288,6 +543,7 @@ class WorkStepLeaseService:
         source.version += 1
         source.updated_at = now
         self.db.flush()
+        self._cancel_superseded_execution(source=source, reason=command.reason, at=now)
         acquire_command = AcquireWorkStepLeaseCommand(
             mutation_id=command.mutation_id,
             step_id=source.step_id,
@@ -303,7 +559,10 @@ class WorkStepLeaseService:
             observed_handoff_sha256=command.observed_handoff_sha256,
         )
         replacement, result = self._acquire_core(
-            space_id=space_id, command=acquire_command
+            space_id=space_id,
+            actor_id=actor_id,
+            command=acquire_command,
+            link_reason="manual_reassignment",
         )
         self._store_receipt(
             space_id,
@@ -332,8 +591,52 @@ class WorkStepLeaseService:
         self.db.commit()
         return result
 
+    def _cancel_superseded_execution(
+        self, *, source: WorkStepLease, reason: str, at: datetime
+    ) -> None:
+        link = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == source.space_id,
+                WorkExecutionLink.step_id == source.step_id,
+                WorkExecutionLink.attempt_number == source.attempt_number,
+            )
+            .one_or_none()
+        )
+        if link is None or link.job_id is None:
+            return
+        job = (
+            self.db.query(Job)
+            .filter(Job.space_id == source.space_id, Job.job_id == link.job_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if job is None or job.status not in {"queued", "running"}:
+            return
+        job.status = "cancelled"
+        job.error_text = f"Superseded by Work Step reassignment: {reason}"[:500]
+        job.completed_at = at
+        job.updated_at = at
+        execution = (
+            self.db.query(AgentTaskExecution)
+            .filter(
+                AgentTaskExecution.space_id == source.space_id,
+                AgentTaskExecution.job_id == job.job_id,
+            )
+            .one_or_none()
+        )
+        if execution is not None:
+            execution.status = "cancelled"
+            execution.updated_at = at
+        self.db.flush()
+
     def _acquire_core(
-        self, *, space_id: str, command: AcquireWorkStepLeaseCommand
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        command: AcquireWorkStepLeaseCommand,
+        link_reason: str = "scheduler_assignment",
     ) -> tuple[WorkStepLease, WorkStepLeaseResult]:
         if not 1 <= command.lease_ttl_seconds <= 86_400:
             raise OrchestrationServiceError("STEP_LEASE_TTL_INVALID")
@@ -354,10 +657,6 @@ class WorkStepLeaseService:
         )
         if run is None or run.state != "active":
             raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
-        if step.version != command.expected_step_version:
-            raise OrchestrationServiceError("STEP_LEASE_STALE_VERSION")
-        if step.execution_state not in {"not_started", "queued", "blocked"}:
-            raise OrchestrationServiceError("STEP_LEASE_STEP_NOT_READY")
         if command.attempt_number < 1:
             raise OrchestrationServiceError("STEP_LEASE_ATTEMPT_INVALID")
         existing = (
@@ -371,6 +670,10 @@ class WorkStepLeaseService:
         )
         if existing is not None:
             raise OrchestrationServiceError("STEP_LEASE_ATTEMPT_EXISTS")
+        if step.version != command.expected_step_version:
+            raise OrchestrationServiceError("STEP_LEASE_STALE_VERSION")
+        if step.execution_state not in {"not_started", "queued", "blocked"}:
+            raise OrchestrationServiceError("STEP_LEASE_STEP_NOT_READY")
 
         profile = (
             self.db.query(AgentProfile)
@@ -487,8 +790,216 @@ class WorkStepLeaseService:
         )
         self.db.add(lease)
         self.db.flush()
+        self._create_execution(
+            space_id=space_id,
+            actor_id=actor_id,
+            run=run,
+            step=step,
+            lease=lease,
+            profile=profile,
+            conversation=conversation,
+            link_reason=link_reason,
+        )
         result = self._result(lease)
         return lease, result
+
+    def _create_execution(
+        self,
+        *,
+        space_id: str,
+        actor_id: str,
+        run: WorkRun,
+        step: WorkStep,
+        lease: WorkStepLease,
+        profile: AgentProfile,
+        conversation: RuntimeConversation,
+        link_reason: str,
+    ) -> WorkExecutionLink:
+        task = (
+            self.db.query(AgentTask)
+            .filter(AgentTask.space_id == space_id, AgentTask.task_id == run.task_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if task is None:
+            raise OrchestrationServiceError("STEP_LEASE_TASK_NOT_FOUND")
+        revision = (
+            self.db.query(WorkTaskRevision)
+            .filter(
+                WorkTaskRevision.space_id == space_id,
+                WorkTaskRevision.task_revision_id == run.task_revision_id,
+            )
+            .one_or_none()
+        )
+        if revision is None:
+            raise OrchestrationServiceError("STEP_LEASE_TASK_NOT_FOUND")
+        bindings = (
+            self.db.query(WorkspaceBinding)
+            .filter(
+                WorkspaceBinding.space_id == space_id,
+                WorkspaceBinding.project_id == run.project_id,
+                WorkspaceBinding.worker_id == lease.worker_id,
+                WorkspaceBinding.state == "active",
+            )
+            .order_by(WorkspaceBinding.workspace_binding_id.asc())
+            .all()
+        )
+        if not bindings:
+            raise OrchestrationServiceError("STEP_LEASE_WORKSPACE_UNAVAILABLE")
+        if len(bindings) != 1:
+            raise OrchestrationServiceError("STEP_LEASE_WORKSPACE_AMBIGUOUS")
+        binding = bindings[0]
+        session = (
+            self.db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == space_id,
+                AgentSession.session_id == conversation.compat_session_id,
+                AgentSession.worker_id == lease.worker_id,
+                AgentSession.backend == profile.provider,
+                AgentSession.archived_at.is_(None),
+            )
+            .one_or_none()
+        )
+        if session is None or session.workspace_root != binding.workspace_root:
+            raise OrchestrationServiceError("STEP_LEASE_SESSION_UNAVAILABLE")
+
+        task_attempt = (
+            self.db.query(func.max(AgentTaskExecution.attempt_number))
+            .filter(
+                AgentTaskExecution.space_id == space_id,
+                AgentTaskExecution.task_id == task.task_id,
+            )
+            .scalar()
+            or 0
+        ) + 1
+        criteria = loads_json(revision.acceptance_criteria_json, [])
+        criterion_lines = []
+        for index, criterion in enumerate(criteria):
+            if not isinstance(criterion, dict):
+                continue
+            key = str(criterion.get("key") or f"criterion-{index + 1}")
+            text = str(
+                criterion.get("text")
+                or criterion.get("title")
+                or criterion.get("description")
+                or key
+            )
+            criterion_lines.append(f"- [{key}] {text}")
+        prompt = (
+            "You are executing an AgentHub Work Contract, not a chat request.\n\n"
+            f"# Work: {revision.canonical_title}\n\n"
+            f"## Goal\n{revision.canonical_brief_markdown}\n\n"
+            f"## Current Step: {step.title}\n"
+            f"Role: {lease.role}\n"
+            f"Objective: {step.objective_markdown}\n\n"
+            "## Acceptance criteria\n"
+            + ("\n".join(criterion_lines) or "- Produce verifiable evidence for this Step.")
+            + "\n\n## Continuity\n"
+            + (
+                f"Resume from acknowledged Handoff {lease.handoff_id} "
+                f"({lease.handoff_sha256}).\n"
+                if lease.handoff_id
+                else "This is the first Attempt for this Step.\n"
+            )
+            + "Record checkpoints when continuity changes. Return evidence tied to the acceptance criteria."
+        )
+        execution_envelope = {
+            "schema": "orchestration.work-execution.v1",
+            "run_id": run.run_id,
+            "step_id": step.step_id,
+            "attempt_number": lease.attempt_number,
+            "lease_id": lease.lease_id,
+            "lease_epoch": lease.lease_epoch,
+            "runtime_id": lease.runtime_id,
+            "runtime_generation": lease.runtime_generation,
+            "profile_id": profile.profile_id,
+            "handoff_id": lease.handoff_id,
+            "handoff_sha256": lease.handoff_sha256,
+        }
+        job = Job(
+            space_id=space_id,
+            kind="session_input",
+            target_session_id=session.session_id,
+            worker_id=lease.worker_id,
+            backend=profile.provider,
+            workspace_root=binding.workspace_root,
+            namespace=task.namespace or "default",
+            priority=task.priority,
+            status="queued",
+            payload_json=json.dumps(
+                {
+                    "task_id": task.task_id,
+                    "prompt": prompt,
+                    "title": step.title,
+                    "controls": {},
+                    "work_execution": execution_envelope,
+                    "namespace": task.namespace or "default",
+                    "start_mode": "resume",
+                    "timeout_seconds": get_settings().default_session_job_timeout_seconds,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            created_by=actor_id,
+        )
+        self.db.add(job)
+        self.db.flush()
+        execution = AgentTaskExecution(
+            space_id=space_id,
+            task_id=task.task_id,
+            job_id=job.job_id,
+            session_id=session.session_id,
+            attempt_number=task_attempt,
+            kind=job.kind,
+            status=job.status,
+        )
+        self.db.add(execution)
+        self.db.flush()
+        predecessor = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == space_id,
+                WorkExecutionLink.step_id == step.step_id,
+                WorkExecutionLink.attempt_number == lease.attempt_number - 1,
+            )
+            .one_or_none()
+            if lease.attempt_number > 1
+            else None
+        )
+        if lease.attempt_number > 1 and predecessor is None:
+            raise OrchestrationServiceError("STEP_LEASE_ATTEMPT_PREDECESSOR_MISSING")
+        link = WorkExecutionLink(
+            execution_link_id=new_id("wel"),
+            space_id=space_id,
+            run_id=run.run_id,
+            step_id=step.step_id,
+            attempt_number=lease.attempt_number,
+            execution_id=execution.execution_id,
+            job_id=job.job_id,
+            session_id=session.session_id,
+            runtime_id=lease.runtime_id,
+            runtime_generation=lease.runtime_generation,
+            predecessor_execution_link_id=(
+                predecessor.execution_link_id if predecessor is not None else None
+            ),
+            supersession_reason=(
+                "manual_reassignment" if predecessor is not None else None
+            ),
+            link_reason=link_reason,
+        )
+        self.db.add(link)
+        task.status = "queued"
+        task.target_worker_id = lease.worker_id
+        task.backend = profile.provider
+        task.workspace_root = binding.workspace_root
+        task.latest_job_id = job.job_id
+        task.latest_session_id = session.session_id
+        task.updated_at = utcnow()
+        set_session_status(session, "queued", source="orchestration")
+        session.updated_at = utcnow()
+        self.db.flush()
+        return link
 
     def _write_acquired_event(
         self, space_id: str, actor_id: str, lease: WorkStepLease
@@ -653,8 +1164,16 @@ class WorkStepLeaseService:
         if receipt is None:
             raise OrchestrationServiceError("STEP_LEASE_HANDOFF_NOT_ACKNOWLEDGED")
 
-    @staticmethod
-    def _result(lease: WorkStepLease) -> WorkStepLeaseResult:
+    def _result(self, lease: WorkStepLease) -> WorkStepLeaseResult:
+        link = (
+            self.db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.space_id == lease.space_id,
+                WorkExecutionLink.step_id == lease.step_id,
+                WorkExecutionLink.attempt_number == lease.attempt_number,
+            )
+            .one_or_none()
+        )
         return WorkStepLeaseResult(
             lease_id=lease.lease_id,
             run_id=lease.run_id,
@@ -674,6 +1193,10 @@ class WorkStepLeaseService:
             version=lease.version,
             issued_at=lease.issued_at.isoformat(),
             expires_at=lease.expires_at.isoformat(),
+            job_id=link.job_id if link is not None else None,
+            execution_id=link.execution_id if link is not None else None,
+            execution_link_id=(link.execution_link_id if link is not None else None),
+            session_id=link.session_id if link is not None else None,
         )
 
     def _load_replay(

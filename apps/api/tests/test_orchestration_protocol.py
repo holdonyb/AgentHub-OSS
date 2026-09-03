@@ -24,6 +24,10 @@ def test_work_step_lease_protocol_round_trips_public_payload() -> None:
         "version": 1,
         "issued_at": "2026-09-03T10:00:00",
         "expires_at": "2026-09-03T10:05:00",
+        "job_id": "job-protocol",
+        "execution_id": "tex-protocol",
+        "execution_link_id": "wel-protocol",
+        "session_id": "session-protocol",
     }
     lease = WorkStepLeaseV1.model_validate(payload)
     envelope = WorkStepLeaseListV1.model_validate(

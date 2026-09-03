@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -7,19 +8,33 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import reset_database
+from app.core.security import hash_token
 from app.core.work_graph import canonical_sha256
 from app.factory import create_app
 from app.models import (
+    AgentGrant,
     AgentProfile,
+    AgentSession,
+    AgentTask,
+    AgentTaskExecution,
+    Job,
+    RepositoryRef,
     RuntimeConversation,
     RuntimeInstance,
     Space,
+    WorkCheckpoint,
+    WorkExecutionLink,
+    WorkHandoff,
+    WorkHandoffReceipt,
     WorkProject,
     WorkRun,
     WorkStep,
+    WorkStepLease,
     WorkTaskHead,
     WorkTaskRevision,
     Worker,
+    WorkspaceBinding,
+    utcnow,
 )
 from tests.conftest import auth_headers, bootstrap_owner, login
 
@@ -73,7 +88,7 @@ def _seed_leasable_step(client: TestClient, space_id: str, user_id: str) -> None
                 worker_id="worker-lease-api",
                 machine_name="Lease API worker",
                 os="linux",
-                token_hash="lease-api-token-hash",
+                token_hash=hash_token("lease-api-worker-token"),
                 reachable_backends_json='["codex"]',
                 workspace_roots_json='["/work"]',
                 capabilities_json="{}",
@@ -89,6 +104,18 @@ def _seed_leasable_step(client: TestClient, space_id: str, user_id: str) -> None
             )
         )
         db.add(
+            AgentSession(
+                space_id=space_id,
+                session_id="session-lease-api",
+                backend="codex",
+                worker_id="worker-lease-api",
+                workspace_root="/work/agenthub",
+                project_name="agenthub",
+                runtime_session_ref="codex-lease-api",
+                status="ready",
+            )
+        )
+        db.add(
             RuntimeConversation(
                 conversation_id="cnv-lease-api",
                 space_id=space_id,
@@ -100,6 +127,45 @@ def _seed_leasable_step(client: TestClient, space_id: str, user_id: str) -> None
             )
         )
         db.flush()
+        db.add_all(
+            [
+                AgentTask(
+                    space_id=space_id,
+                    task_id="tsk-lease-api",
+                    title="Lease through API",
+                    brief_markdown="Verify the public orchestration boundary",
+                    success_criteria_markdown="Tests pass",
+                    status="running",
+                    created_by=user_id,
+                ),
+                RepositoryRef(
+                    repository_ref_id="rrf-lease-api",
+                    space_id=space_id,
+                    project_id="wpr-lease-api",
+                    remote_fingerprint="f" * 64,
+                    base_commit="a" * 40,
+                    created_by_actor_class="user",
+                    created_by_actor_id=user_id,
+                ),
+            ]
+        )
+        db.flush()
+        db.add(
+            WorkspaceBinding(
+                workspace_binding_id="wbd-lease-api",
+                space_id=space_id,
+                project_id="wpr-lease-api",
+                repository_ref_id="rrf-lease-api",
+                worker_id="worker-lease-api",
+                workspace_root="/work/agenthub",
+                workspace_root_key="b" * 64,
+                remote_fingerprint="f" * 64,
+                observed_base_commit="a" * 40,
+                state="active",
+                created_by_actor_class="worker",
+                created_by_actor_id="worker-lease-api",
+            )
+        )
         db.add(
             RuntimeInstance(
                 runtime_id="rtm-lease-api",
@@ -210,6 +276,48 @@ def _profile_payload(*, mutation_id: str, name: str, provider: str) -> dict[str,
         "cost_priority": 20,
         "status": "ready",
     }
+
+
+def _lease_payload(mutation_id: str = "mut-worker-fenced-acquire") -> dict[str, object]:
+    return {
+        "mutation_id": mutation_id,
+        "expected_version": 1,
+        "attempt_number": 1,
+        "profile_id": "apf-lease-api",
+        "worker_id": "worker-lease-api",
+        "runtime_id": "rtm-lease-api",
+        "runtime_generation": 3,
+        "role": "implementer",
+        "lease_ttl_seconds": 300,
+        "handoff_id": None,
+        "observed_handoff_sha256": None,
+    }
+
+
+def _convert_profile_to_granted_personal(
+    client: TestClient, *, space_id: str, user_id: str
+) -> None:
+    with client.app.state.SessionLocal() as db:
+        profile = db.get(AgentProfile, "apf-lease-api")
+        assert profile is not None
+        profile.owner_type = "user"
+        profile.owner_user_id = user_id
+        db.add(
+            AgentGrant(
+                grant_id="agr-lease-api",
+                space_id=space_id,
+                profile_id=profile.profile_id,
+                scope_type="project",
+                scope_key="project:wpr-lease-api",
+                project_id="wpr-lease-api",
+                task_head_id=None,
+                allowed_roles_json='["implementer"]',
+                authority_ceiling="write_workspace",
+                state="active",
+                created_by=user_id,
+            )
+        )
+        db.commit()
 
 
 def test_agent_pool_is_disabled_by_default(client: TestClient) -> None:
@@ -609,3 +717,462 @@ def test_step_lease_api_acquires_lists_replays_and_revokes(
     )
     assert stale.status_code == 409
     assert stale.json()["detail"]["code"] == "STEP_LEASE_STALE_LEASE_VERSION"
+
+
+def test_worker_claim_and_completion_require_and_release_step_lease(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client, auth["space"]["space_id"], auth["user"]["id"]
+    )
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload(),
+    )
+    assert created.status_code == 200, created.text
+    worker_headers = {"Authorization": "Bearer lease-api-worker-token"}
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 200, claimed.text
+    assert claimed.json()["job"]["job_id"] == created.json()["job_id"]
+    assert claimed.json()["job"]["payload"]["work_execution"]["lease_epoch"] == 1
+
+    completed = agent_pool_client.post(
+        f"/api/internal/jobs/{created.json()['job_id']}/complete",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api", "result_text": "Verified result"},
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["job"]["status"] == "succeeded"
+    leases = agent_pool_client.get(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases", headers=headers
+    )
+    assert leases.status_code == 200
+    assert leases.json()["items"][0]["state"] == "released"
+    assert leases.json()["items"][0]["terminal_reason"] == "job_succeeded"
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        step = db.get(WorkStep, "wst-lease-api")
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.job_id == created.json()["job_id"])
+            .one()
+        )
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        assert step is not None and lease is not None
+        terminal_snapshot = (step.version, execution.status, lease.version, lease.state)
+
+    duplicate = agent_pool_client.post(
+        f"/api/internal/jobs/{created.json()['job_id']}/complete",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api", "result_text": "Duplicate result"},
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "JOB_STATE_INVALID"
+    with agent_pool_client.app.state.SessionLocal() as db:
+        step = db.get(WorkStep, "wst-lease-api")
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.job_id == created.json()["job_id"])
+            .one()
+        )
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        assert step is not None and lease is not None
+        assert (step.version, execution.status, lease.version, lease.state) == terminal_snapshot
+
+
+def test_runtime_generation_replacement_fences_queued_work_job(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client, auth["space"]["space_id"], auth["user"]["id"]
+    )
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-runtime-replaced-acquire"),
+    )
+    assert created.status_code == 200, created.text
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        runtime = db.get(RuntimeInstance, "rtm-lease-api")
+        conversation = db.get(RuntimeConversation, "cnv-lease-api")
+        assert runtime is not None and conversation is not None
+        runtime.lifecycle_state = "fenced"
+        conversation.active_generation = 4
+        db.commit()
+
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers={"Authorization": "Bearer lease-api-worker-token"},
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 204
+    with agent_pool_client.app.state.SessionLocal() as db:
+        job = db.query(Job).filter(Job.job_id == created.json()["job_id"]).one_or_none()
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        step = db.get(WorkStep, "wst-lease-api")
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.job_id == created.json()["job_id"])
+            .one()
+        )
+        assert job is not None and lease is not None and step is not None
+        assert (job.status, job.error_text) == ("failed", "STEP_LEASE_RUNTIME_FENCED")
+        assert execution.status == "failed"
+        assert (lease.state, lease.terminal_reason) == (
+            "revoked",
+            "STEP_LEASE_RUNTIME_FENCED",
+        )
+        assert (step.execution_state, step.terminal_reason) == (
+            "blocked",
+            "STEP_LEASE_RUNTIME_FENCED",
+        )
+
+
+def test_worker_failure_releases_lease_without_snapshot_retry(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client, auth["space"]["space_id"], auth["user"]["id"]
+    )
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-worker-failure-acquire"),
+    )
+    assert created.status_code == 200, created.text
+    worker_headers = {"Authorization": "Bearer lease-api-worker-token"}
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 200, claimed.text
+    failed = agent_pool_client.post(
+        f"/api/internal/jobs/{created.json()['job_id']}/fail",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api", "error_text": "Agent exited"},
+    )
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["job"]["status"] == "failed"
+    with agent_pool_client.app.state.SessionLocal() as db:
+        job = db.query(Job).filter(Job.job_id == created.json()["job_id"]).one()
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        assert lease is not None
+        assert "_snapshot_retry_attempt" not in json.loads(job.payload_json)
+        assert (lease.state, lease.terminal_reason) == ("released", "job_failed")
+
+
+def test_revoked_personal_grant_fences_job_before_claim(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    space_id = auth["space"]["space_id"]
+    user_id = auth["user"]["id"]
+    _seed_leasable_step(agent_pool_client, space_id, user_id)
+    _convert_profile_to_granted_personal(
+        agent_pool_client, space_id=space_id, user_id=user_id
+    )
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-personal-grant-acquire"),
+    )
+    assert created.status_code == 200, created.text
+
+    with agent_pool_client.app.state.SessionLocal() as db:
+        grant = db.get(AgentGrant, "agr-lease-api")
+        assert grant is not None
+        grant.state = "revoked"
+        grant.version += 1
+        grant.revoked_at = utcnow()
+        grant.updated_at = utcnow()
+        db.commit()
+
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers={"Authorization": "Bearer lease-api-worker-token"},
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 204
+    with agent_pool_client.app.state.SessionLocal() as db:
+        job = db.query(Job).filter(Job.job_id == created.json()["job_id"]).one_or_none()
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        assert job is not None and lease is not None
+        assert (job.status, job.error_text) == (
+            "failed",
+            "STEP_LEASE_AGENT_NOT_AUTHORIZED",
+        )
+        assert (lease.state, lease.terminal_reason) == (
+            "revoked",
+            "STEP_LEASE_AGENT_NOT_AUTHORIZED",
+        )
+
+
+def test_revoked_personal_grant_fences_running_job_before_completion(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    space_id = auth["space"]["space_id"]
+    user_id = auth["user"]["id"]
+    _seed_leasable_step(agent_pool_client, space_id, user_id)
+    _convert_profile_to_granted_personal(
+        agent_pool_client, space_id=space_id, user_id=user_id
+    )
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-running-grant-acquire"),
+    )
+    assert created.status_code == 200, created.text
+    worker_headers = {"Authorization": "Bearer lease-api-worker-token"}
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 200, claimed.text
+    with agent_pool_client.app.state.SessionLocal() as db:
+        grant = db.get(AgentGrant, "agr-lease-api")
+        assert grant is not None
+        grant.state = "revoked"
+        grant.version += 1
+        grant.revoked_at = utcnow()
+        grant.updated_at = utcnow()
+        db.commit()
+
+    completed = agent_pool_client.post(
+        f"/api/internal/jobs/{created.json()['job_id']}/complete",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api", "result_text": "Unauthorized result"},
+    )
+    assert completed.status_code == 409
+    assert completed.json()["detail"]["code"] == "STEP_LEASE_AGENT_NOT_AUTHORIZED"
+    with agent_pool_client.app.state.SessionLocal() as db:
+        job = db.query(Job).filter(Job.job_id == created.json()["job_id"]).one()
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.job_id == created.json()["job_id"])
+            .one()
+        )
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        step = db.get(WorkStep, "wst-lease-api")
+        assert lease is not None and step is not None
+        assert (job.status, job.error_text) == (
+            "failed",
+            "STEP_LEASE_AGENT_NOT_AUTHORIZED",
+        )
+        assert execution.status == "failed"
+        assert (lease.state, lease.terminal_reason) == (
+            "revoked",
+            "STEP_LEASE_AGENT_NOT_AUTHORIZED",
+        )
+        assert (step.execution_state, step.terminal_reason) == (
+            "blocked",
+            "STEP_LEASE_AGENT_NOT_AUTHORIZED",
+        )
+
+
+def test_reassign_cancels_old_job_and_fences_late_completion(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    space_id = auth["space"]["space_id"]
+    _seed_leasable_step(agent_pool_client, space_id, auth["user"]["id"])
+    source = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-reassign-source-acquire"),
+    )
+    assert source.status_code == 200, source.text
+    worker_headers = {"Authorization": "Bearer lease-api-worker-token"}
+    claimed = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert claimed.status_code == 200, claimed.text
+
+    handoff_sha = "8" * 64
+    with agent_pool_client.app.state.SessionLocal() as db:
+        link = (
+            db.query(WorkExecutionLink)
+            .filter(WorkExecutionLink.job_id == source.json()["job_id"])
+            .one()
+        )
+        db.add(
+            WorkCheckpoint(
+                checkpoint_id="wcp-lease-api-reassign",
+                space_id=space_id,
+                task_head_id="wth-lease-api",
+                run_id="wrn-lease-api",
+                step_id="wst-lease-api",
+                task_version=1,
+                run_version=1,
+                step_version=2,
+                execution_link_id=link.execution_link_id,
+                runtime_id="rtm-lease-api",
+                runtime_generation=3,
+                summary_markdown="Continue on a replacement Attempt",
+                state_json="{}",
+                payload_schema="checkpoint.v1",
+                envelope_sha256="7" * 64,
+            )
+        )
+        db.flush()
+        db.add(
+            WorkHandoff(
+                handoff_id="who-lease-api-reassign",
+                space_id=space_id,
+                task_head_id="wth-lease-api",
+                run_id="wrn-lease-api",
+                step_id="wst-lease-api",
+                task_version=1,
+                run_version=1,
+                step_version=2,
+                source_checkpoint_id="wcp-lease-api-reassign",
+                execution_link_id=link.execution_link_id,
+                runtime_id="rtm-lease-api",
+                runtime_generation=3,
+                objective_markdown="Continue implementation",
+                constraints_json="[]",
+                acceptance_criteria_json='[{"key":"tests","text":"Tests pass"}]',
+                unresolved_risks_json="[]",
+                artifact_refs_json="[]",
+                checkpoint_refs_json='["wcp-lease-api-reassign"]',
+                workspace_context_json="{}",
+                requested_role="implementer",
+                authority_policy_json='{"ceiling":"write_workspace"}',
+                required_capabilities_json='["code","git"]',
+                envelope_schema="handoff.v1",
+                envelope_sha256=handoff_sha,
+            )
+        )
+        db.flush()
+        db.add(
+            WorkHandoffReceipt(
+                handoff_receipt_id="whr-lease-api-reassign",
+                space_id=space_id,
+                handoff_id="who-lease-api-reassign",
+                receiver_worker_id="worker-lease-api",
+                receiver_provider="codex",
+                receiver_runtime_id="rtm-lease-api",
+                receiver_runtime_generation=3,
+                mutation_id="mut-lease-api-handoff-ack",
+                observed_envelope_sha256=handoff_sha,
+                decision="accepted",
+                reason_classification="accepted",
+            )
+        )
+        db.commit()
+
+    replacement = agent_pool_client.post(
+        f"/api/orchestration/v1/work-step-leases/{source.json()['lease_id']}/reassign",
+        headers=headers,
+        json={
+            "mutation_id": "mut-lease-api-reassign",
+            "expected_version": 1,
+            "expected_step_version": 2,
+            "profile_id": "apf-lease-api",
+            "worker_id": "worker-lease-api",
+            "runtime_id": "rtm-lease-api",
+            "runtime_generation": 3,
+            "role": "implementer",
+            "lease_ttl_seconds": 300,
+            "handoff_id": "who-lease-api-reassign",
+            "observed_handoff_sha256": handoff_sha,
+            "reason": "operator_override",
+        },
+    )
+    assert replacement.status_code == 200, replacement.text
+    assert replacement.json()["attempt_number"] == 2
+    with agent_pool_client.app.state.SessionLocal() as db:
+        source_job = (
+            db.query(Job).filter(Job.job_id == source.json()["job_id"]).one_or_none()
+        )
+        source_execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.job_id == source.json()["job_id"])
+            .one()
+        )
+        assert source_job is not None
+        assert source_job.status == "cancelled"
+        assert source_execution.status == "cancelled"
+
+    late = agent_pool_client.post(
+        f"/api/internal/jobs/{source.json()['job_id']}/complete",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api", "result_text": "Stale result"},
+    )
+    assert late.status_code == 409
+    assert late.json()["detail"]["code"] == "JOB_STATE_INVALID"
+    next_claim = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert next_claim.status_code == 200, next_claim.text
+    assert next_claim.json()["job"]["job_id"] == replacement.json()["job_id"]
+
+
+def test_wrong_worker_cannot_claim_or_complete_leased_job(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    space_id = auth["space"]["space_id"]
+    _seed_leasable_step(agent_pool_client, space_id, auth["user"]["id"])
+    with agent_pool_client.app.state.SessionLocal() as db:
+        db.add(
+            Worker(
+                space_id=space_id,
+                worker_id="worker-intruder",
+                machine_name="Wrong worker",
+                os="linux",
+                token_hash=hash_token("intruder-worker-token"),
+                reachable_backends_json='["codex"]',
+                workspace_roots_json='["/work"]',
+                capabilities_json="{}",
+                status="online",
+            )
+        )
+        db.commit()
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=_lease_payload("mut-wrong-worker-acquire"),
+    )
+    assert created.status_code == 200, created.text
+    intruder_headers = {"Authorization": "Bearer intruder-worker-token"}
+    wrong_claim = agent_pool_client.post(
+        "/api/internal/jobs/claim",
+        headers=intruder_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert wrong_claim.status_code == 403
+    wrong_complete = agent_pool_client.post(
+        f"/api/internal/jobs/{created.json()['job_id']}/complete",
+        headers=intruder_headers,
+        json={"worker_id": "worker-intruder", "result_text": "Forged result"},
+    )
+    assert wrong_complete.status_code == 403
+    assert wrong_complete.json()["detail"]["code"] == "JOB_WORKER_MISMATCH"
+    with agent_pool_client.app.state.SessionLocal() as db:
+        job = db.query(Job).filter(Job.job_id == created.json()["job_id"]).one_or_none()
+        lease = db.get(WorkStepLease, created.json()["lease_id"])
+        assert job is not None and lease is not None
+        assert (job.status, lease.state) == ("queued", "active")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from pathlib import Path
 
@@ -11,6 +12,11 @@ from app.core.work_graph import canonical_sha256
 from app.models import (
     AgentGrant,
     AgentProfile,
+    AgentSession,
+    AgentTask,
+    AgentTaskExecution,
+    Job,
+    RepositoryRef,
     RuntimeConversation,
     RuntimeInstance,
     Space,
@@ -19,12 +25,15 @@ from app.models import (
     WorkExecutionLink,
     WorkHandoff,
     WorkHandoffReceipt,
+    WorkMutationReceipt,
     WorkProject,
     WorkRun,
     WorkStep,
+    WorkStepLease,
     WorkTaskHead,
     WorkTaskRevision,
     Worker,
+    WorkspaceBinding,
     utcnow,
 )
 from app.orchestration_service import (
@@ -80,6 +89,18 @@ def lease_session_factory(tmp_path: Path) -> sessionmaker[Session]:
             )
         )
         db.add(
+            AgentSession(
+                space_id="spc-lease",
+                session_id="session-lease",
+                backend="codex",
+                worker_id="worker-a",
+                workspace_root="/work/agenthub",
+                project_name="agenthub",
+                runtime_session_ref="codex-conversation",
+                status="ready",
+            )
+        )
+        db.add(
             WorkProject(
                 project_id="wpr-lease",
                 space_id="spc-lease",
@@ -99,6 +120,45 @@ def lease_session_factory(tmp_path: Path) -> sessionmaker[Session]:
             )
         )
         db.flush()
+        db.add_all(
+            [
+                AgentTask(
+                    space_id="spc-lease",
+                    task_id="tsk-lease",
+                    title="Implement lease",
+                    brief_markdown="Fence every attempt",
+                    success_criteria_markdown="Tests pass",
+                    status="running",
+                    created_by="usr-owner",
+                ),
+                RepositoryRef(
+                    repository_ref_id="rrf-lease",
+                    space_id="spc-lease",
+                    project_id="wpr-lease",
+                    remote_fingerprint="c" * 64,
+                    base_commit="d" * 40,
+                    created_by_actor_class="user",
+                    created_by_actor_id="usr-owner",
+                ),
+            ]
+        )
+        db.flush()
+        db.add(
+            WorkspaceBinding(
+                workspace_binding_id="wbd-lease",
+                space_id="spc-lease",
+                project_id="wpr-lease",
+                repository_ref_id="rrf-lease",
+                worker_id="worker-a",
+                workspace_root="/work/agenthub",
+                workspace_root_key="e" * 64,
+                remote_fingerprint="c" * 64,
+                observed_base_commit="d" * 40,
+                state="active",
+                created_by_actor_class="worker",
+                created_by_actor_id="worker-a",
+            )
+        )
         db.add(
             RuntimeInstance(
                 runtime_id="rtm-lease",
@@ -222,8 +282,17 @@ def _command(mutation_id: str = "mut-lease", **overrides: object) -> AcquireWork
 def _seed_accepted_handoff(
     db: Session, *, handoff_digest: str = "a" * 64, step_version: int = 1
 ) -> None:
-    db.add(
-        WorkExecutionLink(
+    link = (
+        db.query(WorkExecutionLink)
+        .filter(
+            WorkExecutionLink.space_id == "spc-lease",
+            WorkExecutionLink.step_id == "wst-lease",
+            WorkExecutionLink.attempt_number == 1,
+        )
+        .one_or_none()
+    )
+    if link is None:
+        link = WorkExecutionLink(
             execution_link_id="wel-reassign-source",
             space_id="spc-lease",
             run_id="wrn-lease",
@@ -234,8 +303,8 @@ def _seed_accepted_handoff(
             runtime_generation=2,
             link_reason="reassignment-source",
         )
-    )
-    db.flush()
+        db.add(link)
+        db.flush()
     db.add(
         WorkCheckpoint(
             checkpoint_id="wcp-reassign-source",
@@ -246,7 +315,7 @@ def _seed_accepted_handoff(
             task_version=1,
             run_version=1,
             step_version=step_version,
-            execution_link_id="wel-reassign-source",
+            execution_link_id=link.execution_link_id,
             runtime_id="rtm-lease",
             runtime_generation=2,
             summary_markdown="Continue",
@@ -267,7 +336,7 @@ def _seed_accepted_handoff(
             run_version=1,
             step_version=step_version,
             source_checkpoint_id="wcp-reassign-source",
-            execution_link_id="wel-reassign-source",
+            execution_link_id=link.execution_link_id,
             runtime_id="rtm-lease",
             runtime_generation=2,
             objective_markdown="Continue implementation",
@@ -318,14 +387,123 @@ def test_acquire_is_fenced_idempotent_and_one_lease_per_attempt(
     assert created.state == "active"
     assert created.lease_epoch == 1
     assert created.runtime_generation == 2
+    assert created.job_id is not None
+    assert created.execution_id is not None
+    assert created.execution_link_id is not None
+
+    with lease_session_factory() as db:
+        job = db.query(Job).filter(Job.job_id == created.job_id).one()
+        execution = (
+            db.query(AgentTaskExecution)
+            .filter(AgentTaskExecution.execution_id == created.execution_id)
+            .one()
+        )
+        link = (
+            db.query(WorkExecutionLink)
+            .filter(
+                WorkExecutionLink.execution_link_id == created.execution_link_id
+            )
+            .one()
+        )
+        payload = job.payload_json
+        assert job.kind == "session_input"
+        assert job.target_session_id == "session-lease"
+        assert execution.job_id == job.job_id
+        assert link.job_id == job.job_id
+        assert link.execution_id == execution.execution_id
+        assert '"lease_epoch":1' in payload
+        assert "credential" not in payload.lower()
+        assert "secret" not in payload.lower()
 
     with lease_session_factory() as db:
         with pytest.raises(OrchestrationServiceError, match="STEP_LEASE_ATTEMPT_EXISTS"):
             WorkStepLeaseService(db).acquire(
                 space_id="spc-lease",
                 actor_id="usr-owner",
-                command=_command("mut-lease-duplicate", expected_step_version=2),
+                command=_command("mut-lease-duplicate", expected_step_version=1),
             )
+
+
+def test_acquire_replays_pre_dispatch_receipt_with_nullable_execution_identity(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    command = _command("mut-pre-dispatch-receipt")
+    response = {
+        "schema": "orchestration.work-step-lease.v1",
+        "lease_id": "wsl-pre-dispatch",
+        "run_id": "wrn-lease",
+        "step_id": "wst-lease",
+        "attempt_number": 1,
+        "profile_id": "apf-space-codex",
+        "worker_id": "worker-a",
+        "runtime_id": "rtm-lease",
+        "runtime_generation": 2,
+        "role": "implementer",
+        "lease_epoch": 1,
+        "acquired_step_version": 1,
+        "resulting_step_version": 2,
+        "handoff_id": None,
+        "state": "active",
+        "terminal_reason": None,
+        "version": 1,
+        "issued_at": utcnow().isoformat(),
+        "expires_at": (utcnow() + timedelta(minutes=5)).isoformat(),
+    }
+    response_json = json.dumps(response, sort_keys=True, separators=(",", ":"))
+    with lease_session_factory() as db:
+        db.add(
+            WorkMutationReceipt(
+                receipt_id="wmr-pre-dispatch",
+                space_id="spc-lease",
+                mutation_id=command.mutation_id,
+                actor_class="user",
+                actor_id="usr-owner",
+                operation="acquire_work_step_lease",
+                request_sha256=canonical_sha256(command.canonical_request()),
+                response_json=response_json,
+                response_bytes=len(response_json.encode("utf-8")),
+                http_status=200,
+                target_type="work_step_lease",
+                target_id="wsl-pre-dispatch",
+                target_version=1,
+            )
+        )
+        db.commit()
+        replay = WorkStepLeaseService(db).acquire(
+            space_id="spc-lease", actor_id="usr-owner", command=command
+        )
+    assert replay.lease_id == "wsl-pre-dispatch"
+    assert replay.job_id is None
+    assert replay.execution_id is None
+    assert replay.execution_link_id is None
+    assert replay.session_id is None
+
+
+def test_acquire_rolls_back_lease_and_dispatch_when_workspace_is_unavailable(
+    lease_session_factory: sessionmaker[Session],
+) -> None:
+    with lease_session_factory() as db:
+        db.query(WorkspaceBinding).filter(
+            WorkspaceBinding.workspace_binding_id == "wbd-lease"
+        ).delete()
+        db.commit()
+        with pytest.raises(
+            OrchestrationServiceError, match="STEP_LEASE_WORKSPACE_UNAVAILABLE"
+        ):
+            WorkStepLeaseService(db).acquire(
+                space_id="spc-lease",
+                actor_id="usr-owner",
+                command=_command("mut-workspace-unavailable"),
+            )
+        db.rollback()
+
+    with lease_session_factory() as db:
+        step = db.get(WorkStep, "wst-lease")
+        assert step is not None and step.version == 1
+        assert db.query(WorkStepLease).count() == 0
+        assert db.query(WorkExecutionLink).count() == 0
+        assert db.query(AgentTaskExecution).count() == 0
+        assert db.query(Job).count() == 0
 
 
 def test_revoke_is_idempotent_versioned_and_tenant_scoped(
