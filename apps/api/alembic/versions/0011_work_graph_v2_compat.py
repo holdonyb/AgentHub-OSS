@@ -881,11 +881,18 @@ def _database_default_digest(inspector: sa.Inspector, dialect: sa.Dialect) -> st
     })
 
 
+_KNOWN_LATER_WORK_TABLES = {"work_step_leases"}
+
+
 def _legacy_0010_upgrade_should_never_run_here() -> bool:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     existing = set(inspector.get_table_names())
-    unknown = {name for name in existing if name.startswith("work_")} - WORK_GRAPH_TABLES
+    unknown = (
+        {name for name in existing if name.startswith("work_")}
+        - WORK_GRAPH_TABLES
+        - _KNOWN_LATER_WORK_TABLES
+    )
     if unknown:
         raise RuntimeError(f"unknown Work Graph V2 schema tables: {', '.join(sorted(unknown))}")
     present = existing & WORK_GRAPH_TABLES
@@ -917,7 +924,11 @@ def upgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     existing = set(inspector.get_table_names())
-    unknown = {name for name in existing if name.startswith("work_")} - WORK_GRAPH_TABLES
+    unknown = (
+        {name for name in existing if name.startswith("work_")}
+        - WORK_GRAPH_TABLES
+        - _KNOWN_LATER_WORK_TABLES
+    )
     if unknown:
         raise RuntimeError(f"unknown Work Graph V2 schema tables: {', '.join(sorted(unknown))}")
     present = existing & WORK_GRAPH_TABLES

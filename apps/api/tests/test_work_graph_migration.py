@@ -439,7 +439,11 @@ def _check_sql(table_name: str) -> str:
 
 
 def test_work_graph_models_are_exact_additive_tenant_tables() -> None:
-    assert {name for name in Base.metadata.tables if name.startswith("work_")} == WORK_GRAPH_TABLES
+    assert {
+        name
+        for name in Base.metadata.tables
+        if name.startswith("work_") and name != "work_step_leases"
+    } == WORK_GRAPH_TABLES
     for table_name in WORK_GRAPH_TABLES:
         table = Base.metadata.tables[table_name]
         assert set(table.c.keys()) == EXPECTED_COLUMNS[table_name]
@@ -648,7 +652,7 @@ def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_agent_pool_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_work_step_leases_v1"
             assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
     finally:
         engine.dispose()
@@ -727,7 +731,7 @@ def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_agent_pool_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_work_step_leases_v1"
     finally:
         engine.dispose()
 
@@ -1214,7 +1218,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_agent_pool_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_work_step_leases_v1"
     finally:
         engine.dispose()
 

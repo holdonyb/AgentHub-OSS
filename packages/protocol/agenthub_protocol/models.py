@@ -386,6 +386,37 @@ class WorkStepV2(BaseModel):
     execution_state: WorkExecutionState
 
 
+class WorkStepLeaseV1(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["orchestration.work-step-lease.v1"] = Field(alias="schema")
+    lease_id: str
+    run_id: str
+    step_id: str
+    attempt_number: int = Field(ge=1)
+    profile_id: str
+    worker_id: str
+    runtime_id: str
+    runtime_generation: int = Field(ge=1)
+    role: Literal["planner", "implementer", "verifier", "reviewer"]
+    lease_epoch: int = Field(ge=1)
+    acquired_step_version: int = Field(ge=1)
+    resulting_step_version: int = Field(ge=1)
+    handoff_id: str | None
+    state: Literal["active", "released", "expired", "revoked"]
+    terminal_reason: str | None
+    version: int = Field(ge=1)
+    issued_at: datetime
+    expires_at: datetime
+
+
+class WorkStepLeaseListV1(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_: Literal["orchestration.work-step-lease-list.v1"] = Field(alias="schema")
+    items: list[WorkStepLeaseV1] = Field(default_factory=list)
+
+
 class WorkStepDependencyV2(BaseModel):
     step_dependency_id: str
     prerequisite_step_id: str

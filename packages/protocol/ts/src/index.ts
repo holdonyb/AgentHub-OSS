@@ -667,3 +667,32 @@ export interface AssignmentExplanationV1 {
   selected_worker_id: string | null;
   candidates: AssignmentCandidateExplanationV1[];
 }
+
+export type WorkStepLeaseState = 'active' | 'released' | 'expired' | 'revoked';
+
+export interface WorkStepLeaseV1 {
+  schema: 'orchestration.work-step-lease.v1';
+  lease_id: string;
+  run_id: string;
+  step_id: string;
+  attempt_number: number;
+  profile_id: string;
+  worker_id: string;
+  runtime_id: string;
+  runtime_generation: number;
+  role: OrchestrationAgentRole;
+  lease_epoch: number;
+  acquired_step_version: number;
+  resulting_step_version: number;
+  handoff_id: string | null;
+  state: WorkStepLeaseState;
+  terminal_reason: string | null;
+  version: number;
+  issued_at: string;
+  expires_at: string;
+}
+
+export interface WorkStepLeaseListV1 {
+  schema: 'orchestration.work-step-lease-list.v1';
+  items: WorkStepLeaseV1[];
+}

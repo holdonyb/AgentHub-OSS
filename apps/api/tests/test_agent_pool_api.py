@@ -7,8 +7,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import reset_database
+from app.core.work_graph import canonical_sha256
 from app.factory import create_app
-from app.models import Space, WorkProject
+from app.models import (
+    AgentProfile,
+    RuntimeConversation,
+    RuntimeInstance,
+    Space,
+    WorkProject,
+    WorkRun,
+    WorkStep,
+    WorkTaskHead,
+    WorkTaskRevision,
+    Worker,
+)
 from tests.conftest import auth_headers, bootstrap_owner, login
 
 
@@ -48,6 +60,140 @@ def _create_project(client: TestClient, space_id: str, user_id: str) -> str:
         )
         db.commit()
     return project_id
+
+
+def _seed_leasable_step(client: TestClient, space_id: str, user_id: str) -> None:
+    criteria = [
+        {"key": "tests", "text": "Tests pass", "verification_contract": "automated_test"}
+    ]
+    with client.app.state.SessionLocal() as db:
+        db.add(
+            Worker(
+                space_id=space_id,
+                worker_id="worker-lease-api",
+                machine_name="Lease API worker",
+                os="linux",
+                token_hash="lease-api-token-hash",
+                reachable_backends_json='["codex"]',
+                workspace_roots_json='["/work"]',
+                capabilities_json="{}",
+                status="online",
+            )
+        )
+        db.add(
+            WorkProject(
+                project_id="wpr-lease-api",
+                space_id=space_id,
+                name="Lease API",
+                created_by=user_id,
+            )
+        )
+        db.add(
+            RuntimeConversation(
+                conversation_id="cnv-lease-api",
+                space_id=space_id,
+                provider="codex",
+                provider_scope_ref="worker-lease-api",
+                provider_conversation_ref="codex-lease-api",
+                compat_session_id="session-lease-api",
+                active_generation=3,
+            )
+        )
+        db.flush()
+        db.add(
+            RuntimeInstance(
+                runtime_id="rtm-lease-api",
+                space_id=space_id,
+                conversation_id="cnv-lease-api",
+                generation=3,
+                owner_worker_id="worker-lease-api",
+                adapter_name="codex",
+                adapter_version="1",
+                protocol_version="1",
+                lifecycle_state="active",
+            )
+        )
+        db.add(
+            WorkTaskHead(
+                task_head_id="wth-lease-api",
+                space_id=space_id,
+                project_id="wpr-lease-api",
+                task_id="tsk-lease-api",
+                current_task_revision_id="wtr-lease-api",
+                current_run_id=None,
+            )
+        )
+        db.add(
+            WorkTaskRevision(
+                task_revision_id="wtr-lease-api",
+                space_id=space_id,
+                task_head_id="wth-lease-api",
+                project_id="wpr-lease-api",
+                task_id="tsk-lease-api",
+                revision_number=1,
+                canonical_title="Lease through API",
+                canonical_brief_markdown="Verify the public orchestration boundary",
+                acceptance_criteria_json='[{"key":"tests","text":"Tests pass","verification_contract":"automated_test"}]',
+                criterion_schema_version=1,
+                criterion_digest=canonical_sha256(criteria),
+                envelope_sha256=canonical_sha256({"task": "lease-api"}),
+                source_classification="created",
+                created_by_actor_class="user",
+                created_by_actor_id=user_id,
+            )
+        )
+        db.flush()
+        db.add(
+            WorkRun(
+                run_id="wrn-lease-api",
+                space_id=space_id,
+                project_id="wpr-lease-api",
+                task_head_id="wth-lease-api",
+                task_id="tsk-lease-api",
+                based_on_task_version=1,
+                task_revision_id="wtr-lease-api",
+                task_revision_digest=canonical_sha256({"task": "lease-api"}),
+                criterion_snapshot_digest=canonical_sha256(criteria),
+                revision=1,
+                version=1,
+                state="active",
+            )
+        )
+        db.flush()
+        head = db.get(WorkTaskHead, "wth-lease-api")
+        assert head is not None
+        head.current_run_id = "wrn-lease-api"
+        db.add(
+            WorkStep(
+                step_id="wst-lease-api",
+                space_id=space_id,
+                run_id="wrn-lease-api",
+                key="implement",
+                kind="implement",
+                title="Implement",
+                objective_markdown="Implement safely",
+                required_capabilities_json='["code","git"]',
+                authority_policy_json='{"ceiling":"write_workspace"}',
+                execution_state="not_started",
+            )
+        )
+        db.add(
+            AgentProfile(
+                profile_id="apf-lease-api",
+                space_id=space_id,
+                display_name="Codex API Builder",
+                owner_type="space",
+                provider="codex",
+                worker_selector_json='{"worker_ids":["worker-lease-api"]}',
+                capabilities_json='["code","git"]',
+                allowed_roles_json='["implementer"]',
+                max_concurrency=1,
+                cost_priority=10,
+                status="ready",
+                created_by=user_id,
+            )
+        )
+        db.commit()
 
 
 def _profile_payload(*, mutation_id: str, name: str, provider: str) -> dict[str, object]:
@@ -394,3 +540,72 @@ def test_project_grant_is_tenant_scoped_and_idempotent(
     )
     assert foreign_subject.status_code == 404
     assert foreign_subject.json()["detail"]["code"] == "PROJECT_GRANT_SUBJECT_NOT_FOUND"
+
+
+def test_step_lease_api_acquires_lists_replays_and_revokes(
+    agent_pool_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(agent_pool_client)
+    headers = auth_headers(auth)
+    _seed_leasable_step(
+        agent_pool_client, auth["space"]["space_id"], auth["user"]["id"]
+    )
+    payload = {
+        "mutation_id": "mut-lease-api-acquire",
+        "expected_version": 1,
+        "attempt_number": 1,
+        "profile_id": "apf-lease-api",
+        "worker_id": "worker-lease-api",
+        "runtime_id": "rtm-lease-api",
+        "runtime_generation": 3,
+        "role": "implementer",
+        "lease_ttl_seconds": 300,
+        "handoff_id": None,
+        "observed_handoff_sha256": None,
+    }
+    created = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=payload,
+    )
+    assert created.status_code == 200, created.text
+    replay = agent_pool_client.post(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases",
+        headers=headers,
+        json=payload,
+    )
+    assert replay.status_code == 200
+    assert replay.json() == created.json()
+    assert created.json()["schema"] == "orchestration.work-step-lease.v1"
+    assert created.json()["runtime_generation"] == 3
+
+    listed = agent_pool_client.get(
+        "/api/orchestration/v1/work-steps/wst-lease-api/leases", headers=headers
+    )
+    assert listed.status_code == 200
+    assert listed.json()["items"] == [created.json()]
+
+    revoked = agent_pool_client.post(
+        f"/api/orchestration/v1/work-step-leases/{created.json()['lease_id']}/revoke",
+        headers=headers,
+        json={
+            "mutation_id": "mut-lease-api-revoke",
+            "expected_version": 1,
+            "reason": "operator_override",
+        },
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["state"] == "revoked"
+    assert revoked.json()["version"] == 2
+
+    stale = agent_pool_client.post(
+        f"/api/orchestration/v1/work-step-leases/{created.json()['lease_id']}/revoke",
+        headers=headers,
+        json={
+            "mutation_id": "mut-lease-api-stale",
+            "expected_version": 1,
+            "reason": "stale",
+        },
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "STEP_LEASE_STALE_LEASE_VERSION"

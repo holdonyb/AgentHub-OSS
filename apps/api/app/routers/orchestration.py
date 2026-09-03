@@ -12,6 +12,13 @@ from app.agent_pool_service import (
     assignment_payload,
 )
 from app.core.deps import ROLE_RANK, Actor, DbSession, require_min_role
+from app.orchestration_service import (
+    AcquireWorkStepLeaseCommand,
+    OrchestrationServiceError,
+    ReassignWorkStepLeaseCommand,
+    RevokeWorkStepLeaseCommand,
+    WorkStepLeaseService,
+)
 
 
 router = APIRouter(prefix="/api/orchestration/v1", tags=["orchestration-v1"])
@@ -104,6 +111,43 @@ class AssignmentExplainIn(OrchestrationStrictModel):
     preferred_providers: list[Provider] = Field(default_factory=list, max_length=3)
 
 
+class WorkStepLeaseAcquireIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    attempt_number: int = Field(ge=1)
+    profile_id: str = Field(min_length=1, max_length=64)
+    worker_id: str = Field(min_length=1, max_length=160)
+    runtime_id: str = Field(min_length=1, max_length=64)
+    runtime_generation: int = Field(ge=1)
+    role: AgentRole
+    lease_ttl_seconds: int = Field(ge=1, le=86_400)
+    handoff_id: str | None = Field(default=None, min_length=1, max_length=64)
+    observed_handoff_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
+    )
+
+
+class WorkStepLeaseRevokeIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=120)
+
+
+class WorkStepLeaseReassignIn(OrchestrationStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    expected_step_version: int = Field(ge=1)
+    profile_id: str = Field(min_length=1, max_length=64)
+    worker_id: str = Field(min_length=1, max_length=160)
+    runtime_id: str = Field(min_length=1, max_length=64)
+    runtime_generation: int = Field(ge=1)
+    role: AgentRole
+    lease_ttl_seconds: int = Field(ge=1, le=86_400)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    observed_handoff_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field(min_length=1, max_length=120)
+
+
 _CONFLICT_CODES = {
     "AGENT_PROFILE_STALE_VERSION",
     "AGENT_GRANT_STALE_VERSION",
@@ -111,6 +155,12 @@ _CONFLICT_CODES = {
     "AGENT_GRANT_ALREADY_EXISTS",
     "PROJECT_GRANT_ALREADY_EXISTS",
     "ORCHESTRATION_MUTATION_ID_REUSED",
+    "STEP_LEASE_STALE_VERSION",
+    "STEP_LEASE_STALE_LEASE_VERSION",
+    "STEP_LEASE_ATTEMPT_EXISTS",
+    "STEP_LEASE_NOT_ACTIVE",
+    "STEP_LEASE_CAPACITY_EXHAUSTED",
+    "STEP_LEASE_WORKER_UNAVAILABLE",
 }
 _NOT_FOUND_CODES = {
     "AGENT_PROFILE_NOT_FOUND",
@@ -118,8 +168,13 @@ _NOT_FOUND_CODES = {
     "PROJECT_NOT_FOUND",
     "WORK_NOT_FOUND",
     "PROJECT_GRANT_SUBJECT_NOT_FOUND",
+    "STEP_LEASE_STEP_NOT_FOUND",
+    "STEP_LEASE_NOT_FOUND",
 }
-_FORBIDDEN_CODES = {"AGENT_PROFILE_MANAGE_FORBIDDEN"}
+_FORBIDDEN_CODES = {
+    "AGENT_PROFILE_MANAGE_FORBIDDEN",
+    "STEP_LEASE_AGENT_NOT_AUTHORIZED",
+}
 
 
 def _raise_service_error(error: AgentPoolServiceError) -> None:
@@ -146,6 +201,23 @@ def _raise_service_error(error: AgentPoolServiceError) -> None:
     raise HTTPException(
         status_code=status,
         detail={"message": messages.get(code, "Orchestration request rejected"), "code": code},
+    ) from error
+
+
+def _raise_lease_service_error(error: OrchestrationServiceError) -> None:
+    code = str(error)
+    status = (
+        409
+        if code in _CONFLICT_CODES
+        else 404
+        if code in _NOT_FOUND_CODES
+        else 403
+        if code in _FORBIDDEN_CODES
+        else 422
+    )
+    raise HTTPException(
+        status_code=status,
+        detail={"message": "Work Step lease request rejected", "code": code},
     ) from error
 
 
@@ -369,6 +441,119 @@ def explain_project_assignment(
         return assignment_payload(explanation)
     except AgentPoolServiceError as error:
         _raise_service_error(error)
+
+
+@router.get("/work-steps/{step_id}/leases")
+def list_work_step_leases(
+    step_id: str,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    assert actor.space_id is not None
+    try:
+        return {
+            "schema": "orchestration.work-step-lease-list.v1",
+            "items": [
+                item.payload()
+                for item in WorkStepLeaseService(db).list_leases(
+                    space_id=actor.space_id, step_id=step_id
+                )
+            ],
+        }
+    except OrchestrationServiceError as error:
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-steps/{step_id}/leases")
+def acquire_work_step_lease(
+    step_id: str,
+    payload: WorkStepLeaseAcquireIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        result = WorkStepLeaseService(db).acquire(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            command=AcquireWorkStepLeaseCommand(
+                mutation_id=payload.mutation_id,
+                step_id=step_id,
+                expected_step_version=payload.expected_version,
+                attempt_number=payload.attempt_number,
+                profile_id=payload.profile_id,
+                worker_id=payload.worker_id,
+                runtime_id=payload.runtime_id,
+                runtime_generation=payload.runtime_generation,
+                role=payload.role,
+                lease_ttl_seconds=payload.lease_ttl_seconds,
+                handoff_id=payload.handoff_id,
+                observed_handoff_sha256=payload.observed_handoff_sha256,
+            ),
+        )
+        return result.payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-step-leases/{lease_id}/revoke")
+def revoke_work_step_lease(
+    lease_id: str,
+    payload: WorkStepLeaseRevokeIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        result = WorkStepLeaseService(db).revoke(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            lease_id=lease_id,
+            command=RevokeWorkStepLeaseCommand(
+                mutation_id=payload.mutation_id,
+                expected_version=payload.expected_version,
+                reason=payload.reason,
+            ),
+        )
+        return result.payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
+        _raise_lease_service_error(error)
+
+
+@router.post("/work-step-leases/{lease_id}/reassign")
+def reassign_work_step_lease(
+    lease_id: str,
+    payload: WorkStepLeaseReassignIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        result = WorkStepLeaseService(db).reassign(
+            space_id=actor.space_id,
+            actor_id=actor.user.id,
+            lease_id=lease_id,
+            command=ReassignWorkStepLeaseCommand(
+                mutation_id=payload.mutation_id,
+                expected_version=payload.expected_version,
+                expected_step_version=payload.expected_step_version,
+                profile_id=payload.profile_id,
+                worker_id=payload.worker_id,
+                runtime_id=payload.runtime_id,
+                runtime_generation=payload.runtime_generation,
+                role=payload.role,
+                lease_ttl_seconds=payload.lease_ttl_seconds,
+                handoff_id=payload.handoff_id,
+                observed_handoff_sha256=payload.observed_handoff_sha256,
+                reason=payload.reason,
+            ),
+        )
+        return result.payload()
+    except OrchestrationServiceError as error:
+        db.rollback()
+        _raise_lease_service_error(error)
 
 
 __all__ = ["router"]

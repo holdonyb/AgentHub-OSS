@@ -1976,6 +1976,97 @@ class AgentGrant(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class WorkStepLease(Base):
+    __tablename__ = "work_step_leases"
+    __table_args__ = (
+        CheckConstraint("attempt_number >= 1", name="ck_work_step_leases_attempt"),
+        CheckConstraint("lease_epoch >= 1", name="ck_work_step_leases_epoch"),
+        CheckConstraint("runtime_generation >= 1", name="ck_work_step_leases_generation"),
+        CheckConstraint("version >= 1", name="ck_work_step_leases_version"),
+        CheckConstraint(
+            "state IN ('active', 'released', 'expired', 'revoked')",
+            name="ck_work_step_leases_state",
+        ),
+        CheckConstraint(
+            "(handoff_id IS NULL AND handoff_sha256 IS NULL) OR "
+            "(handoff_id IS NOT NULL AND length(handoff_sha256) = 64)",
+            name="ck_work_step_leases_handoff",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "run_id", "step_id"],
+            ["work_steps.space_id", "work_steps.run_id", "work_steps.step_id"],
+            name="fk_work_step_leases_step",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "profile_id"],
+            ["agent_profiles.space_id", "agent_profiles.profile_id"],
+            name="fk_work_step_leases_profile",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "worker_id"],
+            ["workers.space_id", "workers.worker_id"],
+            name="fk_work_step_leases_worker",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "handoff_id"],
+            ["work_handoffs.space_id", "work_handoffs.handoff_id"],
+            name="fk_work_step_leases_handoff",
+        ),
+        Index(
+            "uq_work_step_leases_space_lease", "space_id", "lease_id", unique=True
+        ),
+        Index(
+            "uq_work_step_leases_attempt",
+            "space_id",
+            "step_id",
+            "attempt_number",
+            unique=True,
+        ),
+        Index(
+            "uq_work_step_leases_epoch",
+            "space_id",
+            "step_id",
+            "lease_epoch",
+            unique=True,
+        ),
+        Index(
+            "ix_work_step_leases_profile_active",
+            "space_id",
+            "profile_id",
+            "state",
+            "expires_at",
+        ),
+    )
+
+    lease_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: new_id("wsl")
+    )
+    space_id: Mapped[str] = mapped_column(
+        ForeignKey("spaces.space_id"), nullable=False, index=True
+    )
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    runtime_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_instances.runtime_id"), nullable=False
+    )
+    runtime_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    lease_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    acquired_step_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    resulting_step_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    handoff_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    handoff_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    terminal_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class WorkAdoptionRun(Base):
     __tablename__ = "work_adoption_runs"
     __table_args__ = (
