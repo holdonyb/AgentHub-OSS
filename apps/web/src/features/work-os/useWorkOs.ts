@@ -17,7 +17,7 @@ export interface WorkOsDataState {
   detailLoading: boolean;
   detailError: Error | null;
   selectWork: (taskHeadId: string | null) => void;
-  retryInbox: () => void;
+  retryInbox: (preferredTaskHeadId?: string) => void;
   retryDetail: () => void;
 }
 
@@ -44,17 +44,25 @@ export function useWorkOs({ spaceId, lens }: UseWorkOsOptions): WorkOsDataState 
   const [detailRetry, setDetailRetry] = useState(0);
   const inboxGeneration = useRef(0);
   const detailGeneration = useRef(0);
+  const previousScope = useRef({ spaceId, lens });
+  const preferredSelection = useRef<{ spaceId: string; taskHeadId: string } | null>(null);
 
   useEffect(() => {
     const generation = ++inboxGeneration.current;
     const controller = new AbortController();
-    setInbox(null);
+    const scopeChanged = previousScope.current.spaceId !== spaceId || previousScope.current.lens !== lens;
+    if (previousScope.current.spaceId !== spaceId) preferredSelection.current = null;
+    previousScope.current = { spaceId, lens };
+    const preferred = preferredSelection.current?.spaceId === spaceId ? preferredSelection.current.taskHeadId : null;
+    if (scopeChanged) {
+      setInbox(null);
+      setSelectedTaskHeadId(preferred);
+      setDetail(null);
+      setDetailError(null);
+      setDetailLoading(false);
+    }
     setInboxError(null);
     setInboxLoading(Boolean(spaceId));
-    setSelectedTaskHeadId(null);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(false);
 
     if (!spaceId) return () => controller.abort();
 
@@ -63,7 +71,9 @@ export function useWorkOs({ spaceId, lens }: UseWorkOsOptions): WorkOsDataState 
       .then((payload) => {
         if (controller.signal.aborted || generation !== inboxGeneration.current) return;
         setInbox(payload);
-        setSelectedTaskHeadId(payload.items[0]?.task_head_id ?? null);
+        setSelectedTaskHeadId((current) => preferred
+          ?? (payload.items.some((item) => item.task_head_id === current) ? current : payload.items[0]?.task_head_id ?? null));
+        if (preferredSelection.current?.taskHeadId === preferred) preferredSelection.current = null;
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || generation !== inboxGeneration.current) return;
@@ -109,7 +119,13 @@ export function useWorkOs({ spaceId, lens }: UseWorkOsOptions): WorkOsDataState 
   const selectWork = useCallback((taskHeadId: string | null) => {
     setSelectedTaskHeadId(taskHeadId);
   }, []);
-  const retryInbox = useCallback(() => setInboxRetry((value) => value + 1), []);
+  const retryInbox = useCallback((preferredTaskHeadId?: string) => {
+    if (preferredTaskHeadId) {
+      preferredSelection.current = { spaceId, taskHeadId: preferredTaskHeadId };
+      setSelectedTaskHeadId(preferredTaskHeadId);
+    }
+    setInboxRetry((value) => value + 1);
+  }, [spaceId]);
   const retryDetail = useCallback(() => setDetailRetry((value) => value + 1), []);
 
   return {

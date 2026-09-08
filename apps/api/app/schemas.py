@@ -154,6 +154,15 @@ class WorkProjectCreateIn(WorkGraphStrictModel):
     description_markdown: str = Field(default="", max_length=64 * 1024)
 
 
+class WorkTaskCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=240)
+    brief_markdown: str = Field(min_length=1, max_length=64 * 1024)
+    acceptance_criteria: list[str] = Field(min_length=1, max_length=64)
+
+
 class WorkProjectUpdateIn(WorkGraphStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     expected_version: int = Field(ge=1)

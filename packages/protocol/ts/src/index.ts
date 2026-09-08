@@ -451,6 +451,25 @@ export interface WorkProjectV2 {
   archived: boolean;
 }
 
+export interface WorkTaskCreateV2 {
+  mutation_id: string;
+  project_id: string;
+  /** The selected project's graph_version. Creation never starts execution. */
+  expected_version: number;
+  title: string;
+  brief_markdown: string;
+  acceptance_criteria: string[];
+}
+
+export interface WorkTaskCreatedV2 {
+  schema: 'work-graph.task-created.v2';
+  task_head_id: string;
+  task_id: string;
+  task_revision_id: string;
+  version: number;
+  graph_version: number;
+}
+
 export interface WorkTaskHeadV2 {
   task_head_id: string;
   task_id: string;

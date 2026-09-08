@@ -153,6 +153,43 @@ class CreateWorkProjectCommand:
 
 
 @dataclass(frozen=True)
+class CreateWorkTaskCommand:
+    mutation_id: str
+    project_id: str
+    expected_version: int
+    title: str
+    brief_markdown: str
+    acceptance_criteria: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.project_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_PROJECT")
+        if type(self.expected_version) is not int or self.expected_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if (
+            not _is_bounded_utf8(self.title, 240) or not self.title.strip()
+            or not _is_bounded_utf8(self.brief_markdown, 64 * 1024)
+            or not self.brief_markdown.strip()
+            or not isinstance(self.acceptance_criteria, tuple)
+            or not 1 <= len(self.acceptance_criteria) <= 64
+            or any(not _is_bounded_utf8(item, 4096) or not item.strip()
+                   for item in self.acceptance_criteria)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_TASK")
+        _canonical_json(self.to_canonical_request(), 64 * 1024)
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.create-task.v1", "project_id": self.project_id,
+            "expected_version": self.expected_version, "title": self.title,
+            "brief_markdown": self.brief_markdown,
+            "acceptance_criteria": list(self.acceptance_criteria),
+        }
+
+
+@dataclass(frozen=True)
 class UpdateWorkProjectCommand:
     mutation_id: str
     project_id: str
@@ -1098,6 +1135,33 @@ class WorkProjectResult:
 
 
 @dataclass(frozen=True)
+class WorkTaskCreateResult:
+    task_head_id: str
+    task_id: str
+    task_revision_id: str
+    version: int
+    graph_version: int
+
+    def to_receipt_response(self) -> dict[str, object]:
+        return {"schema": "work-graph.task-created.v2", **self.__dict__}
+
+    @classmethod
+    def from_receipt_response(cls, value: object) -> "WorkTaskCreateResult":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema", "task_head_id", "task_id", "task_revision_id", "version", "graph_version"}
+            or value.get("schema") != "work-graph.task-created.v2"
+            or any(not _is_bounded_utf8(value.get(key), 64)
+                   for key in ("task_head_id", "task_id", "task_revision_id"))
+            or any(type(value.get(key)) is not int or value[key] < 1
+                   for key in ("version", "graph_version"))
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_RECEIPT_INVALID")
+        return cls(value["task_head_id"], value["task_id"], value["task_revision_id"],
+                   value["version"], value["graph_version"])
+
+
+@dataclass(frozen=True)
 class WorkAdoptionStartResult:
     adoption_run_id: str
     project_id: str
@@ -1566,6 +1630,64 @@ class WorkGraphService:
             event_type="work_graph.project.created",
             payload={"project_id": project.project_id, "version": project.version},
         )
+        return result
+
+    def create_task(
+        self, actor: WorkGraphActor, command: CreateWorkTaskCommand
+    ) -> WorkTaskCreateResult:
+        if actor.actor_class != "user":
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+        replay = self._load_receipt(actor, command.mutation_id)
+        if replay is not None:
+            self._require_exact_replay(replay, actor=actor, operation="create_task", request_sha256=request_sha256)
+            return WorkTaskCreateResult.from_receipt_response(json.loads(replay.response_json))
+
+        self._require_mutable_project(actor, command.project_id)
+        project = self._acquire_graph_revision(
+            actor, project_id=command.project_id, expected_graph_version=command.expected_version,
+        )
+        count = self.db.scalar(select(func.count()).select_from(WorkTaskHead).where(
+            WorkTaskHead.space_id == actor.space_id, WorkTaskHead.project_id == command.project_id,
+        ))
+        if count >= self.limits.max_tasks_per_project:
+            raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+        task_id, head_id, revision_id = new_id("tsk"), new_id("wth"), new_id("wtr")
+        criteria = [
+            {"key": f"criterion-{index}", "text": text, "verification_contract": "manual_review"}
+            for index, text in enumerate(command.acceptance_criteria, start=1)
+        ]
+        now = utcnow()
+        self.db.add(AgentTask(
+            task_id=task_id, space_id=actor.space_id, title=command.title,
+            brief_markdown=command.brief_markdown,
+            success_criteria_markdown="\n".join(f"- {text}" for text in command.acceptance_criteria),
+            status="draft", created_by=actor.actor_id, created_at=now, updated_at=now,
+        ))
+        self.db.add(WorkTaskHead(
+            task_head_id=head_id, space_id=actor.space_id, project_id=command.project_id,
+            task_id=task_id, current_task_revision_id=revision_id,
+            compat_source_updated_at=now, compat_projected_at=now,
+        ))
+        self.db.add(WorkTaskRevision(
+            task_revision_id=revision_id, space_id=actor.space_id, task_head_id=head_id,
+            project_id=command.project_id, task_id=task_id, revision_number=1,
+            canonical_title=command.title, canonical_brief_markdown=command.brief_markdown,
+            acceptance_criteria_json=json.dumps(criteria, ensure_ascii=False, separators=(",", ":")),
+            criterion_schema_version=1, criterion_digest=canonical_sha256(criteria),
+            envelope_sha256=canonical_sha256({"title": command.title, "brief": command.brief_markdown, "criteria": criteria}),
+            source_classification="created", created_by_actor_class=actor.actor_class,
+            created_by_actor_id=actor.actor_id,
+        ))
+        self.db.flush()
+        result = WorkTaskCreateResult(head_id, task_id, revision_id, 1, project.graph_version)
+        self._store_receipt(actor=actor, mutation_id=command.mutation_id, operation="create_task",
+                            request_sha256=request_sha256, result=result, target_type="task")
+        write_event(self.db, space_id=actor.space_id, actor_type=actor.actor_class,
+                    actor_id=actor.actor_id, source_type="work_task", source_id=head_id,
+                    event_type="work_graph.task.created",
+                    payload={"task_head_id": head_id, "project_id": command.project_id,
+                             "version": 1, "criterion_digest": canonical_sha256(criteria)})
         return result
 
     def update_project(
@@ -4397,7 +4519,7 @@ class WorkGraphService:
             | WorkTaskRelationResult | WorkRunResult | WorkExecutionResult
             | WorkCheckpointResult | WorkHandoffResult | WorkHandoffReceiptResult
             | WorkArtifactEvidenceResult | WorkArtifactVerificationResult
-            | WorkReviewResult
+            | WorkReviewResult | WorkTaskCreateResult
         ),
         target_type: str,
     ) -> None:
@@ -4421,7 +4543,9 @@ class WorkGraphService:
                 http_status=200,
                 target_type=target_type,
                 target_id=(
-                    result.project_id
+                    result.task_head_id
+                    if isinstance(result, WorkTaskCreateResult)
+                    else result.project_id
                     if isinstance(result, WorkProjectResult)
                     else result.relation_id
                     if isinstance(result, WorkTaskRelationResult)
@@ -4445,7 +4569,7 @@ class WorkGraphService:
                 ),
                 target_version=(
                     result.version
-                    if isinstance(result, WorkProjectResult)
+                    if isinstance(result, (WorkProjectResult, WorkTaskCreateResult))
                     else result.graph_version
                     if isinstance(result, WorkTaskRelationResult)
                     else result.version

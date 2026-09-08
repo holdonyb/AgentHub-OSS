@@ -24,6 +24,7 @@ import {
   OctagonX,
   Pause,
   Play,
+  Plus,
   Rocket,
   RotateCcw,
   Search,
@@ -36,6 +37,8 @@ import {
 
 import { pickLocale, type LocaleCode } from '../../i18n';
 import { WorkCanvas } from './WorkCanvas';
+import { CreateWorkDialog } from './CreateWorkDialog';
+import { WorkContractSummary } from './WorkContractSummary';
 import { attentionLabel, buildCriterionEvidence, orderSteps, shortHash } from './workOsModel';
 import { useWorkOs } from './useWorkOs';
 import {
@@ -60,6 +63,7 @@ interface WorkOsShellProps {
   csrfToken?: string;
   orchestrationEnabled?: boolean;
   orchestrationWritable?: boolean;
+  workGraphWritable?: boolean;
 }
 
 const lensOrder: WorkInboxLens[] = ['my_work', 'needs_attention', 'needs_review', 'team_queue'];
@@ -188,11 +192,15 @@ function WorkQueue({
   lens,
   data,
   onOpenWork,
+  onCreate,
+  compact,
 }: {
   locale: LocaleCode;
   lens: WorkInboxLens;
   data: ReturnType<typeof useWorkOs>;
   onOpenWork?: (taskHeadId: string) => void;
+  onCreate?: () => void;
+  compact: boolean;
 }) {
   return (
     <aside className="work-os-queue" aria-label={pickLocale(locale, '工作队列', 'Work queue', '工作佇列')}>
@@ -201,9 +209,9 @@ function WorkQueue({
           <span>{pickLocale(locale, '当前视图', 'Current view', '目前檢視')}</span>
           <h2>{lensLabel(lens, locale)}</h2>
         </div>
-        <button type="button" aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} disabled>
+        {compact && onCreate ? <button type="button" onClick={onCreate} aria-label={pickLocale(locale, '新建工作', 'Create Work', '建立工作')}><Plus aria-hidden="true" /></button> : <button type="button" aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} disabled>
           <Search aria-hidden="true" />
-        </button>
+        </button>}
       </header>
       {data.inboxLoading ? (
         <div className="work-os-state" role="status">
@@ -215,13 +223,19 @@ function WorkQueue({
         <div className="work-os-state is-error" role="alert">
           <CircleAlert aria-hidden="true" />
           <strong>{pickLocale(locale, '无法载入工作。当前选择没有变化。', 'Work could not be loaded. Your current selection is unchanged.', '無法載入工作。目前選擇沒有變化。')}</strong>
-          <button type="button" onClick={data.retryInbox}>{pickLocale(locale, '重试', 'Try again', '重試')}</button>
+          <button type="button" onClick={() => data.retryInbox()}>{pickLocale(locale, '重试', 'Try again', '重試')}</button>
         </div>
       ) : data.inbox && data.inbox.items.length === 0 ? (
         <div className="work-os-state">
           <CheckCircle2 aria-hidden="true" />
-          <strong>{pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
-          <span>{pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
+          {data.inbox.counts.team_queue === 0 && onCreate ? <>
+            <strong>{pickLocale(locale, '从一项明确的工作开始', 'Start with a clear outcome', '從一項明確的工作開始')}</strong>
+            <span>{pickLocale(locale, '写下目标和验收条件，建立第一项工作。', 'Define the objective and acceptance criteria for your first Work.', '寫下目標和驗收條件，建立第一項工作。')}</span>
+            <button type="button" className="work-os-create-button" onClick={onCreate}>{pickLocale(locale, '创建第一项工作', 'Create your first Work', '建立第一項工作')}</button>
+          </> : <>
+            <strong>{pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
+            <span>{pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
+          </>}
         </div>
       ) : (
         <div className="work-os-queue__items">
@@ -699,7 +713,8 @@ function EvidencePack({ detail, locale }: { detail: WorkTaskDetailV2; locale: Lo
   );
 }
 
-export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false }: WorkOsShellProps) {
+export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, workGraphWritable = false }: WorkOsShellProps) {
+  const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [lens, setLens] = useState<WorkInboxLens>('my_work');
   const [view, setView] = useState<WorkView>('overview');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
@@ -707,6 +722,8 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
   const data = useWorkOs({ spaceId, lens });
   const compact = useCompactLayout(compactOverride);
+  const contractOnly = Boolean(data.detail && !data.detail.steps.length
+    && !data.detail.task.current_run_id && data.detail.task.execution_state === 'not_started');
 
   useEffect(() => {
     setSelectedStepId(data.detail?.steps[0]?.step_id ?? null);
@@ -747,7 +764,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   return (
     <div className={`work-os-shell${compact ? ' is-compact' : ''}${compact && mobilePane === 'list' ? ' is-mobile-list' : ''}${view === 'canvas' ? ' is-canvas-view' : ''}`}>
       <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions} />
-      <WorkQueue locale={locale} lens={lens} data={data} onOpenWork={() => setMobilePane('detail')} />
+      <WorkQueue locale={locale} lens={lens} data={data} compact={compact} onCreate={workGraphWritable ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
       <main className="work-os-main">
         <header className="work-os-topbar">
           {compact ? (
@@ -767,7 +784,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               <small>{pickLocale(locale, `空间 · ${spaceName}`, `Space · ${spaceName}`, `空間 · ${spaceName}`)}</small>
             </span>
           </div>
-          {data.detail ? (
+          {data.detail && data.detail.steps.length > 0 ? (
             <div className="work-os-command">
               <Network aria-hidden="true" />
               <input
@@ -781,6 +798,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               </button>
             </div>
           ) : null}
+          {workGraphWritable && !compact ? <button type="button" className="work-os-create-button" onClick={() => setCreatingSpaceId(spaceId)}><Plus aria-hidden="true" />{pickLocale(locale, '新建工作', 'Create Work', '建立工作')}</button> : null}
         </header>
         {command.trim() ? (
           <div className="work-os-command__status" role="status">
@@ -807,19 +825,32 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
                 </button>
               ))}
             </div>
-            <div className="work-os-workspace">
+            <div className={`work-os-workspace${contractOnly ? ' is-contract-only' : ''}`}>
               <section className="work-os-stage">
-                {view === 'overview' ? <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
+                {view === 'overview' ? contractOnly ? <WorkContractSummary detail={data.detail} locale={locale} /> : <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
                 {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} /> : null}
                 {view === 'evidence' ? <EvidencePack detail={data.detail} locale={locale} /> : null}
               </section>
-              <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable} />
+              {!contractOnly ? <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable} /> : null}
             </div>
           </>
+        ) : workGraphWritable && data.inbox?.counts.team_queue === 0 ? (
+          <div className="work-os-detail-state"><BriefcaseBusiness /><strong>{pickLocale(locale, '还没有工作', 'No Work yet', '還沒有工作')}</strong><span>{pickLocale(locale, '先填写项目、目标和验收条件。', 'Start with a project, objective and acceptance criteria.', '先填寫項目、目標和驗收條件。')}</span><button type="button" className="work-os-create-button" onClick={() => setCreatingSpaceId(spaceId)}>{pickLocale(locale, '开始创建', 'Get started', '開始建立')}</button></div>
         ) : (
           <div className="work-os-detail-state"><LayoutDashboard /><strong>{pickLocale(locale, '从队列中选择一项工作。', 'Select a Work item from the queue.', '從佇列中選擇一項工作。')}</strong><span>{pickLocale(locale, '目标、执行路径和证据会显示在这里。', 'Its objective, execution path, and evidence will appear here.', '目標、執行路徑和證據會顯示在這裡。')}</span></div>
         )}
       </main>
+      {workGraphWritable && creatingSpaceId === spaceId ? <CreateWorkDialog
+        key={spaceId} spaceId={spaceId} locale={locale} csrfToken={csrfToken}
+        onClose={() => setCreatingSpaceId(null)}
+        onCreated={(created) => {
+          setCreatingSpaceId(null);
+          setLens('my_work');
+          setView('overview');
+          setMobilePane('detail');
+          data.retryInbox(created.task_head_id);
+        }}
+      /> : null}
     </div>
   );
 }

@@ -7348,10 +7348,12 @@ function App() {
         workOsAvailable && activeSpace ? (
           <Suspense fallback={<div className="work-os-detail-state" role="status">{pickLocale(locale, '正在打开工作空间…', 'Opening the Work workspace…', '正在開啟工作空間…')}</div>}>
             <WorkOsShell
+              key={activeSpace.space_id}
               spaceId={activeSpace.space_id}
               spaceName={activeSpace.name}
               locale={locale}
               csrfToken={csrfToken}
+              workGraphWritable={Boolean(settings.features?.work_graph_v2_canonical_writes_enabled && canOperate(user))}
               orchestrationEnabled={Boolean(settings.features?.orchestration_v1_api_enabled)}
               orchestrationWritable={Boolean(settings.features?.orchestration_v1_writes_enabled)}
               onOpenSessions={() => setAppMode('session')}

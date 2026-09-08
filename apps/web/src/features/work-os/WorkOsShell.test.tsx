@@ -17,14 +17,66 @@ import {
   type RunOrchestrationState,
 } from './useRunOrchestration';
 import { WorkOsShell } from './WorkOsShell';
+import { apiGet, apiPost } from '../../api';
 
 vi.mock('./useWorkOs', () => ({ useWorkOs: vi.fn() }));
 vi.mock('./useStepOrchestration', () => ({ useStepOrchestration: vi.fn() }));
 vi.mock('./useRunOrchestration', () => ({ useRunOrchestration: vi.fn() }));
+vi.mock('../../api', () => ({ apiGet: vi.fn(), apiPost: vi.fn() }));
 
 const mockedUseWorkOs = vi.mocked(useWorkOs);
 const mockedUseStepOrchestration = vi.mocked(useStepOrchestration);
 const mockedUseRunOrchestration = vi.mocked(useRunOrchestration);
+
+describe('Work creation entry', () => {
+  it('shows the saved contract instead of empty execution controls before a plan exists', () => {
+    const detail = workDetail();
+    detail.task.current_run_id = null;
+    detail.task.execution_state = 'not_started';
+    detail.runs = []; detail.steps = []; detail.executions = [];
+    mockedUseWorkOs.mockReturnValue(dataState({ detail }));
+    mockedUseStepOrchestration.mockReturnValue(orchestrationState());
+    mockedUseRunOrchestration.mockReturnValue({ readiness: null } as RunOrchestrationState);
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" />);
+    expect(screen.getByRole('heading', { name: 'Acceptance criteria' })).toBeInTheDocument();
+    expect(screen.getByText('The canonical DAG is visible')).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: 'Command Work' })).not.toBeInTheDocument();
+    expect(screen.queryByText('0/0')).not.toBeInTheDocument();
+    expect(screen.queryByRole('complementary', { name: 'Step Inspector' })).not.toBeInTheDocument();
+  });
+  it('opens the form and returns to My Work with the saved contract selected', async () => {
+    const state = dataState();
+    mockedUseWorkOs.mockReturnValue(state);
+    mockedUseStepOrchestration.mockReturnValue(orchestrationState());
+    mockedUseRunOrchestration.mockReturnValue({ readiness: null } as RunOrchestrationState);
+    vi.mocked(apiGet).mockResolvedValue({ items: [{ project_id: 'p1', name: 'AgentHub', graph_version: 2, archived: false }] });
+    vi.mocked(apiPost).mockResolvedValue({ task_head_id: 'new-work' });
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" workGraphWritable csrfToken="csrf" />);
+    fireEvent.click(screen.getByRole('button', { name: /Needs review/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Work' }));
+    const dialog = screen.getByRole('dialog');
+    await screen.findByRole('option', { name: 'AgentHub' });
+    fireEvent.change(within(dialog).getByLabelText('Title'), { target: { value: 'New delivery' } });
+    fireEvent.change(within(dialog).getByLabelText('Objective'), { target: { value: 'Complete the change' } });
+    fireEvent.change(within(dialog).getByLabelText('Acceptance criteria'), { target: { value: 'Tests pass' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create Work' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(state.retryInbox).toHaveBeenCalledWith('new-work');
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work' });
+  });
+
+  it('offers a first Work action in the mobile empty queue only when writes are enabled', () => {
+    const empty = { ...inbox(), items: [], counts: { my_work: 0, needs_attention: 0, needs_review: 0, team_queue: 0 } };
+    mockedUseWorkOs.mockReturnValue(dataState({ inbox: empty, detail: null }));
+    mockedUseStepOrchestration.mockReturnValue(orchestrationState());
+    mockedUseRunOrchestration.mockReturnValue({ readiness: null } as RunOrchestrationState);
+    const { rerender } = render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" compact />);
+    expect(screen.queryByRole('button', { name: 'Create your first Work' })).not.toBeInTheDocument();
+    rerender(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" compact workGraphWritable />);
+    expect(within(screen.getByRole('complementary', { name: 'Work queue' })).getByRole('button', { name: 'Create your first Work' })).toBeInTheDocument();
+    expect(screen.queryByText('Select a Work item from the queue.')).not.toBeInTheDocument();
+  });
+});
 
 function workDetail(): WorkTaskDetailV2 {
   return {

@@ -46,6 +46,7 @@ from app.schemas import (
     WorkStepDependencyCreateIn,
     WorkStepTransitionIn,
     WorkTaskRelationCreateIn,
+    WorkTaskCreateIn,
     WorkTaskRelationDeleteIn,
     WorkVersionMutationIn,
 )
@@ -63,6 +64,7 @@ from app.work_graph_service import (
     CreateWorkProjectCommand,
     CreateWorkRunCommand,
     CreateWorkTaskRelationCommand,
+    CreateWorkTaskCommand,
     DeleteWorkTaskRelationCommand,
     DecideWorkReviewCommand,
     ProposeWorkCompletionCommand,
@@ -345,6 +347,29 @@ def create_project(
         db.rollback()
         _raise_domain_error(error)
     return _project_result_out(result)
+
+
+@router.post("/tasks")
+def create_work_task(
+    payload: WorkTaskCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_task(
+            _domain_actor(actor),
+            CreateWorkTaskCommand(
+                payload.mutation_id, payload.project_id, payload.expected_version,
+                payload.title, payload.brief_markdown, tuple(payload.acceptance_criteria),
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response()
 
 
 @router.get("/projects/{project_id}")

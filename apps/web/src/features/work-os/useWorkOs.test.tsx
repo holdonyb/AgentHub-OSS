@@ -72,7 +72,48 @@ function deferred<T>() {
 }
 
 describe('useWorkOs', () => {
-  beforeEach(() => mockedApiGet.mockReset());
+  beforeEach(() => { mockedApiGet.mockReset(); });
+
+  it('preserves the current Work during a same-Space inbox refresh', async () => {
+    const refreshed = deferred<WorkInboxV2>();
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox')
+      ? inbox('alpha', ['a', 'b']) : detail(url.endsWith('/b') ? 'b' : 'a'));
+    const { result } = renderHook(() => useWorkOs({ spaceId: 'alpha', lens: 'my_work' }));
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    act(() => result.current.selectWork('b'));
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('b'));
+    mockedApiGet.mockReturnValueOnce(refreshed.promise);
+    act(() => result.current.retryInbox());
+    expect(result.current.selectedTaskHeadId).toBe('b');
+    expect(result.current.detail?.task.task_head_id).toBe('b');
+    await act(async () => refreshed.resolve(inbox('alpha', ['a', 'b'])));
+    expect(result.current.selectedTaskHeadId).toBe('b');
+  });
+
+  it('selects a newly created Work when returning to My Work even with a truncated inbox', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox')
+      ? inbox('alpha', ['a']) : detail(url.split('/').at(-1)!));
+    const { result, rerender } = renderHook(
+      ({ lens }: { lens: 'my_work' | 'needs_review' }) => useWorkOs({ spaceId: 'alpha', lens }),
+      { initialProps: { lens: 'needs_review' } },
+    );
+    await waitFor(() => expect(result.current.selectedTaskHeadId).toBe('a'));
+    act(() => result.current.retryInbox('created'));
+    rerender({ lens: 'my_work' });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('created'));
+  });
+
+  it('falls back to the first visible Work when the previous selection disappears', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox')
+      ? inbox('alpha', ['a', 'b']) : detail(url.split('/').at(-1)!));
+    const { result } = renderHook(() => useWorkOs({ spaceId: 'alpha', lens: 'my_work' }));
+    await waitFor(() => expect(result.current.selectedTaskHeadId).toBe('a'));
+    act(() => result.current.selectWork('b'));
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('b'));
+    mockedApiGet.mockResolvedValueOnce(inbox('alpha', ['a']));
+    act(() => result.current.retryInbox());
+    await waitFor(() => expect(result.current.selectedTaskHeadId).toBe('a'));
+  });
 
   it('loads the active Space inbox, selects its first visible Work, then loads detail', async () => {
     mockedApiGet
