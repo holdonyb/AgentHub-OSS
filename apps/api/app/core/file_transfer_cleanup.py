@@ -8,6 +8,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.models import FileTransfer, utcnow
+from app.core.file_job_retention import prune_expired_file_job_bodies
 
 
 logger = logging.getLogger("agenthub.file-transfers")
@@ -55,10 +56,12 @@ def cleanup_expired_file_transfers(
 
 
 class FileTransferCleanupWorker:
-    def __init__(self, session_factory, *, interval_seconds: float, storage_dir: str | Path):
+    def __init__(self, session_factory, *, interval_seconds: float, storage_dir: str | Path,
+                 legacy_body_ttl_seconds: int = 86400):
         self._session_factory = session_factory
         self._interval_seconds = interval_seconds
         self._storage_dir = storage_dir
+        self._legacy_body_ttl_seconds = legacy_body_ttl_seconds
         self._stop_event = ThreadEvent()
         self._thread: Thread | None = None
 
@@ -69,6 +72,7 @@ class FileTransferCleanupWorker:
     def run_once(self) -> int:
         with self._session_factory() as db:
             count = cleanup_expired_file_transfers(db, storage_dir=self._storage_dir)
+            count += prune_expired_file_job_bodies(db, ttl_seconds=self._legacy_body_ttl_seconds)
             if count:
                 db.commit()
             return count

@@ -12,6 +12,25 @@ from app.services import event_out, job_summary_out
 router = APIRouter()
 
 
+def _events_out(db: DbSession, events: list[Event]) -> list[dict]:
+    # Old workers may have persisted arbitrary file error text in audit events.
+    # Apply this on reads too so an upgrade protects existing records.
+    ids = {event.source_id for event in events if event.source_type == "job"}
+    file_ids = {row.job_id for row in db.query(Job.job_id).filter(
+        Job.job_id.in_(ids), Job.kind.startswith("file_", autoescape=True),
+        Job.space_id.in_({event.space_id for event in events if event.space_id}),
+    ).all()} if ids else set()
+    results = []
+    for event in events:
+        result = event_out(event)
+        if event.source_type == "job" and event.source_id in file_ids:
+            payload = result["payload"] if isinstance(result["payload"], dict) else {}
+            result["payload"] = {key: value for key, value in payload.items()
+                                 if key in {"kind", "code", "worker_id", "workspace_root", "reveal_sensitive"}}
+        results.append(result)
+    return results
+
+
 @router.get("/api/events/slo-source")
 def reliability_slo_source(
     db: DbSession,
@@ -42,7 +61,7 @@ def reliability_slo_source(
         "generated_at": utcnow(),
         "event_count": len(events),
         "job_count": len(jobs),
-        "events": [event_out(event) for event in events],
+        "events": _events_out(db, events),
         "jobs": [job_summary_out(job) for job in jobs],
     }
 
@@ -50,5 +69,5 @@ def reliability_slo_source(
 @router.get("/api/events")
 def list_events(db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
     events = db.query(Event).filter(Event.space_id == actor.space_id).order_by(Event.created_at.desc()).limit(200).all()
-    return {"items": [event_out(event) for event in events]}
+    return {"items": _events_out(db, events)}
 

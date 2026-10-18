@@ -5,7 +5,7 @@ from datetime import timedelta
 import hashlib
 import hmac
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
@@ -13,11 +13,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.core.audit import write_event
-from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.deps import ROLE_RANK, Actor, DbSession, require_min_role, require_worker
 from app.core.file_transfer_cleanup import cleanup_expired_file_transfers, expire_file_transfer
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import secret_value_hash
-from app.models import FileTransfer, Job, Worker, utcnow
+from app.models import FileTransfer, Job, Space, SpaceMembership, User, Worker, utcnow
 from app.schemas import (
     WorkspaceFileCreateIn,
     WorkspaceFileListIn,
@@ -106,7 +106,8 @@ def _canonical_workspace_root(value: str) -> str:
     return normalized.rstrip("/") or "/"
 
 
-def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTargetIn) -> tuple[Worker, str]:
+def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTargetIn,
+                       *, allow_descendant: bool = False) -> tuple[Worker, str]:
     worker = (
         db.query(Worker)
         .filter(Worker.space_id == actor.space_id, Worker.worker_id == payload.worker_id)
@@ -128,6 +129,19 @@ def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTarget
         ),
         None,
     )
+    if canonical_root is None and allow_descendant:
+        path_type = PureWindowsPath if windows else PurePosixPath
+        requested_path = path_type(requested)
+        # PurePath containment preserves path segments but does not collapse '..'.
+        # Reject traversal rather than letting a lexical parent check authorize it.
+        if requested_path.is_absolute() and ".." not in requested_path.parts:
+            for root in roots:
+                if not isinstance(root, str):
+                    continue
+                registered = path_type(_normalized_workspace_root(root, windows=windows))
+                if registered.is_absolute() and ".." not in registered.parts and requested_path.is_relative_to(registered):
+                    canonical_root = _canonical_workspace_root(payload.workspace_root)
+                    break
     if canonical_root is None:
         raise HTTPException(
             status_code=403,
@@ -173,7 +187,7 @@ def _queue_file_job(
         },
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/workspaces/files/list")
@@ -671,6 +685,19 @@ def download_workspace_file_with_ticket(
             status_code=403,
             detail={"message": "Download ticket is invalid or expired", "code": "TRANSFER_TICKET_INVALID"},
         )
+    # Native download managers use a short-lived bearer ticket without cookies.
+    # Recheck the issuer's live authority so revocation takes effect immediately.
+    user = db.get(User, transfer.created_by)
+    space = db.get(Space, transfer.space_id) if transfer.space_id else None
+    membership = db.query(SpaceMembership).filter(
+        SpaceMembership.space_id == transfer.space_id,
+        SpaceMembership.user_id == transfer.created_by,
+    ).one_or_none()
+    if (user is None or not user.is_active or space is None or space.archived_at is not None
+            or membership is None or ROLE_RANK.get(membership.role, 0) < ROLE_RANK["operator"]):
+        raise HTTPException(status_code=403, detail={
+            "message": "Download ticket is invalid or expired", "code": "TRANSFER_TICKET_INVALID",
+        })
     return _transfer_content_response(transfer, range_header=range_header)
 
 

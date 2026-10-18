@@ -43,11 +43,10 @@ def test_login_is_rate_limited_and_cookie_mutations_require_csrf(client: TestCli
     assert limited.status_code == 429
 
     # A fresh client gets its own rate-limit bucket.
-    with TestClient(client.app) as browser:
+    with TestClient(client.app, client=("203.0.113.10", 50000)) as browser:
         login_payload = browser.post(
             "/api/auth/login",
             json={"email": "owner@example.com", "password": "Correct Horse Battery Staple 42"},
-            headers={"X-Forwarded-For": "203.0.113.10"},
         )
         assert login_payload.status_code == 200, login_payload.text
 

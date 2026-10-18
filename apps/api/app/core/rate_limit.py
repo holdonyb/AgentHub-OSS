@@ -44,14 +44,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     def _client_ip(self, request: Request) -> str:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",", 1)[0].strip()
+        # The ASGI server may resolve a trusted proxy chain into request.client.
+        # Never trust a caller-supplied forwarding header in application code.
         return request.client.host if request.client else "unknown"
 
     def _limit_for(self, request: Request) -> tuple[int, int] | None:
         path = request.url.path
-        if request.method == "POST" and path == "/api/auth/login":
+        if request.method == "POST" and path in {"/api/auth/login", "/api/invites/accept"}:
             return (
                 self.settings.login_rate_limit_count,
                 self.settings.login_rate_limit_window_seconds,

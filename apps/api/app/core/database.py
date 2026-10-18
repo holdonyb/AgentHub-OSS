@@ -285,6 +285,7 @@ def _bootstrap_default_space(engine: Engine) -> None:
         if not users and db.query(Space).count() == 0 and db.query(Worker).count() == 0:
             return
         space = db.query(Space).order_by(Space.created_at.asc()).first()
+        migrating_legacy_users = space is None
         if space is None:
             owner = users[0] if users else None
             space_name = f"{owner.email.split('@', 1)[0]} space" if owner is not None else "default space"
@@ -302,7 +303,10 @@ def _bootstrap_default_space(engine: Engine) -> None:
             )
             db.add(space)
             db.flush()
-        for user in users:
+        # Only pre-Space databases need this one-time membership adoption.
+        # Re-running it on normal startup grants team-only users access to the
+        # personal default space and resurrects deliberately revoked members.
+        for user in users if migrating_legacy_users else []:
             membership = (
                 db.query(SpaceMembership)
                 .filter(SpaceMembership.space_id == space.space_id, SpaceMembership.user_id == user.id)

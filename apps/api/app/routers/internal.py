@@ -11,9 +11,10 @@ from app.core.deps import Actor, DbSession, require_worker
 from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_running_jobs
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import set_session_status
-from app.models import AgentPermission, AgentSession, AgentTimeline, Job, Schedule, Worker, utcnow
+from app.models import AgentPermission, AgentSession, AgentTimeline, Job, Schedule, Space, SpaceMembership, User, Worker, utcnow
 from app.routers.sessions import upsert_session
-from app.schemas import ClaimJobIn, CompleteJobIn, DiscoveredSessionsIn, FailJobIn
+from app.schemas import ClaimJobIn, CompleteJobIn, DiscoveredSessionsIn, FailJobIn, WorkspaceFileTargetIn
+from app.routers.workspace_files import _require_workspace
 from app.services import ALLOWED_JOB_KINDS, ensure_codex_plan_exit_permission, job_out, sync_session_from_timeline, upsert_timeline_items
 from app.task_lifecycle import project_task_job_lifecycle
 
@@ -58,7 +59,7 @@ def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
         .all()
     )
     for schedule in schedules:
-        if schedule.job_kind not in ALLOWED_JOB_KINDS:
+        if schedule.job_kind not in ALLOWED_JOB_KINDS or schedule.job_kind in {"file_transfer_prepare", "file_transfer_apply"}:
             schedule.enabled = False
             schedule.next_run_at = None
             schedule.updated_at = now
@@ -341,6 +342,19 @@ def _create_plan_choice_permission(db: DbSession, job: Job, session: AgentSessio
     return True
 
 
+def _file_job_creator_is_authorized(db: DbSession, job: Job) -> bool:
+    if not job.created_by or not job.space_id:
+        return False
+    return db.query(SpaceMembership.id).join(User, User.id == SpaceMembership.user_id).join(
+        Space, Space.space_id == SpaceMembership.space_id,
+    ).filter(
+        User.id == job.created_by, User.is_active.is_(True),
+        SpaceMembership.space_id == job.space_id,
+        SpaceMembership.role.in_(("operator", "admin", "owner")),
+        Space.archived_at.is_(None),
+    ).first() is not None
+
+
 @router.post("/api/internal/jobs/claim")
 def claim_job(
     payload: ClaimJobIn,
@@ -362,10 +376,32 @@ def claim_job(
         .order_by(Job.priority.asc(), Job.created_at.asc())
         .all()
     )
-    job = next(
-        (candidate for candidate in candidates if _job_is_claimable(db, candidate)),
-        None,
-    )
+    job = None
+    for candidate in candidates:
+        if not _job_is_claimable(db, candidate):
+            continue
+        if candidate.kind.startswith("file_"):
+            try:
+                if not _file_job_creator_is_authorized(db, candidate):
+                    raise HTTPException(status_code=403, detail={
+                        "message": "File job creator no longer has access", "code": "FILE_ACCESS_REVOKED",
+                    })
+                if not candidate.worker_id or not candidate.workspace_root:
+                    raise ValueError("Missing file job target")
+                _, candidate.workspace_root = _require_workspace(db, actor, WorkspaceFileTargetIn(
+                    worker_id=candidate.worker_id, workspace_root=candidate.workspace_root,
+                ), allow_descendant=True)
+            except (HTTPException, ValueError) as exc:
+                code = exc.detail.get("code", "WORKSPACE_ROOT_NOT_ALLOWED") if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) else "WORKSPACE_ROOT_NOT_ALLOWED"
+                candidate.status = "failed"
+                candidate.error_text = "File job authorization is no longer valid"
+                candidate.completed_at = candidate.updated_at = utcnow()
+                write_event(db, space_id=worker.space_id, actor_type="system", actor_id="file-access",
+                            source_type="job", source_id=candidate.job_id, event_type="job.fail",
+                            level="warning", payload={"kind": candidate.kind, "code": code})
+                continue
+        job = candidate
+        break
     if job is None:
         db.commit()
         response.status_code = 204
@@ -523,7 +559,7 @@ def fail_job(
         source_id=job.job_id,
         event_type="job.fail",
         level="warning",
-        payload={"error": payload.error_text},
+        payload={"kind": job.kind, "code": "FILE_JOB_FAILED"} if job.kind.startswith("file_") else {"error": payload.error_text},
     )
     db.commit()
     return {"job": job_out(job)}

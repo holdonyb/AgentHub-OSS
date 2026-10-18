@@ -63,7 +63,8 @@ import type {
   User,
   Worker,
 } from '@agenthub/protocol';
-import { apiGet, apiPatch, apiPost, apiPutRaw } from './api';
+import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, spaceResourceUrl } from './api';
+import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import {
   listenForNativeNotificationActions,
   notifyNativePendingPermission,
@@ -94,7 +95,7 @@ import {
   type MessageRenderKind,
 } from './messageRenderPreview';
 
-type LoadState = 'loading' | 'ready' | 'login' | 'error';
+type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
 type WorkspaceView = 'explorer' | 'preview';
 type ProviderFilter = 'all' | 'codex' | 'claude' | 'kimi' | 'opencode';
@@ -225,13 +226,14 @@ declare global {
 interface AuthPayload {
   user: User;
   csrf_token: string;
-  space?: {
-    space_id: string;
-    name: string;
-    slug: string;
-    mode: string;
-    role?: string | null;
-  } | null;
+  space?: SpaceSummary | null;
+  spaces?: SpaceSummary[];
+}
+
+function userForSpace(payload: AuthPayload): User {
+  if (!payload.space) return payload.user;
+  const role = payload.space.role;
+  return { ...payload.user, role: role === 'owner' || role === 'admin' || role === 'operator' || role === 'viewer' ? role : 'viewer' };
 }
 
 interface UserPreferences {
@@ -2194,7 +2196,7 @@ function workspaceFileBlob(file: WorkspaceFileReadResult) {
 }
 
 function workspaceFileDataUrl(file: WorkspaceFileReadResult) {
-  if (file.content_url) return file.content_url;
+  if (file.content_url) return spaceResourceUrl(file.content_url);
   if (typeof file.data_base64 === 'string' && file.data_base64) {
     return `data:${file.content_type || 'application/octet-stream'};base64,${file.data_base64}`;
   }
@@ -3277,6 +3279,10 @@ function App() {
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [user, setUser] = useState<User | null>(null);
   const [csrfToken, setCsrfToken] = useState('');
+  const [activeSpace, setActiveSpace] = useState<SpaceSummary | null>(null);
+  const [availableSpaces, setAvailableSpaces] = useState<SpaceSummary[] | undefined>();
+  const [authError, setAuthError] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
   const [appMode, setAppMode] = useState<AppMode>(() => initialAppMode());
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
@@ -4679,17 +4685,46 @@ function App() {
 
   useEffect(() => {
     let active = true;
+    const signedOut = localSignOutReason();
+    if (signedOut) {
+      stopNativeNotificationService();
+      if (signedOut !== 'complete') setAuthError(pickLocale(locale, '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。', 'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.'));
+      setLoadState('login');
+      return;
+    }
+    if (window.AgentHubAndroid && getStoredSpaceId()) {
+      stopNativeNotificationService();
+      setAuthError(pickLocale(locale, '此客户端暂不支持切换空间。请返回默认空间，或在浏览器中打开所选空间。', 'This client does not support switching spaces yet. Return to your default space or open the selected space in a browser.'));
+      setLoadState('login');
+      return;
+    }
     apiGet<AuthPayload>('/api/auth/me')
       .then(async (payload) => {
         if (!active) return;
-        setUser(payload.user);
+        const requestedSpace = getStoredSpaceId();
+        if (requestedSpace && payload.space?.space_id !== requestedSpace) throw new Error('SPACE_MISMATCH');
+        setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+        const scopedUser = userForSpace(payload);
+        setUser(scopedUser);
+        setActiveSpace(payload.space ?? null);
+        setAvailableSpaces(payload.spaces);
         setCsrfToken(payload.csrf_token);
+        if (payload.space === null) {
+          stopNativeNotificationService();
+          setLoadState('spaces');
+          return;
+        }
         await loadSettings();
-        await loadData(payload.csrf_token, payload.user);
+        await loadData(payload.csrf_token, scopedUser);
         if (active) setLoadState('ready');
       })
       .catch(() => {
-        if (active) setLoadState('login');
+        if (active) {
+          setUser(null);
+          setCsrfToken('');
+          if (getStoredSpaceId()) setAuthError(pickLocale(locale, '无法访问所选空间，请重新登录或返回默认空间。', 'The selected space is unavailable. Sign in again or return to your default space.'));
+          setLoadState('login');
+        }
       });
     return () => {
       active = false;
@@ -4908,17 +4943,37 @@ function App() {
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (signingIn) return;
     const form = new FormData(event.currentTarget);
-    const payload = await apiPost<AuthPayload>('/api/auth/login', {
-      email: String(form.get('email')),
-      password: String(form.get('password')),
-    });
-    flushNativeCookies();
-    setUser(payload.user);
-    setCsrfToken(payload.csrf_token);
-    await loadSettings();
-    await loadData(payload.csrf_token);
-    setLoadState('ready');
+    setSigningIn(true);
+    setAuthError('');
+    clearActiveSpace();
+    try {
+      const payload = await apiPost<AuthPayload>('/api/auth/login', {
+        email: String(form.get('email')),
+        password: String(form.get('password')),
+      });
+      flushNativeCookies();
+      clearLocalSignOut();
+      setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+      const scopedUser = userForSpace(payload);
+      setUser(scopedUser);
+      setActiveSpace(payload.space ?? null);
+      setAvailableSpaces(payload.spaces);
+      setCsrfToken(payload.csrf_token);
+      if (payload.space === null) {
+        stopNativeNotificationService();
+        setLoadState('spaces');
+        return;
+      }
+      await loadSettings();
+      await loadData(payload.csrf_token, scopedUser);
+      setLoadState('ready');
+    } catch {
+      setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your email and password and try again.'));
+    } finally {
+      setSigningIn(false);
+    }
   }
 
   async function handleRefresh() {
@@ -5035,22 +5090,40 @@ function App() {
 
   async function handleLogout() {
     stopNativeNotificationService();
-    await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
-    setUser(null);
-    setCsrfToken('');
-    setSessions([]);
-    setWorkers([]);
-    setJobs([]);
-    setEvents([]);
-    setSchedules([]);
-    setProviders([]);
-    setPermissions([]);
-    setSecrets([]);
-    setTimelineBySession({});
-    pendingOptimisticTimelineRef.current = {};
-    selectedIdRef.current = null;
-    setSelectedId(null);
-    setLoadState('login');
+    rememberLocalSignOut('pending');
+    setLoadState('loading');
+    let revokeFailed = false;
+    try {
+      await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
+    } catch {
+      revokeFailed = true;
+    } finally {
+      rememberLocalSignOut(revokeFailed ? 'failed' : 'complete');
+      clearActiveSpace();
+      setActiveSpace(null);
+      setAvailableSpaces(undefined);
+      setAuthError(revokeFailed ? pickLocale(locale, '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。', 'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.') : '');
+      setUser(null);
+      setCsrfToken('');
+      setSessions([]);
+      setWorkers([]);
+      setJobs([]);
+      setEvents([]);
+      setSchedules([]);
+      setProviders([]);
+      setPermissions([]);
+      setSecrets([]);
+      setTasks([]);
+      setTaskDetail(null);
+      setSelectedTaskId(null);
+      setReply('');
+      setTimelineBySession({});
+      pendingOptimisticTimelineRef.current = {};
+      selectedIdRef.current = null;
+      setSelectedId(null);
+      setLoadState('login');
+      window.location.replace(`/?signed_out=1${revokeFailed ? '&server_revoke=failed' : ''}`);
+    }
   }
 
   async function handleLaunchSubmit(event: FormEvent<HTMLFormElement>) {
@@ -6792,7 +6865,7 @@ function App() {
   function handleDownloadWorkspaceFile(file: WorkspaceFileReadResult) {
     if (file.content_url) {
       const anchor = document.createElement('a');
-      anchor.href = file.content_url;
+      anchor.href = spaceResourceUrl(file.content_url);
       anchor.download = file.filename || file.path.split('/').pop() || 'agenthub-file';
       anchor.rel = 'noopener';
       document.body.appendChild(anchor);
@@ -6989,6 +7062,21 @@ function App() {
     return <main className="center-shell text-ink bg-paper">Loading AgentHub...</main>;
   }
 
+  if (loadState === 'spaces') {
+    return (
+      <main className="login-shell text-ink bg-paper">
+        <section className="login-panel">
+          <div className="brand-row">AgentHub</div>
+          <h1>{pickLocale(locale, '开始使用空间', 'Start with a space')}</h1>
+          {window.AgentHubAndroid ? <p>{pickLocale(locale, '请在浏览器中创建空间或打开邀请链接。', 'Create a space or open your invitation in a browser.')}</p> : (
+            <SpaceSwitcher emptyState currentSpace={null} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={selectSpaceAndReload} />
+          )}
+          <button type="button" onClick={handleLogout}>{text.logout}</button>
+        </section>
+      </main>
+    );
+  }
+
   if (loadState === 'login') {
     return (
       <main className="login-shell text-ink bg-paper">
@@ -7005,7 +7093,13 @@ function App() {
             Password
             <input name="password" type="password" autoComplete="current-password" required />
           </label>
-          <button type="submit">
+          {authError ? <p role="alert">{authError}</p> : null}
+          {getStoredSpaceId() ? (
+            <button type="button" onClick={() => { clearActiveSpace(); window.location.reload(); }}>
+              {pickLocale(locale, '返回默认空间', 'Return to default space')}
+            </button>
+          ) : null}
+          <button type="submit" disabled={signingIn}>
             <LogIn size={17} />
             Sign in
           </button>
@@ -7018,6 +7112,7 @@ function App() {
     return (
       <IslandConsole
         user={user}
+        activeSpace={activeSpace}
         sessions={sessions}
         selectedSession={selectedSession}
         selectedId={selectedId}
@@ -7062,6 +7157,10 @@ function App() {
           </button>
           <AgentHubBrandMark size={22} />
           <span>AgentHub</span>
+          {!window.AgentHubAndroid ? <SpaceSwitcher currentSpace={activeSpace} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
+            stopNativeNotificationService();
+            selectSpaceAndReload(spaceId);
+          }} /> : null}
         </div>
         <div className="mobile-worker-signal">
           <span className="status-dot status-good" />
@@ -10365,6 +10464,7 @@ function SessionLaunchDialog({
 
 function IslandConsole({
   user,
+  activeSpace,
   sessions,
   selectedSession,
   selectedId,
@@ -10389,6 +10489,7 @@ function IslandConsole({
   onOpenFullConsole,
 }: {
   user: User | null;
+  activeSpace: SpaceSummary | null;
   sessions: AgentSession[];
   selectedSession?: AgentSession;
   selectedId: string | null;
@@ -10430,6 +10531,7 @@ function IslandConsole({
           <span>AgentHub Island</span>
         </div>
         <div className="topbar-actions">
+          {activeSpace ? <span className="role-chip island-space-name" title={activeSpace.name}>{activeSpace.name}</span> : null}
           {user && <span className="role-chip">{user.role}</span>}
           <button className="icon-button" title="Refresh" onClick={onRefresh}>
             <RefreshCw size={16} />
@@ -10714,7 +10816,7 @@ function InviteUserDialog({
   onSubmit: (event: FormEvent<HTMLFormElement>) => Promise<void>;
 }) {
   const inviteLink = created
-    ? `${window.location.origin}/invite?token=${encodeURIComponent(created.invite_token)}`
+    ? `${window.location.origin}/invite#token=${encodeURIComponent(created.invite_token)}`
     : '';
 
   return (

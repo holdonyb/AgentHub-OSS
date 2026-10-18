@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import ValidationError
 import wave
 
 from app.core.audit import write_event
@@ -23,7 +24,7 @@ from app.models import AgentPermission, AgentSession, AgentTimeline
 from app.routers import permissions as permissions_router
 from app.routers import sessions as sessions_router
 from app.schemas import PermissionRespondIn, SessionBtwIn, SessionInputIn, VoiceStreamAuthOut, VoiceTranscribeIn, VoiceTranscribeOut, VoiceTurnIn, VoiceTurnOut
-from app.services import doubao_asr, openai_asr, permission_out, session_summary_out
+from app.services import doubao_asr, openai_asr, session_summary_out, strip_ansi
 from app.voice_agent import VoiceAgentError, voice_agent
 
 router = APIRouter()
@@ -237,57 +238,95 @@ async def _transcribe_with_config(payload: VoiceTranscribeIn, source_audio_bytes
 
 
 def _voice_context(db: DbSession, actor: Actor, session_id: str | None) -> dict[str, Any]:
-    selected_session = None
-    if session_id:
-        selected_session = (
-            db.query(AgentSession)
-            .filter(AgentSession.space_id == actor.space_id)
-            .filter(AgentSession.session_id == session_id)
-            .one_or_none()
-        )
-        if selected_session is None:
-            raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    session_id = _require_tool_session_id({}, session_id)
+    selected_session = (
+        db.query(AgentSession)
+        .filter(AgentSession.space_id == actor.space_id)
+        .filter(AgentSession.session_id == session_id)
+        .one_or_none()
+    )
+    if selected_session is None:
+        raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
     pending_permissions = (
         db.query(AgentPermission)
         .filter(AgentPermission.space_id == actor.space_id)
+        .filter(AgentPermission.session_id == session_id)
         .filter(AgentPermission.status == "pending")
         .order_by(AgentPermission.created_at.desc())
         .limit(20)
         .all()
     )
-    if selected_session is not None:
-        timeline_rows = (
-            db.query(AgentTimeline)
-            .filter(AgentTimeline.space_id == actor.space_id)
-            .filter(AgentTimeline.session_id == selected_session.session_id)
-            .filter(AgentTimeline.text != "")
-            .order_by(AgentTimeline.seq.desc())
-            .limit(12)
-            .all()
-        )
-    else:
-        timeline_rows = []
+    timeline_rows = (
+        db.query(AgentTimeline)
+        .filter(AgentTimeline.space_id == actor.space_id)
+        .filter(AgentTimeline.session_id == selected_session.session_id)
+        .filter(AgentTimeline.role.in_(["user", "assistant"]))
+        .filter(AgentTimeline.item_type.in_(["user_message", "assistant_message"]))
+        .filter(AgentTimeline.text != "")
+        .order_by(AgentTimeline.seq.desc())
+        .limit(12)
+        .all()
+    )
     return {
-        "selected_session": session_summary_out(selected_session) if selected_session is not None else None,
-        "pending_permissions": [permission_out(row) for row in pending_permissions],
+        # Explicit provider boundary: no filesystem paths, runtime metadata, raw
+        # tool payloads or datetime objects from the general API serializers.
+        "selected_session": {
+            "session_id": selected_session.session_id,
+            "worker_id": selected_session.worker_id,
+            "backend": selected_session.backend,
+            "project_name": _voice_text(selected_session.project_name, 240),
+            "title": _voice_text(selected_session.custom_title or selected_session.title, 240),
+            "status": selected_session.status,
+            "activity_summary": _voice_text(selected_session.activity_summary, 1200),
+        },
+        "pending_permissions": [_voice_permission_context(row) for row in pending_permissions],
         "latest_timeline": [
             {
                 "seq": row.seq,
                 "item_type": row.item_type,
                 "role": row.role,
-                "text": " ".join(row.text.split())[:1200],
-                "payload": loads_json(row.payload_json, {}),
+                "text": _voice_text(row.text, 1200),
             }
             for row in reversed(timeline_rows)
         ],
     }
 
 
+def _voice_text(value: object, limit: int) -> str:
+    return " ".join(strip_ansi(str(value or "")).split())[:limit]
+
+
+def _voice_permission_context(permission: AgentPermission) -> dict[str, Any]:
+    detail = loads_json(permission.detail_json, {})
+    raw_questions = detail.get("questions", []) if isinstance(detail, dict) else []
+    questions = []
+    for question in raw_questions[:10] if isinstance(raw_questions, list) else []:
+        if not isinstance(question, dict):
+            continue
+        item: dict[str, Any] = {key: _voice_text(question.get(key), 600) for key in ("id", "header", "question")}
+        options = question.get("options", [])
+        item["options"] = [
+            {key: _voice_text(option.get(key), 300) for key in ("id", "label", "description")}
+            for option in options[:10] if isinstance(option, dict)
+        ] if isinstance(options, list) else []
+        questions.append(item)
+    return {
+        "permission_id": permission.permission_id,
+        "session_id": permission.session_id,
+        "kind": permission.kind,
+        "title": _voice_text(permission.title, 240),
+        "description": _voice_text(permission.description, 1200),
+        "detail": {"questions": questions},
+    }
+
+
 def _require_tool_session_id(arguments: dict[str, Any], selected_session_id: str | None) -> str:
-    session_id = str(arguments.get("session_id") or selected_session_id or "").strip()
-    if not session_id:
+    if not selected_session_id or not selected_session_id.strip():
         raise HTTPException(status_code=400, detail={"message": "Voice tool requires a session", "code": "VOICE_TOOL_SESSION_REQUIRED"})
-    return session_id
+    session_id = str(arguments.get("session_id") or selected_session_id).strip()
+    if session_id != selected_session_id:
+        raise HTTPException(status_code=403, detail={"message": "Voice tools can only use the selected session", "code": "VOICE_TARGET_MISMATCH"})
+    return selected_session_id
 
 
 def _execute_voice_tool(
@@ -323,9 +362,17 @@ def _execute_voice_tool(
         )
         return {"tool": name, "status": "ok", **result}
     if name == "respond_permission":
+        session_id = _require_tool_session_id(arguments, selected_session_id)
         permission_id = str(arguments.get("permission_id") or "").strip()
         if not permission_id:
             raise HTTPException(status_code=400, detail={"message": "Voice tool requires a permission", "code": "VOICE_TOOL_PERMISSION_REQUIRED"})
+        permission = db.query(AgentPermission).filter(
+            AgentPermission.space_id == actor.space_id,
+            AgentPermission.session_id == session_id,
+            AgentPermission.permission_id == permission_id,
+        ).one_or_none()
+        if permission is None:
+            raise HTTPException(status_code=404, detail={"message": "Permission not found in the selected session", "code": "PERMISSION_NOT_FOUND"})
         action = str(arguments.get("action") or "answer").strip()
         if action not in {"allow", "deny", "answer", "edit_and_allow"}:
             action = "answer"
@@ -455,6 +502,8 @@ async def create_voice_turn(
 ) -> dict[str, object]:
     source_id = f"voice-turn-{uuid.uuid4().hex}"
     utterance = payload.utterance.strip()
+    if not utterance:
+        raise HTTPException(status_code=400, detail={"message": "Voice input cannot be empty", "code": "VOICE_EMPTY"})
     context = _voice_context(db, actor, payload.session_id)
     try:
         decision = await voice_agent.decide(utterance=utterance, context=context, source=payload.source)
@@ -503,6 +552,8 @@ async def create_voice_turn(
         )
         db.commit()
         raise HTTPException(status_code=502, detail={"message": message, "code": "VOICE_AGENT_FAILED"}) from None
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail={"message": "Voice agent provider is unavailable", "code": "VOICE_AGENT_FAILED"}) from None
     tool_calls = decision.get("tool_calls") if isinstance(decision, dict) else []
     actions: list[dict[str, Any]] = []
     failed = False
@@ -526,6 +577,9 @@ async def create_voice_turn(
                 failed = True
                 detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
                 action = {"tool": name, "status": "failed", "error": detail}
+            except ValidationError:
+                failed = True
+                action = {"tool": name, "status": "failed", "error": {"message": "Voice tool arguments are invalid", "code": "VOICE_TOOL_INVALID"}}
             actions.append(action)
             write_event(
                 db,
@@ -540,6 +594,11 @@ async def create_voice_turn(
             db.commit()
     spoken_text = str(decision.get("spoken_text") or "").strip() if isinstance(decision, dict) else ""
     status = "failed" if failed and actions and all(action.get("status") == "failed" for action in actions) else "partial" if failed else "ok"
+    # Planner prose is written before execution and cannot establish success.
+    if status == "failed":
+        spoken_text = "语音操作未完成，请查看执行结果后重试。"
+    elif status == "partial":
+        spoken_text = "部分语音操作未完成，请查看执行结果。"
     write_event(
         db,
         space_id=actor.space_id,

@@ -15,6 +15,8 @@ router = APIRouter()
 
 
 def _validate_job_kind(job_kind: str) -> None:
+    if job_kind in {"file_transfer_prepare", "file_transfer_apply"}:
+        raise HTTPException(status_code=400, detail={"message": "File transfers must be created through the workspace transfer endpoint", "code": "FILE_TRANSFER_ENDPOINT_REQUIRED"})
     if job_kind not in ALLOWED_JOB_KINDS:
         raise HTTPException(status_code=400, detail={"message": "Job kind is not allowed", "code": "JOB_KIND_NOT_ALLOWED"})
 

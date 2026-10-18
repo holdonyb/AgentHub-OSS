@@ -16,6 +16,7 @@ from app.core.job_recovery import recover_stale_running_jobs_for_space
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import mark_session_attention_seen, set_session_status
 from app.models import AgentPermission, AgentSession, AgentTimeline, Job, ProviderSnapshot, Worker, utcnow
+from app.routers.workspace_files import _require_workspace
 from app.schemas import (
     SessionBtwIn,
     SessionControlsIn,
@@ -33,6 +34,7 @@ from app.schemas import (
     SessionInputIn,
     SessionRenameIn,
     SessionStartIn,
+    WorkspaceFileTargetIn,
 )
 from app.services import (
     EMPTY_ACTIVITY_SUMMARIES,
@@ -508,6 +510,10 @@ def _create_worker_job(
     payload: dict[str, object],
     target_session_id: str | None = None,
 ) -> Job:
+    if kind.startswith("file_"):
+        _, workspace_root = _require_workspace(db, actor, WorkspaceFileTargetIn(
+            worker_id=worker_id, workspace_root=workspace_root,
+        ), allow_descendant=True)
     job = Job(
         space_id=actor.space_id,
         kind=kind,
@@ -721,7 +727,7 @@ def start_session(
         payload={"worker_id": payload.worker_id, "backend": backend},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.get("/api/sessions/{session_id}")
@@ -800,7 +806,7 @@ def fork_session(
         payload={"source_session_id": session.session_id, "worker_id": worker_id, "backend": backend},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/btw")
@@ -852,7 +858,7 @@ def btw_session(
         payload={"source_session_id": session.session_id, "worker_id": session.worker_id, "backend": session.backend},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/list")
@@ -888,7 +894,7 @@ def list_session_files(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/read")
@@ -933,7 +939,7 @@ def read_session_file(
         },
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/search")
@@ -974,7 +980,7 @@ def search_session_files(
         payload={"session_id": session.session_id, "path": payload.path, "query": payload.query},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/write")
@@ -1014,7 +1020,7 @@ def write_session_file(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/upload")
@@ -1056,7 +1062,7 @@ def upload_session_file(
         payload={"session_id": session.session_id, "path": payload.path, "filename": payload.filename},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/create")
@@ -1092,7 +1098,7 @@ def create_session_file(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/mkdir")
@@ -1128,7 +1134,7 @@ def mkdir_session_file(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/rename")
@@ -1168,7 +1174,7 @@ def rename_session_file(
         payload={"session_id": session.session_id, "path": payload.path, "new_path": payload.new_path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 def _safe_attachment_filename(value: str, content_type: str) -> str:
@@ -1356,7 +1362,7 @@ def send_session_input(
         payload={"kind": job.kind, "session_id": session.session_id},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/fast/refresh")
@@ -1392,7 +1398,7 @@ def refresh_session_fast_mode(
         payload={"session_id": session.session_id},
     )
     db.commit()
-    return {"job": job_out(job), "session": session_out(session)}
+    return {"job": job_out(job, reader_id=actor.actor_id), "session": session_out(session)}
 
 
 @router.post("/api/sessions/{session_id}/fast")
@@ -1430,7 +1436,7 @@ def toggle_session_fast_mode(
         payload={"session_id": session.session_id, "enabled": payload.enabled},
     )
     db.commit()
-    return {"job": job_out(job), "session": session_out(session)}
+    return {"job": job_out(job, reader_id=actor.actor_id), "session": session_out(session)}
 
 
 @router.post("/api/sessions/{session_id}/rename")

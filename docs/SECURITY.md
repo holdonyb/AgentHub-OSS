@@ -46,7 +46,7 @@ The reverse proxy must set:
 
 ## Remote Workspace File Security
 
-Remote Workspace file access remains an operator action scoped to the active space, selected worker, and one of that worker's registered workspace roots. Workers resolve the requested path under the registered root and reject traversal and symlink escape. Streamed transfers are additionally bound to their worker and expiry and are carried over the worker's existing outbound authenticated HTTPS channel; no SSH service or direct client-to-worker connection is introduced.
+Remote Workspace file access remains an operator action scoped to the active space, selected worker, and one of that worker's registered workspace roots. Both dedicated workspace routes and generic file jobs validate the registered root. The server rechecks the root and the creator's current operator authority when a worker claims a queued file job, and the worker independently checks its local root configuration before execution. Workers resolve the requested relative path under that root and reject traversal and symlink escape. Streamed transfers are additionally bound to their worker and expiry and are carried over the worker's existing outbound authenticated HTTPS channel; no SSH service or direct client-to-worker connection is introduced. Transfer jobs must originate from the managed transfer endpoints rather than generic jobs or schedules.
 
 ### Temporary bodies and low-cache behavior
 
@@ -57,7 +57,9 @@ Remote Workspace file access remains an operator action scoped to the active spa
 - Ranged responses set `Content-Encoding: identity` so intermediaries cannot transform bytes and invalidate the authorized Range boundaries.
 - Transfer responses include the stored complete-body SHA-256 digest. Workers verify the digest before replacing a workspace file and remove the downloaded temporary file on mismatch.
 - Transfer expiry is enforced on access. A background maintenance pass removes expired bodies even on idle installations, while new-transfer requests also perform scoped cleanup. TTL remains an authorization lifetime and cleanup target, not a secure-erase deadline.
-- Legacy file jobs may contain bounded `text` or `data_base64` fields until `AGENTHUB_LEGACY_FILE_JOB_BODY_TTL_SECONDS` elapses and a job-list/detail request runs the lazy pruner.
+- Legacy file-job bodies are visible only to their creating user through the operator detail API. Shared job summaries, session sync, schedules, and file audit events expose metadata without file bodies or raw file errors. Another operator must make their own authorized file request to retrieve content.
+- Legacy file jobs may contain bounded `text` or `data_base64` fields until `AGENTHUB_LEGACY_FILE_JOB_BODY_TTL_SECONDS` elapses. Background maintenance and job-list/detail requests prune these fields, including nested bodies, unstructured file results, and raw file errors. This is a retention target, not a secure-erase guarantee for database pages or backups.
+- Native download tickets are short-lived bearer capabilities. A valid ticket can be used without cookies until its expiry; every use rechecks that its issuer is active, retains at least operator membership, and belongs to an unarchived space. Removing that authority invalidates outstanding tickets. Keep ticket URLs out of logs and third-party requests.
 - The Web legacy binary fallback refuses responses larger than 16 MiB before materializing the body. This is defense in depth for rolling upgrades, not a replacement for worker/API limits.
 - Treat both the transfer directory and the database as sensitive storage. Restrict filesystem access, exclude the transfer directory from static serving and backups where practical, and size reverse-proxy limits consistently with `AGENTHUB_MAX_FILE_TRANSFER_BYTES`.
 
@@ -106,5 +108,6 @@ The APK can be hosted publicly because it contains only the console URL, but it 
 - Transcript storage is not end-to-end encrypted.
 - Fine-grained per-project ACL is not implemented.
 - Sensitive-file rules are built in. Installations that require organization-specific patterns must keep those workspaces out of scope until configurable sensitive globs are added.
-- Transfer bodies are removed by a periodic server cleanup pass and request-time cleanup. Legacy inline file-job bodies remain request-pruned, so an idle installation can retain those database payloads past their configured TTL.
+- Transfer bodies and expired legacy inline file-job bodies are removed by periodic server maintenance and request-time cleanup. Stopping maintenance can delay removal; database pages and backups require separate retention controls.
+- Space roles apply to every worker in that space. An operator's agent runtime may access anything available to its operating-system account; registered file-browser roots do not sandbox arbitrary agent execution. Use separate spaces, worker identities, and operating-system accounts for mutually untrusted users until per-machine/project authorization is implemented.
 - Public relay is still polling-first. Long-lived relay transport is a later step.

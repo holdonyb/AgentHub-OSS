@@ -133,14 +133,28 @@ class WorkerRuntime:
                 break
             job_id = job["job_id"]
             try:
-                self.client.complete_job(job_id, execute_job(job, client=self.client, worker_id=self.worker_id))
+                self.client.complete_job(job_id, self._execute_scoped_job(job))
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
                 self.client.fail_job(job_id, str(exc))
+
+    def _execute_scoped_job(self, job: dict[str, Any]) -> str:
+        if str(job.get("kind", "")).startswith("file_"):
+            # The local worker is an independent boundary, including for queued
+            # jobs received from an older server or through schedules.
+            requested = str(job.get("workspace_root") or "").strip()
+            if not requested or not Path(requested).is_absolute():
+                raise ValueError("File job requires an absolute registered workspace root")
+            root = Path(requested).resolve()
+            if not any(root.is_relative_to(registered.resolve()) for registered in self.workspace_roots):
+                raise ValueError("Workspace root is not registered for this worker")
+            if job.get("worker_id") != self.worker_id:
+                raise ValueError("File job is not bound to this worker")
+        return execute_job(job, client=self.client, worker_id=self.worker_id)
 
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         try:
-            result = execute_job(job, client=self.client, worker_id=self.worker_id)
+            result = self._execute_scoped_job(job)
         except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:
                 self.client.fail_job(job_id, str(exc))

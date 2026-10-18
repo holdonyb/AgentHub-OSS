@@ -28,6 +28,7 @@ from app.routers import (
     schedules,
     secrets,
     sessions,
+    spaces,
     settings as settings_router,
     sync,
     tasks,
@@ -58,6 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         SessionLocal,
         interval_seconds=settings.file_transfer_cleanup_interval_seconds,
         storage_dir=settings.file_transfer_dir,
+        legacy_body_ttl_seconds=settings.legacy_file_job_body_ttl_seconds,
     )
 
     @asynccontextmanager
@@ -89,10 +91,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
+        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-AgentHub-Space"],
     )
 
     app.include_router(auth.router)
+    app.include_router(spaces.router)
     app.include_router(workers.router)
     app.include_router(sessions.router)
     app.include_router(tasks.router)
