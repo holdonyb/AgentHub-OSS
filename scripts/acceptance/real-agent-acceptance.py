@@ -372,7 +372,7 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
             request("POST", "/api/work-graph/v2/completion-proposals", {
                 "mutation_id": "acceptance-proposal", "run_id": run["run_id"],
                 "expected_task_version": detail["task"]["version"], "expected_run_revision": run["revision"],
-                "artifact_evidence_ids": evidence_ids, "note_markdown": "Synthetic test operator checked both real reports, marker hashes, dependency order and unchanged Git state."})
+                "artifact_evidence_ids": sorted(evidence_ids, key=lambda value: value.encode("utf-8")), "note_markdown": "Synthetic test operator checked both real reports, marker hashes, dependency order and unchanged Git state."})
             proposal = request("GET", f"/api/work-graph/v2/tasks/{head_id}")["current_proposal"]
             request("POST", f"/api/work-graph/v2/reviews/{proposal['proposal_id']}/decision", {
                 "mutation_id": "acceptance-accept", "expected_task_version": proposal["task_version"],
