@@ -228,6 +228,8 @@ def test_preparation_api_accepts_only_selected_session(preparation_api, override
     response = client.post(f"/api/work-graph/v2/projects/{project_id}/execution-environments/prepare", headers=headers,
         json={"mutation_id": "prepare-1", "session_id": "session-prepare", **override})
     assert response.status_code == 422
+    with client.app.state.SessionLocal() as db:
+        assert db.query(Job).count() == 0
 
 
 @pytest.mark.parametrize("phase", ["prepare", "claim"])
@@ -259,12 +261,13 @@ def test_preparation_rejects_worker_without_process_containment(preparation_api,
         assert response.status_code == 204, response.text
     with client.app.state.SessionLocal() as db:
         if job_id:
-            assert db.get(Job, job_id).status == "failed"
+            job = db.query(Job).filter_by(job_id=job_id).one()
+            assert job.status == "failed"
+            assert job.error_text == "STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED"
+            assert job.claimed_at is None
         else:
             assert db.query(Job).filter_by(kind="workspace_prepare").count() == 0
         assert db.query(WorkspaceBinding).filter_by(worker_id="worker-prepare").count() == 0
-    with client.app.state.SessionLocal() as db:
-        assert db.query(Job).count() == 0
 
 
 def test_preparation_completion_binds_once_then_dispatches_strict_work(preparation_api):
