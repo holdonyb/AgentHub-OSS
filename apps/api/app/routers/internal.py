@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, revalidate_job_authorization, revalidate_schedule_authorization
+
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +25,9 @@ from app.models import (
     AgentTimeline,
     Job,
     Schedule,
+    Space,
+    SpaceMembership,
+    User,
     Worker,
     utcnow,
 )
@@ -47,7 +52,9 @@ from app.schemas import (
     FailJobIn,
     RuntimeEventBatchIn,
     RuntimeOpenIn,
+    WorkspaceFileTargetIn,
 )
+from app.routers.workspace_files import _require_workspace
 from app.services import ALLOWED_JOB_KINDS, ensure_codex_plan_exit_permission, job_out, sync_session_from_timeline, upsert_timeline_items
 from app.task_lifecycle import project_task_job_lifecycle
 
@@ -177,7 +184,15 @@ def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
         .all()
     )
     for schedule in schedules:
-        if schedule.job_kind not in ALLOWED_JOB_KINDS:
+        try:
+            delegated_actor = revalidate_schedule_authorization(db, schedule)
+        except HTTPException:
+            schedule.enabled = False
+            schedule.next_run_at = None
+            schedule.updated_at = now
+            write_event(db, space_id=worker.space_id, actor_type="system", actor_id="resource-access", source_type="schedule", source_id=schedule.schedule_id, event_type="schedule.disabled", level="warning", payload={"reason": "resource_access_revoked"})
+            continue
+        if schedule.job_kind not in ALLOWED_JOB_KINDS or schedule.job_kind in {"file_transfer_prepare", "file_transfer_apply"}:
             schedule.enabled = False
             schedule.next_run_at = None
             schedule.updated_at = now
@@ -209,6 +224,7 @@ def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
         )
         db.add(job)
         db.flush()
+        capture_job_authorization(db, job, delegated_actor)
         schedule.last_run_at = now
         schedule.next_run_at = now + timedelta(seconds=schedule.interval_seconds)
         schedule.updated_at = now
@@ -546,6 +562,19 @@ def _create_plan_choice_permission(db: DbSession, job: Job, session: AgentSessio
     return True
 
 
+def _file_job_creator_is_authorized(db: DbSession, job: Job) -> bool:
+    if not job.created_by or not job.space_id:
+        return False
+    return db.query(SpaceMembership.id).join(User, User.id == SpaceMembership.user_id).join(
+        Space, Space.space_id == SpaceMembership.space_id,
+    ).filter(
+        User.id == job.created_by, User.is_active.is_(True),
+        SpaceMembership.space_id == job.space_id,
+        SpaceMembership.role.in_(("operator", "admin", "owner")),
+        Space.archived_at.is_(None),
+    ).first() is not None
+
+
 @router.post("/api/internal/jobs/claim")
 def claim_job(
     payload: ClaimJobIn,
@@ -568,15 +597,40 @@ def claim_job(
         .order_by(Job.priority.asc(), Job.created_at.asc())
         .all()
     )
-    job = next(
-        (
-            candidate
-            for candidate in candidates
-            if _job_has_valid_work_step_lease(db, candidate, worker)
-            and _job_is_claimable(db, candidate)
-        ),
-        None,
-    )
+    job = None
+    for candidate in candidates:
+        try:
+            revalidate_job_authorization(db, candidate)
+        except HTTPException:
+            candidate.status = "failed"
+            candidate.error_text = "Job authorization is no longer valid; submit a new job"
+            candidate.completed_at = candidate.updated_at = utcnow()
+            write_event(db, space_id=worker.space_id, actor_type="system", actor_id="resource-access", source_type="job", source_id=candidate.job_id, event_type="job.fail", level="warning", payload={"code": "RESOURCE_ACCESS_REVOKED"})
+            continue
+        if not _job_has_valid_work_step_lease(db, candidate, worker) or not _job_is_claimable(db, candidate):
+            continue
+        if candidate.kind.startswith("file_"):
+            try:
+                if not _file_job_creator_is_authorized(db, candidate):
+                    raise HTTPException(status_code=403, detail={
+                        "message": "File job creator no longer has access", "code": "FILE_ACCESS_REVOKED",
+                    })
+                if not candidate.worker_id or not candidate.workspace_root:
+                    raise ValueError("Missing file job target")
+                _, candidate.workspace_root = _require_workspace(db, actor, WorkspaceFileTargetIn(
+                    worker_id=candidate.worker_id, workspace_root=candidate.workspace_root,
+                ), allow_descendant=True)
+            except (HTTPException, ValueError) as exc:
+                code = exc.detail.get("code", "WORKSPACE_ROOT_NOT_ALLOWED") if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) else "WORKSPACE_ROOT_NOT_ALLOWED"
+                candidate.status = "failed"
+                candidate.error_text = "File job authorization is no longer valid"
+                candidate.completed_at = candidate.updated_at = utcnow()
+                write_event(db, space_id=worker.space_id, actor_type="system", actor_id="file-access",
+                            source_type="job", source_id=candidate.job_id, event_type="job.fail",
+                            level="warning", payload={"kind": candidate.kind, "code": code})
+                continue
+        job = candidate
+        break
     if job is None:
         db.commit()
         response.status_code = 204
@@ -606,8 +660,12 @@ def claim_job(
         event_type="job.claim",
         payload={"kind": job.kind},
     )
+    serialized = job_out(job, include_private_payload=True)
+    serialized["work_lease"] = WorkStepLeaseService(db).job_lease_watchdog(
+        space_id=job.space_id, worker_id=worker.worker_id, job=job,
+    )
     db.commit()
-    return {"job": job_out(job, include_private_payload=True)}
+    return {"job": serialized}
 
 
 @router.post("/api/internal/jobs/{job_id}/complete")
@@ -627,6 +685,43 @@ def complete_job(
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Job is not running", "code": "JOB_STATE_INVALID"})
     _require_valid_work_step_lease(db, job, worker)
+    revalidate_job_authorization(db, job)
+    if job.kind == "workspace_prepare":
+        from app.work_preparation_service import finalize_workspace_preparation
+        from app.workspace_graph_service import WorkspaceGraphServiceError
+        try:
+            # Validation can provision a RepositoryRef before binding fails.
+            # Roll that entire observation back while retaining the outer Job
+            # transaction needed to record a definitive, visible failure.
+            with db.begin_nested():
+                finalize_workspace_preparation(db, job, payload.result_text or "")
+        except (WorkspaceGraphServiceError, HTTPException) as error:
+            if isinstance(error, HTTPException):
+                code = error.detail.get("code") if isinstance(error.detail, dict) else None
+                if error.status_code not in {409, 422} or not isinstance(code, str) or not code.startswith(("WORKSPACE_", "WORK_PREPARATION_")):
+                    raise
+                status_code = error.status_code
+            else:
+                code, status_code = str(error), 409
+            # Store a stable code only, never the reported root, observation or
+            # exception body. A concurrent cancel/terminal callback wins the CAS.
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
+                code = "WORK_PREPARATION_REJECTED"
+            now = utcnow()
+            changed = db.query(Job).filter(Job.space_id == worker.space_id, Job.job_id == job_id,
+                Job.worker_id == worker.worker_id, Job.kind == "workspace_prepare", Job.status == "running").update(
+                    {Job.status: "failed", Job.result_text: None, Job.error_text: code,
+                     Job.completed_at: now, Job.updated_at: now}, synchronize_session=False)
+            if changed != 1:
+                db.rollback()
+                raise HTTPException(status_code=409, detail={"code": "JOB_STATE_INVALID", "message": "Job is not running"}) from None
+            write_event(db, space_id=worker.space_id, actor_type="worker", actor_id=worker.worker_id,
+                source_type="job", source_id=job_id, event_type="job.fail", level="warning",
+                payload={"kind": "workspace_prepare", "code": code})
+            db.commit()
+            raise HTTPException(status_code=status_code, detail={"code": code,
+                "message": "Workspace preparation was rejected; prepare again after resolving the conflict",
+                "job_id": job_id, "job_terminal_status": "failed"}) from None
     job.status = "succeeded"
     job.result_text = payload.result_text
     job.error_text = None
@@ -780,7 +875,7 @@ def fail_job(
         source_id=job.job_id,
         event_type="job.fail",
         level="warning",
-        payload={"error": payload.error_text},
+        payload={"kind": job.kind, "code": "FILE_JOB_FAILED"} if job.kind.startswith("file_") else {"error": payload.error_text},
     )
     db.commit()
     return {"job": job_out(job)}
@@ -794,6 +889,7 @@ def discovered_sessions(
     actor: Actor = Depends(require_worker),
 ):
     worker = _assert_worker_binding(actor, payload.worker_id)
+    from app.privacy_deletion import session_content_deleted
     sessions = []
     unique_sessions = {}
     for item in payload.sessions:
@@ -801,6 +897,8 @@ def discovered_sessions(
     for item in unique_sessions.values():
         if item.worker_id != worker.worker_id:
             raise HTTPException(status_code=400, detail={"message": "Discovered session worker mismatch", "code": "SESSION_WORKER_MISMATCH"})
+        if session_content_deleted(db, worker.space_id, item.session_id):
+            continue
         sessions.append(upsert_session(db, item, space_id=worker.space_id))
     for session in sessions:
         run_shadow_operation(
@@ -838,6 +936,8 @@ def runtime_open(
     runtime_lease: str | None = Header(default=None, alias="X-AgentHub-Runtime-Lease"),
 ):
     worker = _assert_worker_binding(actor, payload.worker_id)
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, worker.space_id, payload.compat_session_id, lock=True)
     if worker.space_id is None:
         raise HTTPException(
             status_code=409,
@@ -910,6 +1010,8 @@ def runtime_events(
     runtime_lease: str = Header(alias="X-AgentHub-Runtime-Lease"),
 ):
     worker = _assert_worker_binding(actor, payload.worker_id)
+    from app.privacy_deletion import guard_runtime_content
+    guard_runtime_content(db, worker.space_id, payload.runtime_id)
     if worker.space_id is None:
         raise HTTPException(
             status_code=409,

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import reset_database
+from app.core.resource_access import grant_project_creator, grant_worker_creator
 from app.core.security import hash_token
 from app.core.work_graph import canonical_sha256
 from app.factory import create_app
@@ -25,6 +26,7 @@ from app.models import (
     RuntimeInstance,
     Space,
     SpaceMembership,
+    User,
     WorkCheckpoint,
     WorkExecutionLink,
     WorkHandoff,
@@ -76,6 +78,8 @@ def _create_project(client: TestClient, space_id: str, user_id: str) -> str:
                 created_by=user_id,
             )
         )
+        db.flush()
+        grant_project_creator(db, db.get(WorkProject, project_id), user_id)
         db.commit()
     return project_id
 
@@ -262,6 +266,9 @@ def _seed_leasable_step(client: TestClient, space_id: str, user_id: str) -> None
                 created_by=user_id,
             )
         )
+        db.flush()
+        grant_project_creator(db, db.get(WorkProject, "wpr-lease-api"), user_id)
+        grant_worker_creator(db, db.query(Worker).filter(Worker.worker_id == "worker-lease-api", Worker.space_id == space_id).one(), user_id)
         db.commit()
 
 
@@ -430,6 +437,12 @@ def test_personal_profile_requires_active_scoped_grant_for_assignment(
     space_id = auth["space"]["space_id"]
     user_id = auth["user"]["id"]
     project_id = _create_project(agent_pool_client, space_id, user_id)
+    with agent_pool_client.app.state.SessionLocal() as db:
+        worker = Worker(space_id=space_id, worker_id="worker-a", machine_name="Assignment target", os="linux", token_hash="assignment-worker-token")
+        db.add(worker)
+        db.flush()
+        grant_worker_creator(db, worker, user_id)
+        db.commit()
 
     profile_payload = {
         **_profile_payload(
@@ -547,6 +560,7 @@ def test_ungranted_personal_profile_is_private_even_within_same_space(
 ) -> None:
     owner = bootstrap_owner(agent_pool_client)
     owner_headers = auth_headers(owner)
+    project_id = _create_project(agent_pool_client, owner["space"]["space_id"], owner["user"]["id"])
     private_profile = agent_pool_client.post(
         "/api/orchestration/v1/agent-profiles",
         headers=owner_headers,
@@ -582,7 +596,10 @@ def test_ungranted_personal_profile_is_private_even_within_same_space(
 
     with TestClient(agent_pool_client.app) as operator_browser:
         operator = login(operator_browser, "pool-operator@example.com")
-        operator_headers = auth_headers(operator)
+        operator_headers = {**auth_headers(operator), "X-AgentHub-Space": owner["space"]["space_id"]}
+        with agent_pool_client.app.state.SessionLocal() as db:
+            grant_project_creator(db, db.get(WorkProject, project_id), operator["user"]["id"])
+            db.commit()
         listed = operator_browser.get(
             "/api/orchestration/v1/agent-profiles", headers=operator_headers
         )
@@ -600,7 +617,7 @@ def test_ungranted_personal_profile_is_private_even_within_same_space(
             json={
                 "mutation_id": "mut-foreign-private-grant",
                 "expected_version": 0,
-                "project_id": "wpr-does-not-matter",
+                "project_id": project_id,
                 "task_head_id": None,
                 "allowed_roles": ["implementer"],
                 "authority_ceiling": "write_workspace",
@@ -619,10 +636,16 @@ def test_project_grant_is_tenant_scoped_and_idempotent(
     project_id = _create_project(
         agent_pool_client, owner["space"]["space_id"], owner["user"]["id"]
     )
+    with agent_pool_client.app.state.SessionLocal() as db:
+        subject = User(id="usr-project-grantee", email="project-grantee@example.com", password_hash="unused", role="operator")
+        db.add(subject)
+        db.flush()
+        db.add(SpaceMembership(space_id=owner["space"]["space_id"], user_id=subject.id, role="operator"))
+        db.commit()
     payload = {
         "mutation_id": "mut-project-grant-owner",
         "expected_version": 0,
-        "user_id": owner["user"]["id"],
+        "user_id": "usr-project-grantee",
         "capabilities": ["work.dispatch", "agent.use"],
     }
     created = agent_pool_client.post(
@@ -642,7 +665,8 @@ def test_project_grant_is_tenant_scoped_and_idempotent(
         f"/api/orchestration/v1/projects/{project_id}/grants", headers=headers
     )
     assert listed.status_code == 200
-    assert listed.json()["items"] == [created.json()]
+    assert created.json() in listed.json()["items"]
+    assert {item["user_id"] for item in listed.json()["items"]} == {owner["user"]["id"], "usr-project-grantee"}
 
     foreign_subject = agent_pool_client.post(
         f"/api/orchestration/v1/projects/{project_id}/grants",
@@ -975,7 +999,7 @@ def test_foreign_space_member_cannot_read_or_mutate_run_control(
         headers=foreign_headers,
     )
     assert current.status_code == 404
-    assert current.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+    assert current.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
     paused = agent_pool_client.post(
         "/api/orchestration/v1/work-runs/wrn-lease-api/pause",
         headers=foreign_headers,
@@ -986,7 +1010,7 @@ def test_foreign_space_member_cannot_read_or_mutate_run_control(
         },
     )
     assert paused.status_code == 404
-    assert paused.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+    assert paused.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
     assert started.json()["control_id"] not in paused.text
     budget = agent_pool_client.post(
         "/api/orchestration/v1/work-runs/wrn-lease-api/budget",
@@ -1000,7 +1024,7 @@ def test_foreign_space_member_cannot_read_or_mutate_run_control(
         },
     )
     assert budget.status_code == 404
-    assert budget.json()["detail"]["code"] == "ORCHESTRATION_RUN_CONTROL_NOT_FOUND"
+    assert budget.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
     assert started.json()["control_id"] not in budget.text
 
 
@@ -1612,7 +1636,7 @@ def test_foreign_space_member_cannot_preview_source_lease(
         headers=foreign_headers,
     )
     assert response.status_code == 404
-    assert response.json()["detail"]["code"] == "STEP_LEASE_NOT_FOUND"
+    assert response.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
     assert source.json()["worker_id"] not in response.text
 
 

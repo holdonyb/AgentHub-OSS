@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, filter_tasks_query, require_task_access
+
 import hashlib
 from datetime import datetime
 
@@ -92,6 +94,7 @@ def _require_task(db: DbSession, actor: Actor, task_id: str) -> AgentTask:
     task = db.query(AgentTask).filter(AgentTask.space_id == actor.space_id, AgentTask.task_id == task_id).one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail={"message": "Task not found", "code": "TASK_NOT_FOUND"})
+    require_task_access(db, actor, task)
     return task
 
 
@@ -413,6 +416,7 @@ def _dispatch_task(
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     db.add(
         AgentTaskExecution(
             space_id=actor.space_id,
@@ -484,7 +488,7 @@ def list_tasks(
     status: str | None = None,
     archived: bool = False,
 ):
-    query = db.query(AgentTask).filter(AgentTask.space_id == actor.space_id)
+    query = filter_tasks_query(db, actor, db.query(AgentTask))
     query = query.filter(AgentTask.archived_at.is_not(None) if archived else AgentTask.archived_at.is_(None))
     if status:
         query = query.filter(AgentTask.status == status)
@@ -530,6 +534,7 @@ def review_task(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     task = _require_task(db, actor, task_id)
+    require_task_access(db, actor, task, write=True)
     note = payload.note_markdown.strip()
     if payload.action in {"accept", "reject"} and task.status != "ready_to_review":
         raise _review_state_conflict(task, payload.action)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import grant_worker_creator
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from app.core.audit import write_event
@@ -95,6 +97,7 @@ def enroll_worker(payload: WorkerEnrollIn, db: DbSession):
         payload=payload,
         worker_token=payload.worker_token if existing_worker is None else None,
     )
+    grant_worker_creator(db, worker, enrollment.created_by)
     write_event(
         db,
         space_id=enrollment.space_id,
@@ -144,8 +147,20 @@ def heartbeat_public(
     if payload.active_job_ids is not None:
         _recover_orphaned_running_jobs(db, worker.worker_id, worker.space_id, payload.active_job_ids)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
+    cancelled_work_job_ids = []
+    active_work_leases = []
     if payload.active_job_ids is not None and request.app.state.settings.orchestration_v1_api_enabled:
         WorkStepLeaseService(db).renew_active_job_leases(
+            space_id=str(worker.space_id), worker_id=worker.worker_id,
+            active_job_ids=payload.active_job_ids,
+        )
+    if payload.active_job_ids is not None:
+        # Stop fences remain effective even when new orchestration is disabled.
+        cancelled_work_job_ids = WorkStepLeaseService(db).cancelled_active_work_job_ids(
+            space_id=str(worker.space_id), worker_id=worker.worker_id,
+            active_job_ids=payload.active_job_ids,
+        )
+        active_work_leases = WorkStepLeaseService(db).active_job_lease_watchdogs(
             space_id=str(worker.space_id), worker_id=worker.worker_id,
             active_job_ids=payload.active_job_ids,
         )
@@ -165,6 +180,8 @@ def heartbeat_public(
         "worker": worker_out(worker),
         "runtime_settings": get_worker_runtime_defaults(db, space_id=space_id),
         "runtime_fabric": _runtime_fabric_advertisement(request),
+        "cancelled_work_job_ids": cancelled_work_job_ids,
+        "active_work_leases": active_work_leases,
     }
 
 

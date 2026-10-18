@@ -63,7 +63,14 @@ import type {
   User,
   Worker,
 } from '@agenthub/protocol';
-import { apiGet, apiPatch, apiPost, apiPutRaw } from './api';
+import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
+import { invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
+import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
+import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
+import { ExternalConnectionsPanel } from './ExternalConnectionsPanel';
+import { clearPrivacyRecoveryForUser, PrivacySettingsPanel } from './PrivacySettingsPanel';
+import { oauthAuthorizationResume } from './externalOAuth';
+import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
 import {
   listenForNativeNotificationActions,
   notifyNativePendingPermission,
@@ -96,7 +103,7 @@ import {
 
 const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
 
-type LoadState = 'loading' | 'ready' | 'login' | 'error';
+type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
 type WorkspaceView = 'explorer' | 'preview';
 type ProviderFilter = 'all' | 'codex' | 'claude' | 'kimi' | 'opencode';
@@ -227,13 +234,14 @@ declare global {
 interface AuthPayload {
   user: User;
   csrf_token: string;
-  space?: {
-    space_id: string;
-    name: string;
-    slug: string;
-    mode: string;
-    role?: string | null;
-  } | null;
+  space?: SpaceSummary | null;
+  spaces?: SpaceSummary[];
+}
+
+function userForSpace(payload: AuthPayload): User {
+  if (!payload.space) return payload.user;
+  const role = payload.space.role;
+  return { ...payload.user, role: role === 'owner' || role === 'admin' || role === 'operator' || role === 'viewer' ? role : 'viewer' };
 }
 
 interface UserPreferences {
@@ -323,12 +331,6 @@ interface ApkUpdateState {
 
 interface VoiceStreamAuthResponse extends VoiceStreamAuthPayload {}
 
-interface VoiceTurnResponse {
-  spoken_text: string;
-  status: 'ok' | 'partial' | 'failed';
-  actions: Array<Record<string, unknown>>;
-}
-
 type ApkUpdateStates = Record<AndroidDownloadChannelKey, ApkUpdateState>;
 
 function AgentHubBrandMark({ size = 22, className = '' }: { size?: number; className?: string }) {
@@ -407,6 +409,7 @@ interface InboxSyncPayload {
   cursor: string;
   items: AgentSession[];
   removed_session_ids: string[];
+  authorized_session_ids?: string[] | null;
 }
 
 interface SessionSyncPayload {
@@ -2217,7 +2220,7 @@ function workspaceFileBlob(file: WorkspaceFileReadResult) {
 }
 
 function workspaceFileDataUrl(file: WorkspaceFileReadResult) {
-  if (file.content_url) return file.content_url;
+  if (file.content_url) return spaceResourceUrl(file.content_url);
   if (typeof file.data_base64 === 'string' && file.data_base64) {
     return `data:${file.content_type || 'application/octet-stream'};base64,${file.data_base64}`;
   }
@@ -3296,11 +3299,44 @@ function WorkbenchShell({
 }
 
 function App() {
+  const [accessView, setAccessView] = useState({ generation: 0, blocked: false });
+  const onAccessLoss = useCallback(() => {
+    stopNativeNotificationService();
+    setAuthenticatedUser(null);
+    // Discard every private controller, including previews and file contents.
+    // Repeated denial must not cause an automatic authentication loop.
+    setAccessView((current) => ({ generation: current.generation + 1, blocked: current.generation > 0 }));
+  }, []);
+  if (accessView.blocked) {
+    const locale = initialLocale();
+    return <main className="center-shell text-ink bg-paper"><section>
+      <p role="alert">{pickLocale(locale, '访问权限已变化，已关闭原有内容。请重新加载当前可访问的工作区。', 'Access has changed and previous content has been closed. Reload your available workspace.')}</p>
+      <button type="button" onClick={() => setAccessView({ generation: 0, blocked: false })}>{pickLocale(locale, '重新加载', 'Reload')}</button>
+    </section></main>;
+  }
+  return <AppSession key={accessView.generation} onAccessLoss={onAccessLoss} />;
+}
+
+function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const isIslandView = new URLSearchParams(window.location.search).get('view') === 'island';
   const [loadState, setLoadState] = useState<LoadState>('loading');
+  useLayoutEffect(() => {
+    if (loadState === 'ready') return subscribeAccessLoss(onAccessLoss);
+  }, [loadState, onAccessLoss]);
   const [user, setUser] = useState<User | null>(null);
-  const [activeSpace, setActiveSpace] = useState<NonNullable<AuthPayload['space']> | null>(null);
+  const [activeSpace, setActiveSpace] = useState<SpaceSummary | null>(null);
+  const [externalConnectionsOpen, setExternalConnectionsOpen] = useState(false);
+  const [privacySettingsOpen, setPrivacySettingsOpen] = useState(false);
   const [csrfToken, setCsrfToken] = useState('');
+  const oauthResumeStarted = useRef(false);
+  useEffect(() => {
+    if (oauthResumeStarted.current || !user?.id || !csrfToken || !['ready', 'spaces'].includes(loadState)) return;
+    const target = oauthAuthorizationResume(window.location.search, window.location.origin);
+    if (target) { oauthResumeStarted.current = true; window.location.assign(target); }
+  }, [user?.id, csrfToken, loadState]);
+  const [availableSpaces, setAvailableSpaces] = useState<SpaceSummary[] | undefined>();
+  const [authError, setAuthError] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
   const [appMode, updateAppMode] = useState<AppMode>(() => initialAppMode());
   const [workOsBusy, setWorkOsBusy] = useState(false);
   const workOsBusyRef = useRef(false);
@@ -3534,6 +3570,25 @@ function App() {
     [filteredSessions, selectedId, sessions],
   );
   const selectedFastMode = useMemo(() => sessionFastMode(selectedSession), [selectedSession]);
+  const voiceRecovery = useMutationRecovery(activeSpace?.space_id ?? '', csrfToken);
+  const voiceActions = useVoiceActions({
+    spaceId: activeSpace?.space_id ?? '', sessionId: selectedSession?.session_id ?? null,
+    userId: user?.id ?? null, csrfToken,
+    onSpoken: (text) => { setNotice(text); speakVoiceAssistantReply(text); },
+    onCommitted: () => { void Promise.allSettled([
+      loadInboxDelta(sessionArchiveView), loadPermissionDelta(),
+      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
+    ]); },
+  });
+  const voiceRecoveredRevision = useRef(0);
+  useEffect(() => {
+    if (voiceRecovery.confirmedRevision === voiceRecoveredRevision.current) return;
+    voiceRecoveredRevision.current = voiceRecovery.confirmedRevision;
+    void Promise.allSettled([
+      loadInboxDelta(sessionArchiveView), loadPermissionDelta(),
+      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
+    ]);
+  }, [voiceRecovery.confirmedRevision]);
   const fileWorker = workers.find((worker) => worker.worker_id === fileWorkerId);
 
   useEffect(() => {
@@ -4291,6 +4346,14 @@ function App() {
     if (cursor) params.set('cursor', cursor);
     const path = params.toString() ? `/api/sync/inbox?${params.toString()}` : '/api/sync/inbox';
     const payload = await apiGet<InboxSyncPayload>(path);
+    if (payload.authorized_session_ids) {
+      const authorized = new Set(payload.authorized_session_ids);
+      const cachedIds = [...sessionsRef.current.map((session) => session.session_id), ...Object.keys(timelineBySessionRef.current)];
+      if (cachedIds.some((id) => !authorized.has(id))) {
+        invalidateAccessContext();
+        throw new DOMException('Access context changed', 'AbortError');
+      }
+    }
     inboxCursorRef.current[archiveView] = payload.cursor;
     if (payload.items.length === 0 && payload.removed_session_ids.length === 0) return payload;
     const merged = mergeSessionList(sessionsRef.current, payload.items, payload.removed_session_ids);
@@ -4710,26 +4773,50 @@ function App() {
 
   useEffect(() => {
     let active = true;
+    const signedOut = localSignOutReason();
+    if (signedOut) {
+      stopNativeNotificationService();
+      if (signedOut !== 'complete') setAuthError(pickLocale(locale, '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。', 'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.'));
+      setLoadState('login');
+      return;
+    }
+    if (window.AgentHubAndroid && getStoredSpaceId()) {
+      stopNativeNotificationService();
+      setAuthError(pickLocale(locale, '此客户端暂不支持切换空间。请返回默认空间，或在浏览器中打开所选空间。', 'This client does not support switching spaces yet. Return to your default space or open the selected space in a browser.'));
+      setLoadState('login');
+      return;
+    }
     apiGet<AuthPayload>('/api/auth/me')
       .then(async (payload) => {
         if (!active) return;
-        setUser(payload.user);
+        const requestedSpace = getStoredSpaceId();
+        if (requestedSpace && payload.space?.space_id !== requestedSpace) throw new Error('SPACE_MISMATCH');
+        setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+        setAuthenticatedUser(payload.user.id ?? null);
+        const scopedUser = userForSpace(payload);
+        setUser(scopedUser);
         setActiveSpace(payload.space ?? null);
+        setAvailableSpaces(payload.spaces);
         setCsrfToken(payload.csrf_token);
+        if (payload.space === null) {
+          stopNativeNotificationService();
+          setLoadState('spaces');
+          return;
+        }
         const loadedSettings = await loadSettings();
-        if (
-          active
-          && !hadStoredAppModeRef.current
-          && payload.space
-          && loadedSettings.features?.work_graph_v2_api_enabled
-        ) {
+        if (active && !hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
           setAppMode('workbench');
         }
-        await loadData(payload.csrf_token, payload.user);
+        await loadData(payload.csrf_token, scopedUser);
         if (active) setLoadState('ready');
       })
       .catch(() => {
-        if (active) setLoadState('login');
+        if (active) {
+          setUser(null);
+          setCsrfToken('');
+          if (getStoredSpaceId()) setAuthError(pickLocale(locale, '无法访问所选空间，请重新登录或返回默认空间。', 'The selected space is unavailable. Sign in again or return to your default space.'));
+          setLoadState('login');
+        }
       });
     return () => {
       active = false;
@@ -4938,6 +5025,17 @@ function App() {
         if (attachment.preview_url) URL.revokeObjectURL(attachment.preview_url);
       });
       replyAttachmentsRef.current = [];
+      streamingVoiceShouldCommitRef.current = false;
+      streamingVoiceControllerRef.current?.stop();
+      streamingVoiceControllerRef.current = null;
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        if (recorder.state === 'recording') recorder.stop();
+      }
+      audioChunksRef.current = [];
+      window.speechSynthesis?.cancel();
       mediaRecorderRef.current = null;
       recordingStartedAtRef.current = null;
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -4948,25 +5046,42 @@ function App() {
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (signingIn) return;
     const form = new FormData(event.currentTarget);
-    const payload = await apiPost<AuthPayload>('/api/auth/login', {
-      email: String(form.get('email')),
-      password: String(form.get('password')),
-    });
-    flushNativeCookies();
-    setUser(payload.user);
-    setActiveSpace(payload.space ?? null);
-    setCsrfToken(payload.csrf_token);
-    const loadedSettings = await loadSettings();
-    if (
-      !hadStoredAppModeRef.current
-      && payload.space
-      && loadedSettings.features?.work_graph_v2_api_enabled
-    ) {
-      setAppMode('workbench');
+    setSigningIn(true);
+    setAuthError('');
+    clearActiveSpace();
+    setAuthenticatedUser(null);
+    try {
+      const payload = await apiPost<AuthPayload>('/api/auth/login', {
+        email: String(form.get('email')),
+        password: String(form.get('password')),
+      });
+      flushNativeCookies();
+      clearLocalSignOut();
+      setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+      setAuthenticatedUser(payload.user.id ?? null);
+      const scopedUser = userForSpace(payload);
+      setUser(scopedUser);
+      setActiveSpace(payload.space ?? null);
+      setAvailableSpaces(payload.spaces);
+      setCsrfToken(payload.csrf_token);
+      if (payload.space === null) {
+        stopNativeNotificationService();
+        setLoadState('spaces');
+        return;
+      }
+      const loadedSettings = await loadSettings();
+      if (!hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
+        setAppMode('workbench');
+      }
+      await loadData(payload.csrf_token, scopedUser);
+      setLoadState('ready');
+    } catch {
+      setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your email and password and try again.'));
+    } finally {
+      setSigningIn(false);
     }
-    await loadData(payload.csrf_token);
-    setLoadState('ready');
   }
 
   async function handleRefresh() {
@@ -5082,24 +5197,43 @@ function App() {
   }
 
   async function handleLogout() {
+    if (user?.id) clearPrivacyRecoveryForUser(user.id);
+    setAuthenticatedUser(null, true);
     stopNativeNotificationService();
-    await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
-    setUser(null);
-    setActiveSpace(null);
-    setCsrfToken('');
-    setSessions([]);
-    setWorkers([]);
-    setJobs([]);
-    setEvents([]);
-    setSchedules([]);
-    setProviders([]);
-    setPermissions([]);
-    setSecrets([]);
-    setTimelineBySession({});
-    pendingOptimisticTimelineRef.current = {};
-    selectedIdRef.current = null;
-    setSelectedId(null);
-    setLoadState('login');
+    rememberLocalSignOut('pending');
+    setLoadState('loading');
+    let revokeFailed = false;
+    try {
+      await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
+    } catch {
+      revokeFailed = true;
+    } finally {
+      rememberLocalSignOut(revokeFailed ? 'failed' : 'complete');
+      clearActiveSpace();
+      setActiveSpace(null);
+      setAvailableSpaces(undefined);
+      setAuthError(revokeFailed ? pickLocale(locale, '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。', 'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.') : '');
+      setUser(null);
+      setCsrfToken('');
+      setSessions([]);
+      setWorkers([]);
+      setJobs([]);
+      setEvents([]);
+      setSchedules([]);
+      setProviders([]);
+      setPermissions([]);
+      setSecrets([]);
+      setTasks([]);
+      setTaskDetail(null);
+      setSelectedTaskId(null);
+      setReply('');
+      setTimelineBySession({});
+      pendingOptimisticTimelineRef.current = {};
+      selectedIdRef.current = null;
+      setSelectedId(null);
+      setLoadState('login');
+      window.location.replace(`/?signed_out=1${revokeFailed ? '&server_revoke=failed' : ''}`);
+    }
   }
 
   async function handleLaunchSubmit(event: FormEvent<HTMLFormElement>) {
@@ -5832,24 +5966,7 @@ function App() {
       setNotice('请先选择一个会话');
       return;
     }
-    setNotice('语音助手正在处理');
-    const payload = await apiPost<VoiceTurnResponse>(
-      '/api/voice/turn',
-      {
-        session_id: selectedSession.session_id,
-        utterance,
-        source: window.AgentHubAndroid ? 'android' : 'web',
-      },
-      csrfToken,
-    );
-    const spoken = payload.spoken_text.trim() || (payload.status === 'failed' ? '语音助手处理失败' : '语音助手已处理');
-    setNotice(spoken);
-    speakVoiceAssistantReply(spoken);
-    await Promise.allSettled([
-      loadInboxDelta(sessionArchiveView),
-      loadPermissionDelta(),
-      loadSessionDelta(selectedSession.session_id),
-    ]);
+    await voiceActions.requestPreview(utterance);
   }
 
   async function stopStreamingVoiceRecording(options?: { commit?: boolean; notice?: string }) {
@@ -6841,7 +6958,7 @@ function App() {
   function handleDownloadWorkspaceFile(file: WorkspaceFileReadResult) {
     if (file.content_url) {
       const anchor = document.createElement('a');
-      anchor.href = file.content_url;
+      anchor.href = spaceResourceUrl(file.content_url);
       anchor.download = file.filename || file.path.split('/').pop() || 'agenthub-file';
       anchor.rel = 'noopener';
       document.body.appendChild(anchor);
@@ -7038,6 +7155,21 @@ function App() {
     return <main className="center-shell text-ink bg-paper">Loading AgentHub...</main>;
   }
 
+  if (loadState === 'spaces') {
+    return (
+      <main className="login-shell text-ink bg-paper">
+        <section className="login-panel">
+          <div className="brand-row">AgentHub</div>
+          <h1>{pickLocale(locale, '开始使用空间', 'Start with a space')}</h1>
+          {window.AgentHubAndroid ? <p>{pickLocale(locale, '请在浏览器中创建空间或打开邀请链接。', 'Create a space or open your invitation in a browser.')}</p> : (
+            <SpaceSwitcher emptyState currentSpace={null} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={selectSpaceAndReload} />
+          )}
+          <button type="button" onClick={handleLogout}>{text.logout}</button>
+        </section>
+      </main>
+    );
+  }
+
   if (loadState === 'login') {
     return (
       <main className="login-shell text-ink bg-paper">
@@ -7054,7 +7186,13 @@ function App() {
             Password
             <input name="password" type="password" autoComplete="current-password" required />
           </label>
-          <button type="submit">
+          {authError ? <p role="alert">{authError}</p> : null}
+          {getStoredSpaceId() ? (
+            <button type="button" onClick={() => { clearActiveSpace(); window.location.reload(); }}>
+              {pickLocale(locale, '返回默认空间', 'Return to default space')}
+            </button>
+          ) : null}
+          <button type="submit" disabled={signingIn}>
             <LogIn size={17} />
             Sign in
           </button>
@@ -7067,6 +7205,7 @@ function App() {
     return (
       <IslandConsole
         user={user}
+        activeSpace={activeSpace}
         sessions={sessions}
         selectedSession={selectedSession}
         selectedId={selectedId}
@@ -7102,6 +7241,22 @@ function App() {
 
   return (
     <main className={`app-shell mode-${appMode} theme-${themeMode} ${workOsAvailable ? 'work-os-enabled' : ''} text-ink bg-paper`}>
+      {externalConnectionsOpen && activeSpace && user?.id ? <ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /> : null}
+      {privacySettingsOpen && activeSpace && user?.id ? <PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
+        setSessions((current) => current.filter((item) => item.session_id !== sessionId));
+        setSelectedId(null); selectedIdRef.current = null; setReply('');
+        setSelectedSessionIds((current) => { const next = new Set(current); next.delete(sessionId); return next; });
+        setTimelineBySession((current) => { const next = { ...current }; delete next[sessionId]; return next; });
+        setTimelineHasOlder((current) => { const next = { ...current }; delete next[sessionId]; return next; });
+        delete pendingOptimisticTimelineRef.current[sessionId];
+        setPermissions((current) => current.filter((item) => item.session_id !== sessionId));
+        setJobs((current) => current.filter((item) => item.target_session_id !== sessionId));
+        setServerNotifications((current) => current?.filter((item) => item.session_id !== sessionId) ?? null);
+        setNotice(pickLocale(locale, '服务器会话内容已删除。', 'Server session content deleted.', '伺服器會話內容已刪除。'));
+        void loadInboxDelta(sessionArchiveView);
+      }} /> : null}
+      <VoiceActionPreviewDialog voice={voiceActions} locale={locale} />
+      {voiceRecovery.pending && !(appMode === 'workbench' && workOsAvailable) ? <div className="voice-action-backdrop"><div className="voice-action-dialog" role="dialog" aria-modal="true" aria-label={pickLocale(locale, '确认上次操作结果', 'Confirm the previous operation')}><MutationRecoveryNotice recovery={voiceRecovery} locale={locale} /></div></div> : null}
       <header className="topbar">
         <div className="brand-row">
           <button
@@ -7115,6 +7270,14 @@ function App() {
           </button>
           <AgentHubBrandMark size={22} />
           <span>AgentHub</span>
+          {!window.AgentHubAndroid ? <SpaceSwitcher currentSpace={activeSpace} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
+            if (workOsBusyRef.current) {
+              setNotice(pickLocale(locale, '请先确认当前工作操作的结果，再切换空间。', 'Confirm the current Work action before switching spaces.', '請先確認目前工作操作的結果，再切換空間。'));
+              return;
+            }
+            stopNativeNotificationService();
+            selectSpaceAndReload(spaceId);
+          }} /> : null}
         </div>
         <div className="mobile-worker-signal">
           <span className="status-dot status-good" />
@@ -7192,6 +7355,14 @@ function App() {
                 </span>
                 {appMode === 'workbench' ? <Check size={17} /> : null}
               </button>
+              {user?.id && activeSpace ? <>
+                <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setExternalConnectionsOpen(true); setMobileModeMenuOpen(false); }}>
+                  <Shield size={19} /><span><strong>{pickLocale(locale, '外部连接', 'External connections', '外部連線')}</strong><small>{pickLocale(locale, '管理应用与项目授权', 'Manage applications and project consent', '管理應用與項目授權')}</small></span>
+                </button>
+                <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => { setPrivacySettingsOpen(true); setMobileModeMenuOpen(false); }}>
+                  <Lock size={19} /><span><strong>{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}</strong><small>{pickLocale(locale, '会话历史使用与服务器内容', 'Session history use and server content', '會話歷史使用與伺服器內容')}</small></span>
+                </button>
+              </> : null}
               <div className="mobile-mode-worker-status">
                 <span className="status-dot status-good" />
                 {t(locale, 'workerSignal', { online: onlineWorkers, total: workers.length })}
@@ -7289,6 +7460,12 @@ function App() {
           >
             <Bell size={17} />
             {unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount}</span>}
+          </button>
+          <button className="icon-button" type="button" disabled={workOsBusy || !user?.id || !activeSpace} onClick={() => setExternalConnectionsOpen(true)}>
+            <Shield size={17} />{pickLocale(locale, '外部连接', 'External connections', '外部連線')}
+          </button>
+          <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy || !user?.id || !activeSpace} onClick={() => setPrivacySettingsOpen(true)}>
+            <Lock size={17} />{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}
           </button>
           <button className="icon-button" type="button" onClick={handleLogout}>
             <LogOut size={17} />
@@ -10447,6 +10624,7 @@ function SessionLaunchDialog({
 
 function IslandConsole({
   user,
+  activeSpace,
   sessions,
   selectedSession,
   selectedId,
@@ -10471,6 +10649,7 @@ function IslandConsole({
   onOpenFullConsole,
 }: {
   user: User | null;
+  activeSpace: SpaceSummary | null;
   sessions: AgentSession[];
   selectedSession?: AgentSession;
   selectedId: string | null;
@@ -10512,6 +10691,7 @@ function IslandConsole({
           <span>AgentHub Island</span>
         </div>
         <div className="topbar-actions">
+          {activeSpace ? <span className="role-chip island-space-name" title={activeSpace.name}>{activeSpace.name}</span> : null}
           {user && <span className="role-chip">{user.role}</span>}
           <button className="icon-button" title="Refresh" onClick={onRefresh}>
             <RefreshCw size={16} />
@@ -10796,7 +10976,7 @@ function InviteUserDialog({
   onSubmit: (event: FormEvent<HTMLFormElement>) => Promise<void>;
 }) {
   const inviteLink = created
-    ? `${window.location.origin}/invite?token=${encodeURIComponent(created.invite_token)}`
+    ? `${window.location.origin}/invite#token=${encodeURIComponent(created.invite_token)}`
     : '';
 
   return (

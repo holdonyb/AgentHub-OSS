@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import threading
 from typing import Any, cast
 
 from agenthub_protocol.workspace_snapshot import parse_workspace_snapshot_manifest
@@ -40,6 +41,7 @@ from agenthub_worker.paths import (
     normalize_workspace_root,
     project_name_from_root,
 )
+from agenthub_worker.strict_process import run_strict_process
 from agenthub_worker.task_workspace import finalize_task_result, prepare_task_workspace
 from agenthub_worker.workspace_materialization import (
     WorkspaceMaterializationMode,
@@ -149,6 +151,53 @@ def _workspace_root(job: dict[str, Any]) -> Path:
     if not root.exists() or not root.is_dir():
         raise ValueError("Workspace root is not available")
     return root
+
+
+def _strict_work_directory(path: Path) -> tuple[Path, tuple[int, int]]:
+    if not path.is_absolute():
+        raise ValueError("Work execution requires an absolute workspace directory")
+    try:
+        resolved = path.resolve(strict=True)
+        stat = resolved.stat()
+        if not resolved.is_dir():
+            raise ValueError("Work workspace is not a directory")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Work workspace is unavailable") from exc
+    return resolved, (stat.st_dev, stat.st_ino)
+
+
+@dataclass(frozen=True)
+class _StrictWorkWorkspace:
+    requested: Path
+    resolved: Path
+    identity: tuple[int, int]
+    registered: Path
+    registered_resolved: Path
+    registered_identity: tuple[int, int]
+
+    def validate(self) -> str:
+        # Re-resolve the original paths immediately before spawn. A renamed or
+        # retargeted link must not silently change the admitted execution root.
+        current, identity = _strict_work_directory(self.requested)
+        registered, registered_identity = _strict_work_directory(self.registered)
+        if (current != self.resolved or identity != self.identity
+                or registered != self.registered_resolved or registered_identity != self.registered_identity
+                or not current.is_relative_to(registered)):
+            raise ValueError("Work workspace changed after execution admission")
+        return str(current)
+
+
+def _strict_work_workspace(job: dict[str, Any], registered_roots: tuple[Path, ...] | None) -> _StrictWorkWorkspace:
+    requested = Path(str(job.get("workspace_root") or "").strip())
+    resolved, identity = _strict_work_directory(requested)
+    for root in registered_roots or ():
+        try:
+            registered, registered_identity = _strict_work_directory(Path(root))
+        except ValueError:
+            continue
+        if resolved.is_relative_to(registered):
+            return _StrictWorkWorkspace(requested, resolved, identity, Path(root), registered, registered_identity)
+    raise ValueError("Work workspace is outside this Worker's registered roots")
 
 
 def _relative_workspace_path(root: Path, value: Any) -> tuple[Path, str]:
@@ -1810,6 +1859,7 @@ def _run_control_command(
         stderr=subprocess.PIPE,
         timeout=timeout_seconds,
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return completed
 
@@ -1925,7 +1975,7 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
         return
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, timeout=10)
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired):
             process.kill()
         return
@@ -1940,36 +1990,59 @@ def _run_backend_command(
     output_file: str | None = None,
     env: dict[str, str] | None = None,
     require_terminal_output: bool = False,
+    cancellation_event: threading.Event | None = None,
+    strict_workspace: _StrictWorkWorkspace | None = None,
 ) -> str:
     executable = resolve_codex_executable() if args[0] == "codex" else shutil.which(args[0])
     if executable is None:
         raise RuntimeError(f"Backend CLI not found: {args[0]}")
     run_args = [executable, *args[1:]]
-    process = subprocess.Popen(
-        run_args,
-        cwd=cwd if cwd and os.path.isdir(cwd) else None,
-        env={**os.environ, **env} if env else None,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_tree(process)
+    if require_terminal_output:
+        strict_cwd = strict_workspace.validate() if strict_workspace is not None else str(_strict_work_directory(Path(cwd))[0])
+        if strict_workspace is not None and Path(cwd) != strict_workspace.resolved:
+            raise ValueError("Work command workspace does not match the admitted directory")
+        completed, stdout_truncated = run_strict_process(
+            run_args, cwd=strict_cwd,
+            env={**os.environ, **env} if env else None,
+            timeout_seconds=timeout_seconds, cancellation_event=cancellation_event,
+        )
+        stdout, stderr = completed.stdout, completed.stderr
+        if args[0] == "claude" and stdout_truncated:
+            raise RuntimeError("Work terminal assistant report exceeds the 1 MiB evidence limit")
+    else:
+        process = subprocess.Popen(
+            run_args,
+            cwd=cwd if cwd and os.path.isdir(cwd) else None,
+            env={**os.environ, **env} if env else None,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
+            stdout, stderr = process.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_tree(process)
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            captured_file_output = _read_output_file(output_file)
+            output = _combined_process_output(subprocess.CompletedProcess(run_args, process.returncode or -1, stdout, stderr))
+            detail = (output or captured_file_output).strip()
+            suffix = f": {detail[:2000]}" if detail else ""
+            raise RuntimeError(f"{args[0]} timed out after {timeout_seconds} seconds{suffix}") from exc
+        completed = subprocess.CompletedProcess(run_args, process.returncode or 0, stdout, stderr)
+    if require_terminal_output and output_file:
+        with open(output_file, "rb") as report_file:
+            report_bytes = report_file.read(1024 * 1024 + 1)
+        if len(report_bytes) > 1024 * 1024:
+            raise RuntimeError("Work terminal assistant report exceeds the 1 MiB evidence limit")
+        captured_file_output = report_bytes.decode("utf-8", errors="replace").strip()
+    else:
         captured_file_output = _read_output_file(output_file)
-        output = _combined_process_output(subprocess.CompletedProcess(run_args, process.returncode or -1, stdout, stderr))
-        detail = (output or captured_file_output).strip()
-        suffix = f": {detail[:2000]}" if detail else ""
-        raise RuntimeError(f"{args[0]} timed out after {timeout_seconds} seconds{suffix}") from exc
-    completed = subprocess.CompletedProcess(run_args, process.returncode or 0, stdout, stderr)
-    captured_file_output = _read_output_file(output_file)
     output = _combined_process_output(completed)
     if completed.returncode != 0:
         raise RuntimeError(_format_backend_failure(args[0], completed.returncode, output, captured_file_output))
@@ -2598,9 +2671,13 @@ def _execute_codex_native_plan_cli_fallback(job: dict[str, Any], payload: dict[s
             Path(output_file).unlink(missing_ok=True)
 
 
-def _execute_session_input_cli(job: dict[str, Any], payload: dict[str, Any], secret_env: dict[str, str]) -> str:
+def _execute_session_input_cli(
+    job: dict[str, Any], payload: dict[str, Any], secret_env: dict[str, str],
+    *, cancellation_event: threading.Event | None = None,
+    strict_workspace: _StrictWorkWorkspace | None = None,
+) -> str:
     backend = str(job.get("backend") or "").lower()
-    workspace_root = _effective_workspace_root(job, payload)
+    workspace_root = strict_workspace.validate() if strict_workspace is not None else _effective_workspace_root(job, payload)
     output_file: str | None = None
     if backend == "codex" and not payload.get("dry_run"):
         fd, output_file = tempfile.mkstemp(prefix="agenthub-codex-", suffix=".txt")
@@ -2630,6 +2707,8 @@ def _execute_session_input_cli(job: dict[str, Any], payload: dict[str, Any], sec
             return _run_backend_command(
                 args, workspace_root, timeout_seconds, output_file=output_file,
                 env=process_env, require_terminal_output=True,
+                cancellation_event=cancellation_event,
+                strict_workspace=strict_workspace,
             )
         run_backend = _run_codex_command_with_capacity_fallback if backend == "codex" else _run_backend_command
         if process_env:
@@ -2684,6 +2763,7 @@ def execute_job(
     worker_id: str = "",
     registered_workspace_roots: tuple[Path, ...] | None = None,
     attempt_materialization_root: Path | None = None,
+    cancellation_event: threading.Event | None = None,
 ) -> str:
     kind = job["kind"]
     payload = _payload(job)
@@ -2691,6 +2771,12 @@ def execute_job(
         return "ok"
     if kind == "session_discovery":
         return "session discovery requested"
+    if kind == "workspace_prepare":
+        from agenthub_worker.work_preparation import execute_work_preparation
+
+        if client is None:
+            raise ValueError("Work preparation requires an authenticated worker client")
+        return execute_work_preparation(job, client, registered_workspace_roots)
     if kind in {"session_start", "session_fork"}:
         return _execute_session_start(
             job,
@@ -2744,9 +2830,13 @@ def execute_job(
         return _json_result(toggle_codex_fast_mode(job, enabled=enabled, timeout_seconds=timeout_seconds))
     if kind == "session_input":
         backend = str(job.get("backend") or "").lower()
-        secret_env = _resolve_job_secrets(client, job, payload)
         envelope = payload.get("work_execution")
         if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+            if set(payload) - {
+                "task_id", "prompt", "title", "controls", "work_execution", "namespace",
+                "start_mode", "timeout_seconds", "native_turn_mode",
+            }:
+                raise ValueError("Work execution payload contains unsupported overrides")
             ceiling = envelope.get("authority_ceiling")
             controls = _controls(job)
             if ceiling not in {"read_workspace", "write_workspace"}:
@@ -2768,7 +2858,11 @@ def execute_job(
                 raise ValueError("Work runtime controls do not match the leased authority")
             # Native owner bridges and pre-existing interactive sessions can carry
             # different permissions. Strict Work jobs use a fresh controlled CLI.
-            return _execute_session_input_cli(job, payload, secret_env)
+            workspace = _strict_work_workspace(job, registered_workspace_roots)
+            return _execute_session_input_cli(
+                job, payload, {}, cancellation_event=cancellation_event, strict_workspace=workspace,
+            )
+        secret_env = _resolve_job_secrets(client, job, payload)
         native_turn_mode = str(payload.get("native_turn_mode") or "").strip().lower()
         if backend == "codex" and native_turn_mode == "default":
             timeout_seconds = _job_timeout_seconds(payload)

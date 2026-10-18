@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.core.spaces import resolve_actor_space, require_space_role
+from app.core.json import loads_json
 from app.core.security import hash_token
 from app.models import AccessToken, SessionToken, Space, SpaceMembership, User, Worker, utcnow
 
@@ -14,6 +16,7 @@ from app.models import AccessToken, SessionToken, Space, SpaceMembership, User, 
 ROLE_RANK = {"viewer": 10, "operator": 20, "admin": 30, "owner": 40}
 SESSION_COOKIE = "agenthub_session"
 CSRF_COOKIE = "agenthub_csrf"
+SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 14
 
 
 @dataclass
@@ -74,7 +77,8 @@ def authenticate_actor(request: Request, db: Session) -> Actor | None:
         token_hash = hash_token(cookie_token)
         session_token = (
             db.query(SessionToken)
-            .filter(SessionToken.token_hash == token_hash, SessionToken.revoked_at.is_(None))
+            .filter(SessionToken.token_hash == token_hash, SessionToken.revoked_at.is_(None),
+                    SessionToken.created_at > utcnow() - timedelta(seconds=SESSION_MAX_AGE_SECONDS))
             .one_or_none()
         )
         if session_token:
@@ -96,13 +100,20 @@ def _require_csrf(request: Request, actor: Actor) -> None:
         raise HTTPException(status_code=403, detail={"message": "Invalid CSRF token", "code": "CSRF_INVALID"})
 
 
-def require_user(request: Request, db: DbSession) -> Actor:
+def require_account_user(request: Request, db: DbSession) -> Actor:
     actor = authenticate_actor(request, db)
     if actor is None:
         raise HTTPException(status_code=401, detail={"message": "Authentication required", "code": "AUTH_REQUIRED"})
     if actor.actor_type != "user" or actor.user is None:
         raise HTTPException(status_code=403, detail={"message": "User token required", "code": "USER_REQUIRED"})
+    if actor.access_token is not None and loads_json(actor.access_token.scopes_json, None) != []:
+        raise HTTPException(status_code=403, detail={"message": "Token scopes are not supported; sign in to manage access", "code": "TOKEN_SCOPE_UNSUPPORTED"})
     _require_csrf(request, actor)
+    return actor
+
+
+def require_user(request: Request, db: DbSession) -> Actor:
+    actor = require_account_user(request, db)
     return resolve_actor_space(request, db, actor, required=False)
 
 

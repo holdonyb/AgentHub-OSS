@@ -16,6 +16,7 @@ export interface AgentPoolPanelProps {
   canManageTeam?: boolean;
   onBack?: () => void;
   onBusyChange?: (busy: boolean) => void;
+  onOpenEnvironments?: () => void;
 }
 const roles: OrchestrationAgentRole[] = ['planner', 'implementer', 'verifier', 'reviewer'];
 const providers: OrchestrationAgentProvider[] = ['codex', 'claude', 'opencode'];
@@ -105,15 +106,17 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
   </form>;
 }
 
-function GrantForm({ profile, pool, locked, onDone, t }: {
-  profile: AgentProfileV1; pool: AgentPoolState; locked: boolean; onDone: () => void; t: Translate;
+function GrantForm({ profile, pool, locked, onDone, t, reauthorizing }: {
+  profile: AgentProfileV1; pool: AgentPoolState; locked: boolean; onDone: () => void; t: Translate; reauthorizing?: AgentGrantV1;
 }) {
-  // The current API keeps one immutable grant scope, including revoked grants.
+  // Scope remains immutable; revoked access is renewed through its own versioned command.
   const existingScopes = new Set((pool.grantsByProfile[profile.profile_id] ?? [])
     .filter((grant) => grant.scope_type === 'project').map((grant) => grant.project_id));
-  const projects = pool.projects.filter((project) => !project.archived && !existingScopes.has(project.project_id));
-  const [projectId, setProjectId] = useState(projects[0]?.project_id ?? '');
-  const [selectedRoles, setSelectedRoles] = useState<OrchestrationAgentRole[]>([profile.allowed_roles[0]].filter(Boolean));
+  const projects = pool.projects.filter((project) => !project.archived
+    && (reauthorizing ? project.project_id === reauthorizing.project_id : !existingScopes.has(project.project_id)));
+  const [projectId, setProjectId] = useState(reauthorizing?.project_id ?? projects[0]?.project_id ?? '');
+  const [selectedRoles, setSelectedRoles] = useState<OrchestrationAgentRole[]>(reauthorizing
+    ? reauthorizing.allowed_roles.filter((role) => profile.allowed_roles.includes(role)) : [profile.allowed_roles[0]].filter(Boolean));
   const [authority, setAuthority] = useState<AgentAuthorityCeiling>('read_workspace');
   const [expires, setExpires] = useState('');
   const [confirmed, setConfirmed] = useState(false);
@@ -128,16 +131,22 @@ function GrantForm({ profile, pool, locked, onDone, t }: {
     }
     setValidation('');
     try {
-      await pool.createGrant({ profileId: profile.profile_id, projectId, allowedRoles: selectedRoles,
-        authorityCeiling: authority, expiresAt: date?.toISOString() ?? null });
+      const access = { allowedRoles: selectedRoles, authorityCeiling: authority, expiresAt: date?.toISOString() ?? null };
+      if (reauthorizing) await pool.reauthorizeGrant(reauthorizing, access);
+      else await pool.createGrant({ profileId: profile.profile_id, projectId, ...access });
       onDone();
     } catch { /* The shared mutation status handles failure. */ }
   };
-  return <form className="agent-pool-form" aria-label={t('项目授权', 'Project access', '項目授權')} onSubmit={(event) => { void submit(event); }}>
-    <h4>{t('项目授权', 'Project access', '項目授權')}</h4>
-    {!projects.length ? <p>{t('暂无可添加授权的项目。请先创建项目；已有授权的项目不会重复添加。', 'No projects are available for new access. Create a project first; existing access records cannot be added twice.', '暫無可新增授權的項目。請先建立項目；已有授權的項目不會重複新增。')}</p> : null}
+  const title = reauthorizing ? t('重新授权', 'Restore access', '重新授權') : t('项目授权', 'Project access', '項目授權');
+  return <form className="agent-pool-form" aria-label={title} onSubmit={(event) => { void submit(event); }}>
+    <h4>{title}</h4>
+    {reauthorizing ? <p>{t('请重新选择权限并确认。原有授权范围不变，默认仅允许读取工作区。', 'Choose permissions and confirm again. The original scope stays the same; access starts with read-only permissions.', '請重新選擇權限並確認。原有授權範圍不變，預設僅允許讀取工作區。')}</p> : null}
+    {reauthorizing?.scope_type === 'work' ? <p>{t('限定工作', 'Work', '限定工作')}: {reauthorizing.task_head_id}</p> : null}
+    {!projects.length ? <p>{reauthorizing
+      ? t('原项目目前不可用，无法重新授权。请刷新检查访问权限。', 'The original project is unavailable. Refresh and check your access before restoring it.', '原項目目前不可用，無法重新授權。請重新整理檢查存取權限。')
+      : t('暂无可添加授权的项目。请先创建项目；已撤销的授权可在原记录中重新授权。', 'No projects are available for new access. Create a project first, or restore a revoked access record.', '暫無可新增授權的項目。請先建立項目；已撤銷的授權可在原紀錄中重新授權。')}</p> : null}
     <fieldset className="agent-pool-fields" disabled={locked || !projects.length}>
-      <label>{t('项目', 'Project', '項目')}<select value={projectId} onChange={(event) => { setProjectId(event.target.value); setConfirmed(false); }}>
+      <label>{t('项目', 'Project', '項目')}<select value={projectId} disabled={Boolean(reauthorizing)} onChange={(event) => { setProjectId(event.target.value); setConfirmed(false); }}>
         {projects.map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
       </select></label>
       <RoleFields value={selectedRoles} allowed={profile.allowed_roles} onChange={(next) => { setSelectedRoles(next); setConfirmed(false); }} t={t} />
@@ -149,7 +158,7 @@ function GrantForm({ profile, pool, locked, onDone, t }: {
         {t('允许此 Agent 在所选项目中承担这些角色，权限上限为：', 'Allow this Agent to perform these roles in the selected project, up to: ', '允許此 Agent 在所選項目中承擔這些角色，權限上限為：')}{authorityLabel(authority, t)}</label>
     </fieldset>
     {validation ? <p role="alert" className="agent-pool-error">{validation}</p> : null}
-    <div className="agent-pool-actions"><button type="submit" className="is-primary" disabled={locked || !projects.length || !confirmed}>{t('确认授权', 'Confirm access', '確認授權')}</button>
+    <div className="agent-pool-actions"><button type="submit" className="is-primary" disabled={locked || !projects.length || !confirmed}>{reauthorizing ? t('确认重新授权', 'Confirm restored access', '確認重新授權') : t('确认授权', 'Confirm access', '確認授權')}</button>
       <button type="button" disabled={locked} onClick={onDone}>{t('取消', 'Cancel', '取消')}</button></div>
   </form>;
 }
@@ -162,6 +171,7 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
   const [status, setStatus] = useState(profile.status);
   const [granting, setGranting] = useState(false);
   const [revoke, setRevoke] = useState<string | null>(null);
+  const [reauthorize, setReauthorize] = useState<string | null>(null);
   const [validation, setValidation] = useState('');
   const grants = pool.grantsByProfile[profile.profile_id] ?? [];
   const canGrant = canEdit && profile.owner_type === 'user';
@@ -206,6 +216,9 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
             {grant.expires_at ? ` · ${t('到期', 'Expires', '到期')}: ${new Date(/[zZ]|[+-]\d\d:\d\d$/.test(grant.expires_at) ? grant.expires_at : `${grant.expires_at}Z`).toLocaleString(locale)}` : ''}</span>
           {canGrant && active ? revoke === grant.grant_id ? <div className="agent-pool-revoke"><p>{t('撤销后，此授权不能用于新的工作分配。', 'After revocation, this access cannot authorize new assignments.', '撤銷後，此授權不能用於新的工作分配。')}</p><button type="button" disabled={locked} onClick={() => { void revokeAccess(grant); }}>{t('确认撤销', 'Confirm revocation', '確認撤銷')}</button><button type="button" disabled={locked} onClick={() => setRevoke(null)}>{t('取消', 'Cancel', '取消')}</button></div>
             : <button type="button" disabled={locked} onClick={() => setRevoke(grant.grant_id)}>{t('撤销授权', 'Revoke access', '撤銷授權')}</button> : null}
+          {canGrant && grant.state === 'revoked' ? reauthorize === grant.grant_id
+            ? <GrantForm key={`${grant.grant_id}:${grant.version}`} profile={profile} pool={pool} locked={locked} reauthorizing={grant} t={t} onDone={() => setReauthorize(null)} />
+            : <button type="button" disabled={locked} onClick={() => setReauthorize(grant.grant_id)}>{t('重新授权', 'Restore access', '重新授權')}</button> : null}
         </li>;
       })}</ul>
       {granting && canGrant ? <GrantForm profile={profile} pool={pool} locked={locked} t={t} onDone={() => setGranting(false)} /> : canGrant ? <button type="button" disabled={locked} onClick={() => setGranting(true)}>{t('添加项目授权', 'Add project access', '新增項目授權')}</button> : null}
@@ -217,7 +230,7 @@ export function AgentPoolPanel(props: AgentPoolPanelProps) {
   // Key the entire local form state by Space even if the caller does not remount it.
   return <AgentPoolContent key={props.spaceId} {...props} />;
 }
-function AgentPoolContent({ spaceId, locale, csrfToken, enabled, writable, canManageTeam = false, onBack, onBusyChange }: AgentPoolPanelProps) {
+function AgentPoolContent({ spaceId, locale, csrfToken, enabled, writable, canManageTeam = false, onBack, onBusyChange, onOpenEnvironments }: AgentPoolPanelProps) {
   const t: Translate = (cn, en, tw) => pickLocale(locale, cn, en, tw);
   const pool = useAgentPool({ spaceId, csrfToken, enabled, writable });
   const [creating, setCreating] = useState(false);
@@ -239,6 +252,7 @@ function AgentPoolContent({ spaceId, locale, csrfToken, enabled, writable, canMa
       <div className="agent-pool-actions"><button type="button" onClick={pool.retry} disabled={!enabled || pool.loading || Boolean(pool.activeMutation) || (pool.uncertain && !pool.error)} aria-label={t('刷新 Agent 池', 'Refresh Agent Pool', '重新整理 Agent 池')}><RefreshCw aria-hidden="true" /></button>
         {enabled && writable ? <button type="button" className="is-primary" onClick={() => setCreating(true)} disabled={locked || creating}><Plus aria-hidden="true" />{t('新增 Agent', 'Add Agent', '新增 Agent')}</button> : null}</div></header>
     {!enabled ? <p role="status">{t('当前空间尚未开放 Agent 池。', 'Agent Pool is not available in this Space.', '目前空間尚未開放 Agent 池。')}</p> : <>
+      {onOpenEnvironments ? <div className="agent-pool-notice"><p>{t('启用 Agent 前，请先为项目准备机器与运行会话，再确认角色和项目授权。', 'Prepare the project’s machine and session before enabling an Agent, then confirm its roles and project access.', '啟用 Agent 前，請先為項目準備機器與執行工作階段，再確認角色和項目授權。')}</p><button type="button" disabled={locked} onClick={onOpenEnvironments}>{t('准备执行环境', 'Prepare environment', '準備執行環境')}</button></div> : null}
       {!writable ? <p className="agent-pool-notice">{t('当前为只读模式。你可以查看 Agent 配置与授权。', 'Read-only mode. You can inspect Agent configuration and access.', '目前為唯讀模式。你可以查看 Agent 設定與授權。')}</p> : null}
       {pool.mutationError ? <div role="alert" className="agent-pool-error">{pool.uncertain
         ? t('保存结果尚未确认。请重试同一次操作，避免重复创建；完成前请保留此页面。', 'The save result is unconfirmed. Retry the same operation to avoid duplicates; keep this page open until it finishes.', '儲存結果尚未確認。請重試同一次操作，避免重複建立；完成前請保留此頁面。')

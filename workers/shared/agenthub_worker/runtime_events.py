@@ -313,6 +313,15 @@ class RuntimeEventOutbox:
         self._persist_candidate(candidate)
 
     @_synchronized
+    def ensure_conversation_identity(self, identity: RuntimeConversationIdentity) -> None:
+        """Preparation may reuse an identity, never retarget pending events."""
+        previous = self._state["identities"].get(identity.conversation_key)
+        if previous is not None and previous != identity.to_dict():
+            raise RuntimeOutboxError("Runtime preparation cannot replace an existing conversation identity")
+        if previous is None:
+            self.set_conversation_identity(identity)
+
+    @_synchronized
     def pending_identities(self) -> list[RuntimeConversationIdentity]:
         keys = {str(entry["conversation_key"]) for entry in self._state["entries"]}
         identities: list[RuntimeConversationIdentity] = []
@@ -496,6 +505,12 @@ class RuntimeEventPublisher:
         self.worker_id = worker_id
         self.unsupported_callback = unsupported_callback
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._state_lock = RLock()
+
+    def prepare(self, identity: RuntimeConversationIdentity) -> str:
+        """Open through the existing durable producer without emitting events."""
+        self.outbox.ensure_conversation_identity(identity)
+        return str(self._ensure_open(identity)["runtime_id"])
 
     def enqueue(
         self,
@@ -599,6 +614,7 @@ class RuntimeEventPublisher:
                 sent += len(batch["events"])
         return sent
 
+    @_synchronized
     def _ensure_open(self, identity: RuntimeConversationIdentity) -> dict[str, Any]:
         previous = self.outbox.runtime_binding(identity.conversation_key)
         if previous is not None and previous.get("quarantined") is True:

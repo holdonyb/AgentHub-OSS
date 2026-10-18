@@ -1,0 +1,12 @@
+.external-connections-backdrop { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; padding: 1rem; background: #10182799; }
+.external-connections-panel { width: min(52rem, 100%); max-height: 92dvh; overflow: auto; padding: 1.5rem; border-radius: 1rem; background: #fff; color: #18212f; box-shadow: 0 1rem 3rem #0004; }
+.external-connections-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.external-connections-panel label { display: grid; gap: .4rem; margin-block: .75rem; }
+.external-connections-panel input:not([type=checkbox]), .external-connections-panel textarea { width: 100%; box-sizing: border-box; border: 1px solid #7c879388; border-radius: .4rem; padding: .6rem; background: transparent; color: inherit; }
+.external-connections-panel .external-checkbox { display: flex; align-items: start; gap: .6rem; }
+.external-connections-panel button { padding: .6rem .8rem; border: 1px solid #7c879366; border-radius: .5rem; }
+.external-connections-panel button:disabled { opacity: .5; }
+.external-connection-card, .external-revoke-confirm { margin-block: 1rem; padding: 1rem; border: 1px solid #7c879344; border-radius: .6rem; }
+.external-connection-card code { overflow-wrap: anywhere; }
+.external-connections-panel fieldset { margin-block: 1rem; padding: 1rem; border: 1px solid #7c879366; }
+.theme-dark .external-connections-panel { background: #17202e; color: #edf3fa; }

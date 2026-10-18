@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
@@ -24,6 +24,7 @@ from app.models import (
     WorkStepLease,
     WorkMutationReceipt,
     WorkProject,
+    WorkRun,
     WorkTaskHead,
     new_id,
     utcnow,
@@ -316,6 +317,7 @@ class AgentPoolService:
             "authority_ceiling": authority_ceiling,
             "expires_at": expires_at.isoformat() if expires_at else None,
         }
+        profile = self._require_grant_manager(space_id, actor_id, profile_id, can_manage_space_profiles)
         replay = self._load_replay(
             space_id, actor_id, mutation_id, "create_agent_grant", request
         )
@@ -323,11 +325,6 @@ class AgentPoolService:
             return replay
         if expected_version != 0:
             raise AgentPoolServiceError("AGENT_GRANT_STALE_VERSION")
-        profile = self._require_profile(space_id, profile_id)
-        if profile.owner_type == "user" and profile.owner_user_id != actor_id:
-            raise AgentPoolServiceError("AGENT_PROFILE_NOT_FOUND")
-        if profile.owner_type == "space" and not can_manage_space_profiles:
-            raise AgentPoolServiceError("AGENT_PROFILE_MANAGE_FORBIDDEN")
         self._require_project(space_id, project_id)
         if not set(allowed_roles).issubset(set(loads_json(profile.allowed_roles_json, []))):
             raise AgentPoolServiceError("AGENT_GRANT_ROLE_EXCEEDS_PROFILE")
@@ -413,11 +410,6 @@ class AgentPoolService:
             "grant_id": grant_id,
             "expected_version": expected_version,
         }
-        replay = self._load_replay(
-            space_id, actor_id, mutation_id, "revoke_agent_grant", request
-        )
-        if replay is not None:
-            return replay
         grant = (
             self.db.query(AgentGrant)
             .filter(AgentGrant.space_id == space_id, AgentGrant.grant_id == grant_id)
@@ -425,17 +417,22 @@ class AgentPoolService:
         )
         if grant is None:
             raise AgentPoolServiceError("AGENT_GRANT_NOT_FOUND")
-        profile = self._require_profile(space_id, grant.profile_id)
-        if profile.owner_type == "user" and profile.owner_user_id != actor_id:
-            raise AgentPoolServiceError("AGENT_GRANT_NOT_FOUND")
-        if profile.owner_type == "space" and not can_manage_space_profiles:
-            raise AgentPoolServiceError("AGENT_PROFILE_MANAGE_FORBIDDEN")
-        if grant.version != expected_version:
+        self._require_grant_manager(space_id, actor_id, grant.profile_id, can_manage_space_profiles)
+        replay = self._load_replay(space_id, actor_id, mutation_id, "revoke_agent_grant", request)
+        if replay is not None:
+            return replay
+        now = utcnow()
+        changed = self.db.execute(update(AgentGrant).where(
+            AgentGrant.space_id == space_id, AgentGrant.grant_id == grant_id,
+            AgentGrant.version == expected_version,
+        ).values(state="revoked", version=AgentGrant.version + 1, revoked_at=now, updated_at=now))
+        if changed.rowcount != 1:
+            replay = self._load_replay(space_id, actor_id, mutation_id, "revoke_agent_grant", request)
+            if replay is not None:
+                return replay
             raise AgentPoolServiceError("AGENT_GRANT_STALE_VERSION")
-        grant.state = "revoked"
-        grant.version += 1
-        grant.revoked_at = utcnow()
-        grant.updated_at = grant.revoked_at
+        self.db.refresh(grant)
+        self._fence_grant_leases(grant)
         self.db.flush()
         result = _grant_payload(grant)
         self._store_receipt(
@@ -459,6 +456,97 @@ class AgentPoolService:
             event_type="orchestration.agent_grant.revoked",
             payload={"profile_id": grant.profile_id, "version": grant.version},
         )
+        self.db.commit()
+        return result
+
+    def _require_grant_manager(
+        self, space_id: str, actor_id: str, profile_id: str, can_manage_space_profiles: bool,
+    ) -> AgentProfile:
+        profile = self._require_profile(space_id, profile_id)
+        if profile.owner_type == "user" and profile.owner_user_id != actor_id:
+            raise AgentPoolServiceError("AGENT_PROFILE_NOT_FOUND")
+        if profile.owner_type == "space" and not can_manage_space_profiles:
+            raise AgentPoolServiceError("AGENT_PROFILE_MANAGE_FORBIDDEN")
+        return profile
+
+    def _fence_grant_leases(self, grant: AgentGrant) -> None:
+        # A later reauthorization must never revive attempts issued before revocation.
+        runs = select(WorkRun.run_id).where(
+            WorkRun.space_id == grant.space_id, WorkRun.project_id == grant.project_id,
+        )
+        if grant.task_head_id is not None:
+            runs = runs.where(WorkRun.task_head_id == grant.task_head_id)
+        self.db.execute(update(WorkStepLease).where(
+            WorkStepLease.space_id == grant.space_id,
+            WorkStepLease.profile_id == grant.profile_id,
+            WorkStepLease.run_id.in_(runs), WorkStepLease.state == "active",
+        ).values(state="revoked", terminal_reason="agent_grant_revoked",
+                 version=WorkStepLease.version + 1, updated_at=utcnow()))
+
+    def reauthorize_agent_grant(
+        self, *, space_id: str, actor_id: str, grant_id: str, mutation_id: str,
+        expected_version: int, allowed_roles: list[str], authority_ceiling: str,
+        expires_at: datetime | None, can_manage_space_profiles: bool,
+    ) -> dict[str, object]:
+        grant = self.db.query(AgentGrant).filter(
+            AgentGrant.space_id == space_id, AgentGrant.grant_id == grant_id,
+        ).one_or_none()
+        if grant is None:
+            raise AgentPoolServiceError("AGENT_GRANT_NOT_FOUND")
+        profile = self._require_grant_manager(space_id, actor_id, grant.profile_id, can_manage_space_profiles)
+        request = {
+            "schema": "orchestration.reauthorize-agent-grant.v1", "grant_id": grant_id,
+            "expected_version": expected_version, "allowed_roles": allowed_roles,
+            "authority_ceiling": authority_ceiling,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+        }
+        replay = self._load_replay(space_id, actor_id, mutation_id, "reauthorize_agent_grant", request)
+        if replay is not None:
+            return replay
+        if not mutation_id or len(mutation_id.encode("utf-8")) > 128:
+            raise AgentPoolServiceError("AGENT_GRANT_INVALID_MUTATION")
+        if type(expected_version) is not int or expected_version < 1:
+            raise AgentPoolServiceError("AGENT_GRANT_STALE_VERSION")
+        if (not allowed_roles or len(allowed_roles) > 16 or len(set(allowed_roles)) != len(allowed_roles)
+                or not set(allowed_roles).issubset(set(loads_json(profile.allowed_roles_json, [])))):
+            raise AgentPoolServiceError("AGENT_GRANT_ROLE_EXCEEDS_PROFILE")
+        if authority_ceiling not in {"read_workspace", "write_workspace", "elevated", "external_publish"}:
+            raise AgentPoolServiceError("AGENT_GRANT_AUTHORITY_INVALID")
+        expiry = _utc_naive(expires_at)
+        if expiry is not None and expiry <= utcnow():
+            raise AgentPoolServiceError("AGENT_GRANT_EXPIRY_INVALID")
+        project = self._require_project(space_id, grant.project_id)
+        if project.archived_at is not None:
+            raise AgentPoolServiceError("AGENT_GRANT_SCOPE_INACTIVE")
+        if grant.task_head_id is not None:
+            task = self.db.query(WorkTaskHead).filter(
+                WorkTaskHead.space_id == space_id, WorkTaskHead.project_id == grant.project_id,
+                WorkTaskHead.task_head_id == grant.task_head_id, WorkTaskHead.lifecycle_state == "active",
+            ).one_or_none()
+            if task is None:
+                raise AgentPoolServiceError("AGENT_GRANT_SCOPE_INACTIVE")
+        changed = self.db.execute(update(AgentGrant).where(
+            AgentGrant.space_id == space_id, AgentGrant.grant_id == grant_id,
+            AgentGrant.version == expected_version, AgentGrant.state == "revoked",
+        ).values(state="active", version=AgentGrant.version + 1, revoked_at=None,
+                 allowed_roles_json=dumps_json(sorted(allowed_roles)), authority_ceiling=authority_ceiling,
+                 expires_at=expiry, updated_at=utcnow()))
+        if changed.rowcount != 1:
+            replay = self._load_replay(space_id, actor_id, mutation_id, "reauthorize_agent_grant", request)
+            if replay is not None:
+                return replay
+            raise AgentPoolServiceError("AGENT_GRANT_STALE_VERSION")
+        self.db.refresh(grant)
+        self._fence_grant_leases(grant)
+        result = _grant_payload(grant)
+        self._store_receipt(space_id, actor_id, mutation_id, "reauthorize_agent_grant", request,
+                            result, "agent_grant", grant.grant_id, grant.version)
+        write_event(self.db, space_id=space_id, actor_type="user", actor_id=actor_id,
+                    source_type="agent_grant", source_id=grant.grant_id,
+                    event_type="orchestration.agent_grant.reauthorized",
+                    payload={"profile_id": grant.profile_id, "version": grant.version,
+                             "previous_version": expected_version, "allowed_roles": allowed_roles,
+                             "authority_ceiling": authority_ceiling, "expires_at": request["expires_at"]})
         self.db.commit()
         return result
 

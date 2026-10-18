@@ -11,7 +11,12 @@ import sys
 import threading
 from typing import Any, Protocol
 
+import httpx
+
 from agenthub_worker.executor import execute_job
+from agenthub_worker.strict_process import WorkExecutionCancelled, strict_process_supported
+from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
+from agenthub_worker.work_lease import WorkLeaseWatchdog
 from agenthub_worker.paths import normalize_workspace_root
 from agenthub_worker.providers import provider_snapshots_from_capabilities
 from agenthub_worker.runtime_events import (
@@ -33,6 +38,21 @@ MAX_RUNTIME_TIMELINE_ITEMS = 300
 TRUNCATION_MARKER = "\n\n[AgentHub truncated this item]"
 CONVERSATION_TIMELINE_TYPES = {"user_message", "assistant_message", "reasoning"}
 CONVERSATION_MESSAGE_ROLES = {"user", "assistant"}
+
+
+def _preparation_rejection_was_recorded(job: dict[str, Any], error: Exception) -> bool:
+    """Only an exact server terminal receipt resolves a rejected observation."""
+    if job.get("kind") != "workspace_prepare" or not isinstance(error, httpx.HTTPStatusError):
+        return False
+    if error.response.status_code not in {409, 422}:
+        return False
+    try:
+        response = error.response.json()
+    except ValueError:
+        return False
+    detail = response.get("detail") if isinstance(response, dict) else None
+    return bool(isinstance(detail, dict) and detail.get("job_id") == job.get("job_id")
+                and detail.get("job_terminal_status") == "failed")
 
 
 class WorkerClient(Protocol):
@@ -126,6 +146,9 @@ class _RuntimeAwareClient:
     def flush_runtime_events(self, identity: RuntimeConversationIdentity) -> int:
         return self._runtime.flush_runtime_events(identity)
 
+    def prepare_runtime(self, identity: RuntimeConversationIdentity) -> str:
+        return self._runtime.prepare_runtime(identity)
+
 
 @dataclass
 class WorkerRuntime:
@@ -150,6 +173,7 @@ class WorkerRuntime:
         self._executor: ThreadPoolExecutor | None = self._build_executor() if self.background_jobs else None
         self._active_jobs: dict[Future[None], str] = {}
         self._synchronous_job_ids: set[str] = set()
+        self._work_cancellations: dict[str, threading.Event] = {}
         self._active_jobs_lock = threading.Lock()
         self._job_poller_stop: threading.Event | None = None
         self._job_poller_thread: threading.Thread | None = None
@@ -271,6 +295,11 @@ class WorkerRuntime:
             return 0
         return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
 
+    def prepare_runtime(self, identity: RuntimeConversationIdentity) -> str:
+        if not self.runtime_fabric_enabled or self.runtime_event_publisher is None:
+            raise RuntimeError("Runtime preparation requires negotiated Runtime Fabric and a durable outbox")
+        return self.runtime_event_publisher.prepare(identity)
+
     def flush_pending_runtime_events(self) -> int:
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None or self.runtime_event_outbox is None:
             return 0
@@ -290,37 +319,82 @@ class WorkerRuntime:
             self._drain_jobs_background()
             return
         while True:
+            claim_started = time.monotonic()
             job = self.client.claim_job()
             if job is None:
                 break
             job_id = job["job_id"]
             with self._active_jobs_lock:
                 self._synchronous_job_ids.add(str(job_id))
+                self._register_work_cancellation_locked(job, request_started=claim_started)
             try:
-                self.client.complete_job(
-                    job_id,
-                    execute_job(
-                        job,
-                        client=self._runtime_aware_client,
-                        worker_id=self.worker_id,
-                        registered_workspace_roots=tuple(self.workspace_roots),
-                    ),
-                )
+                self.client.complete_job(job_id, self._execute_scoped_job(job))
+            except WorkExecutionCancelled:
+                # The control plane already fenced this attempt. Do not turn a
+                # stop request into another terminal callback or report.
+                pass
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
-                self.client.fail_job(job_id, str(exc))
+                if not _preparation_rejection_was_recorded(job, exc):
+                    self.client.fail_job(job_id, str(exc))
             finally:
                 with self._active_jobs_lock:
                     self._synchronous_job_ids.discard(str(job_id))
+                    event = self._work_cancellations.pop(str(job_id), None)
+                    if event is not None:
+                        event.set()
+
+    def _register_work_cancellation_locked(self, job: dict[str, Any], *, request_started: float | None = None) -> None:
+        payload = job.get("payload")
+        envelope = payload.get("work_execution") if isinstance(payload, dict) else None
+        if job.get("kind") == "session_input" and isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+            self._work_cancellations[str(job["job_id"])] = WorkLeaseWatchdog(
+                job, request_started=time.monotonic() if request_started is None else request_started,
+            )
+
+    def _execute_scoped_job(self, job: dict[str, Any]) -> str:
+        if str(job.get("kind", "")).startswith("file_"):
+            # The local worker is an independent boundary, including for queued
+            # jobs received from an older server or through schedules.
+            requested = str(job.get("workspace_root") or "").strip()
+            if not requested or not Path(requested).is_absolute():
+                raise ValueError("File job requires an absolute registered workspace root")
+            root = Path(requested).resolve()
+            if not any(root.is_relative_to(registered.resolve()) for registered in self.workspace_roots):
+                raise ValueError("Workspace root is not registered for this worker")
+            if job.get("worker_id") != self.worker_id:
+                raise ValueError("File job is not bound to this worker")
+        with self._active_jobs_lock:
+            cancellation_event = self._work_cancellations.get(str(job["job_id"]))
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise WorkExecutionCancelled("Work lease is unavailable or expired; execution refused")
+        kwargs = {"cancellation_event": cancellation_event} if cancellation_event is not None else {}
+        try:
+            result = execute_job(
+                job, client=self._runtime_aware_client, worker_id=self.worker_id,
+                registered_workspace_roots=tuple(self.workspace_roots),
+                **kwargs,
+            )
+        except WorkContainmentUnavailable:
+            with self._active_jobs_lock:
+                for event in self._work_cancellations.values():
+                    event.set()
+            # Stop local attempts first, then immediately withdraw capability.
+            # A network failure cannot clear the cancellation or fault latch.
+            try:
+                self.heartbeat_once()
+            except Exception:
+                print("AgentHub worker could not report unavailable process containment", file=sys.stderr)
+            raise
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise WorkExecutionCancelled("Work execution was cancelled; report discarded")
+        return result
 
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         try:
-            result = execute_job(
-                job,
-                client=self._runtime_aware_client,
-                worker_id=self.worker_id,
-                registered_workspace_roots=tuple(self.workspace_roots),
-            )
+            result = self._execute_scoped_job(job)
+        except WorkExecutionCancelled:
+            return
         except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:
                 self.client.fail_job(job_id, str(exc))
@@ -330,12 +404,16 @@ class WorkerRuntime:
         try:
             self.client.complete_job(job_id, result)
         except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
-            print(f"AgentHub worker failed to report job completion for {job_id}: {exc}", file=sys.stderr)
+            if not _preparation_rejection_was_recorded(job, exc):
+                print(f"AgentHub worker failed to report job completion for {job_id}: {exc}", file=sys.stderr)
 
     def _collect_finished_jobs(self) -> None:
         finished = [future for future in self._active_jobs if future.done()]
         for future in finished:
             job_id = self._active_jobs.pop(future)
+            event = self._work_cancellations.pop(job_id, None)
+            if event is not None:
+                event.set()
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001 - _run_job_and_report should catch, this is defensive
@@ -354,10 +432,12 @@ class WorkerRuntime:
         with self._active_jobs_lock:
             self._collect_finished_jobs()
             while len(self._active_jobs) < self.max_concurrent_jobs:
+                claim_started = time.monotonic()
                 job = self.client.claim_job()
                 if job is None:
                     break
                 job_id = str(job["job_id"])
+                self._register_work_cancellation_locked(job, request_started=claim_started)
                 future = self._executor.submit(self._run_job_and_report, job)
                 self._active_jobs[future] = job_id
                 self._collect_finished_jobs()
@@ -391,13 +471,19 @@ class WorkerRuntime:
         workspace_roots = [normalize_workspace_root(str(root)) for root in self.workspace_roots]
         reachable_backends = [name for name, available in capabilities.items() if available]
         advertised_capabilities = dict(capabilities)
-        advertised_capabilities["work_execution_workspace_controls_v1"] = True
+        containment = strict_process_supported()
+        advertised_capabilities["work_execution_workspace_controls_v1"] = containment
+        advertised_capabilities["work_execution_cancellation_v1"] = containment
+        advertised_capabilities["work_execution_lease_watchdog_v1"] = containment
+        advertised_capabilities["work_execution_preparation_v1"] = containment
+        advertised_capabilities["work_execution_process_containment_v1"] = containment
         if self.runtime_event_outbox is not None:
             advertised_capabilities["runtime_events_v1"] = True
         outbox_degraded = (
             self.runtime_event_outbox is not None
             and self.runtime_event_outbox.health()["status"] == "degraded"
         )
+        heartbeat_started = time.monotonic()
         response = self.client.heartbeat(
             {
                 "status": "online" if reachable_backends and not outbox_degraded else "degraded",
@@ -409,6 +495,21 @@ class WorkerRuntime:
         )
         runtime_settings = None
         if isinstance(response, dict):
+            cancelled_ids = response.get("cancelled_work_job_ids")
+            if isinstance(cancelled_ids, list):
+                with self._active_jobs_lock:
+                    for job_id in cancelled_ids[:64]:
+                        if isinstance(job_id, str) and job_id in self._work_cancellations:
+                            self._work_cancellations[job_id].set()
+            leases = response.get("active_work_leases")
+            if isinstance(leases, list):
+                with self._active_jobs_lock:
+                    for lease in leases[:64]:
+                        if not isinstance(lease, dict):
+                            continue
+                        event = self._work_cancellations.get(lease.get("job_id"))
+                        if isinstance(event, WorkLeaseWatchdog):
+                            event.renew(lease, request_started=heartbeat_started)
             if isinstance(response.get("runtime_settings"), dict):
                 runtime_settings = response.get("runtime_settings")
             else:
@@ -466,6 +567,9 @@ class WorkerRuntime:
             self._heartbeat_poller_thread.join(timeout=max(2.0, self.heartbeat_interval_seconds + 1.0))
 
     def shutdown(self, *, wait: bool = True) -> None:
+        with self._active_jobs_lock:
+            for event in self._work_cancellations.values():
+                event.set()
         self.stop_heartbeat_poller()
         self.stop_job_poller()
         if self._executor is not None:

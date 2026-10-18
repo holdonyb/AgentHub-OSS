@@ -89,3 +89,42 @@ def create_worker(client: TestClient, worker_id: str = "win-main") -> dict[str, 
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def isolated_schema_metadata():
+    """Keep PostgreSQL ALTER DDL side effects off the shared ORM metadata."""
+    from sqlalchemy import MetaData
+    from app.core.database import Base
+
+    metadata = MetaData()
+    for table in Base.metadata.tables.values():
+        table.to_metadata(metadata)
+    return metadata
+
+
+def drop_tables_after_work_graph_baseline(engine) -> None:
+    """Remove later empty tables before stamping an ORM fixture as 0008/0010.
+
+    Reverse metadata order keeps new later tables (including external protocol
+    tables) from silently introducing FKs into the historical migration fence.
+    """
+    from sqlalchemy import text
+    metadata = isolated_schema_metadata()
+    baseline = {
+        "users", "spaces", "space_memberships", "setting_entries", "worker_enrollments", "invites",
+        "session_tokens", "access_tokens", "workers", "agent_sessions", "agent_timeline", "agent_permissions",
+        "jobs", "agent_tasks", "agent_task_executions", "agent_artifacts", "events", "schedules",
+        "agent_secrets", "notification_records", "push_devices", "notification_deliveries", "file_transfers",
+        "provider_snapshots", "memories",
+    }
+    # Runtime and Work Graph V2 tables are the structures under test. Later Work
+    # controls/leases and all other later protocol families must be absent.
+    baseline.update(name for name in metadata.tables if name.startswith("runtime_"))
+    baseline.update({"work_projects", "work_task_heads", "work_task_revisions", "work_task_relations", "work_runs",
+        "work_steps", "work_step_dependencies", "work_execution_links", "work_checkpoints", "work_handoffs",
+        "work_handoff_receipts", "work_review_decisions", "work_artifact_evidence", "work_artifact_verifications",
+        "work_mutation_receipts", "work_adoption_runs", "work_adoption_items", "work_shadow_comparisons"})
+    with engine.begin() as connection:
+        for table in reversed(metadata.sorted_tables):
+            if table.name not in baseline:
+                connection.execute(text(f'DROP TABLE IF EXISTS "{table.name}"'))

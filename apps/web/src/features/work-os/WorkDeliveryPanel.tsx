@@ -17,7 +17,7 @@ interface Props {
   onBusyChange?: (busy: boolean) => void;
 }
 
-type Action = 'criterion_verified' | 'rejected' | 'accept' | 'reject' | 'request_changes' | 'propose';
+type Action = 'criterion_verified' | 'rejected' | 'accept' | 'reject' | 'request_changes' | 'propose' | 'replace';
 type Envelope = { path: string; body: Record<string, unknown>; action: Action };
 
 function mutationId() {
@@ -62,6 +62,8 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
   const proposalCurrent = Boolean(proposal?.is_current && run?.state === 'active'
     && proposal.run_id === run.run_id && proposal.run_revision === run.revision
     && proposal.task_version === detail.task.version && detail.task.review_state === 'pending');
+  const proposalReplaceable = Boolean(proposal?.is_current === false && run?.state === 'active'
+    && proposal.run_id === run.run_id && detail.task.review_state === 'pending');
   const criteria = buildCriterionEvidence(detail).map((criterion) => {
     const decisions = criterion.evidence.map((evidence) => latestVerification(evidence, criterion.key)?.decision);
     return { ...criterion, state: decisions.includes('rejected') ? 'rejected'
@@ -74,7 +76,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
   const noteKey = JSON.stringify([selected?.evidenceId, selected?.criterionKey]);
   const verificationNote = verificationNotes[noteKey] ?? '';
   const verificationOpen = writable && detail.current_proposal !== undefined && run?.state === 'active'
-    && !proposal && detail.task.review_state !== 'pending';
+    && ((!proposal && detail.task.review_state !== 'pending') || proposalReplaceable);
   const contentReady = Boolean(content && evidence && content.artifact_evidence_id === evidence.artifact_evidence_id
     && content.artifact_id === evidence.artifact_id && content.sha256 === evidence.sha256
     && content.task_head_id === detail.task.task_head_id && content.run_id === run?.run_id);
@@ -226,9 +228,15 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
     });
   };
 
-  const submitDelivery = () => {
-    if (blocked || !canSubmit || !run) return;
-    void execute({ action: 'propose', path: '/api/work-graph/v2/completion-proposals', body: {
+  const submitDelivery = (replace = false) => {
+    if (blocked || !run || (replace ? !proposalReplaceable || !allVerified || !proposal : !canSubmit)) return;
+    if (new TextEncoder().encode(reviewNote.trim()).length > 20 * 1024) {
+      setError(t('交付说明最多 20 KB，请缩短后重试。', 'Delivery notes allow up to 20 KB. Shorten the note and try again.', '交付說明最多 20 KB，請縮短後重試。'));
+      return;
+    }
+    void execute({ action: replace ? 'replace' : 'propose', path: replace
+      ? `/api/work-graph/v2/reviews/${encodeURIComponent(proposal!.proposal_id)}/replace`
+      : '/api/work-graph/v2/completion-proposals', body: {
       mutation_id: mutationId(), run_id: run.run_id, expected_task_version: detail.task.version,
       expected_run_revision: run.revision,
       artifact_evidence_ids: detail.evidence.map((item) => item.artifact_evidence_id).sort(),
@@ -253,6 +261,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
       : saved === 'accept' ? t('交付已验收。', 'Delivery accepted.', '交付已驗收。')
         : saved === 'reject' ? t('交付已拒绝。', 'Delivery rejected.', '交付已拒絕。')
           : saved === 'propose' ? t('交付已提交，请进行最终验收。', 'Delivery submitted. Review it for final acceptance.', '交付已提交，請進行最終驗收。')
+          : saved === 'replace' ? t('交付提案已更新，请重新进行最终验收。', 'Delivery proposal replaced. Review the updated proposal for final acceptance.', '交付提案已更新，請重新進行最終驗收。')
           : t('核验结果已保存。', 'Verification saved.', '核驗結果已儲存。')}</p> : null}
     {saving ? <p role="status">{t('正在保存…', 'Saving…', '正在儲存…')}</p> : null}
     {uncertain ? <button type="button" disabled={saving || accessDenied || accessLoading || !writable} onClick={() => { void execute(); }}>{t('重试同一次操作', 'Retry same action', '重試同一次操作')}</button> : null}
@@ -306,6 +315,10 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
         {writable ? <>
           <label htmlFor={`${id}-review-note`}>{t('验收备注', 'Review notes', '驗收備註')}</label>
           <textarea id={`${id}-review-note`} rows={4} value={reviewNote} disabled={locked} maxLength={20 * 1024} onChange={(event) => setReviewNote(event.target.value)} />
+          {proposalReplaceable ? <>
+            <p className="work-delivery__hint">{t('请检查当前证据并重新核验有变化的验收条件，再用当前版本替换失效提案。替换后仍需最终验收。', 'Inspect the current evidence and verify changed criteria, then replace the stale proposal with the current version. Final acceptance is still required.', '請檢查目前證據並重新核驗有變化的驗收條件，再用目前版本替換失效提案。替換後仍需最終驗收。')}</p>
+            <button type="button" disabled={blocked || !allVerified} onClick={() => submitDelivery(true)}>{t('替换失效提案', 'Replace stale proposal', '替換失效提案')}</button>
+          </> : null}
           <p className="work-delivery__hint">{t('请求修改会保留本轮记录并建立下一轮执行，请说明需要改什么。拒绝会结束本轮验收。', 'Request changes preserves this delivery and creates a successor Run. Describe what needs to change. Reject ends this review.', '請求修改會保留本輪紀錄並建立下一輪執行，請說明需要改什麼。拒絕會結束本輪驗收。')}</p>
           <div className="work-delivery__actions">
             <button type="button" className="work-delivery__accept" disabled={blocked || !proposalCurrent || !allVerified} onClick={() => decide('accept')}>{t('验收交付', 'Accept delivery', '驗收交付')}</button>
@@ -320,7 +333,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
         {writable && detail.completion_submission_available ? <>
           <label htmlFor={`${id}-delivery-note`}>{t('交付说明', 'Delivery note', '交付說明')}</label>
           <textarea id={`${id}-delivery-note`} rows={3} maxLength={20 * 1024} value={reviewNote} disabled={locked} onChange={(event) => setReviewNote(event.target.value)} />
-          <button type="button" disabled={blocked || !canSubmit} onClick={submitDelivery}>{t('提交交付', 'Submit delivery', '提交交付')}</button>
+          <button type="button" disabled={blocked || !canSubmit} onClick={() => submitDelivery()}>{t('提交交付', 'Submit delivery', '提交交付')}</button>
         </> : null}
       </>}
       {detail.reviews.some((review) => review.decision !== 'propose_completion') ? <details className="work-delivery__history">

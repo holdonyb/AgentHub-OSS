@@ -9,6 +9,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import func, select, text
+from conftest import drop_tables_after_work_graph_baseline, isolated_schema_metadata
 
 from app.core.database import Base, create_db_engine, create_session_local
 from app.core.security import hash_token
@@ -44,19 +45,12 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = create_db_engine(POSTGRES_URL)
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    metadata = isolated_schema_metadata()
+    metadata.drop_all(engine)
+    metadata.create_all(engine)
     # The test stamps a pre-Workspace-Graph revision, so keep the bootstrap
     # schema internally consistent before exercising the forward migration.
-    with engine.begin() as connection:
-        for table_name in (
-            "workspace_snapshot_receipts",
-            "workspace_snapshots",
-            "file_refs",
-            "workspace_bindings",
-            "repository_refs",
-        ):
-            connection.execute(text(f'DROP TABLE IF EXISTS "{table_name}"'))
+    drop_tables_after_work_graph_baseline(engine)
     monkeypatch.setenv("AGENTHUB_DATABASE_URL", POSTGRES_URL)
     config = Config(str(API_ROOT / "alembic.ini"))
     try:
@@ -64,10 +58,10 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
         command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0017_run_budget_v1"
+                "0022_session_privacy"
             )
     finally:
-        Base.metadata.drop_all(engine)
+        metadata.drop_all(engine)
         with engine.begin() as connection:
             connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
         engine.dispose()
@@ -76,8 +70,9 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
 @pytest.fixture()
 def postgres_sessions():
     engine = create_db_engine(POSTGRES_URL)
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    metadata = isolated_schema_metadata()
+    metadata.drop_all(engine)
+    metadata.create_all(engine)
     SessionLocal = create_session_local(engine)
     with SessionLocal() as db:
         db.add(Space(space_id="spc-postgres", name="Postgres", slug="postgres"))
@@ -110,7 +105,7 @@ def postgres_sessions():
     try:
         yield SessionLocal
     finally:
-        Base.metadata.drop_all(engine)
+        metadata.drop_all(engine)
         engine.dispose()
 
 

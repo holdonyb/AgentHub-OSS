@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_execution_link_authorization, capture_snapshot_job_authorization, require_worker_access, require_worker_work_access
+
+from app.core.resource_access import require_task_access, filter_tasks_query, grant_project_creator, require_project_access, require_work_resource_access, visible_project_ids
+
+import hashlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -9,6 +14,7 @@ from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.work_graph import WorkGraphLimits
 from app.models import (
     AgentArtifact,
+    AgentTask,
     WorkArtifactEvidence,
     WorkArtifactVerification,
     WorkAdoptionItem,
@@ -70,6 +76,7 @@ from app.work_graph_service import (
     DeleteWorkTaskRelationCommand,
     DecideWorkReviewCommand,
     ProposeWorkCompletionCommand,
+    ReplaceWorkCompletionCommand,
     RequestWorkReviewChangesCommand,
     RestoreWorkProjectCommand,
     StartWorkAdoptionCommand,
@@ -177,7 +184,7 @@ def list_projects(
 ):
     _require_api(request)
     items = (
-        db.query(WorkProject)
+        db.query(WorkProject).filter(WorkProject.project_id.in_(visible_project_ids(db, actor)))
         .filter(WorkProject.space_id == actor.space_id)
         .order_by(WorkProject.created_at.asc(), WorkProject.project_id.asc())
         .all()
@@ -195,7 +202,7 @@ def list_shadow_comparisons(
     _require_api(request)
     items = (
         db.query(WorkShadowComparison)
-        .filter(WorkShadowComparison.space_id == actor.space_id)
+        .filter(WorkShadowComparison.space_id == actor.space_id, WorkShadowComparison.task_id.in_(filter_tasks_query(db, actor, db.query(AgentTask.task_id)).subquery()))
         .order_by(
             WorkShadowComparison.created_at.desc(),
             WorkShadowComparison.shadow_comparison_id.desc(),
@@ -237,7 +244,7 @@ def get_work_inbox(
 ):
     _require_api(request)
     base_query = (
-        db.query(WorkTaskHead, WorkTaskRevision, WorkProject)
+        db.query(WorkTaskHead, WorkTaskRevision, WorkProject).filter(WorkTaskHead.project_id.in_(visible_project_ids(db, actor)))
         .join(
             WorkTaskRevision,
             and_(
@@ -345,6 +352,8 @@ def create_project(
                 description_markdown=payload.description_markdown,
             ),
         )
+        grant_project_creator(db, db.get(WorkProject, result.project_id), actor.actor_id)
+        require_project_access(db, actor, result.project_id, "project.read")
         db.commit()
     except WorkGraphServiceError as error:
         db.rollback()
@@ -360,6 +369,7 @@ def create_work_task(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "project", payload.project_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).create_task(
             _domain_actor(actor),
@@ -383,8 +393,9 @@ def get_project(
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     _require_api(request)
+    require_work_resource_access(db, actor, "project", project_id, "project.read")
     project = (
-        db.query(WorkProject)
+        db.query(WorkProject).filter(WorkProject.project_id.in_(visible_project_ids(db, actor)))
         .filter(
             WorkProject.space_id == actor.space_id,
             WorkProject.project_id == project_id,
@@ -410,8 +421,9 @@ def get_project_graph(
     limit: int = Query(default=100, ge=1, le=200),
 ):
     _require_api(request)
+    require_work_resource_access(db, actor, "project", project_id, "project.read")
     project = (
-        db.query(WorkProject)
+        db.query(WorkProject).filter(WorkProject.project_id.in_(visible_project_ids(db, actor)))
         .filter(
             WorkProject.space_id == actor.space_id,
             WorkProject.project_id == project_id,
@@ -503,6 +515,7 @@ def get_task_detail(
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     _require_api(request)
+    require_work_resource_access(db, actor, "task", task_head_id, "project.read")
     head = (
         db.query(WorkTaskHead)
         .filter(
@@ -810,6 +823,7 @@ def get_evidence_content(
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     _require_api(request)
+    require_work_resource_access(db, actor, "task", task_head_id, "project.read")
     try:
         content = WorkGraphService(db).evidence_content(
             _domain_actor(actor), task_head_id, artifact_evidence_id,
@@ -830,6 +844,7 @@ def update_project(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "project", project_id, "project.manage")
     try:
         result = WorkGraphService(db, limits=_limits(request)).update_project(
             _domain_actor(actor),
@@ -854,6 +869,7 @@ def archive_project(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "project", project_id, "project.manage")
     try:
         result = WorkGraphService(db, limits=_limits(request)).archive_project(
             _domain_actor(actor),
@@ -877,6 +893,7 @@ def restore_project(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "project", project_id, "project.manage")
     try:
         result = WorkGraphService(db, limits=_limits(request)).restore_project(
             _domain_actor(actor),
@@ -900,6 +917,7 @@ def create_relation(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "project", project_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).create_task_relation(
             _domain_actor(actor),
@@ -926,6 +944,7 @@ def delete_relation(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "project", project_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).delete_task_relation(
             _domain_actor(actor),
@@ -950,6 +969,7 @@ def create_execution_plan(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "task", task_head_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).create_execution_plan(
             _domain_actor(actor),
@@ -977,6 +997,7 @@ def create_run(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "task", payload.task_head_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).create_run(
             _domain_actor(actor),
@@ -1001,6 +1022,7 @@ def add_step(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "run", run_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).add_step(
             _domain_actor(actor),
@@ -1029,6 +1051,7 @@ def add_dependency(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "run", run_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).add_step_dependency(
             _domain_actor(actor),
@@ -1053,6 +1076,7 @@ def activate_run(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "run", run_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).activate_run(
             _domain_actor(actor),
@@ -1075,6 +1099,7 @@ def bind_existing_execution(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "step", payload.step_id, "work.dispatch")
     try:
         result = WorkGraphService(db, limits=_limits(request)).bind_existing_execution(
             _domain_actor(actor),
@@ -1091,6 +1116,7 @@ def bind_existing_execution(
                 link_reason=payload.link_reason,
             ),
         )
+        capture_execution_link_authorization(db, actor, result.execution_link_id)
         db.commit()
     except WorkGraphServiceError as error:
         db.rollback()
@@ -1106,6 +1132,15 @@ def start_adoption(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    for source_task_id in payload.source_task_ids:
+        source = db.query(AgentTask).filter(AgentTask.space_id == actor.space_id, AgentTask.task_id == source_task_id).one_or_none()
+        if source is None:
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND", "message": "Task not found"})
+        require_task_access(db, actor, source, write=True)
+    imported_id = WorkGraphService._imported_project_id(str(actor.space_id))
+    existing_project = db.get(WorkProject, imported_id)
+    if existing_project is not None:
+        require_project_access(db, actor, imported_id, "work.create")
     try:
         result = WorkGraphService(db, limits=_limits(request)).start_adoption(
             _domain_actor(actor),
@@ -1113,6 +1148,8 @@ def start_adoption(
                 payload.mutation_id, tuple(payload.source_task_ids)
             ),
         )
+        if existing_project is None:
+            grant_project_creator(db, db.get(WorkProject, result.project_id), actor.actor_id)
         db.commit()
     except WorkGraphServiceError as error:
         db.rollback()
@@ -1129,6 +1166,13 @@ def adopt_next_batch(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "adoption", adoption_run_id, "work.create")
+    adoption = db.get(WorkAdoptionRun, adoption_run_id)
+    for source_task_id in json.loads(adoption.selection_json).get("task_ids", []):
+        source = db.query(AgentTask).filter(AgentTask.space_id == actor.space_id, AgentTask.task_id == source_task_id).one_or_none()
+        if source is None:
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND", "message": "Task not found"})
+        require_task_access(db, actor, source, write=True)
     try:
         result = WorkGraphService(db, limits=_limits(request)).adopt_next_batch(
             _domain_actor(actor),
@@ -1152,6 +1196,7 @@ def get_adoption(
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     _require_api(request)
+    require_work_resource_access(db, actor, "adoption", adoption_run_id, "project.read")
     run = (
         db.query(WorkAdoptionRun)
         .filter(
@@ -1204,6 +1249,7 @@ def transition_step(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, execution_id=payload.execution_id)
     try:
         result = WorkGraphService(db, limits=_limits(request)).transition_linked_step(
             _domain_actor(actor),
@@ -1229,6 +1275,7 @@ def create_checkpoint(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, execution_link_id=payload.execution_link_id)
     try:
         result = WorkGraphService(db, limits=_limits(request)).create_checkpoint(
             _domain_actor(actor),
@@ -1257,6 +1304,9 @@ def create_handoff(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    delegated_actor = require_worker_work_access(db, actor, execution_link_id=payload.execution_link_id)
+    if payload.receiver_worker_selector:
+        require_worker_access(db, delegated_actor, payload.receiver_worker_selector, "worker.execute")
     try:
         result = WorkGraphService(db, limits=_limits(request)).create_handoff(
             _domain_actor(actor),
@@ -1275,6 +1325,8 @@ def create_handoff(
                 payload.envelope_schema,
             ),
         )
+        snapshot_job_id = "job_" + hashlib.sha256(f"workspace-snapshot:{result.handoff_id}".encode("utf-8")).hexdigest()[:32]
+        capture_snapshot_job_authorization(db, delegated_actor, snapshot_job_id)
         db.commit()
     except WorkGraphServiceError as error:
         db.rollback()
@@ -1292,6 +1344,11 @@ def acknowledge_handoff(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    handoff = db.query(WorkHandoff).filter(WorkHandoff.space_id == actor.space_id, WorkHandoff.handoff_id == handoff_id).one_or_none()
+    run = db.query(WorkRun).filter(WorkRun.space_id == actor.space_id, WorkRun.run_id == handoff.run_id).one_or_none() if handoff else None
+    if run is None:
+        raise HTTPException(404, detail={"code": "WORK_GRAPH_HANDOFF_NOT_FOUND", "message": "Handoff not found"})
+    require_worker_work_access(db, actor, project_id=run.project_id)
     try:
         result = WorkGraphService(db, limits=_limits(request)).acknowledge_handoff(
             _domain_actor(actor),
@@ -1318,6 +1375,7 @@ def attach_evidence(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, execution_link_id=payload.execution_link_id, run_id=payload.run_id)
     try:
         result = WorkGraphService(db, limits=_limits(request)).attach_artifact_evidence(
             _domain_actor(actor),
@@ -1345,6 +1403,7 @@ def propose_completion(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, run_id=payload.run_id)
     try:
         result = WorkGraphService(db, limits=_limits(request)).propose_completion(
             _domain_actor(actor),
@@ -1369,6 +1428,7 @@ def submit_verified_delivery(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "run", payload.run_id, "work.review")
     try:
         result = WorkGraphService(db, limits=_limits(request)).propose_completion(
             _domain_actor(actor),
@@ -1376,6 +1436,28 @@ def submit_verified_delivery(
                 payload.mutation_id, payload.run_id,
                 payload.expected_task_version, payload.expected_run_revision,
                 tuple(payload.artifact_evidence_ids), payload.note_markdown,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.review-proposal.v2"}
+
+
+@router.post("/reviews/{proposal_id}/replace")
+def replace_completion_proposal(
+    proposal_id: str, payload: WorkCompletionProposalIn, request: Request, db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "review", proposal_id, "work.review")
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).replace_completion_proposal(
+            _domain_actor(actor), ReplaceWorkCompletionCommand(
+                payload.mutation_id, payload.run_id, payload.expected_task_version,
+                payload.expected_run_revision, tuple(payload.artifact_evidence_ids),
+                payload.note_markdown, proposal_id,
             ),
         )
         db.commit()
@@ -1394,6 +1476,7 @@ def verify_evidence(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "evidence", artifact_evidence_id, "work.review")
     try:
         result = WorkGraphService(db, limits=_limits(request)).verify_artifact_evidence(
             _domain_actor(actor),
@@ -1419,6 +1502,7 @@ def decide_review(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "review", proposal_id, "work.review")
     try:
         result = WorkGraphService(db, limits=_limits(request)).decide_review(
             _domain_actor(actor),
@@ -1444,6 +1528,7 @@ def request_review_changes(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_work_resource_access(db, actor, "review", proposal_id, "work.review")
     try:
         result = WorkGraphService(db, limits=_limits(request)).request_review_changes(
             _domain_actor(actor),

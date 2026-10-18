@@ -1120,6 +1120,21 @@ class ProposeWorkCompletionCommand:
 
 
 @dataclass(frozen=True)
+class ReplaceWorkCompletionCommand(ProposeWorkCompletionCommand):
+    proposal_id: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not _is_bounded_utf8(self.proposal_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return super().to_canonical_request() | {
+            "schema": "work-graph.replace-completion-proposal.v1", "proposal_id": self.proposal_id,
+        }
+
+
+@dataclass(frozen=True)
 class DecideWorkReviewCommand:
     mutation_id: str
     proposal_id: str
@@ -3560,16 +3575,27 @@ class WorkGraphService:
         )
         return result
 
+    def replace_completion_proposal(
+        self, actor: WorkGraphActor, command: ReplaceWorkCompletionCommand,
+    ) -> WorkReviewResult:
+        if actor.actor_class != "user":
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
+        return self.propose_completion(actor, command)
+
     def propose_completion(
         self, actor: WorkGraphActor, command: ProposeWorkCompletionCommand
     ) -> WorkReviewResult:
+        replacement_id = command.proposal_id if isinstance(command, ReplaceWorkCompletionCommand) else None
+        operation = "replace_completion_proposal" if replacement_id is not None else "propose_completion"
+        if replacement_id is not None and actor.actor_class != "user":
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
         if actor.actor_class not in {"user", "worker", "server", "compat_adapter", "system"}:
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
         request_sha256 = self._request_sha256(command.to_canonical_request())
         replay = self._load_receipt(actor, command.mutation_id)
         if replay is not None:
             self._require_exact_replay(
-                replay, actor=actor, operation="propose_completion",
+                replay, actor=actor, operation=operation,
                 request_sha256=request_sha256,
             )
             return WorkReviewResult.from_receipt_response(json.loads(replay.response_json))
@@ -3589,12 +3615,37 @@ class WorkGraphService:
         )
         if head is None:
             raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        if replacement_id is not None:
+            # Serialize replacement with other head transitions, without exposing
+            # an intermediate non-pending state or editing the old decision.
+            locked = self.db.execute(update(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == head.task_head_id,
+                WorkTaskHead.version == command.expected_task_version,
+                WorkTaskHead.current_run_id == run.run_id,
+                WorkTaskHead.latest_review_decision_id == replacement_id,
+                WorkTaskHead.review_state == "pending",
+                WorkTaskHead.lifecycle_state == "active",
+            ).values(updated_at=utcnow()))
+            if locked.rowcount != 1:
+                replay = self._load_receipt(actor, command.mutation_id)
+                if replay is not None:
+                    self._require_exact_replay(replay, actor=actor, operation=operation, request_sha256=request_sha256)
+                    return WorkReviewResult.from_receipt_response(json.loads(replay.response_json))
+                raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+            self.db.refresh(head)
+            self.db.refresh(run)
+            project = self.db.scalar(select(WorkProject).where(
+                WorkProject.space_id == actor.space_id, WorkProject.project_id == head.project_id,
+            ))
+            if run.state != "active" or project is None or project.archived_at is not None:
+                raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
         if (
             head.version != command.expected_task_version
             or run.revision != command.expected_run_revision
         ):
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
-        if head.review_state not in {"not_requested", "changes_requested"}:
+        if replacement_id is None and head.review_state not in {"not_requested", "changes_requested"}:
             raise WorkGraphServiceError("WORK_GRAPH_STATE_INVALID")
         step_states = tuple(self.db.scalars(
             select(WorkStep.execution_state).where(
@@ -3614,6 +3665,18 @@ class WorkGraphService:
         ))
         if current_ids != command.artifact_evidence_ids:
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        if replacement_id is not None:
+            previous = self.db.scalar(select(WorkReviewDecision).where(
+                WorkReviewDecision.space_id == actor.space_id,
+                WorkReviewDecision.review_decision_id == replacement_id,
+                WorkReviewDecision.task_head_id == head.task_head_id,
+                WorkReviewDecision.run_id == run.run_id,
+                WorkReviewDecision.decision == "propose_completion",
+            ))
+            if previous is None:
+                raise WorkGraphServiceError("WORK_GRAPH_REVIEW_NOT_FOUND")
+            if self.review_proposal_is_current(head, run, previous, evidence):
+                raise WorkGraphServiceError("WORK_GRAPH_STATE_INVALID")
         if actor.actor_class == "worker":
             owns_proposal_evidence = any(
                 item.runtime_id is not None
@@ -3639,6 +3702,11 @@ class WorkGraphService:
             )
         )
         assert revision is not None
+        if replacement_id is not None and (
+            head.current_task_revision_id != run.task_revision_id
+            or revision.criterion_digest != run.criterion_snapshot_digest
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
         changed = self.db.execute(
             update(WorkTaskHead)
             .where(
@@ -3664,7 +3732,7 @@ class WorkGraphService:
         decision = WorkReviewDecision(
             review_decision_id=new_id("wrd"), space_id=actor.space_id,
             task_head_id=head.task_head_id, run_id=run.run_id,
-            proposal_id=None,
+            proposal_id=replacement_id,
             predecessor_review_decision_id=head.latest_review_decision_id,
             decision="propose_completion", task_version=head.version,
             run_revision=run.revision,
@@ -3686,15 +3754,16 @@ class WorkGraphService:
         )
         self._store_receipt(
             actor=actor, mutation_id=command.mutation_id,
-            operation="propose_completion", request_sha256=request_sha256,
+            operation=operation, request_sha256=request_sha256,
             result=result, target_type="review_decision",
         )
         write_event(
             self.db, space_id=actor.space_id, actor_type=actor.actor_class,
             actor_id=actor.actor_id, source_type="work_review_decision",
             source_id=decision.review_decision_id,
-            event_type="work_graph.review.proposed",
-            payload={"run_id": run.run_id, "artifact_set_digest": artifact_set_digest},
+            event_type="work_graph.review.replaced" if replacement_id is not None else "work_graph.review.proposed",
+            payload={"run_id": run.run_id, "artifact_set_digest": artifact_set_digest,
+                     **({"replaced_proposal_id": replacement_id} if replacement_id is not None else {})},
         )
         return result
 

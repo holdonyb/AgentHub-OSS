@@ -15,10 +15,11 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, inspect, text
-from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateIndex, CreateTable
+from conftest import drop_tables_after_work_graph_baseline, isolated_schema_metadata
 
 from app import models
 from app.core.database import Base, create_db_engine
@@ -47,20 +48,9 @@ WORK_GRAPH_TABLES = {
     "work_shadow_comparisons",
 }
 
-POST_0010_TABLES = (
-    "workspace_snapshot_receipts",
-    "workspace_snapshots",
-    "file_refs",
-    "workspace_bindings",
-    "repository_refs",
-)
-
-
 def _drop_post_0010_tables(engine: sa.Engine) -> None:
     """Keep historical migration tests at an internally consistent revision."""
-    with engine.begin() as connection:
-        for table_name in POST_0010_TABLES:
-            connection.execute(text(f'DROP TABLE IF EXISTS "{table_name}"'))
+    drop_tables_after_work_graph_baseline(engine)
 
 EXPECTED_COLUMNS = {
     "work_projects": {
@@ -653,7 +643,7 @@ def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_run_budget_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0022_session_privacy"
             assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
     finally:
         engine.dispose()
@@ -732,7 +722,7 @@ def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_run_budget_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0022_session_privacy"
     finally:
         engine.dispose()
 
@@ -1173,6 +1163,25 @@ def test_postgresql_ddl_compiles_all_tables_and_partial_indexes() -> None:
     assert "WHERE job_id IS NOT NULL" in indexes["uq_work_execution_links_job"]
 
 
+def test_postgres_fixture_ddl_preserves_shared_sqlite_foreign_keys() -> None:
+    # SQLAlchemy AddConstraint/DropConstraint isolate ALTER-based constraints
+    # from inline CREATE TABLE by mutating their _create_rule. Only the fixture
+    # copy should receive those changes, never the ORM used by SQLite tests.
+    before = {name: str(CreateTable(Base.metadata.tables[name]).compile(dialect=sqlite.dialect()))
+              for name in WORK_GRAPH_TABLES}
+    assert "fk_work_adoption_items_predecessor" in before["work_adoption_items"]
+    metadata = isolated_schema_metadata()
+    statements = []
+    engine = sa.create_mock_engine("postgresql://", lambda statement, *args, **kwargs:
+        statements.append(str(statement.compile(dialect=postgresql.dialect()))))
+    metadata.create_all(engine, checkfirst=False)
+    metadata.drop_all(engine, checkfirst=False)
+    assert any("ALTER TABLE work_adoption_items" in statement for statement in statements)
+    after = {name: str(CreateTable(Base.metadata.tables[name]).compile(dialect=sqlite.dialect()))
+             for name in WORK_GRAPH_TABLES}
+    assert after == before
+
+
 def test_sqlite_ddl_uses_only_322_compatible_constructs(tmp_path: Path) -> None:
     engine = create_db_engine(_sqlite_url(tmp_path / "sqlite-322.db"))
     emitted: list[str] = []
@@ -1219,7 +1228,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_run_budget_v1"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0022_session_privacy"
     finally:
         engine.dispose()
 
@@ -1455,6 +1464,7 @@ def test_postgresql_downgrade_locks_before_final_empty_preflight(
 ) -> None:
     database_url = os.environ["AGENTHUB_TEST_POSTGRES_URL"]
     engine = create_db_engine(database_url)
+    metadata = isolated_schema_metadata()
     config = _alembic_config(database_url, monkeypatch)
     worker_start = threading.Event()
     worker_attempted = threading.Event()
@@ -1463,7 +1473,7 @@ def test_postgresql_downgrade_locks_before_final_empty_preflight(
     locked_tables: list[str] = []
 
     def clean() -> None:
-        Base.metadata.drop_all(engine)
+        metadata.drop_all(engine)
         with engine.begin() as connection:
             connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
 
@@ -1504,7 +1514,7 @@ def test_postgresql_downgrade_locks_before_final_empty_preflight(
     sa.event.listen(sa.engine.Engine, "after_cursor_execute", after_lock)
     try:
         clean()
-        Base.metadata.create_all(engine)
+        metadata.create_all(engine)
         _drop_post_0010_tables(engine)
         with engine.begin() as connection:
             connection.execute(
@@ -1533,10 +1543,11 @@ def test_postgresql_real_migration_matrix_requires_opt_in(
     database_url = os.environ["AGENTHUB_TEST_POSTGRES_URL"]
     assert database_url.startswith("postgresql")
     engine = create_db_engine(database_url)
+    metadata = isolated_schema_metadata()
     config = _alembic_config(database_url, monkeypatch)
 
     def clean() -> None:
-        Base.metadata.drop_all(engine)
+        metadata.drop_all(engine)
         with engine.begin() as connection:
             connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
 
@@ -1554,19 +1565,19 @@ def test_postgresql_real_migration_matrix_requires_opt_in(
         assert not (WORK_GRAPH_TABLES & set(inspect(engine).get_table_names()))
 
         clean()
-        Base.metadata.create_all(engine)
+        metadata.create_all(engine)
         _drop_post_0010_tables(engine)
         command.stamp(config, "0009_runtime_fabric_v1")
         command.upgrade(config, "0010_work_graph_v2")
         assert WORK_GRAPH_TABLES.issubset(inspect(engine).get_table_names())
 
         command.downgrade(config, "0009_runtime_fabric_v1")
-        Base.metadata.tables["work_projects"].create(engine)
+        metadata.tables["work_projects"].create(engine)
         with pytest.raises(RuntimeError, match="partial Work Graph V2 schema"):
             command.upgrade(config, "0010_work_graph_v2")
 
         clean()
-        Base.metadata.create_all(engine)
+        metadata.create_all(engine)
         _drop_post_0010_tables(engine)
         with engine.begin() as connection:
             connection.execute(text("ALTER TABLE work_projects ADD COLUMN unexpected TEXT"))
@@ -1575,7 +1586,7 @@ def test_postgresql_real_migration_matrix_requires_opt_in(
             command.upgrade(config, "0010_work_graph_v2")
 
         clean()
-        Base.metadata.create_all(engine)
+        metadata.create_all(engine)
         _drop_post_0010_tables(engine)
         with engine.begin() as connection:
             connection.execute(text("DROP INDEX uq_work_task_heads_space_task"))

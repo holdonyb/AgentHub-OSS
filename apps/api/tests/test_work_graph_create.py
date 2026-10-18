@@ -98,8 +98,8 @@ def test_archived_project_cannot_receive_work(enabled_work_graph_client):
                            json={'mutation_id': 'archive', 'expected_version': 1})
     assert response.status_code == 200
     response = client.post('/api/work-graph/v2/tasks', headers=headers, json=body)
-    assert response.status_code == 422
-    assert response.json()['detail']['code'] == 'WORK_GRAPH_PROJECT_ARCHIVED'
+    assert response.status_code == 403
+    assert response.json()['detail']['code'] == 'RESOURCE_ACCESS_DENIED'
 
 
 def test_create_is_disabled_with_canonical_writes_off(enabled_work_graph_client):
@@ -142,6 +142,6 @@ def test_missing_project_does_not_create_legacy_task(enabled_work_graph_client):
     headers, body = setup_contract(client)
     response = client.post('/api/work-graph/v2/tasks', headers=headers, json=body | {'project_id': 'missing'})
     assert response.status_code == 404
-    assert response.json()['detail']['code'] == 'WORK_GRAPH_PROJECT_NOT_FOUND'
+    assert response.json()['detail']['code'] == 'RESOURCE_ACCESS_DENIED'
     with client.app.state.SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(AgentTask)) == 0

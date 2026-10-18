@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     work_graph_v2_canonical_writes_enabled: bool = False
     orchestration_v1_api_enabled: bool = False
     orchestration_v1_writes_enabled: bool = False
+    orchestration_v1_scheduler_enabled: bool = False
+    external_mcp_enabled: bool = False
+    external_public_base_url: str | None = None
+    orchestration_v1_scheduler_interval_seconds: Annotated[float, Field(ge=1, le=300)] = 5.0
     work_graph_v2_max_tasks_per_project: Annotated[int, Field(ge=1, le=100_000)] = 1000
     work_graph_v2_max_relations_per_project: Annotated[int, Field(ge=1, le=200_000)] = 2000
     work_graph_v2_max_steps_per_run: Annotated[int, Field(ge=1, le=2048)] = 128
@@ -121,6 +125,13 @@ class Settings(BaseSettings):
             raise ValueError("Work Graph V2 API must be enabled before canonical writes")
         if self.orchestration_v1_writes_enabled and not self.orchestration_v1_api_enabled:
             raise ValueError("Orchestration V1 API must be enabled before writes")
+        if self.orchestration_v1_scheduler_enabled and not self.orchestration_v1_writes_enabled:
+            raise ValueError("Orchestration V1 writes must be enabled before continuous dispatch")
+        if self.external_mcp_enabled and not (
+            self.external_public_base_url and self.work_graph_v2_canonical_writes_enabled
+            and self.orchestration_v1_writes_enabled
+        ):
+            raise ValueError("External MCP requires a public origin and enabled canonical Work/orchestration writes")
         if self.work_graph_v2_max_checkpoint_bytes > self.work_graph_v2_max_handoff_bytes:
             raise ValueError("Work Graph V2 checkpoint bound cannot exceed the handoff bound")
         if self.work_graph_v2_max_review_note_bytes > self.work_graph_v2_max_handoff_bytes:

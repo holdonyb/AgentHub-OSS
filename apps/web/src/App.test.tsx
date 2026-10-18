@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession, Job } from '@agenthub/protocol';
 import App, {
@@ -9,6 +9,7 @@ import App, {
   workspaceJobMatchesTarget,
 } from './App';
 import type { MessageRenderKind } from './messageRenderPreview';
+import { clearActiveSpace, clearLocalSignOut, rememberLocalSignOut, setAuthenticatedSpace } from './api';
 
 const capacitorApp = vi.hoisted(() => ({
   addListener: vi.fn(),
@@ -834,6 +835,8 @@ describe('AgentHub console', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    clearActiveSpace();
+    clearLocalSignOut();
     vi.stubGlobal('confirm', vi.fn(() => true));
     nativeNotifications.notifyNativePendingPermission.mockResolvedValue('unsupported');
     nativeNotifications.notifyNativeStatus.mockResolvedValue('unsupported');
@@ -969,9 +972,166 @@ describe('AgentHub console', () => {
 
   afterEach(() => {
     cleanup();
+    clearActiveSpace();
+    clearLocalSignOut();
     delete window.AgentHubAndroid;
     window.history.pushState({}, '', '/');
     vi.unstubAllGlobals();
+  });
+
+  it.each([401, 403, 404, 410])('discards loaded private content before re-authenticating after sync returns %s', async (status) => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    let revoked = false;
+    let resolveAuth!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (revoked && url.includes('/api/sync/session/sess-1')) return jsonResponse({ detail: { code: 'RESOURCE_ACCESS_DENIED' } }, status);
+      if (revoked && url.endsWith('/api/auth/me')) return new Promise<Response>((resolve) => { resolveAuth = resolve; });
+      if (revoked && ['/api/sessions', '/api/tasks', '/api/permissions'].some((path) => url.endsWith(path))) return jsonResponse({ items: [] });
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    expect(await screen.findByText('继续修复标题')).toBeInTheDocument();
+    const composer = screen.getByRole('textbox', { name: '回复当前会话' });
+    fireEvent.change(composer, { target: { value: 'private unsent draft' } });
+    revoked = true;
+    fireEvent.focus(window);
+    await waitFor(() => expect(resolveAuth).toBeTypeOf('function'));
+    expect(screen.queryByText('继续修复标题')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('private unsent draft')).not.toBeInTheDocument();
+    expect(screen.queryByText('允许执行 pytest')).not.toBeInTheDocument();
+    await act(async () => resolveAuth(await jsonResponse(
+      status === 401 ? {} : { user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-new' },
+      status === 401 ? 401 : 200,
+    )));
+    expect(await screen.findByRole('button', { name: status === 401 ? 'Sign in' : '退出登录' })).toBeInTheDocument();
+    expect(screen.queryByText('继续修复标题')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('private unsent draft')).not.toBeInTheDocument();
+  });
+
+  it('keeps loaded content and the unsent draft after a transient sync failure', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/api/sync/session/sess-1')
+      ? Promise.reject(new TypeError('offline')) : originalFetch(input, init));
+    render(<App />);
+    expect(await screen.findByText('继续修复标题')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox', { name: '回复当前会话' }), { target: { value: 'recoverable draft' } });
+    fireEvent.focus(window);
+    expect(await screen.findByText('同步失败，稍后重试')).toBeInTheDocument();
+    expect(screen.getByText('继续修复标题')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('recoverable draft')).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/api/auth/me'))).toHaveLength(1);
+  });
+
+  it('removes an unselected revoked session even when the inbox delta is empty', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    let revoked = false;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/sessions')) return jsonResponse(revoked ? sessionPayload : twoSessionPayload);
+      if (url.includes('/api/sync/inbox')) return jsonResponse({ ...inboxSyncPayload,
+        authorized_session_ids: revoked ? ['sess-1'] : ['sess-1', 'sess-2'] });
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    expect(await screen.findByText('同步状态验证')).toBeInTheDocument();
+    expect(screen.getByText('继续修复标题')).toBeInTheDocument();
+    revoked = true;
+    fireEvent.focus(window);
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/api/auth/me'))).toHaveLength(2));
+    expect(await screen.findByText('继续修复标题')).toBeInTheDocument();
+    expect(screen.queryByText('同步状态验证')).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes('/api/sync/session/sess-2'))).toBe(false);
+  });
+
+  it('uses the active space role and scope instead of the account global role', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    const space = { space_id: 'spc-team', name: 'Team workspace', slug: 'team', mode: 'team', role: 'viewer' };
+    setAuthenticatedSpace(space.space_id);
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/api/auth/me')) return jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1', space });
+      if (String(input).endsWith('/api/spaces')) return jsonResponse({ items: [space] });
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith('/api/spaces'))).toBe(true));
+    fireEvent.click(await screen.findByLabelText('切换空间'));
+    expect(await screen.findByLabelText('当前空间')).toHaveValue('spc-team');
+    expect(screen.getByRole('button', { name: '新建会话' })).toBeDisabled();
+    const workerRead = vi.mocked(fetch).mock.calls.find(([input]) => String(input).endsWith('/api/workers'));
+    expect(workerRead?.[1]?.headers).toMatchObject({ 'X-AgentHub-Space': 'spc-team' });
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith('/api/secrets'))).toBe(false);
+  });
+
+  it('does not load business data when the selected space is denied', async () => {
+    setAuthenticatedSpace('spc-revoked');
+    vi.mocked(fetch).mockImplementation(() => jsonResponse({ detail: { code: 'SPACE_FORBIDDEN' } }, 403));
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '返回默认空间' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('无法访问所选空间');
+    expect(vi.mocked(fetch).mock.calls.every(([input]) => String(input).endsWith('/api/auth/me'))).toBe(true);
+  });
+
+  it('labels the independently selected space in the desktop island window', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    window.history.replaceState({}, '', '/?view=island');
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/api/auth/me') ? jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1', space: { space_id: 'personal-space', name: 'Island personal space', mode: 'private', slug: 'personal', role: 'owner' } }) : originalFetch(input, init));
+    render(<App />);
+    expect(await screen.findByText('Island personal space')).toHaveClass('island-space-name');
+  });
+
+  it('rejects an older server silently returning another space', async () => {
+    setAuthenticatedSpace('spc-team');
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '返回默认空间' })).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.every(([input]) => String(input).endsWith('/api/auth/me'))).toBe(true);
+  });
+
+  it('blocks a saved non-default selection in the older Android notification bridge', async () => {
+    setAuthenticatedSpace('spc-team');
+    const startService = vi.fn(() => true);
+    const stopService = vi.fn(() => true);
+    window.AgentHubAndroid = { startNotificationService: startService, stopNotificationService: stopService };
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '返回默认空间' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('此客户端暂不支持切换空间');
+    expect(startService).not.toHaveBeenCalled();
+    expect(stopService).toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('shows space creation without loading business data for a user with no memberships', async () => {
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/auth/me')) return jsonResponse({ user: { email: 'member@example.com', role: 'viewer' }, csrf_token: 'csrf-1', space: null });
+      if (String(input).endsWith('/api/spaces')) return jsonResponse({ items: [] });
+      return jsonResponse({}, 403);
+    });
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: '开始使用空间' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '新建空间' })).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.every(([input]) => ['/api/auth/me', '/api/spaces'].includes(String(input)))).toBe(true);
+  });
+
+  it('does not auto-authenticate after a local sign-out with failed server revocation', async () => {
+    rememberLocalSignOut('failed');
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('服务器会话未能确认撤销');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('clears private content when server logout fails and stays signed out on remount', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/api/auth/logout') ? jsonResponse({}, 503) : originalFetch(input, init));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '退出登录' }));
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('服务器会话未能确认撤销');
+    cleanup();
+    const calls = vi.mocked(fetch).mock.calls.length;
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.length).toBe(calls);
   });
 
   it('flushes Android WebView cookies after login before loading the console', async () => {
@@ -1124,6 +1284,8 @@ describe('AgentHub console', () => {
   });
 
   it('opens Work OS by default for a new install when the Server advertises Work Graph V2', async () => {
+    // Resolve the real lazy module before Testing Library's UI polling timeout starts.
+    await import('./features/work-os/WorkOsShell');
     const workInbox = {
       schema: 'work-graph.inbox.v2',
       lens: 'my_work',
@@ -6238,12 +6400,16 @@ describe('AgentHub console', () => {
     expect(stopTrack).toHaveBeenCalled();
   });
 
-  it('records voice in assistant mode and sends the transcript to the voice turn endpoint', async () => {
+  it('previews recorded assistant actions and submits only after explicit confirmation', async () => {
+    const space = { space_id: 'space-1', name: 'Design partners', slug: 'design-partners', mode: 'team', role: 'owner' };
+    let previewContext = '';
+    let previewRevision = 0;
     vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith('/api/auth/me')) {
-        return jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1' });
+        return jsonResponse({ user: { id: 'user-1', email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1', space });
       }
+      if (url.endsWith('/api/spaces')) return jsonResponse({ items: [space] });
       if (url.endsWith('/api/sessions')) return jsonResponse(sessionPayload);
       if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
       if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
@@ -6255,17 +6421,36 @@ describe('AgentHub console', () => {
       if (url.endsWith('/api/voice/transcribe')) {
         return jsonResponse({ text: '帮我继续推进这个任务' });
       }
-      if (url.endsWith('/api/voice/turn')) {
-        expect(init?.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-1' });
-        expect(JSON.parse(String(init?.body ?? '{}'))).toEqual({
+      if (url.endsWith('/api/voice-actions/v1/previews')) {
+        expect(init?.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-1', 'X-AgentHub-Space': 'space-1' });
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        expect(body).toEqual({
+          context_id: expect.stringMatching(/^voice-context-/),
+          target_revision: expect.any(Number),
           session_id: 'sess-1',
           utterance: '帮我继续推进这个任务',
           source: 'web',
         });
+        previewContext = body.context_id;
+        previewRevision = body.target_revision;
         return jsonResponse({
-          spoken_text: '已发送给当前会话。',
-          status: 'ok',
-          actions: [{ tool: 'send_session_input', status: 'ok', job: { job_id: 'job-voice', status: 'queued' } }],
+          schema: 'voice-actions.preview.v1', preview_id: 'preview-web-1',
+          context_id: previewContext, target_revision: previewRevision,
+          target: { space_id: 'space-1', space_name: 'Design partners', worker_id: 'win-main', worker_name: 'Development machine',
+            project_id: 'project-1', project_name: 'AgentHub', session_id: 'sess-1', session_title: '修复移动控制台' },
+          spoken_text: '请确认目标和内容。', requires_confirmation: true,
+          confirmation_token: 'confirm-web-1', expires_at: new Date(Date.now() + 300000).toISOString(),
+          actions: [{ name: 'send_session_input', session_id: 'sess-1', prompt: '帮我继续推进这个任务', reply_mode: 'direct' }],
+        });
+      }
+      if (url.endsWith('/api/voice-actions/v1/previews/preview-web-1/commit')) {
+        expect(init?.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-1', 'X-AgentHub-Space': 'space-1' });
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        expect(body).toEqual({ mutation_id: expect.stringMatching(/^voice-commit-/), context_id: previewContext,
+          target_revision: previewRevision, confirmation_token: 'confirm-web-1' });
+        return jsonResponse({
+          schema: 'voice-actions.commit.v1', preview_id: 'preview-web-1', mutation_id: body.mutation_id,
+          status: 'queued', spoken_text: '已加入当前会话的执行队列。',
         });
       }
       if (url.includes('/api/sync/inbox')) return jsonResponse(inboxSyncPayload);
@@ -6299,9 +6484,18 @@ describe('AgentHub console', () => {
     fireEvent.click(screen.getByRole('button', { name: '语音' }));
     fireEvent.click(await screen.findByRole('button', { name: '停止' }));
 
-    await waitFor(() => expect(screen.getByText('已发送给当前会话。')).toBeInTheDocument());
+    const dialog = await screen.findByRole('dialog', { name: '确认语音操作' });
+    const confirm = await within(dialog).findByRole('button', { name: '确认并提交' });
+    expect(within(dialog).getByText('Development machine')).toBeInTheDocument();
+    expect(within(dialog).getByText('修复移动控制台')).toBeInTheDocument();
+    expect(within(dialog).getByText('帮我继续推进这个任务')).toBeInTheDocument();
     expect(screen.getByLabelText('回复当前会话')).toHaveValue('');
-    expect(globalThis.fetch).toHaveBeenCalledWith('/api/voice/turn', expect.objectContaining({ method: 'POST' }));
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/commit'))).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/input'))).toBe(false);
+    fireEvent.click(confirm);
+    expect(await screen.findByText('已加入当前会话的执行队列。')).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/commit'))).toHaveLength(1);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/api/voice/turn'))).toBe(false);
     expect(stopTrack).toHaveBeenCalled();
   });
 

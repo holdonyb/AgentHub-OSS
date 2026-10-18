@@ -356,6 +356,50 @@ describe('WorkDeliveryPanel', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('reopens verification for a stale pending proposal and keeps replacement gated by criteria', async () => {
+    const detail = fixture(false);
+    detail.current_proposal = { ...fixture().current_proposal!, is_current: false };
+    detail.task.review_state = 'pending';
+    setup(detail);
+    expect(screen.getByRole('button', { name: 'Replace stale proposal' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Accept delivery' })).toBeDisabled();
+    await inspect();
+    fireEvent.click(screen.getByRole('button', { name: 'Verify criterion' }));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    expect(post.mock.calls[0][0]).toBe('/api/work-graph/v2/evidence/e1/verify');
+  });
+
+  it('replaces stale delivery with current revisions and replays the exact request after response loss', async () => {
+    const detail = fixture();
+    detail.current_proposal!.is_current = false;
+    detail.current_proposal!.task_version = 6;
+    post.mockRejectedValueOnce(new TypeError('lost response')).mockResolvedValueOnce({ proposal_id: 'replacement' });
+    const { onChanged } = setup(detail);
+    fireEvent.change(screen.getByLabelText('Review notes'), { target: { value: 'Rechecked the current evidence.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Replace stale proposal' }));
+    await screen.findByRole('button', { name: 'Retry same action' });
+    const original = post.mock.calls[0];
+    expect(original).toEqual(['/api/work-graph/v2/reviews/proposal1/replace', {
+      mutation_id: expect.any(String), run_id: 'run1', expected_task_version: 7,
+      expected_run_revision: 3, artifact_evidence_ids: ['e1'], note_markdown: 'Rechecked the current evidence.',
+    }, 'csrf', { headers: { 'X-AgentHub-Space': 's1' } }]);
+    expect(screen.getByRole('button', { name: 'Replace stale proposal' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry same action' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+    expect(post.mock.calls[1]).toEqual(original);
+    expect(screen.getByText('Delivery proposal replaced. Review the updated proposal for final acceptance.')).toBeInTheDocument();
+    expect(post.mock.calls.every(([path]) => !path.endsWith('/decision'))).toBe(true);
+  });
+
+  it.each(['run', 'readonly', 'current', 'reviewed'] as const)('does not offer proposal replacement for %s', (reason) => {
+    const detail = fixture();
+    detail.current_proposal!.is_current = reason === 'current';
+    if (reason === 'run') detail.current_proposal!.run_id = 'old-run';
+    if (reason === 'reviewed') detail.task.review_state = 'accepted';
+    setup(detail, reason !== 'readonly');
+    expect(screen.queryByRole('button', { name: 'Replace stale proposal' })).not.toBeInTheDocument();
+  });
+
   it('keeps read-only evidence inspection available without mutation controls', async () => {
     setup(fixture(), false);
     await inspect();

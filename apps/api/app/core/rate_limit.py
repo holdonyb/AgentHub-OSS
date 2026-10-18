@@ -4,7 +4,6 @@ import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
-from ipaddress import ip_address, ip_network
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -59,27 +58,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     def _client_ip(self, request: Request) -> str:
-        forwarded = request.headers.get("x-forwarded-for")
-        peer = request.client.host if request.client else "unknown"
-        if forwarded and self._is_trusted_proxy(peer):
-            chain = [candidate.strip() for candidate in forwarded.split(",") if candidate.strip()]
-            for candidate in reversed(chain):
-                if not self._is_trusted_proxy(candidate):
-                    return candidate
-            if chain:
-                return chain[0]
-        return peer
-
-    def _is_trusted_proxy(self, candidate: str) -> bool:
-        for configured in self.settings.trusted_proxy_ips:
-            if candidate == configured:
-                return True
-            try:
-                if ip_address(candidate) in ip_network(configured, strict=False):
-                    return True
-            except ValueError:
-                continue
-        return False
+        # The ASGI server may resolve a trusted proxy chain into request.client.
+        # Never trust a caller-supplied forwarding header in application code.
+        return request.client.host if request.client else "unknown"
 
     def _limit_for(self, request: Request) -> tuple[int, int] | None:
         path = request.url.path
@@ -90,7 +71,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 self.settings.runtime_fabric_rate_limit_count,
                 self.settings.runtime_fabric_rate_limit_window_seconds,
             )
-        if request.method == "POST" and path == "/api/auth/login":
+        if request.method == "POST" and path in {"/api/auth/login", "/api/invites/accept"}:
             return (
                 self.settings.login_rate_limit_count,
                 self.settings.login_rate_limit_window_seconds,

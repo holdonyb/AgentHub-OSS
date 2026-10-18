@@ -199,11 +199,19 @@ export function useAgentPool({ spaceId, csrfToken, enabled, writable = true }: O
       [result.profile_id]: (current[result.profile_id] ?? []).map((item) => item.grant_id === result.grant_id ? result : item),
     })),
   ), [mutate]);
+  const reauthorizeGrant = useCallback((grant: AgentGrantV1, input: Pick<CreateAgentGrantInput, 'allowedRoles' | 'authorityCeiling' | 'expiresAt'>) => mutate<AgentGrantV1>(
+    'reauthorize', `/api/orchestration/v1/agent-grants/${encodeURIComponent(grant.grant_id)}/reauthorize`, 'post',
+    { expected_version: grant.version, allowed_roles: [...new Set(input.allowedRoles)],
+      authority_ceiling: input.authorityCeiling, expires_at: input.expiresAt ?? null },
+    (result) => setGrantsByProfile((current) => ({ ...current,
+      [result.profile_id]: (current[result.profile_id] ?? []).map((item) => item.grant_id === result.grant_id ? result : item),
+    })),
+  ), [mutate]);
   const retryMutation = useCallback(async () => {
     if (!pending.current) return;
     await execute(pending.current);
   }, [execute]);
   return { profiles, projects, grantsByProfile, loading, error, activeMutation, mutationError, uncertain,
-    retry, retryMutation, createProfile, updateProfile, createGrant, revokeGrant };
+    retry, retryMutation, createProfile, updateProfile, createGrant, revokeGrant, reauthorizeGrant };
 }
 export type AgentPoolState = ReturnType<typeof useAgentPool>;

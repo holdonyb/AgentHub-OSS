@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.core.config import Settings
+from app.core.resource_access import capture_job_authorization, load_delegated_actor
 from app.factory import create_app
 from app.models import (
     AgentArtifact,
@@ -43,6 +44,7 @@ def _add_execution_primitives(
     space_id: str,
     task_id: str,
     worker_id: str,
+    user_id: str,
     key: str,
     attempt: int = 1,
     generation: int = 1,
@@ -81,6 +83,8 @@ def _add_execution_primitives(
             job_id=job_id,
             kind="task_execute",
             worker_id=worker_id,
+            workspace_root="E:/work",
+            created_by=user_id,
             status="queued",
             payload_json=json.dumps({"task_id": task_id}),
         )
@@ -95,6 +99,8 @@ def _add_execution_primitives(
                 status="queued",
             )
         )
+        db.flush()
+        capture_job_authorization(db, job, load_delegated_actor(db, space_id, user_id))
         db.commit()
     return runtime_id, job_id, execution_id
 
@@ -286,6 +292,7 @@ def test_multistep_graph_survives_restart_and_rolls_back_to_legacy_projection(
                 space_id=space_id,
                 task_id=primary["task_id"],
                 worker_id="worker-e2e",
+                user_id=auth["user"]["id"],
                 key=key,
                 attempt=execution_attempt,
             )
@@ -505,6 +512,7 @@ def test_multistep_graph_survives_restart_and_rolls_back_to_legacy_projection(
             space_id=auth["space"]["space_id"],
             task_id=primary["task_id"],
             worker_id="worker-e2e",
+            user_id=auth["user"]["id"],
             key="review",
             attempt=5,
             generation=2,

@@ -18,6 +18,7 @@ from app.models import AgentArtifact, AgentPermission, AgentSession, AgentTask, 
 
 
 ALLOWED_JOB_KINDS = {
+    "workspace_prepare",
     "session_input",
     "session_start",
     "session_fork",
@@ -885,6 +886,8 @@ def upsert_timeline_items(
     replace: bool = False,
     space_id: str | None = None,
 ) -> list[AgentTimeline]:
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, space_id, session_id, lock=True)
     existing_query = db.query(AgentTimeline).filter(AgentTimeline.session_id == session_id)
     if space_id is not None:
         existing_query = existing_query.filter(AgentTimeline.space_id == space_id)
@@ -1025,9 +1028,27 @@ def _job_queue_reason(job: Job, payload: dict[str, Any]) -> tuple[str | None, st
     return "waiting_for_available_worker", "等待可用 worker 领取"
 
 
-def job_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any]:
+FILE_JOB_METADATA_FIELDS = {
+    "path", "new_path", "filename", "content_type", "offset_bytes", "max_bytes",
+    "max_results", "include_hidden", "expected_modified_at", "overwrite",
+    "reveal_sensitive", "transfer_id", "body_expired", "workspace_root",
+}
+
+
+def _file_job_payload_metadata(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    return {key: value for key, value in payload.items() if key in FILE_JOB_METADATA_FIELDS}
+
+
+def job_out(job: Job, *, include_private_payload: bool = False, reader_id: str | None = None) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
+    hide_file_body = job.kind.startswith("file_") and not include_private_payload and (
+        not reader_id or reader_id != job.created_by
+    )
+    if hide_file_body:
+        payload = _file_job_payload_metadata(payload)
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
     return {
         "space_id": job.space_id,
@@ -1043,8 +1064,8 @@ def job_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any
         "queue_reason": queue_reason,
         "queue_reason_text": queue_reason_text,
         "payload": payload,
-        "result_text": strip_ansi(job.result_text or "") if job.result_text is not None else None,
-        "error_text": strip_ansi(job.error_text or "") if job.error_text is not None else None,
+        "result_text": None if hide_file_body else strip_ansi(job.result_text or "") if job.result_text is not None else None,
+        "error_text": "Workspace file operation failed" if hide_file_body and job.error_text else strip_ansi(job.error_text or "") if job.error_text is not None else None,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -1053,6 +1074,9 @@ def job_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any
 def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
+    hide_file_body = job.kind.startswith("file_") and not include_private_payload
+    if hide_file_body:
+        payload = _file_job_payload_metadata(payload)
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
     return {
         "space_id": job.space_id,
@@ -1069,13 +1093,14 @@ def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[
         "queue_reason_text": queue_reason_text,
         "payload": payload,
         "result_text": None,
-        "error_text": _compact(job.error_text or "", 400) if job.error_text is not None else None,
+        "error_text": "Workspace file operation failed" if hide_file_body and job.error_text else _compact(job.error_text or "", 400) if job.error_text is not None else None,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
 
 
 def event_out(event: Event) -> dict[str, Any]:
+    from app.core.audit_privacy import audit_payload
     return {
         "space_id": event.space_id,
         "event_id": event.event_id,
@@ -1085,7 +1110,8 @@ def event_out(event: Event) -> dict[str, Any]:
         "source_id": event.source_id,
         "event_type": event.event_type,
         "level": event.level,
-        "payload": loads_json(event.payload_json, {}),
+        "payload": audit_payload(loads_json(event.payload_json, {}), source_type=event.source_type,
+                                 event_type=event.event_type, level=event.level),
         "created_at": event.created_at,
     }
 
@@ -1389,6 +1415,9 @@ openai_asr = OpenAIWhisperAsrFacade()
 
 
 def schedule_out(schedule: Schedule) -> dict[str, Any]:
+    payload = loads_json(schedule.payload_json, {})
+    if schedule.job_kind.startswith("file_"):
+        payload = _file_job_payload_metadata(payload)
     return {
         "space_id": schedule.space_id,
         "schedule_id": schedule.schedule_id,
@@ -1399,7 +1428,7 @@ def schedule_out(schedule: Schedule) -> dict[str, Any]:
         "target_worker_id": schedule.target_worker_id,
         "backend": schedule.backend,
         "namespace": schedule.namespace,
-        "payload": loads_json(schedule.payload_json, {}),
+        "payload": payload,
         "last_run_at": schedule.last_run_at,
         "next_run_at": schedule.next_run_at,
         "created_at": schedule.created_at,

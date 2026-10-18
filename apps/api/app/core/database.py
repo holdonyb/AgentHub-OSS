@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import MetaData, create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -38,14 +38,33 @@ def create_session_local(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False, future=True)
 
 
+def isolated_schema_metadata() -> MetaData:
+    # PostgreSQL ALTER-based FK DDL sets Constraint._create_rule. Never let one
+    # engine's DDL mutate the shared ORM definition used by other engines.
+    metadata = MetaData()
+    for table in Base.metadata.tables.values():
+        table.to_metadata(metadata)
+    return metadata
+
+
 def init_database(engine: Engine) -> None:
     from app import models  # noqa: F401
 
-    Base.metadata.create_all(bind=engine)
+    isolated_schema_metadata().create_all(bind=engine)
     _ensure_compatible_columns(engine)
     _ensure_compatible_indexes(engine)
     _bootstrap_default_space(engine)
+    _ensure_timeline_space_constraint(engine)
     _bootstrap_pending_notifications(engine)
+    from app.core.resource_access import bootstrap_resource_access
+    bootstrap_resource_access(engine)
+
+
+def _ensure_timeline_space_constraint(engine: Engine) -> None:
+    from app.core.timeline_schema import upgrade_timeline_scope
+
+    with engine.begin() as connection:
+        upgrade_timeline_scope(connection)
 
 
 def _ensure_compatible_columns(engine: Engine) -> None:
@@ -199,7 +218,7 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                         "WHERE updated_at IS NULL"
                     )
                 )
-    Base.metadata.create_all(bind=engine)
+    isolated_schema_metadata().create_all(bind=engine)
 
 
 def _ensure_compatible_indexes(engine: Engine) -> None:
@@ -285,6 +304,7 @@ def _bootstrap_default_space(engine: Engine) -> None:
         if not users and db.query(Space).count() == 0 and db.query(Worker).count() == 0:
             return
         space = db.query(Space).order_by(Space.created_at.asc()).first()
+        migrating_legacy_users = space is None
         if space is None:
             owner = users[0] if users else None
             space_name = f"{owner.email.split('@', 1)[0]} space" if owner is not None else "default space"
@@ -302,7 +322,10 @@ def _bootstrap_default_space(engine: Engine) -> None:
             )
             db.add(space)
             db.flush()
-        for user in users:
+        # Only pre-Space databases need this one-time membership adoption.
+        # Re-running it on normal startup grants team-only users access to the
+        # personal default space and resurrects deliberately revoked members.
+        for user in users if migrating_legacy_users else []:
             membership = (
                 db.query(SpaceMembership)
                 .filter(SpaceMembership.space_id == space.space_id, SpaceMembership.user_id == user.id)
@@ -347,8 +370,8 @@ def _bootstrap_pending_notifications(engine: Engine) -> None:
 def reset_database(engine: Engine) -> None:
     from app import models  # noqa: F401
 
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
+    isolated_schema_metadata().drop_all(bind=engine)
+    isolated_schema_metadata().create_all(bind=engine)
     _bootstrap_default_space(engine)
 
 

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
+from conftest import isolated_schema_metadata
 
 from app.core.database import Base, create_db_engine, create_session_local
 from app.core.work_graph import canonical_sha256
@@ -43,8 +44,9 @@ pytestmark = pytest.mark.skipif(
 def postgres_session_factory() -> sessionmaker[Session]:
     assert POSTGRES_URL is not None
     engine = create_db_engine(POSTGRES_URL)
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    metadata = isolated_schema_metadata()
+    metadata.drop_all(engine)
+    metadata.create_all(engine)
     session_local = create_session_local(engine)
     with session_local() as db:
         db.add(Space(space_id="spc-pg", name="Postgres", slug="postgres-relations"))
@@ -92,7 +94,7 @@ def postgres_session_factory() -> sessionmaker[Session]:
     try:
         yield session_local
     finally:
-        Base.metadata.drop_all(engine)
+        metadata.drop_all(engine)
         engine.dispose()
 
 

@@ -22,6 +22,49 @@
 PROJECT-CAPSULE:END -->
 # Project Status
 
+## Active integration — 2026-10-18
+
+### Latest checkpoint — 19:40 China time
+
+- Candidate versions are aligned to **1.1.0**, including package lock, native build counters and protocol/client versions. Both release/Worker version checks passed. This is a local candidate, with no tag, push, publication or production change. The integration merge is being checkpointed while final acceptance continues; use live Git for the exact revision.
+- Web explicit-denial recovery now clears all private views and fences late responses. Inbox synchronization supplies authorized session IDs so an unselected revoked session also disappears. Optional run-control 404 remains a normal empty state. Full Web: **489 passed**, followed by **21 passed** after the optional-404 correction; typecheck/build passed. Browser must be rerun on this final correction (the previous 11-stage pass predates it).
+- Windows/Linux cross-machine acceptance passed all nine flows again with the new strict containment capability: `E:/Work/tmp/cross-machine-l643_sch/acceptance-result.json`. A separate real Debian 12 probe passed cancellation, normal exit and Worker SIGKILL: detached descendants stopped, markers stopped and owned cgroups were empty. Its final log is `output/validation/linux-containment-real.log`. Linux strict Work requires an explicit delegated cgroup v2 with `cgroup.kill` and its invocation guardian; unsupported hosts fail closed, while ordinary legacy input is unchanged. Windows retains Job Object containment.
+- The second disposable VM `ah-containment-20261018` is being deleted; verify `E:/Work/.tmp/agenthub-integration-20261018/gcp-containment/cleanup-result.json` before claiming all resources removed. The first VM's cleanup remains verified below.
+- PostgreSQL/migration matrix: **74 passed**. New sync authorization checks: **26 passed**. Full API including the disposable PostgreSQL database is running in `output/validation/integration-api-full-final.log`; there is no final full-suite pass yet.
+- Native **240 + 5** tests and typecheck passed; Desktop tests/typecheck, WebView **16**, shared client **11**, Worker CLI **21** passed in the frozen compatibility snapshot. These counts cover separate suites. No signed native package or device cold-start claim is made.
+- Recorder derived-retention correction passed **289 full tests**, including the focused retention group. Its candidate docs now define UTC date retention, reviewed-record expiry, replay prevention and independent-copy limits. CapsWriter/Recorder source artifacts are being preserved outside temporary directories; neither installation has been replaced.
+- The real production database has a verified same-host WAL-consistent snapshot: **2,439,319,552 bytes**, SHA256 `a702817f52d0d83164f75512afde92b1e29a7a96e99dba6f1823fddf16858a3d`, 25 tables, integrity/FK/tenant checks passed and zero active jobs at capture. Location: `/opt/agenthub-rehearsal-20261018/snapshot-v3/snapshot.db`. Original history never left the server. The read transaction pins one WAL view; a ten-minute bound and both-filesystem space floor prevent endless online-backup restarts. The earlier incomplete copy was reclaimed only after verifying this retained snapshot.
+- A separate Python 3.12.12 / SQLite 3.50.4 venv and the old clean `b1eb9f9` API/venv are preserved under the owned rehearsal root. Two real-copy migrations and isolated current/old HTTP smokes are still pending. The separate overlay release-evidence helper has **9 passed** synthetic tests; it does not deploy. The actual live DB holder was verified as `agenthub-api.service`, PID 262904, with production still active and unchanged.
+
+### Earlier checkpoint — 19:10 China time
+
+Active continuation of the request to finish AgentHub, including the website. Worktree: `E:/Work/AgentHub-OSS/.worktrees/agenthub-integration-20261018`; branch `feature/agenthub-integration-20261018`. The inherited capsule above is historical. Beta base `7d3372a6abe56d46438dbdf2a8806ad1eca41f16` is being merged with stable privacy snapshot `347bc2285a40aa2dd8bfda80400d6c9aa6984f2f`. The merge is not committed; original Beta, stable and canonical user worktrees are preserved.
+
+### Verified current evidence
+
+- Real Windows/Linux acceptance passed all nine flows: file list/read/write and stale-write refusal, 574256-byte hash-verified upload/download/Range/tickets, offline queue with one claim/completion on reconnect, repository-bound environment preparation, early rejection of a same-named different repository, file-ref hash rejection, snapshot handoff into an isolated Linux worktree, and revocation fences surviving reauthorization. Both original Git checkouts remained unchanged. Report: `E:/Work/tmp/cross-machine-qxarr2wk/acceptance-result.json`.
+- The user-authorized temporary Google Cloud instance, boot disk, both firewalls, subnet and VPC were deleted. Independent inventory checks returned zero remaining resources at 19:06 China time. Receipt: `E:/Work/.tmp/agenthub-integration-20261018/gcp/cleanup-result.json`. No cloud resource from this test remains active.
+- Website on verified Node 22.23.3: 470 unit tests passed; typecheck and production build passed. Eleven real browser stages passed, including desktop login/Space isolation, member resource grants, environment preparation, reload without mutation replay, evidence review/acceptance, synthetic voice preview/explicit commit, official MCP SDK 1.30.0 authorization/scope/revocation, privacy opt-in/exclusion/server-content deletion and mobile viewport entry points. Desktop/mobile screenshots were inspected; no browser errors. Report: `E:/Work/.tmp/agenthub-integration-20261018/browser-acceptance/run-kkz_21xh/result.json`. Voice ASR/planner and the browser delivery report were synthetic; MCP used real HTTP and the official SDK.
+- Real Codex CLI acceptance passed two dependent Work steps under continuous dispatch with lease watchdog, canonical evidence/hash checks and explicit operator acceptance. Only a fresh synthetic conversation/project was used. Report: `E:/Work/tmp/real-agent-acceptance-9nv4zf7y/attempt-20261018T110650-a5eb2e/acceptance-result.json`. Claude acceptance is still pending.
+- Native: 240 Jest tests and five node tests passed; native typecheck passed. Desktop tests/typecheck passed. The native first cold-load timeout was resolved by a test-runner-only 20-second limit; assertions/product code were unchanged for that rerun. WebView 16 tests passed after preserving real Git index metadata in the isolated harness. Shared client/Worker CLI suites are running. These are separate source compatibility checks, not signed packages or physical-device validation.
+- API targeted repairs: 88 execution/ACL regressions, seven snapshot regressions and 18 release-rehearsal/isolation/reclamation tests passed. Earlier privacy/recovery/continuous and official MCP groups also passed focused checks. Counts overlap and must not be added. Last full API run was 1449 passed / 35 failed / 13 skipped before the fixes; a final complete run is still required. Current migration head is `0022_session_privacy`; PostgreSQL matrix previously passed 50 checks before the last privacy migration and must be repeated.
+- CapsWriter isolated candidate: `E:/Work/.tmp/agenthub-integration-20261018/capswriter-candidate`. Twenty-four synthetic voice/TTS tests and a real HTTP seven-flow protocol harness passed; no physical microphone/TTS playback acceptance. ActivityRecorder combined candidate: sibling `activity-recorder-candidate`, 280 tests passed before the new derived-retention fix below. Neither candidate is installed; original installations, processes and private history remain untouched.
+
+### Active corrections and remaining work
+
+- Final review found Web retained already-loaded private session content after a resource denial; explicit-denial cache/view invalidation and late-response fencing are being added. Worker strict CLI execution must fail when its bound workspace disappears instead of falling back to the process working directory. Repeat affected tests and browser/real execution as needed.
+- ActivityRecorder raw-event retention does not yet remove all corresponding derived analysis content. The candidate is being fixed with source provenance, shared analysis locking and replay prevention. Project-whitelist analysis remains explicitly unavailable because collected events have no reliable project identity. Do not substitute event-type filtering for project scope.
+- Production remains unchanged and active at clean commit `b1eb9f97eb916378a3e4c3ab5f8ea2c98f68e4b1`. Its SQLite database has 25 unversioned tables, approximately 2.44 GB plus WAL; runtime Python 3.10.0 / SQLite 3.22.0. Exact legacy schema SHA256: `8b53ffeaba974ec0cbd591c03514465ffdcab728b48a9ceeeec063e8a1fb7e52`.
+- An owned, private same-host rehearsal area `/opt/agenthub-rehearsal-20261018` contains a separately verified Python 3.12.12 / SQLite 3.50.4 runtime and 52 wheels individually checked against official PyPI hashes. Candidate source v2 is exported with a file manifest. A newer export is required after current corrections. No production data has left the host, and no database snapshot/migration/smoke has run yet. Preserve old code/runtime, take a WAL-consistent snapshot, perform two migration runs and isolated current/old API HTTP smokes. Follow `docs/SQLITE_ADOPTION_REHEARSAL.md`; do not run the old overlay deployment script unchanged.
+- Full API/PG regression, Claude execution, updated Web/Worker/Recorder checks, same-host migration/rollback evidence, durable candidate commits and final release preparation remain. Physical microphone, signed mobile builds and device cold starts remain unverified. Refer to the full S0–S7 overlay plan; do not silently drop gates.
+- No production deployment or push has occurred. Request final concrete release approval only after exact immutable revision, complete validation and tested backup/rollback evidence are available.
+
+### Execution constraints
+
+- Run heavy tests, builds, browser and model processes serially. Use `E:/Work/.tmp/agenthub-integration-20261018` or owned synthetic `E:/Work/tmp` paths; D: is almost full.
+- Shared Python/dependency junctions are read-only inputs. Test-only `.deps` must be initialized with `site.addsitedir('.deps')`; do not commit dependencies, raw logs, recordings, credentials or temporary keys. Durable acceptance harnesses are under `scripts/acceptance`; local logs are ignored under `output/validation`.
+- Disposable PostgreSQL 15.15 remains on loopback port 45093, data in the owned `pgdata-verified` directory. Read credentials only from the private test env file; stop it using `postgres_harness.py stop` after validation. Existing installed PostgreSQL is untouched.
+
 ## Purpose
 
 AgentHub is a public, self-hosted control plane and workbench for Codex, Claude,
@@ -29,7 +72,7 @@ Kimi, OpenCode, and similar agent runtimes running on users' own machines. The
 server owns authentication, task/session state, audit data, and client access.
 Windows, Linux, and macOS workers discover local sessions and execute scoped work.
 
-## Current Release Baseline
+## Historical release baseline (August; not current deployment evidence)
 
 - Repository main: `9aa8abc4d760247197ccbd4eab32eb67be54eeb3`
 - Latest public release: `v1.0.10` at commit
@@ -44,7 +87,7 @@ runtime/attention projection, notification ledger, per-device push code, Windows
 Linux/macOS workers, Windows/macOS Electron packaging, React Native Android/iOS
 source, and the separate Capacitor/WebView compatibility client.
 
-## Production Evidence
+## Historical production evidence (August; superseded by the October checkpoint)
 
 Production is healthy at the basic service level, but it is not currently a clean,
 reproducible deployment of `v1.0.10`:

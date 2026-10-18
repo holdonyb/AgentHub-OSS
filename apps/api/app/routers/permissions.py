@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, require_session_access, visible_session_ids
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.audit import write_event
@@ -163,6 +165,7 @@ def _enqueue_permission_answer_job(
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     if session.status != "running":
         set_session_status(session, "queued", source="permission")
     _touch_session_activity(
@@ -195,7 +198,7 @@ def list_permissions(
         expired = reconcile_stale_plan_exit_permissions(db, space_id=actor.space_id, session_id=session_id)
         if expired:
             db.commit()
-    query = db.query(AgentPermission).filter(AgentPermission.space_id == actor.space_id)
+    query = db.query(AgentPermission).filter(AgentPermission.space_id == actor.space_id, AgentPermission.session_id.in_(visible_session_ids(db, actor)))
     if status:
         query = query.filter(AgentPermission.status == status)
     if session_id:
@@ -214,6 +217,7 @@ def respond_permission(
     permission = db.query(AgentPermission).filter(AgentPermission.space_id == actor.space_id, AgentPermission.permission_id == permission_id).one_or_none()
     if permission is None:
         raise HTTPException(status_code=404, detail={"message": "Permission not found", "code": "PERMISSION_NOT_FOUND"})
+    require_session_access(db, actor, permission.session_id, "session.control")
     if permission.status != "pending":
         raise HTTPException(status_code=409, detail={"message": "Permission is already resolved", "code": "PERMISSION_STATE_INVALID"})
     permission.status = ACTION_STATUS[payload.action]
@@ -316,6 +320,8 @@ def request_permission(
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
     if session.worker_id != worker.worker_id:
         raise HTTPException(status_code=403, detail={"message": "Session is not owned by this worker", "code": "SESSION_WORKER_MISMATCH"})
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, worker.space_id, payload.permission.session_id, lock=True)
     permission_id = payload.permission.permission_id
     permission = None
     if permission_id:
@@ -372,6 +378,8 @@ def resolve_permission_from_worker(
         raise HTTPException(status_code=404, detail={"message": "Permission not found", "code": "PERMISSION_NOT_FOUND"})
     if permission.worker_id != worker.worker_id:
         raise HTTPException(status_code=403, detail={"message": "Permission is not owned by this worker", "code": "PERMISSION_WORKER_MISMATCH"})
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, worker.space_id, permission.session_id, lock=True)
     if permission.status != "pending":
         raise HTTPException(status_code=409, detail={"message": "Permission is already resolved", "code": "PERMISSION_STATE_INVALID"})
     permission.status = payload.status

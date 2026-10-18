@@ -355,7 +355,7 @@ class AgentArtifact(Base):
 
 class AgentTimeline(Base):
     __tablename__ = "agent_timeline"
-    __table_args__ = (UniqueConstraint("session_id", "seq", name="uq_agent_timeline_session_seq"),)
+    __table_args__ = (UniqueConstraint("space_id", "session_id", "seq", name="uq_agent_timeline_space_session_seq"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("tli"))
     space_id: Mapped[str | None] = mapped_column(ForeignKey("spaces.space_id"), nullable=True, index=True)
@@ -2246,3 +2246,63 @@ class WorkShadowComparison(Base):
     canonical_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     classification: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class WorkerGrant(Base):
+    __tablename__ = "worker_grants"
+    __table_args__ = (
+        UniqueConstraint("space_id", "worker_id", "user_id", name="uq_worker_grants_subject"),
+        ForeignKeyConstraint(["space_id", "worker_id"], ["workers.space_id", "workers.worker_id"], name="fk_worker_grants_worker"),
+        CheckConstraint("version >= 1", name="ck_worker_grants_version"),
+        CheckConstraint("state IN ('active', 'revoked')", name="ck_worker_grants_state"),
+    )
+
+    worker_grant_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wgr"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ResourceAccessBootstrap(Base):
+    __tablename__ = "resource_access_bootstraps"
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), primary_key=True)
+    legacy_owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class ResourceAccessDelegation(Base):
+    __tablename__ = "resource_access_delegations"
+    __table_args__ = (UniqueConstraint("space_id", "resource_type", "resource_id", name="uq_resource_access_delegation"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("rad"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    resource_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    resource_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    context_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class ResourceAccessReceipt(Base):
+    __tablename__ = "resource_access_receipts"
+    __table_args__ = (UniqueConstraint("space_id", "mutation_id", name="uq_resource_access_receipt"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("rar"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    mutation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    actor_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+# Register the isolated voice protocol tables for bootstrap/reset and migrations.
+from app.voice_action_models import VoiceActionContext, VoiceActionPreview  # noqa: E402,F401
+from app.external import models as _external_models  # noqa: E402,F401
+from app.privacy_deletion_models import SessionPrivacyTombstone  # noqa: E402,F401

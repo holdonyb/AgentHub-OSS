@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, capture_transfer_authorization, revalidate_transfer_authorization, load_delegated_actor, require_worker_access
+
 from collections.abc import Mapping
 from datetime import timedelta
 import hashlib
 import hmac
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
@@ -13,11 +15,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.core.audit import write_event
-from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.deps import ROLE_RANK, Actor, DbSession, require_min_role, require_worker
 from app.core.file_transfer_cleanup import cleanup_expired_file_transfers, expire_file_transfer
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import secret_value_hash
-from app.models import FileTransfer, Job, Worker, utcnow
+from app.models import FileTransfer, Job, Space, SpaceMembership, User, Worker, utcnow
 from app.schemas import (
     WorkspaceFileCreateIn,
     WorkspaceFileListIn,
@@ -77,6 +79,8 @@ def _require_user_transfer(db: DbSession, actor: Actor, transfer_id: str) -> Fil
         expire_file_transfer(transfer)
         db.commit()
         raise HTTPException(status_code=410, detail={"message": "Transfer expired", "code": "TRANSFER_EXPIRED"})
+    revalidate_transfer_authorization(db, transfer)
+    require_worker_access(db, actor, transfer.worker_id, "file.write" if transfer.direction == "upload" else "file.download", transfer.workspace_root)
     return transfer
 
 
@@ -135,7 +139,10 @@ def _canonical_workspace_root(value: str) -> str:
     return normalized.rstrip("/") or "/"
 
 
-def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTargetIn) -> tuple[Worker, str]:
+def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTargetIn,
+                       *, allow_descendant: bool = False) -> tuple[Worker, str]:
+    if actor.actor_type == "user":
+        require_worker_access(db, actor, payload.worker_id, "worker.read")
     worker = (
         db.query(Worker)
         .filter(Worker.space_id == actor.space_id, Worker.worker_id == payload.worker_id)
@@ -157,6 +164,19 @@ def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTarget
         ),
         None,
     )
+    if canonical_root is None and allow_descendant:
+        path_type = PureWindowsPath if windows else PurePosixPath
+        requested_path = path_type(requested)
+        # PurePath containment preserves path segments but does not collapse '..'.
+        # Reject traversal rather than letting a lexical parent check authorize it.
+        if requested_path.is_absolute() and ".." not in requested_path.parts:
+            for root in roots:
+                if not isinstance(root, str):
+                    continue
+                registered = path_type(_normalized_workspace_root(root, windows=windows))
+                if registered.is_absolute() and ".." not in registered.parts and requested_path.is_relative_to(registered):
+                    canonical_root = _canonical_workspace_root(payload.workspace_root)
+                    break
     if canonical_root is None:
         raise HTTPException(
             status_code=403,
@@ -187,6 +207,7 @@ def _queue_file_job(
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     write_event(
         db,
         space_id=actor.space_id,
@@ -202,7 +223,7 @@ def _queue_file_job(
         },
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/workspaces/files/list")
@@ -377,6 +398,7 @@ def create_workspace_file_transfer(
     )
     db.add(transfer)
     db.flush()
+    capture_transfer_authorization(db, transfer, actor)
     job = Job(
         space_id=actor.space_id,
         kind="file_transfer_prepare",
@@ -395,6 +417,8 @@ def create_workspace_file_transfer(
         created_by=actor.actor_id,
     )
     db.add(job)
+    db.flush()
+    capture_job_authorization(db, job, actor)
     write_event(
         db,
         space_id=actor.space_id,
@@ -429,6 +453,7 @@ def create_workspace_file_upload_transfer(
             status_code=409,
             detail={"message": "Worker does not support streamed file transfers", "code": "TRANSFER_UNSUPPORTED"},
         )
+    require_worker_access(db, actor, worker.worker_id, "file.write", workspace_root)
     filename = payload.filename.replace("\\", "/").split("/")[-1].strip()
     if not filename or filename in {".", ".."}:
         raise HTTPException(status_code=422, detail={"message": "Invalid filename", "code": "TRANSFER_FILENAME_INVALID"})
@@ -450,6 +475,7 @@ def create_workspace_file_upload_transfer(
     )
     db.add(transfer)
     db.flush()
+    capture_transfer_authorization(db, transfer, actor)
     write_event(
         db,
         space_id=actor.space_id,
@@ -686,6 +712,22 @@ def download_workspace_file_with_ticket(
             status_code=403,
             detail={"message": "Download ticket is invalid or expired", "code": "TRANSFER_TICKET_INVALID"},
         )
+    # Native download managers use a short-lived bearer ticket without cookies.
+    # Recheck the issuer's live authority so revocation takes effect immediately.
+    user = db.get(User, transfer.created_by)
+    space = db.get(Space, transfer.space_id) if transfer.space_id else None
+    membership = db.query(SpaceMembership).filter(
+        SpaceMembership.space_id == transfer.space_id,
+        SpaceMembership.user_id == transfer.created_by,
+    ).one_or_none()
+    if (user is None or not user.is_active or space is None or space.archived_at is not None
+            or membership is None or ROLE_RANK.get(membership.role, 0) < ROLE_RANK["operator"]):
+        raise HTTPException(status_code=403, detail={
+            "message": "Download ticket is invalid or expired", "code": "TRANSFER_TICKET_INVALID",
+        })
+    revalidate_transfer_authorization(db, transfer)
+    issuer = load_delegated_actor(db, str(transfer.space_id), transfer.created_by)
+    require_worker_access(db, issuer, transfer.worker_id, "file.download", transfer.workspace_root)
     return _transfer_content_response(transfer, range_header=range_header)
 
 
@@ -721,6 +763,8 @@ async def upload_user_workspace_file_transfer(
         created_by=actor.actor_id,
     )
     db.add(job)
+    db.flush()
+    capture_job_authorization(db, job, actor)
     write_event(
         db,
         space_id=actor.space_id,
@@ -753,6 +797,7 @@ def download_worker_workspace_file_transfer(
         expire_file_transfer(transfer)
         db.commit()
         raise HTTPException(status_code=410, detail={"message": "Transfer expired", "code": "TRANSFER_EXPIRED"})
+    revalidate_transfer_authorization(db, transfer)
     if transfer.direction != "upload":
         raise HTTPException(status_code=409, detail={"message": "Transfer direction is invalid", "code": "TRANSFER_DIRECTION_INVALID"})
     return _transfer_content_response(transfer)
@@ -789,6 +834,7 @@ async def upload_workspace_file_transfer(
     if transfer.status != "queued":
         raise HTTPException(status_code=409, detail={"message": "Transfer cannot accept content", "code": "TRANSFER_STATE_INVALID"})
 
+    revalidate_transfer_authorization(db, transfer)
     _claim_transfer_upload(db, transfer, expected_status="queued")
     await _receive_transfer_content(request, db, transfer, filename=unquote(filename), modified_at=modified_at)
     write_event(

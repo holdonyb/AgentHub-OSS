@@ -20,6 +20,7 @@ import {
   FolderKanban,
   Inbox,
   LayoutDashboard,
+  MonitorCog,
   Network,
   OctagonX,
   Pause,
@@ -41,6 +42,9 @@ import { CreateWorkDialog } from './CreateWorkDialog';
 import { WorkContractSummary } from './WorkContractSummary';
 import { ExecutionPlanDialog } from './ExecutionPlanDialog';
 import { AgentPoolPanel } from './AgentPoolPanel';
+import { ExecutionEnvironmentsPanel } from './ExecutionEnvironmentsPanel';
+import { MutationRecoveryNotice, useMutationRecovery } from './MutationRecoveryNotice';
+import { ResourceAccessPanel } from './ResourceAccessPanel';
 import { WorkDeliveryPanel } from './WorkDeliveryPanel';
 import { attentionLabel, orderSteps, shortHash } from './workOsModel';
 import { useWorkOs } from './useWorkOs';
@@ -148,7 +152,11 @@ function Navigation({
   onLens,
   onOpenSessions,
   onOpenAgentPool,
+  onOpenEnvironments,
+  onOpenResourceAccess,
   agentPoolSelected = false,
+  environmentsSelected = false,
+  resourceAccessSelected = false,
   navigationLocked = false,
 }: {
   locale: LocaleCode;
@@ -157,7 +165,11 @@ function Navigation({
   onLens: (lens: WorkInboxLens) => void;
   onOpenSessions?: () => void;
   onOpenAgentPool?: () => void;
+  onOpenEnvironments?: () => void;
+  onOpenResourceAccess?: () => void;
   agentPoolSelected?: boolean;
+  environmentsSelected?: boolean;
+  resourceAccessSelected?: boolean;
   navigationLocked?: boolean;
 }) {
   return (
@@ -173,7 +185,7 @@ function Navigation({
             key={item}
             disabled={navigationLocked}
             aria-label={`${lensLabel(item, locale)} · ${counts?.[item] ?? 0}`}
-            aria-current={!agentPoolSelected && item === lens ? 'page' : undefined}
+            aria-current={!agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
             onClick={() => onLens(item)}
           >
             <LensIcon lens={item} />
@@ -189,6 +201,12 @@ function Navigation({
         <button type="button" aria-label={pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')} disabled={navigationLocked || !onOpenAgentPool} onClick={onOpenAgentPool} aria-current={agentPoolSelected ? 'page' : undefined}>
           <Bot aria-hidden="true" /><span>{pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')}</span>
         </button>
+        <button type="button" aria-label={pickLocale(locale, '执行环境', 'Execution environments', '執行環境')} disabled={navigationLocked || !onOpenEnvironments} onClick={onOpenEnvironments} aria-current={environmentsSelected ? 'page' : undefined}>
+          <MonitorCog aria-hidden="true" /><span>{pickLocale(locale, '执行环境', 'Execution environments', '執行環境')}</span>
+        </button>
+        {onOpenResourceAccess ? <button type="button" aria-label={pickLocale(locale, '成员资源权限', 'Member resource access', '成員資源權限')} disabled={navigationLocked} onClick={onOpenResourceAccess} aria-current={resourceAccessSelected ? 'page' : undefined}>
+          <ShieldCheck aria-hidden="true" /><span>{pickLocale(locale, '成员资源权限', 'Member resource access', '成員資源權限')}</span>
+        </button> : null}
         <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
           <Brain aria-hidden="true" /><span>{pickLocale(locale, '知识', 'Knowledge', '知識')}</span>
         </button>
@@ -709,15 +727,20 @@ function Overview({ detail, selectedStepId, onSelectStep, locale, readiness }: {
 }
 
 export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange }: WorkOsShellProps) {
+  const mutationRecovery = useMutationRecovery(spaceId, csrfToken);
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [showAgentPool, setShowAgentPool] = useState(false);
+  const [showEnvironments, setShowEnvironments] = useState(false);
+  const [showResourceAccess, setShowResourceAccess] = useState(false);
+  const [resourceAccessBusy, setResourceAccessBusy] = useState(false);
+  const [environmentBusy, setEnvironmentBusy] = useState(false);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
   const [poolBusy, setPoolBusy] = useState(false);
   const [runBusy, setRunBusy] = useState(false);
   const [planBusy, setPlanBusy] = useState(false);
   const [planningTaskId, setPlanningTaskId] = useState<string | null>(null);
   useEffect(() => { setPlanningTaskId(null); }, [spaceId]);
-  const navigationLocked = deliveryBusy || poolBusy || runBusy || planBusy;
+  const navigationLocked = deliveryBusy || poolBusy || runBusy || planBusy || environmentBusy || resourceAccessBusy || mutationRecovery.pending;
   useEffect(() => { onBusyChange?.(navigationLocked); }, [navigationLocked, onBusyChange]);
   useEffect(() => () => { onBusyChange?.(false); }, [onBusyChange]);
   useEffect(() => {
@@ -754,27 +777,28 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
     data.retryDetail();
     data.retryInbox();
   }, [data.retryDetail, data.retryInbox]);
+  useEffect(() => { if (mutationRecovery.confirmedRevision) handleRunChanged(); }, [mutationRecovery.confirmedRevision, handleRunChanged]);
   const runOrchestration = useRunOrchestration({
     spaceId,
     run: selectedRun,
     csrfToken,
-    enabled: orchestrationEnabled && !showAgentPool,
-    writable: orchestrationWritable && !accessUnavailable && !deliveryBusy && !poolBusy && !planBusy,
+    enabled: orchestrationEnabled && !showAgentPool && !showEnvironments && !showResourceAccess,
+    writable: orchestrationWritable && !mutationRecovery.pending && !accessUnavailable && !deliveryBusy && !poolBusy && !planBusy,
     onChanged: handleRunChanged,
     onBusyChange: setRunBusy,
   });
   const hasActiveSteps = Boolean(data.detail?.steps.some((step) => step.execution_state === 'running' || step.execution_state === 'queued'));
   useEffect(() => {
-    if (!hasActiveSteps || navigationLocked || showAgentPool) return;
+    if (!hasActiveSteps || navigationLocked || showAgentPool || showEnvironments || showResourceAccess) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       handleRunChanged(); runOrchestration.retry();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [hasActiveSteps, navigationLocked, showAgentPool, handleRunChanged, runOrchestration.retry]);
+  }, [hasActiveSteps, navigationLocked, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
   const orchestration = useStepOrchestration({
     spaceId,
-    stepId: orchestrationEnabled && !showAgentPool ? selectedStepId : null,
+    stepId: orchestrationEnabled && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
     csrfToken,
     onReassigned: data.retryDetail,
   });
@@ -782,17 +806,48 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   const openLens = (nextLens: WorkInboxLens) => {
     if (navigationLocked) return;
     setShowAgentPool(false);
+    setShowEnvironments(false);
+    setShowResourceAccess(false);
     setLens(nextLens);
     if (compact) setMobilePane('list');
   };
 
-  const navigation = <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions} onOpenAgentPool={orchestrationEnabled ? () => setShowAgentPool(true) : undefined} agentPoolSelected={showAgentPool && orchestrationEnabled} navigationLocked={navigationLocked} />;
+  const openAgentPool = () => { if (!navigationLocked) { setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
+  const openEnvironments = () => { if (!navigationLocked) { setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
+  const openResourceAccess = () => { if (!navigationLocked) { setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
+  const navigation = <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions}
+    onOpenAgentPool={orchestrationEnabled ? openAgentPool : undefined} agentPoolSelected={showAgentPool && orchestrationEnabled}
+    onOpenEnvironments={orchestrationEnabled ? openEnvironments : undefined} environmentsSelected={showEnvironments && orchestrationEnabled}
+    onOpenResourceAccess={canManageTeam ? openResourceAccess : undefined} resourceAccessSelected={showResourceAccess} navigationLocked={navigationLocked} />;
+
+  if (mutationRecovery.pending) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}<main className="work-os-pool-main"><MutationRecoveryNotice recovery={mutationRecovery} locale={locale} /></main>
+    </div>;
+  }
+
+  if (showResourceAccess) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}<main className="work-os-pool-main"><ResourceAccessPanel key={spaceId} spaceId={spaceId} locale={locale}
+        csrfToken={csrfToken} canManage={canManageTeam} onBusyChange={setResourceAccessBusy}
+        onBack={() => { if (!navigationLocked) setShowResourceAccess(false); }} /></main>
+    </div>;
+  }
+
+  if (showEnvironments && orchestrationEnabled) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}<main className="work-os-pool-main"><ExecutionEnvironmentsPanel key={spaceId} spaceId={spaceId} locale={locale}
+        csrfToken={csrfToken} writable={workGraphWritable && orchestrationWritable} initialProjectId={data.detail?.task.project_id}
+        onBusyChange={setEnvironmentBusy} onBack={() => { if (!navigationLocked) setShowEnvironments(false); }}
+        onOpenAgentPool={openAgentPool} onOpenSessions={onOpenSessions} /></main>
+    </div>;
+  }
 
   if (showAgentPool && orchestrationEnabled) {
     return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
       {navigation}
       <main className="work-os-pool-main">
-        <AgentPoolPanel key={spaceId} spaceId={spaceId} locale={locale} csrfToken={csrfToken} enabled={orchestrationEnabled} writable={agentPoolWritable} canManageTeam={canManageTeam} onBusyChange={setPoolBusy} onBack={() => { if (!navigationLocked) setShowAgentPool(false); }} />
+        <AgentPoolPanel key={spaceId} spaceId={spaceId} locale={locale} csrfToken={csrfToken} enabled={orchestrationEnabled} writable={agentPoolWritable} canManageTeam={canManageTeam} onBusyChange={setPoolBusy} onBack={() => { if (!navigationLocked) setShowAgentPool(false); }} onOpenEnvironments={openEnvironments} />
       </main>
     </div>;
   }

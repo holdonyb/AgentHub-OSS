@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import notification_access_allowed, visible_session_ids
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.deps import Actor, DbSession, require_space_user
@@ -18,11 +20,12 @@ def _require_notification(db: DbSession, actor: Actor, notification_id: str) -> 
         .filter(
             NotificationRecord.space_id == actor.space_id,
             NotificationRecord.recipient_user_id == actor.user.id,
+            NotificationRecord.session_id.in_(visible_session_ids(db, actor)),
             NotificationRecord.notification_id == notification_id,
         )
         .one_or_none()
     )
-    if record is None:
+    if record is None or not notification_access_allowed(db, record):
         raise HTTPException(
             status_code=404,
             detail={"message": "Notification not found", "code": "NOTIFICATION_NOT_FOUND"},
@@ -43,6 +46,7 @@ def list_notifications(
         .filter(
             NotificationRecord.space_id == actor.space_id,
             NotificationRecord.recipient_user_id == actor.user.id,
+            NotificationRecord.session_id.in_(visible_session_ids(db, actor)),
         )
         .order_by(NotificationRecord.created_at.desc(), NotificationRecord.notification_id.desc())
         .limit(bounded_limit)
@@ -143,6 +147,7 @@ def mark_all_read(db: DbSession, actor: Actor = Depends(require_space_user)):
         .filter(
             NotificationRecord.space_id == actor.space_id,
             NotificationRecord.recipient_user_id == actor.user.id,
+            NotificationRecord.session_id.in_(visible_session_ids(db, actor)),
             NotificationRecord.status.in_(["pending", "delivered"]),
         )
         .all()

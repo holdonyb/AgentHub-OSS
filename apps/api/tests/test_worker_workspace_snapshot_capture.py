@@ -91,6 +91,33 @@ def test_source_omits_empty_patch_object(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "source_kind,expected_error",
+    [
+        pytest.param("main", "WORKSPACE_SNAPSHOT_CAPTURE_INVALID", id="main-checkout"),
+        pytest.param("attached", "WORKSPACE_DESTINATION_NOT_ISOLATED", id="attached-worktree"),
+    ],
+)
+def test_source_capture_requires_detached_linked_worktree(
+    tmp_path: Path, source_kind: str, expected_error: str,
+) -> None:
+    attempt, base_commit = _capture_fixture(tmp_path)
+    source = tmp_path / "repository" if source_kind == "main" else attempt
+    if source_kind == "attached":
+        _git("checkout", "-b", "synthetic-attached", cwd=attempt)
+    original_head = _git("rev-parse", "HEAD", cwd=source)
+    original_readme = (source / "README.md").read_bytes()
+
+    with pytest.raises(workspace_materialization.WorkspaceMaterializationError, match=expected_error):
+        workspace_materialization.capture_workspace_snapshot(
+            source=source, output_dir=tmp_path / "capture", base_commit=base_commit,
+        )
+
+    assert not (tmp_path / "capture").exists()
+    assert _git("rev-parse", "HEAD", cwd=source) == original_head
+    assert (source / "README.md").read_bytes() == original_readme
+
+
 def test_source_rejects_head_unrelated_to_declared_base(tmp_path: Path) -> None:
     attempt, _base_commit = _capture_fixture(tmp_path)
     unrelated = tmp_path / "unrelated"

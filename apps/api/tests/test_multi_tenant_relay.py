@@ -316,4 +316,16 @@ def test_space_filter_hides_other_users_resources(client: TestClient) -> None:
         ).json()
         viewer_sessions = viewer_browser.get("/api/sessions", headers=auth_headers(viewer))
         assert viewer_sessions.status_code == 200, viewer_sessions.text
+        assert viewer_sessions.json()["items"] == []
+        # Joining a Space does not implicitly grant access to its machines.
+        # An explicit read grant exposes only this worker's sessions.
+        from app.core.json import dumps_json
+        from app.models import WorkerGrant
+        with client.app.state.SessionLocal() as db:
+            db.add(WorkerGrant(space_id=owner["space"]["space_id"], worker_id="tenant-win-main",
+                               user_id=viewer["user"]["id"], created_by=owner["user"]["id"],
+                               capabilities_json=dumps_json(["worker.read", "session.read"])))
+            db.commit()
+        viewer_sessions = viewer_browser.get("/api/sessions", headers=auth_headers(viewer))
+        assert viewer_sessions.status_code == 200, viewer_sessions.text
         assert any(item["session_id"] == "tenant-session" for item in viewer_sessions.json()["items"])

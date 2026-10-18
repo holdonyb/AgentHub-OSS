@@ -1,0 +1,65 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { apiGet } from './api';
+import { subscribeAccessLoss } from './accessRecovery';
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { cleanups.splice(0).forEach((cleanup) => cleanup()); vi.unstubAllGlobals(); });
+const response = (status: number, code?: string) => new Response(JSON.stringify({ detail: { code } }), { status });
+
+describe('access recovery request boundary', () => {
+  it.each([
+    [401, undefined], [403, undefined], [404, 'RESOURCE_ACCESS_DENIED'], [404, undefined],
+    [410, 'SESSION_CONTENT_DELETED'], [409, 'SPACE_MISMATCH'],
+  ])('invalidates private views on session denial %s %s', async (status, code) => {
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    vi.stubGlobal('fetch', vi.fn(async () => response(Number(status), code as string | undefined)));
+    await expect(apiGet('/api/sync/session/private-session')).rejects.toMatchObject({ status });
+    expect(lost).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['/api/tasks', 404, undefined], ['/api/external/clients', 404, undefined],
+    ['/api/sync/session/private-session', 503, undefined],
+    ['/api/sessions/private-session/controls', 409, 'SESSION_STALE'],
+    ['/api/auth/login', 401, undefined],
+    ['/api/orchestration/v1/work-runs/run-1/control', 404, 'ORCHESTRATION_RUN_CONTROL_NOT_FOUND'],
+  ])('preserves the view for optional, transient, or ordinary conflict responses: %s %s', async (path, status, code) => {
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    vi.stubGlobal('fetch', vi.fn(async () => response(Number(status), code as string | undefined)));
+    await expect(apiGet(String(path))).rejects.toMatchObject({ status });
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it('still discards cached Work when the run itself is no longer available', async () => {
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    vi.stubGlobal('fetch', vi.fn(async () => response(404, 'ORCHESTRATION_RUN_NOT_FOUND')));
+    await expect(apiGet('/api/orchestration/v1/work-runs/run-1/control')).rejects.toMatchObject({ status: 404 });
+    expect(lost).toHaveBeenCalledOnce();
+  });
+
+  it('does not classify a transport failure as revoked access', async () => {
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('offline'); }));
+    await expect(apiGet('/api/sync/session/private-session')).rejects.toThrow('offline');
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it('fences a late successful response from before the denial', async () => {
+    let resolveLate!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn((path: string) => path === '/api/tasks/old'
+      ? new Promise<Response>((resolve) => { resolveLate = resolve; })
+      : Promise.resolve(response(403, 'RESOURCE_ACCESS_DENIED'))));
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    const late = apiGet('/api/tasks/old');
+    const lateResult = expect(late).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(apiGet('/api/sync/session/private-session')).rejects.toMatchObject({ status: 403 });
+    resolveLate(new Response(JSON.stringify({ private_text: 'must not reappear' })));
+    await lateResult;
+    expect(lost).toHaveBeenCalledOnce();
+  });
+});

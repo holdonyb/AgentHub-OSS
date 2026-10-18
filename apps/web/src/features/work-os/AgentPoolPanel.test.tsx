@@ -141,6 +141,48 @@ describe('AgentPoolPanel', () => {
     expect(within(card).getByRole('button', { name: 'Confirm access' })).toBeDisabled();
   });
 
+  it('restores revoked access only after explicit scope confirmation and starts with read-only authority', async () => {
+    configure([profile], [{ ...grant, state: 'revoked', version: 4, authority_ceiling: 'write_workspace' }]);
+    mockedPost.mockResolvedValueOnce({ ...grant, state: 'active', version: 5 });
+    render(<AgentPoolPanel {...props} />);
+    const card = await screen.findByRole('article', { name: 'My Codex' });
+    fireEvent.click(within(card).getByRole('button', { name: 'Restore access' }));
+    const form = within(card).getByRole('form', { name: 'Restore access' });
+    expect(within(form).getByLabelText('Project')).toBeDisabled();
+    expect(within(form).getByLabelText('Authority ceiling')).toHaveValue('read_workspace');
+    expect(within(form).getByRole('button', { name: 'Confirm restored access' })).toBeDisabled();
+    fireEvent.click(within(form).getByRole('checkbox', { name: /Allow this Agent/ }));
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm restored access' }));
+    await within(card).findByText('Active');
+    expect(mockedPost).toHaveBeenCalledExactlyOnceWith('/api/orchestration/v1/agent-grants/grant-1/reauthorize', {
+      mutation_id: expect.any(String), expected_version: 4, allowed_roles: ['implementer'],
+      authority_ceiling: 'read_workspace', expires_at: null,
+    }, undefined, expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }));
+    expect(within(card).queryByRole('form', { name: 'Restore access' })).not.toBeInTheDocument();
+  });
+
+  it('preserves the exact restore command after response loss and requires confirmation after permission edits', async () => {
+    configure([profile], [{ ...grant, state: 'revoked', version: 2 }]);
+    mockedPost.mockRejectedValueOnce(new TypeError('lost response')).mockResolvedValueOnce({ ...grant, state: 'active', version: 3 });
+    render(<AgentPoolPanel {...props} />);
+    const card = await screen.findByRole('article', { name: 'My Codex' });
+    fireEvent.click(within(card).getByRole('button', { name: 'Restore access' }));
+    const form = within(card).getByRole('form', { name: 'Restore access' });
+    fireEvent.click(within(form).getByRole('checkbox', { name: /Allow this Agent/ }));
+    fireEvent.change(within(form).getByLabelText('Authority ceiling'), { target: { value: 'write_workspace' } });
+    expect(within(form).getByRole('button', { name: 'Confirm restored access' })).toBeDisabled();
+    fireEvent.click(within(form).getByRole('checkbox', { name: /Allow this Agent/ }));
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm restored access' }));
+    await screen.findByRole('button', { name: 'Retry same operation' });
+    expect(within(form).getByLabelText('Authority ceiling')).toBeDisabled();
+    const request = mockedPost.mock.calls[0];
+    fireEvent.click(screen.getByRole('button', { name: 'Retry same operation' }));
+    // Successful recovery intentionally remounts profile forms to clear locked drafts.
+    await screen.findByText('Active');
+    expect(mockedPost.mock.calls[1]).toEqual(request);
+    expect(request[1]).toMatchObject({ expected_version: 2, authority_ceiling: 'write_workspace' });
+  });
+
   it('shows expired access as history and removes management controls when team permission changes', async () => {
     const team = { ...profile, owner_type: 'space' as const, owner_user_id: null };
     configure([team], [{ ...grant, expires_at: '2000-01-01T00:00:00' }]);

@@ -1,0 +1,48 @@
+import { AgentHubApiError } from '@agenthub/client-core';
+
+let generation = 0;
+const listeners = new Set<() => void>();
+
+export function subscribeAccessLoss(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function invalidateAccessContext() {
+  if (!listeners.size) return;
+  ++generation;
+  const current = [...listeners];
+  listeners.clear();
+  for (const listener of current) listener();
+}
+
+function accessWasLost(path: string, error: unknown): boolean {
+  if (!(error instanceof AgentHubApiError) || path.startsWith('/api/auth/')) return false;
+  if (error.code === 'SPACE_MISMATCH') return true;
+  if ([401, 403, 410].includes(error.status)) return true;
+  if (error.status !== 404) return false;
+  // Optional API families can return 404 on older servers. Missing concrete
+  // resources, including resources concealed by ACL, must clear cached content.
+  // Optional child records (such as a run control that has not been created)
+  // use *_NOT_FOUND too, so that suffix alone cannot establish revoked access.
+  return error.code === 'RESOURCE_ACCESS_DENIED'
+    || ['SESSION_NOT_FOUND', 'WORKER_NOT_FOUND', 'TASK_NOT_FOUND',
+      'WORK_GRAPH_TASK_NOT_FOUND', 'WORK_GRAPH_PROJECT_NOT_FOUND',
+      'ORCHESTRATION_RUN_NOT_FOUND'].includes(error.code ?? '')
+    || /^\/api\/(?:sync\/session|sessions|workers|tasks)\/[^/?]+(?:[/?]|$)/.test(path);
+}
+
+export async function guardAccess<T>(path: string, request: Promise<T>): Promise<T> {
+  const started = generation;
+  try {
+    const result = await request;
+    if (started !== generation) throw new DOMException('Access context changed', 'AbortError');
+    return result;
+  } catch (error) {
+    if (started !== generation) throw new DOMException('Access context changed', 'AbortError');
+    if (listeners.size && accessWasLost(path, error)) {
+      invalidateAccessContext();
+    }
+    throw error;
+  }
+}

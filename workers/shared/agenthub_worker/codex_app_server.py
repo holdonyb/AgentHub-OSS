@@ -891,6 +891,7 @@ class CodexAppServerClient:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         assert self._process.stdout is not None
         assert self._process.stderr is not None
@@ -907,7 +908,7 @@ class CodexAppServerClient:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 if os.name == "nt":
-                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 else:
                     process.kill()
         self._process = None
@@ -916,7 +917,7 @@ class CodexAppServerClient:
         return self.request(
             "initialize",
             {
-                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.0.10"},
+                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.1.0"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout_seconds=30,

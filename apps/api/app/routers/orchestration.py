@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from app.core.resource_access import require_worker_access, visible_worker_ids
+
+from app.core.resource_access import require_work_resource_access
+from app.models import AgentGrant
+
 from datetime import datetime
 from typing import Literal
 
@@ -98,6 +103,12 @@ class AgentGrantCreateIn(OrchestrationStrictModel):
 class RevokeGrantIn(OrchestrationStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     expected_version: int = Field(ge=1)
+
+
+class AgentGrantReauthorizeIn(RevokeGrantIn):
+    allowed_roles: list[AgentRole] = Field(min_length=1, max_length=16)
+    authority_ceiling: AuthorityCeiling
+    expires_at: datetime | None = None
 
 
 class ProjectGrantCreateIn(OrchestrationStrictModel):
@@ -382,6 +393,7 @@ def create_agent_profile_grant(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "project", payload.project_id, "agent.use")
     assert actor.space_id is not None and actor.user is not None
     try:
         return AgentPoolService(db).create_agent_grant(
@@ -426,12 +438,36 @@ def revoke_agent_grant(
         _raise_service_error(error)
 
 
+@router.post("/agent-grants/{grant_id}/reauthorize")
+def reauthorize_agent_grant(
+    grant_id: str, payload: AgentGrantReauthorizeIn, db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    grant = db.query(AgentGrant).filter(AgentGrant.space_id == actor.space_id, AgentGrant.grant_id == grant_id).one_or_none()
+    if grant is None:
+        raise HTTPException(404, detail={"code": "AGENT_GRANT_NOT_FOUND", "message": "Grant not found"})
+    require_work_resource_access(db, actor, "project", grant.project_id, "agent.use")
+    assert actor.space_id is not None and actor.user is not None
+    try:
+        return AgentPoolService(db).reauthorize_agent_grant(
+            space_id=actor.space_id, actor_id=actor.user.id, grant_id=grant_id,
+            mutation_id=payload.mutation_id, expected_version=payload.expected_version,
+            allowed_roles=payload.allowed_roles, authority_ceiling=payload.authority_ceiling,
+            expires_at=payload.expires_at,
+            can_manage_space_profiles=ROLE_RANK.get(actor.space_role or "", 0) >= ROLE_RANK["admin"],
+        )
+    except AgentPoolServiceError as error:
+        db.rollback()
+        _raise_service_error(error)
+
+
 @router.get("/projects/{project_id}/grants")
 def list_project_grants(
     project_id: str,
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "project", project_id, "project.manage")
     assert actor.space_id is not None and actor.user is not None
     try:
         return {
@@ -451,6 +487,7 @@ def create_project_grant(
     db: DbSession,
     actor: Actor = Depends(require_min_role("admin")),
 ):
+    require_work_resource_access(db, actor, "project", project_id, "project.manage")
     assert actor.space_id is not None and actor.user is not None
     try:
         return AgentPoolService(db).create_project_grant(
@@ -474,6 +511,7 @@ def explain_project_assignment(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "project", project_id, "work.dispatch")
     assert actor.space_id is not None
     try:
         explanation = AgentPoolService(db).explain_project_assignment(
@@ -482,7 +520,7 @@ def explain_project_assignment(
             task_head_id=payload.task_head_id,
             role=payload.role,
             required_capabilities=payload.required_capabilities,
-            reachable_worker_ids=payload.reachable_worker_ids,
+            reachable_worker_ids=[worker_id for worker_id in payload.reachable_worker_ids if worker_id in visible_worker_ids(db, actor, "worker.execute")],
             preferred_providers=payload.preferred_providers,
             viewer_user_id=actor.user.id,
         )
@@ -497,6 +535,7 @@ def get_work_run_readiness(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "run", run_id, "project.read")
     assert actor.space_id is not None
     try:
         return WorkStepLeaseService(db).get_run_readiness(
@@ -512,6 +551,7 @@ def get_work_run_control(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "run", run_id, "project.read")
     assert actor.space_id is not None
     try:
         return WorkStepLeaseService(db).get_run_control(
@@ -528,6 +568,7 @@ def start_work_run_control(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_work_resource_access(db, actor, "run", run_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         return WorkStepLeaseService(db).start_run_control(
@@ -554,6 +595,7 @@ def dispatch_work_run(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_work_resource_access(db, actor, "run", run_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         return WorkStepLeaseService(db).dispatch_run(
@@ -580,6 +622,7 @@ def update_work_run_budget(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_work_resource_access(db, actor, "run", run_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         return WorkStepLeaseService(db).update_run_budget(
@@ -607,6 +650,7 @@ def update_work_run_control(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_work_resource_access(db, actor, "run", run_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         return WorkStepLeaseService(db).update_run_control(
@@ -631,6 +675,7 @@ def list_work_step_leases(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "step", step_id, "project.read")
     assert actor.space_id is not None
     try:
         return {
@@ -653,6 +698,8 @@ def acquire_work_step_lease(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_worker_access(db, actor, payload.worker_id, "worker.execute")
+    require_work_resource_access(db, actor, "step", step_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         result = WorkStepLeaseService(db).acquire(
@@ -686,6 +733,7 @@ def revoke_work_step_lease(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_work_resource_access(db, actor, "lease", lease_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         result = WorkStepLeaseService(db).revoke(
@@ -710,6 +758,7 @@ def preview_work_step_lease_reassignment(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_work_resource_access(db, actor, "lease", lease_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         return WorkStepLeaseService(db).preview_reassignment(
@@ -728,6 +777,8 @@ def reassign_work_step_lease(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_worker_access(db, actor, payload.worker_id, "worker.execute")
+    require_work_resource_access(db, actor, "lease", lease_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
     try:
         result = WorkStepLeaseService(db).reassign(

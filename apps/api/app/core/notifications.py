@@ -149,7 +149,14 @@ def _persist_notification_records(
     if payload is None:
         return
     memberships = db.query(SpaceMembership).filter(SpaceMembership.space_id == space_id).all()
+    from app.core.resource_access import load_delegated_actor, require_session_access
+    from fastapi import HTTPException
     for membership in memberships:
+        try:
+            recipient = load_delegated_actor(db, space_id, membership.user_id)
+            require_session_access(db, recipient, str(payload["session_id"] or ""))
+        except HTTPException:
+            continue
         existing = (
             db.query(NotificationRecord)
             .filter(

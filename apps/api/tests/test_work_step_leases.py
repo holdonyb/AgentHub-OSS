@@ -23,6 +23,7 @@ from app.models import (
     RuntimeConversation,
     RuntimeInstance,
     Space,
+    SpaceMembership,
     User,
     WorkCheckpoint,
     WorkExecutionLink,
@@ -262,6 +263,12 @@ def lease_session_factory(tmp_path: Path) -> sessionmaker[Session]:
                 created_by="usr-owner",
             )
         )
+        db.flush()
+        db.add(SpaceMembership(space_id="spc-lease", user_id="usr-owner", role="owner"))
+        db.flush()
+        from app.core.resource_access import grant_worker_creator, grant_project_creator
+        grant_worker_creator(db, db.query(Worker).filter(Worker.worker_id == "worker-a").one(), "usr-owner")
+        grant_project_creator(db, db.get(WorkProject, "wpr-lease"), "usr-owner")
         db.commit()
     try:
         yield session_local

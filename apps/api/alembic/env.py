@@ -8,7 +8,7 @@ from pathlib import Path
 from alembic import context
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import engine_from_config, inspect, pool
+from sqlalchemy import MetaData, engine_from_config, inspect, pool
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
@@ -68,7 +68,13 @@ def run_migrations_online() -> None:
     )
     with connectable.connect() as connection:
         if not inspect(connection).get_table_names():
-            target_metadata.create_all(bind=connection)
+            # PostgreSQL ALTER-based FK DDL mutates Constraint._create_rule.
+            # Bootstrap on a disposable copy so a later SQLite bootstrap in the
+            # same process still emits all of the ORM's inline foreign keys.
+            bootstrap_metadata = MetaData()
+            for table in target_metadata.tables.values():
+                table.to_metadata(bootstrap_metadata)
+            bootstrap_metadata.create_all(bind=connection)
             MigrationContext.configure(connection).stamp(ScriptDirectory.from_config(config), "head")
             connection.commit()
             return

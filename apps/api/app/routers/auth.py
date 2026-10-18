@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
-from app.core.deps import CSRF_COOKIE, SESSION_COOKIE, Actor, DbSession, require_min_role, require_space_user, require_user
+from app.core.deps import CSRF_COOKIE, SESSION_COOKIE, SESSION_MAX_AGE_SECONDS, Actor, DbSession, require_account_user, require_min_role, require_space_user, require_user
 from app.core.json import dumps_json, loads_json
 from app.core.push_devices import disable_push_device
 from app.core.security import generate_token, hash_password, hash_token, verify_password
@@ -17,20 +18,22 @@ from app.core.spaces import (
     preferred_space_id,
     set_preferred_space,
 )
-from app.models import AccessToken, Invite, PushDevice, SessionToken, SpaceMembership, User, utcnow
+from app.models import AccessToken, Invite, PushDevice, SessionToken, Space, SpaceMembership, User, utcnow
 from app.schemas import BootstrapIn, InviteAcceptIn, InviteCreateIn, LoginIn, LogoutIn, TokenCreateIn
 from app.services import user_out
 
 router = APIRouter()
 
 
-def _space_payload(db: Session, user: User) -> dict[str, str] | None:
-    query = db.query(SpaceMembership).filter(SpaceMembership.user_id == user.id)
-    preferred = preferred_space_id(db, user.id)
+def _space_payload(db: Session, user: User, space_id: str | None = None) -> dict[str, str] | None:
+    query = (
+        db.query(SpaceMembership)
+        .join(Space, Space.space_id == SpaceMembership.space_id)
+        .filter(SpaceMembership.user_id == user.id, Space.archived_at.is_(None))
+    )
+    target = space_id or preferred_space_id(db, user.id)
     membership = (
-        query.filter(SpaceMembership.space_id == preferred).one_or_none()
-        if preferred
-        else None
+        query.filter(SpaceMembership.space_id == target).one_or_none() if target else None
     )
     if membership is None:
         membership = query.order_by(SpaceMembership.created_at.asc()).first()
@@ -51,15 +54,10 @@ def _issue_session(request: Request, response: Response, db: Session, user: User
             csrf_hash=hash_token(csrf_token),
         )
     )
-    membership = (
-        db.query(SpaceMembership)
-        .filter(SpaceMembership.user_id == user.id)
-        .order_by(SpaceMembership.created_at.asc())
-        .first()
-    )
+    space = _space_payload(db, user)
     write_event(
         db,
-        space_id=membership.space_id if membership is not None else None,
+        space_id=space["space_id"] if space else None,
         actor_type="user",
         actor_id=user.id,
         source_type="auth",
@@ -74,7 +72,7 @@ def _issue_session(request: Request, response: Response, db: Session, user: User
         httponly=True,
         secure=settings.cookie_secure,
         samesite="lax",
-        max_age=60 * 60 * 24 * 14,
+        max_age=SESSION_MAX_AGE_SECONDS,
         path="/",
     )
     response.set_cookie(
@@ -83,7 +81,7 @@ def _issue_session(request: Request, response: Response, db: Session, user: User
         httponly=False,
         secure=settings.cookie_secure,
         samesite="lax",
-        max_age=60 * 60 * 24 * 14,
+        max_age=SESSION_MAX_AGE_SECONDS,
         path="/",
     )
     return csrf_token
@@ -110,6 +108,8 @@ def bootstrap_owner(payload: BootstrapIn, request: Request, response: Response, 
     db.add(user)
     db.flush()
     space = ensure_default_space(db, owner_user=user)
+    from app.core.resource_access import initialize_space_access
+    initialize_space_access(db, space.space_id)
     write_event(
         db,
         space_id=space.space_id,
@@ -147,21 +147,20 @@ def logout(
     response: Response,
     db: DbSession,
     payload: LogoutIn | None = None,
-    actor: Actor = Depends(require_user),
+    actor: Actor = Depends(require_account_user),
 ):
     assert actor.user is not None
     changed = False
     if payload and payload.device_id:
-        device = (
+        devices = (
             db.query(PushDevice)
             .filter(
                 PushDevice.device_id == payload.device_id,
-                PushDevice.space_id == actor.space_id,
                 PushDevice.user_id == actor.user.id,
             )
-            .one_or_none()
+            .all()
         )
-        if device is not None:
+        for device in devices:
             disable_push_device(db, device, "Push device revoked during logout")
             changed = True
     if actor.session_token:
@@ -197,6 +196,8 @@ def create_invite(
     actor: Actor = Depends(require_min_role("admin")),
 ):
     assert actor.user is not None
+    if payload.role == "owner" and actor.space_role != "owner":
+        raise HTTPException(status_code=403, detail={"message": "Only a space owner can invite an owner", "code": "FORBIDDEN"})
     invite_token = generate_token("ahi")
     invite = Invite(
         space_id=actor.space_id,
@@ -235,32 +236,30 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
         raise HTTPException(status_code=400, detail={"message": "Invite is invalid or expired", "code": "INVITE_INVALID"})
     if invite.email.lower() != str(payload.email).lower():
         raise HTTPException(status_code=400, detail={"message": "Invite email mismatch", "code": "INVITE_EMAIL_MISMATCH"})
-    user = db.query(User).filter(User.email == str(payload.email)).one_or_none()
+    user = db.query(User).filter(func.lower(User.email) == str(payload.email).lower()).one_or_none()
+    if user is not None and (not user.is_active or not verify_password(payload.password, user.password_hash)):
+        raise HTTPException(status_code=401, detail={"message": "Sign in with the existing account password", "code": "BAD_CREDENTIALS"})
+    event_space_id = invite.space_id or ensure_default_space(db).space_id
+    space = db.get(Space, event_space_id)
+    if space is None or space.archived_at is not None:
+        raise HTTPException(status_code=400, detail={"message": "Invite is invalid or expired", "code": "INVITE_INVALID"})
+    # Claim the invitation atomically before creating membership/session state.
+    claimed = db.execute(
+        update(Invite).where(Invite.id == invite.id, Invite.used_at.is_(None), Invite.expires_at > utcnow())
+        .values(used_at=utcnow()).execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        raise HTTPException(status_code=400, detail={"message": "Invite is invalid or expired", "code": "INVITE_INVALID"})
     if user is None:
         user = User(email=str(payload.email), password_hash=hash_password(payload.password), role=invite.role)
         db.add(user)
         db.flush()
-    elif not user.is_active or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(
-            status_code=401,
-            detail={"message": "Invalid credentials", "code": "BAD_CREDENTIALS"},
-        )
-    if invite.space_id:
-        existing_membership = (
-            db.query(SpaceMembership)
-            .filter(
-                SpaceMembership.space_id == invite.space_id,
-                SpaceMembership.user_id == user.id,
-            )
-            .one_or_none()
-        )
-        if existing_membership is None:
-            ensure_space_membership(db, invite.space_id, user, role=invite.role)
-        event_space_id = invite.space_id
-    else:
-        event_space_id = ensure_default_space(db).space_id
+    membership = db.query(SpaceMembership).filter(
+        SpaceMembership.space_id == event_space_id, SpaceMembership.user_id == user.id,
+    ).one_or_none()
+    # Accepting an invitation must never change an existing member's role.
+    if membership is None:
         ensure_space_membership(db, event_space_id, user, role=invite.role)
-    invite.used_at = utcnow()
     set_preferred_space(db, user.id, event_space_id)
     write_event(
         db,
@@ -272,33 +271,7 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
         event_type="invite.accept",
     )
     csrf_token = _issue_session(request, response, db, user)
-    return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
-
-
-@router.get("/api/spaces")
-def list_spaces(db: DbSession, actor: Actor = Depends(require_user)):
-    assert actor.user is not None
-    memberships = (
-        db.query(SpaceMembership)
-        .filter(SpaceMembership.user_id == actor.user.id)
-        .order_by(SpaceMembership.created_at.asc(), SpaceMembership.space_id.asc())
-        .all()
-    )
-    active_space_id = actor.space_id
-    return {
-        "items": [
-            {
-                "space_id": membership.space.space_id,
-                "name": membership.space.name,
-                "slug": membership.space.slug,
-                "mode": membership.space.mode,
-                "role": membership.role,
-                "active": membership.space_id == active_space_id,
-            }
-            for membership in memberships
-            if membership.space.archived_at is None
-        ]
-    }
+    return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user, event_space_id)}
 
 
 @router.post("/api/spaces/{space_id}/activate")
@@ -376,6 +349,8 @@ def create_token(
     actor: Actor = Depends(require_space_user),
 ):
     assert actor.user is not None
+    if payload.scopes:
+        raise HTTPException(status_code=422, detail={"message": "Token scopes are not supported", "code": "TOKEN_SCOPE_UNSUPPORTED"})
     token_value = generate_token("ahp")
     token = AccessToken(
         user_id=actor.user.id,

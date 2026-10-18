@@ -82,7 +82,50 @@ def test_worker_runtime_keeps_enough_timeline_for_mobile_review() -> None:
     assert runtime_module.MAX_RUNTIME_TIMELINE_ITEMS >= 300
 
 
-def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("status", [409, 422])
+def test_preparation_terminal_rejection_does_not_report_failure_twice(monkeypatch, capsys, background, status):
+    import httpx
+    job = {"job_id": "prep-rejected", "kind": "workspace_prepare", "payload": {}}
+    class RejectedClient(FakeClient):
+        def complete_job(self, job_id, result_text):
+            response = httpx.Response(status, request=httpx.Request("POST", "https://synthetic.invalid/complete"),
+                json={"detail": {"code": "WORKSPACE_REPOSITORY_MISMATCH", "job_id": job_id,
+                                 "job_terminal_status": "failed"}})
+            response.raise_for_status()
+    client = RejectedClient(jobs=[job])
+    runtime = WorkerRuntime(client, "test-worker", [Path(".")], lambda: {}, lambda roots: [])
+    monkeypatch.setattr(runtime_module, "execute_job", lambda *args, **kwargs: "synthetic observation")
+    try:
+        if background:
+            runtime._run_job_and_report(job)
+        else:
+            runtime._drain_jobs()
+        assert client.failed == client.completed == []
+        assert "failed to report" not in capsys.readouterr().err
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("kind,status,detail", [
+    ("session_input", 409, {"job_id": "prep-rejected", "job_terminal_status": "failed"}),
+    ("workspace_prepare", 409, {"job_id": "different", "job_terminal_status": "failed"}),
+    ("workspace_prepare", 409, {"code": "JOB_STATE_INVALID"}),
+    ("workspace_prepare", 403, {"job_id": "prep-rejected", "job_terminal_status": "failed"}),
+    ("workspace_prepare", 500, {"job_id": "prep-rejected", "job_terminal_status": "failed"}),
+])
+def test_completion_errors_without_exact_terminal_receipt_remain_errors(kind, status, detail):
+    import httpx
+    response = httpx.Response(status, request=httpx.Request("POST", "https://synthetic.invalid/complete"),
+                              json={"detail": detail})
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        response.raise_for_status()
+    assert not runtime_module._preparation_rejection_was_recorded(
+        {"kind": kind, "job_id": "prep-rejected"}, error.value)
+
+
+def test_worker_runtime_heartbeats_and_publishes_discovered_sessions(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: True)
     client = FakeClient()
     runtime = WorkerRuntime(
         client=client,
@@ -107,7 +150,7 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
             "status": "online",
             "reachable_backends": ["codex"],
             "workspace_roots": ["E:/work"],
-            "capabilities": {"codex": True, "claude": False, "work_execution_workspace_controls_v1": True},
+            "capabilities": {"codex": True, "claude": False, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True},
             "active_job_ids": [],
         }
     ]
@@ -117,8 +160,9 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
 
 
 def test_worker_advertises_runtime_events_flat_capability_and_requires_server_opt_in(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: True)
     client = FakeClient(
         heartbeat_worker={"worker_id": "test-worker"},
     )
@@ -133,10 +177,47 @@ def test_worker_advertises_runtime_events_flat_capability_and_requires_server_op
 
     runtime.heartbeat_once()
 
-    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "runtime_events_v1": True, "work_execution_workspace_controls_v1": True}
+    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "runtime_events_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True}
     assert client.heartbeats[-1]["reachable_backends"] == ["codex"]
     assert runtime.runtime_fabric_enabled is False
     runtime.shutdown()
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_work_capability_advertisement_requires_local_containment(monkeypatch, supported):
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: supported)
+    client = FakeClient()
+    runtime = WorkerRuntime(client=client, worker_id="test-worker", workspace_roots=[],
+        discover_capabilities=lambda: {"codex": True, "work_execution_process_containment_v1": True},
+        discover_sessions=lambda roots: [])
+    try:
+        runtime.heartbeat_once()
+        capabilities = client.heartbeats[-1]["capabilities"]
+        assert capabilities["codex"] is True
+        for name in ("workspace_controls", "cancellation", "lease_watchdog", "preparation", "process_containment"):
+            assert capabilities[f"work_execution_{name}_v1"] is supported
+    finally:
+        runtime.shutdown()
+
+
+def test_containment_failure_cancels_local_attempts_and_immediately_heartbeats(monkeypatch):
+    from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: False)
+    def unavailable(*args, **kwargs):
+        raise WorkContainmentUnavailable("synthetic guardian failure")
+    monkeypatch.setattr(runtime_module, "execute_job", unavailable)
+    client = FakeClient()
+    runtime = WorkerRuntime(client=client, worker_id="test-worker", workspace_roots=[],
+        discover_capabilities=lambda: {"codex": True}, discover_sessions=lambda roots: [])
+    other_attempt = threading.Event()
+    runtime._work_cancellations["other-active-attempt"] = other_attempt
+    try:
+        with pytest.raises(WorkContainmentUnavailable):
+            runtime._execute_scoped_job({"job_id": "faulted", "kind": "session_input"})
+        assert other_attempt.is_set()
+        assert client.heartbeats[-1]["capabilities"]["work_execution_process_containment_v1"] is False
+    finally:
+        runtime.shutdown()
 
 
 def test_worker_applies_only_explicit_enabled_runtime_fabric_advertisement(tmp_path: Path) -> None:
@@ -756,9 +837,12 @@ def test_provider_probes_use_resolved_windows_executable_without_rewriting_args(
         lambda executable: f"C:/Users/test/AppData/Roaming/npm/{executable}.CMD",
     )
     captured: list[tuple[list[str], str | None]] = []
+    creation_flags: list[int] = []
+    monkeypatch.setattr(providers_module.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
 
     def fake_run(args: list[str], *_rest: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured.append((list(args), kwargs.get("executable")))
+        creation_flags.append(kwargs.get("creationflags", 0))
         if args[:2] == ["opencode", "models"]:
             return subprocess.CompletedProcess(args, 0, stdout="openai/gpt-5\n", stderr="")
         if args[:3] == ["opencode", "providers", "list"]:
@@ -788,6 +872,7 @@ def test_provider_probes_use_resolved_windows_executable_without_rewriting_args(
         ["opencode", "agent", "list"],
         "C:/Users/test/AppData/Roaming/npm/opencode.CMD",
     ) in captured
+    assert creation_flags and all(flags == 0x08000000 for flags in creation_flags)
 
 
 def test_worker_runtime_batches_and_trims_large_session_discovery_payloads() -> None:

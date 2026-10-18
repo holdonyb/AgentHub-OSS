@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, require_worker_access, visible_worker_ids
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
@@ -23,7 +25,7 @@ def list_provider_snapshots(
 ):
     rows = (
         db.query(ProviderSnapshot)
-        .filter(ProviderSnapshot.space_id == actor.space_id)
+        .filter(ProviderSnapshot.space_id == actor.space_id, ProviderSnapshot.worker_id.in_(visible_worker_ids(db, actor)))
         .order_by(ProviderSnapshot.worker_id.asc(), ProviderSnapshot.backend.asc())
         .all()
     )
@@ -50,6 +52,7 @@ def _require_provider_worker_backend(db: DbSession, space_id: str | None, worker
 
 
 def _create_provider_job(action: str, worker_id: str, backend: str, db: DbSession, actor: Actor) -> dict[str, object]:
+    require_worker_access(db, actor, worker_id, "worker.manage")
     backend_name = backend.strip().lower()
     _require_provider_worker_backend(db, actor.space_id, worker_id, backend_name)
     job = Job(
@@ -63,6 +66,7 @@ def _create_provider_job(action: str, worker_id: str, backend: str, db: DbSessio
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     write_event(
         db,
         space_id=actor.space_id,

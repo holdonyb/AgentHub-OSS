@@ -615,6 +615,24 @@ describe('native resource screens', () => {
     expect(onRequestError).toHaveBeenCalledWith(unauthorized);
   });
 
+  it('removes already-rendered session content when a refresh is denied', async () => {
+    const denied = new AgentHubApiError({ status: 403, code: 'RESOURCE_ACCESS_DENIED', message: 'Access revoked' });
+    const listSessions = jest.fn()
+      .mockResolvedValueOnce({ items: [{ ...session, title: 'Private revoked session' }] })
+      .mockRejectedValue(denied);
+    const onRequestError = jest.fn();
+    const renderer = await render(<SessionsScreen api={createSessionsApi(listSessions)} onRequestError={onRequestError} />);
+    await settle();
+    expect(renderedText(renderer)).toContain('Private revoked session');
+
+    await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '刷新会话' })));
+    await settle();
+
+    expect(onRequestError).toHaveBeenCalledWith(denied);
+    expect(renderedText(renderer)).not.toContain('Private revoked session');
+    expect(renderedText(renderer)).toContain('Access revoked');
+  });
+
   it('switches between inbox and archived sessions and filters by backend while showing activity summaries', async () => {
     const listSessions = jest.fn(async (input?: { archived?: boolean }) => {
       if (input?.archived) {

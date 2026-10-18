@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import require_session_access
+
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -41,6 +43,9 @@ def get_session_timeline(
     before_created_at: datetime | None = None,
     before_seq: int | None = None,
 ):
+    require_session_access(db, actor, session_id)
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, actor.space_id, session_id, lock=True)
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+import asyncio
 import logging
+import re
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.core.config import Settings
 from app.core.database import create_db_engine, create_session_local, init_database
@@ -16,6 +18,9 @@ from app.core.file_transfer_cleanup import FileTransferCleanupWorker
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.push_dispatcher import PushDispatchWorker
 from app.core.security import generate_token
+from app.core.work_dispatch import work_dispatch_loop
+from app.external.router import router as external_router
+from app.privacy_deletion import router as privacy_deletion_router
 from app.routers import (
     auth,
     events,
@@ -26,16 +31,21 @@ from app.routers import (
     orchestration,
     permissions,
     providers,
+    privacy_controls,
     push_devices,
+    resource_access,
     schedules,
     secrets,
     sessions,
+    spaces,
     settings as settings_router,
     sync,
     tasks,
     timeline,
     voice,
+    voice_actions,
     work_graph,
+    work_preparation,
     workspace_graph,
     worker_relay,
     workers,
@@ -62,16 +72,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         SessionLocal,
         interval_seconds=settings.file_transfer_cleanup_interval_seconds,
         storage_dir=settings.file_transfer_dir,
+        legacy_body_ttl_seconds=settings.legacy_file_job_body_ttl_seconds,
     )
+    mcp_transport = None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        dispatch_stop = asyncio.Event()
+        dispatch_task = asyncio.create_task(work_dispatch_loop(app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
         if push_dispatcher is not None:
             push_dispatcher.start()
         file_transfer_cleanup.start()
         try:
-            yield
+            async with AsyncExitStack() as stack:
+                if mcp_transport is not None:
+                    await stack.enter_async_context(mcp_transport.run())
+                yield
         finally:
+            dispatch_stop.set()
+            if dispatch_task is not None:
+                await dispatch_task
             file_transfer_cleanup.stop()
             if push_dispatcher is not None:
                 push_dispatcher.stop()
@@ -85,6 +105,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.SessionLocal = SessionLocal
     app.state.push_dispatcher = push_dispatcher
     app.state.file_transfer_cleanup = file_transfer_cleanup
+    if settings.external_mcp_enabled:
+        from app.external.transport import build_mcp_transport
+
+        mcp_transport = build_mcp_transport(app)
+        app.router.add_route("/mcp", mcp_transport, methods=["GET", "POST", "DELETE"])
 
     app.add_middleware(RateLimitMiddleware, settings=settings)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -97,7 +122,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Authorization",
             "Content-Type",
             "X-CSRF-Token",
+            "X-AgentHub-Space",
             "X-AgentHub-Runtime-Lease",
+            "MCP-Protocol-Version",
         ],
     )
 
@@ -131,7 +158,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         }
                     },
                 )
-        is_work_graph_v2 = path.startswith(
+        is_mutation_recovery = re.fullmatch(r"/api/work-graph/v2/mutations/[^/]+/(status|abandon)", path) is not None
+        is_work_graph_v2 = not is_mutation_recovery and path.startswith(
             (
                 "/api/work-graph/v2/",
                 "/api/internal/work-graph/v2/",
@@ -246,10 +274,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await call_next(request)
 
     app.include_router(auth.router)
+    app.include_router(external_router)
+    app.include_router(privacy_controls.router)
+    app.include_router(privacy_deletion_router)
+    app.include_router(spaces.router)
+    app.include_router(resource_access.router)
     app.include_router(workers.router)
     app.include_router(sessions.router)
     app.include_router(tasks.router)
     app.include_router(work_graph.router)
+    app.include_router(work_preparation.router)
     app.include_router(work_graph.worker_router)
     app.include_router(orchestration.router)
     app.include_router(workspace_graph.router)
@@ -268,8 +302,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(providers.router)
     app.include_router(sync.router)
     app.include_router(voice.router)
+    app.include_router(voice_actions.router)
     app.include_router(internal.router)
     app.include_router(worker_relay.router)
+
+    @app.exception_handler(IntegrityError)
+    async def handle_mutation_race(request: Request, exc: IntegrityError):
+        diagnostic = getattr(exc.orig, "diag", None)
+        duplicate_mutation = (
+            getattr(diagnostic, "constraint_name", None) == "uq_work_mutation_receipts_space_mutation"
+            or str(exc.orig) == "UNIQUE constraint failed: work_mutation_receipts.space_id, work_mutation_receipts.mutation_id"
+        )
+        if not duplicate_mutation:
+            raise exc
+        return JSONResponse(status_code=409, headers={"Cache-Control": "no-store"}, content={
+            "detail": {"code": "WORK_MUTATION_ID_REUSED", "message": "This request was already resolved; refresh its status"}})
 
     @app.exception_handler(OperationalError)
     async def handle_operational_error(request: Request, exc: OperationalError):

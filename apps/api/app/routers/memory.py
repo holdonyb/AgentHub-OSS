@@ -47,7 +47,7 @@ def query_memory(payload: MemoryQueryIn, db: DbSession, actor: Actor = Depends(r
     query = f"%{payload.query}%"
     rows = (
         db.query(Memory)
-        .filter(Memory.space_id == actor.space_id)
+        .filter(Memory.space_id == actor.space_id, Memory.created_by == actor.actor_id)
         .filter(Memory.namespace == payload.namespace)
         .filter(Memory.observation.like(query) if payload.query else True)
         .order_by(Memory.created_at.desc())

@@ -1,4 +1,4 @@
-import { createAgentHubClient, type FetchLike } from '@agenthub/client-core';
+import { AgentHubApiError, createAgentHubClient, type FetchLike } from '@agenthub/client-core';
 
 export interface NativeUser {
   id: string;
@@ -711,15 +711,47 @@ export interface MobileApi {
   getLatestRelease(): Promise<NativeReleaseMetadata>;
 }
 
-export function createMobileApi(baseUrl: string, fetcher?: FetchLike): MobileApi {
-  const client = createAgentHubClient({ baseUrl, fetcher });
+export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpaceId?: string | null): MobileApi {
+  // Undefined is the legacy server contract; null explicitly has no accessible Space.
+  let spaceId = initialSpaceId;
+  const transport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
+  const client = createAgentHubClient({ baseUrl, fetcher: (input, init) => {
+    const path = new URL(String(input), baseUrl).pathname;
+    const accountAction = path === '/api/auth/login' || path === '/api/auth/logout';
+    if (!accountAction && path !== '/api/auth/me' && spaceId === null) {
+      return Promise.reject(new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
+        message: '当前没有可访问的空间。请在网页端创建或加入空间后重新登录。' }));
+    }
+    if (accountAction || !spaceId) return transport(input, init);
+    const headers = new Headers(init?.headers);
+    headers.set('X-AgentHub-Space', spaceId);
+    return transport(input, { ...init, headers });
+  } });
+  const bindAuth = (auth: NativeAuthPayload): NativeAuthPayload => {
+    if (auth.space === null) {
+      spaceId = null;
+      throw new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
+        message: '当前没有可访问的空间。请在网页端创建或加入空间后重新登录。' });
+    }
+    if (spaceId && auth.space?.space_id !== spaceId) {
+      spaceId = null;
+      throw new AgentHubApiError({ status: 409, code: 'SPACE_MISMATCH',
+        message: '当前空间已发生变化。请重新登录并确认访问范围。' });
+    }
+    if (auth.space === undefined) return auth;
+    spaceId = auth.space.space_id;
+    const role = auth.space.role;
+    return { ...auth, user: { ...auth.user, role: role === 'owner' || role === 'admin' || role === 'operator' ? role : 'viewer' } };
+  };
   const sessionPath = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessionId)}`;
   const absoluteServerUrl = (path: string) => new URL(path, `${new URL(baseUrl).origin}/`).toString();
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
-    login: (email, password) =>
-      client.post<NativeAuthPayload>('/api/auth/login', { email, password }),
-    me: () => client.get<NativeAuthPayload>('/api/auth/me'),
+    login: async (email, password) => {
+      spaceId = undefined;
+      return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
+    },
+    me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),
     logout: (csrfToken, deviceId) =>
       client.post<{ ok: boolean }>(
         '/api/auth/logout',

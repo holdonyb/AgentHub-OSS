@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -17,7 +18,13 @@ from app.core.orchestration import (
     StepReadinessInput,
     evaluate_run_readiness,
 )
+from app.core.resource_access import (
+    capture_job_authorization, capture_run_control_authorization,
+    load_delegated_actor, revalidate_job_authorization, revalidate_run_control_authorization,
+    require_worker_access,
+)
 from app.core.session_state import set_session_status
+from app.core.work_capabilities import supports_strict_work
 from app.core.work_graph import (
     canonical_sha256,
     derive_attention,
@@ -75,8 +82,14 @@ def _workspace_execution_controls(provider: str, policy: object) -> dict[str, ob
 
 
 def _worker_supports_workspace_controls(worker: Worker | None) -> bool:
-    capabilities = loads_json(worker.capabilities_json, {}) if worker is not None else {}
-    return isinstance(capabilities, dict) and capabilities.get("work_execution_workspace_controls_v1") is True
+    return supports_strict_work(worker)
+
+
+def _worker_supports_cancellation(worker: Worker | None) -> bool:
+    return supports_strict_work(worker)
+
+
+_CONTINUOUS_LINK_REASONS = {"continuous_dispatch", "continuous_retry"}
 
 
 @dataclass(frozen=True)
@@ -464,6 +477,7 @@ class WorkStepLeaseService:
         actor_id: str,
         run_id: str,
         command: StartWorkRunControlCommand,
+        commit: bool = True,
     ) -> WorkRunControlResult:
         if (
             command.max_attempts is not None
@@ -553,6 +567,9 @@ class WorkStepLeaseService:
         try:
             self.db.add(control)
             self.db.flush()
+            capture_run_control_authorization(
+                self.db, control, load_delegated_actor(self.db, space_id, actor_id), run.project_id,
+            )
             result = self._run_control_result(control)
             self._store_run_control_receipt(
                 space_id=space_id,
@@ -577,8 +594,11 @@ class WorkStepLeaseService:
                     "max_cost_units": control.max_cost_units,
                 },
             )
-            self.db.commit()
+            if commit:
+                self.db.commit()
         except IntegrityError as error:
+            if not commit:
+                raise
             self.db.rollback()
             replay = self._load_run_control_replay(
                 space_id=space_id,
@@ -642,6 +662,13 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STATE_INVALID")
         try:
             now = utcnow()
+            changed = self.db.query(WorkRunControl).filter(
+                WorkRunControl.control_id == control.control_id,
+                WorkRunControl.version == command.expected_version,
+                WorkRunControl.state == allowed_source,
+            ).update({WorkRunControl.updated_at: now}, synchronize_session=False)
+            if changed != 1:
+                raise OrchestrationServiceError("ORCHESTRATION_RUN_CONTROL_STALE_VERSION")
             if command.action == "pause":
                 control.state = "paused"
                 control.paused_at = now
@@ -662,6 +689,14 @@ class WorkStepLeaseService:
             control.updated_by_actor_id = actor_id
             control.updated_at = now
             self.db.flush()
+            if command.action == "resume":
+                run = self.db.get(WorkRun, run_id)
+                if run is None or run.space_id != space_id:
+                    raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_FOUND")
+                capture_run_control_authorization(
+                    self.db, control, load_delegated_actor(self.db, space_id, actor_id),
+                    run.project_id, replace=True,
+                )
             result = self._run_control_result(control)
             self._store_run_control_receipt(
                 space_id=space_id,
@@ -848,6 +883,9 @@ class WorkStepLeaseService:
         actor_id: str,
         run_id: str,
         command: DispatchWorkRunCommand,
+        record_idle: bool = True,
+        continuous: bool = False,
+        commit: bool = True,
     ) -> WorkRunDispatchResult:
         if not 1 <= command.max_steps <= 32:
             raise OrchestrationServiceError("ORCHESTRATION_RUN_DISPATCH_LIMIT_INVALID")
@@ -891,6 +929,10 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("ORCHESTRATION_RUN_PAUSED")
         if control.state != "running":
             raise OrchestrationServiceError("ORCHESTRATION_RUN_NOT_ACTIVE")
+        try:
+            revalidate_run_control_authorization(self.db, control)
+        except HTTPException as error:
+            raise OrchestrationServiceError("ORCHESTRATION_RUN_AUTHORIZATION_REVOKED") from error
 
         run = (
             self.db.query(WorkRun)
@@ -951,6 +993,7 @@ class WorkStepLeaseService:
                     role=role,
                     run_control=control,
                     source_lease=source_lease,
+                    require_cancellation=continuous,
                 )
                 if assignment is None:
                     if (
@@ -998,6 +1041,8 @@ class WorkStepLeaseService:
                     actor_id=actor_id,
                     command=acquire_command,
                     link_reason=(
+                        ("continuous_retry" if source_lease is not None else "continuous_dispatch")
+                        if continuous else
                         "automatic_retry"
                         if source_lease is not None
                         else "automatic_dispatch"
@@ -1037,6 +1082,12 @@ class WorkStepLeaseService:
                 dispatched_count=dispatched_count,
                 decisions=tuple(decisions),
             )
+            if not record_idle and not dispatched_count:
+                # A periodic evaluation must not grow receipts/events forever.
+                # Expired lease materialization is still durable.
+                if commit:
+                    self.db.commit()
+                return result
             self._store_dispatch_receipt(
                 space_id=space_id,
                 actor_id=actor_id,
@@ -1061,9 +1112,12 @@ class WorkStepLeaseService:
                     "step_ids": [item.step_id for item in decisions],
                 },
             )
-            self.db.commit()
+            if commit:
+                self.db.commit()
             return result
         except OrchestrationServiceError:
+            if not commit:
+                raise
             self.db.rollback()
             replay = self._load_run_control_replay(
                 space_id=space_id,
@@ -1076,6 +1130,8 @@ class WorkStepLeaseService:
                 return WorkRunDispatchResult.from_payload(replay)
             raise
         except IntegrityError as error:
+            if not commit:
+                raise
             self.db.rollback()
             replay = self._load_run_control_replay(
                 space_id=space_id,
@@ -1337,7 +1393,7 @@ class WorkStepLeaseService:
                             RuntimeConversation.provider == profile.provider,
                             AgentSession.worker_id == target_worker_id,
                             AgentSession.backend == profile.provider,
-                            AgentSession.workspace_root == bindings[0].workspace_root,
+                            self._session_workspace_filter(space_id, target_worker_id, bindings[0].workspace_root),
                             AgentSession.archived_at.is_(None),
                         )
                         .order_by(
@@ -1436,6 +1492,13 @@ class WorkStepLeaseService:
         worker_id: str,
         job: Job,
     ) -> WorkStepLease | None:
+        if job.kind == "workspace_prepare":
+            worker = self.db.query(Worker).filter_by(space_id=space_id, worker_id=worker_id).one_or_none()
+            if job.space_id != space_id or job.worker_id != worker_id:
+                raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+            if not supports_strict_work(worker, preparation=True):
+                raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
+            return None
         payload = loads_json(job.payload_json, {})
         if not isinstance(payload, dict) or "work_execution" not in payload:
             return None
@@ -1579,8 +1642,19 @@ class WorkStepLeaseService:
             envelope.get("enforce_workspace_controls") is not True
             or envelope.get("authority_ceiling") != policy.get("ceiling")
             or payload.get("controls") != expected_controls
+            or set(payload) - {
+                "task_id", "prompt", "title", "controls", "work_execution",
+                "namespace", "start_mode", "timeout_seconds",
+            }
         ):
             raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        if link.link_reason in _CONTINUOUS_LINK_REASONS:
+            if not expected_controls or envelope.get("require_cancellation") is not True:
+                raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+            if not _worker_supports_cancellation(self.db.query(Worker).filter(
+                Worker.space_id == space_id, Worker.worker_id == worker_id,
+            ).one_or_none()):
+                raise OrchestrationServiceError("STEP_LEASE_WORKER_CANCELLATION_UNSUPPORTED")
         self._require_authorization(
             space_id=space_id,
             profile=profile,
@@ -1601,7 +1675,84 @@ class WorkStepLeaseService:
                 observed_handoff_sha256=lease.handoff_sha256,
             ),
         )
+        try:
+            revalidate_job_authorization(self.db, job)
+        except HTTPException as error:
+            raise OrchestrationServiceError("STEP_LEASE_AUTHORIZATION_REVOKED") from error
         return lease
+
+    def job_lease_watchdog(self, *, space_id: str, worker_id: str, job: Job) -> dict | None:
+        """Server-owned claim/heartbeat metadata, never accepted from Job payload."""
+        payload = loads_json(job.payload_json, {})
+        envelope = payload.get("work_execution") if isinstance(payload, dict) else None
+        if not isinstance(envelope, dict) or envelope.get("enforce_workspace_controls") is not True:
+            return None
+        lease = self.validate_job_lease(space_id=space_id, worker_id=worker_id, job=job)
+        if lease is None or job.status != "running" or job.claimed_at is None:
+            raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
+        timeout = payload.get("timeout_seconds", get_settings().default_session_job_timeout_seconds)
+        if type(timeout) is not int or timeout <= 0:
+            raise OrchestrationServiceError("STEP_LEASE_JOB_TIMED_OUT")
+        expiry = min(lease.expires_at, job.claimed_at + timedelta(seconds=timeout))
+        now = utcnow()
+        if expiry <= now:
+            raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
+        return {
+            "job_id": job.job_id, "lease_id": lease.lease_id,
+            "lease_epoch": lease.lease_epoch, "attempt_number": lease.attempt_number,
+            "runtime_id": lease.runtime_id, "runtime_generation": lease.runtime_generation,
+            "lease_version": lease.version, "server_now": now.isoformat(),
+            "expires_at": expiry.isoformat(),
+        }
+
+    def active_job_lease_watchdogs(self, *, space_id: str, worker_id: str, active_job_ids: list[str]) -> list[dict]:
+        jobs = self.db.query(Job).filter(
+            Job.space_id == space_id, Job.worker_id == worker_id,
+            Job.job_id.in_(sorted(set(active_job_ids))[:64]), Job.status == "running",
+        ).all()
+        snapshots = []
+        for job in jobs:
+            try:
+                snapshot = self.job_lease_watchdog(space_id=space_id, worker_id=worker_id, job=job)
+            except OrchestrationServiceError:
+                continue
+            if snapshot is not None:
+                snapshots.append(snapshot)
+        return snapshots
+
+    def cancelled_active_work_job_ids(
+        self, *, space_id: str, worker_id: str, active_job_ids: list[str],
+    ) -> list[str]:
+        """Return stop requests only for this worker's canonical strict attempts."""
+        reported = sorted(set(active_job_ids))[:64]
+        if not reported:
+            return []
+        rows = self.db.query(Job, WorkStep).join(
+            WorkExecutionLink,
+            (WorkExecutionLink.job_id == Job.job_id) & (WorkExecutionLink.space_id == Job.space_id),
+        ).join(WorkStep, (WorkStep.step_id == WorkExecutionLink.step_id) & (
+            WorkStep.space_id == WorkExecutionLink.space_id
+        )).filter(
+            Job.space_id == space_id, Job.worker_id == worker_id, Job.job_id.in_(reported),
+        ).all()
+        cancelled: list[str] = []
+        for job, step in rows:
+            policy = loads_json(step.authority_policy_json, {})
+            if not isinstance(policy, dict) or policy.get("enforce_workspace_controls") is not True:
+                continue
+            control = self.db.query(WorkRunControl).filter(
+                WorkRunControl.space_id == space_id, WorkRunControl.run_id == step.run_id,
+            ).one_or_none()
+            stop = job.status != "running" or step.execution_state in {"cancelled", "failed", "succeeded"}
+            stop = stop or (control is not None and control.state == "cancelled")
+            if not stop:
+                try:
+                    stop = self.validate_job_lease(space_id=space_id, worker_id=worker_id, job=job) is None
+                except OrchestrationServiceError:
+                    stop = True
+            if stop:
+                cancelled.append(job.job_id)
+        return sorted(set(cancelled))
 
     def renew_active_job_leases(
         self, *, space_id: str, worker_id: str, active_job_ids: list[str],
@@ -2157,6 +2308,10 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_WORKER_MISMATCH")
         if execution_controls and not _worker_supports_workspace_controls(worker):
             raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
+        if link_reason in _CONTINUOUS_LINK_REASONS and (
+            not execution_controls or not _worker_supports_cancellation(worker)
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_WORKER_CANCELLATION_UNSUPPORTED")
         if worker.status != "online":
             raise OrchestrationServiceError("STEP_LEASE_WORKER_UNAVAILABLE")
         selector = loads_json(profile.worker_selector_json, {})
@@ -2363,6 +2518,7 @@ class WorkStepLeaseService:
         role: str,
         run_control: WorkRunControl | None = None,
         source_lease: WorkStepLease | None = None,
+        require_cancellation: bool = False,
     ) -> tuple[dict[str, str | int] | None, tuple[str, ...]]:
         if (
             run_control is not None
@@ -2378,12 +2534,29 @@ class WorkStepLeaseService:
         )
         policy = loads_json(step.authority_policy_json, {})
         strict_controls = isinstance(policy, dict) and policy.get("enforce_workspace_controls") is True
+        if require_cancellation and not strict_controls:
+            return None, ("workspace_controls_required",)
         unsupported_workers = strict_controls and any(
             not _worker_supports_workspace_controls(worker) for worker in reachable_workers
         )
+        actor = load_delegated_actor(self.db, space_id, actor_id)
+        authorized_worker_ids: set[str] = set()
+        for worker in reachable_workers:
+            try:
+                require_worker_access(self.db, actor, worker.worker_id, "worker.execute")
+            except HTTPException:
+                continue
+            if require_cancellation and (
+                worker.last_heartbeat_at is None
+                or worker.last_heartbeat_at <= utcnow() - timedelta(seconds=get_settings().heartbeat_offline_seconds)
+            ):
+                continue
+            authorized_worker_ids.add(worker.worker_id)
         reachable_worker_ids = [
             worker.worker_id for worker in reachable_workers
-            if not strict_controls or _worker_supports_workspace_controls(worker)
+            if (not strict_controls or _worker_supports_workspace_controls(worker))
+            and (not require_cancellation or _worker_supports_cancellation(worker))
+            and worker.worker_id in authorized_worker_ids
         ]
         explanation = AgentPoolService(self.db).explain_project_assignment(
             space_id=space_id,
@@ -2402,6 +2575,8 @@ class WorkStepLeaseService:
             .all()
         }
         rejected_reasons: list[str] = ["worker_controls_unsupported"] if unsupported_workers else []
+        if require_cancellation and any(not _worker_supports_cancellation(worker) for worker in reachable_workers):
+            rejected_reasons.append("worker_cancellation_unsupported")
 
         def reject(reason: str) -> None:
             if reason not in rejected_reasons:
@@ -2467,7 +2642,7 @@ class WorkStepLeaseService:
                     RuntimeConversation.provider == profile.provider,
                     AgentSession.worker_id == worker_id,
                     AgentSession.backend == profile.provider,
-                    AgentSession.workspace_root == bindings[0].workspace_root,
+                    self._session_workspace_filter(space_id, worker_id, bindings[0].workspace_root),
                     AgentSession.archived_at.is_(None),
                 )
                 .order_by(
@@ -2640,6 +2815,16 @@ class WorkStepLeaseService:
             reason_codes=reason_codes,
         )
 
+    def _session_workspace_filter(self, space_id: str, worker_id: str, root: str):
+        worker = self.db.query(Worker).filter(
+            Worker.space_id == space_id, Worker.worker_id == worker_id,
+        ).one_or_none()
+        normalized = root.replace("\\", "/").rstrip("/")
+        session_root = func.rtrim(func.replace(AgentSession.workspace_root, "\\", "/"), "/")
+        if worker is not None and worker.os.lower().startswith("win"):
+            return func.lower(session_root) == normalized.lower()
+        return session_root == normalized
+
     def _create_execution(
         self,
         *,
@@ -2693,11 +2878,12 @@ class WorkStepLeaseService:
                 AgentSession.session_id == conversation.compat_session_id,
                 AgentSession.worker_id == lease.worker_id,
                 AgentSession.backend == profile.provider,
+                self._session_workspace_filter(space_id, lease.worker_id, binding.workspace_root),
                 AgentSession.archived_at.is_(None),
             )
             .one_or_none()
         )
-        if session is None or session.workspace_root != binding.workspace_root:
+        if session is None:
             raise OrchestrationServiceError("STEP_LEASE_SESSION_UNAVAILABLE")
 
         task_attempt = (
@@ -2760,13 +2946,15 @@ class WorkStepLeaseService:
                 "enforce_workspace_controls": True,
                 "authority_ceiling": policy["ceiling"],
             })
+        if link_reason in _CONTINUOUS_LINK_REASONS:
+            execution_envelope["require_cancellation"] = True
         job = Job(
             space_id=space_id,
             kind="session_input",
             target_session_id=session.session_id,
             worker_id=lease.worker_id,
             backend=profile.provider,
-            workspace_root=binding.workspace_root,
+            workspace_root=session.workspace_root,
             namespace=task.namespace or "default",
             priority=task.priority,
             status="queued",
@@ -2789,6 +2977,9 @@ class WorkStepLeaseService:
         )
         self.db.add(job)
         self.db.flush()
+        capture_job_authorization(
+            self.db, job, load_delegated_actor(self.db, space_id, actor_id), project_id=run.project_id,
+        )
         execution = AgentTaskExecution(
             space_id=space_id,
             task_id=task.task_id,

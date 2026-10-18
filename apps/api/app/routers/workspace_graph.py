@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_snapshot_job_authorization, capture_transfer_authorization, require_worker_work_access, revalidate_transfer_authorization
+
+from app.core.resource_access import require_project_access
+
 from dataclasses import asdict
+import hashlib
 
 from agenthub_protocol.workspace_snapshot import (
     SnapshotObject,
@@ -111,6 +116,7 @@ def create_repository_ref(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
+    require_project_access(db, actor, project_id, "project.manage")
     try:
         result = WorkspaceGraphService(db).create_repository_ref(
             _actor(actor),
@@ -138,6 +144,7 @@ def get_project_workspace(
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     _require_api(request)
+    require_project_access(db, actor, project_id, "project.read")
     project = (
         db.query(WorkProject)
         .filter(
@@ -287,6 +294,7 @@ def bind_workspace(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, project_id=project_id, workspace_root=payload.workspace_root, prepare_only=True)
     try:
         result = WorkspaceGraphService(db).bind_workspace(
             _actor(actor),
@@ -318,6 +326,7 @@ def capture_file_ref(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, project_id=project_id)
     try:
         result = WorkspaceGraphService(db).capture_file_ref(
             _actor(actor),
@@ -358,6 +367,7 @@ def allocate_workspace_snapshot_transfers(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    delegating_actor = require_worker_work_access(db, actor, project_id=project_id, execution_link_id=payload.source_execution_link_id)
     settings = request.app.state.settings
     try:
         result = WorkspaceGraphService(
@@ -387,6 +397,10 @@ def allocate_workspace_snapshot_transfers(
                 ),
             ),
         )
+        for allocation in result.objects:
+            transfer = db.query(FileTransfer).filter(FileTransfer.space_id == actor.space_id, FileTransfer.transfer_id == allocation.transfer_id).one()
+            transfer.created_by = delegating_actor.actor_id
+            capture_transfer_authorization(db, transfer, delegating_actor)
         db.commit()
     except WorkspaceGraphServiceError as error:
         db.rollback()
@@ -408,6 +422,7 @@ def register_workspace_snapshot(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    delegated_actor = require_worker_work_access(db, actor, project_id=project_id, execution_link_id=payload.source_execution_link_id)
     try:
         result = WorkspaceGraphService(db).register_workspace_snapshot(
             _actor(actor),
@@ -434,6 +449,8 @@ def register_workspace_snapshot(
                 ),
             ),
         )
+        receiver_job_id = "job_" + hashlib.sha256(f"workspace-snapshot-apply:{result.snapshot_id}".encode("utf-8")).hexdigest()[:32]
+        capture_snapshot_job_authorization(db, delegated_actor, receiver_job_id)
         db.commit()
     except (WorkspaceGraphServiceError, WorkspaceSnapshotError) as error:
         db.rollback()
@@ -455,6 +472,7 @@ def acknowledge_workspace_snapshot(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request, writes=True)
+    require_worker_work_access(db, actor, project_id=project_id)
     try:
         result = WorkspaceGraphService(db).acknowledge_workspace_snapshot(
             _actor(actor),
@@ -504,6 +522,10 @@ def get_workspace_snapshot_pull_tickets(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request)
+    snapshot = db.query(WorkspaceSnapshot).filter(WorkspaceSnapshot.space_id == actor.space_id, WorkspaceSnapshot.snapshot_id == snapshot_id).one_or_none()
+    if snapshot is None:
+        raise HTTPException(404, detail={"code": "WORKSPACE_NOT_FOUND", "message": "Snapshot not found"})
+    require_worker_work_access(db, actor, project_id=snapshot.project_id)
     try:
         plan = WorkspaceGraphService(
             db,
@@ -528,6 +550,7 @@ def get_workspace_snapshot_pull_tickets(
             )
             .one()
         )
+        revalidate_transfer_authorization(db, transfer)
         ticket = transfer_download_ticket(
             transfer, request, use_transfer_expiry=True
         )
@@ -565,6 +588,10 @@ def get_workspace_snapshot_object_pull_ticket(
     actor: Actor = Depends(require_worker),
 ):
     _require_api(request)
+    snapshot = db.query(WorkspaceSnapshot).filter(WorkspaceSnapshot.space_id == actor.space_id, WorkspaceSnapshot.snapshot_id == snapshot_id).one_or_none()
+    if snapshot is None:
+        raise HTTPException(404, detail={"code": "WORKSPACE_NOT_FOUND", "message": "Snapshot not found"})
+    require_worker_work_access(db, actor, project_id=snapshot.project_id)
     try:
         plan = WorkspaceGraphService(
             db,
@@ -589,6 +616,7 @@ def get_workspace_snapshot_object_pull_ticket(
         )
         .one()
     )
+    revalidate_transfer_authorization(db, transfer)
     return {
         "schema": "workspace-graph.workspace-snapshot-object-pull.v1",
         "snapshot_id": plan.snapshot_id,

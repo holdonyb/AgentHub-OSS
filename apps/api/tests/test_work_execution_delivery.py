@@ -12,6 +12,7 @@ from starlette.requests import Request
 import app.orchestration_service as orchestration_module
 from app.core.config import Settings
 from app.core.deps import Actor
+from app.core.work_capabilities import STRICT_WORK_CAPABILITIES
 from app.models import (
     AgentArtifact, AgentProfile, Job, RuntimeInstance, WorkArtifactEvidence,
     WorkArtifactVerification, WorkReviewDecision, WorkRun, WorkStep,
@@ -45,7 +46,7 @@ def _running(db, *, strict: bool = False):
     if strict:
         step = db.get(WorkStep, "wst-lease")
         step.authority_policy_json = json.dumps({"ceiling": "write_workspace", "enforce_workspace_controls": True})
-        db.query(Worker).filter(Worker.worker_id == "worker-a").one().capabilities_json = '{"work_execution_workspace_controls_v1":true}'
+        db.query(Worker).filter(Worker.worker_id == "worker-a").one().capabilities_json = json.dumps({key: True for key in STRICT_WORK_CAPABILITIES})
         db.commit()
     result = WorkStepLeaseService(db).acquire(
         space_id="spc-lease", actor_id="usr-owner", command=_command(),
@@ -247,13 +248,18 @@ def test_strict_policy_rejects_unsupported_provider_before_dispatch(lease_sessio
         assert db.query(Job).count() == 0
 
 
+@pytest.mark.parametrize("key", STRICT_WORK_CAPABILITIES)
 @pytest.mark.parametrize("capability", [None, False, "true", 1])
-def test_strict_plan_requires_explicit_worker_controls_capability(lease_session_factory, capability):
+def test_strict_plan_requires_explicit_worker_controls_capability(lease_session_factory, key, capability):
     with lease_session_factory() as db:
         step = db.get(WorkStep, "wst-lease")
         step.authority_policy_json = '{"ceiling":"read_workspace","enforce_workspace_controls":true}'
         worker = db.query(Worker).filter(Worker.worker_id == "worker-a").one()
-        worker.capabilities_json = json.dumps({} if capability is None else {"work_execution_workspace_controls_v1": capability})
+        capabilities = {name: True for name in STRICT_WORK_CAPABILITIES}
+        capabilities.pop(key)
+        if capability is not None:
+            capabilities[key] = capability
+        worker.capabilities_json = json.dumps(capabilities)
         db.commit()
         service = WorkStepLeaseService(db)
         assignment, reasons = service._resolve_automatic_assignment(
@@ -267,10 +273,11 @@ def test_strict_plan_requires_explicit_worker_controls_capability(lease_session_
         assert db.query(Job).count() == 0
 
 
-def test_strict_job_is_fenced_if_worker_loses_controls_capability(lease_session_factory):
+@pytest.mark.parametrize("key", STRICT_WORK_CAPABILITIES)
+def test_strict_job_is_fenced_if_worker_loses_controls_capability(lease_session_factory, key):
     with lease_session_factory() as db:
         job, _ = _running(db, strict=True)
-        db.query(Worker).filter(Worker.worker_id == "worker-a").one().capabilities_json = '{}'
+        db.query(Worker).filter(Worker.worker_id == "worker-a").one().capabilities_json = json.dumps({name: True for name in STRICT_WORK_CAPABILITIES if name != key})
         db.commit()
         with pytest.raises(OrchestrationServiceError, match="STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED"):
             WorkStepLeaseService(db).validate_job_lease(space_id="spc-lease", worker_id="worker-a", job=job)

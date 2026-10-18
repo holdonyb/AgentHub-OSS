@@ -6,11 +6,14 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app.core.work_graph import canonical_sha256
 from app.core.database import reset_database
+from app.core.deps import Actor
+from app.core.resource_access import capture_job_authorization, grant_project_creator, load_delegated_actor, require_worker_work_access
 from app.factory import create_app
 from app.models import (
     AgentTask,
@@ -19,6 +22,8 @@ from app.models import (
     Job,
     RuntimeConversation,
     RuntimeInstance,
+    ResourceAccessDelegation,
+    ProjectGrant,
     Space,
     WorkProject,
     WorkShadowComparison,
@@ -141,6 +146,8 @@ def test_work_inbox_is_bounded_prioritized_and_tenant_scoped(
             )
         )
         db.add(Space(space_id="spc-inbox-other", name="Other", slug="inbox-other"))
+        db.flush()
+        grant_project_creator(db, db.get(WorkProject, "wpr-inbox"), user_id)
         db.commit()
         db.add(
             WorkProject(
@@ -426,7 +433,7 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
         )
         job = Job(
             space_id=space_id, job_id="job-api-bind", kind="task_execute",
-            worker_id="worker-api-bind", status="queued",
+            worker_id="worker-api-bind", status="queued", workspace_root="E:/work", created_by=auth["user"]["id"],
             payload_json=json.dumps({"task_id": "tsk-api-bind"}),
         )
         execution = AgentTaskExecution(
@@ -435,6 +442,8 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
             status="queued",
         )
         db.add_all((job, execution))
+        db.flush()
+        capture_job_authorization(db, job, load_delegated_actor(db, space_id, auth["user"]["id"]))
         db.commit()
         jobs_before = db.scalar(select(func.count()).select_from(Job))
 
@@ -454,6 +463,29 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
     with session_local() as db:
         bound_job = db.scalar(select(Job).where(Job.job_id == "job-api-bind"))
         assert bound_job is not None and bound_job.status == "queued"
+        machine = Actor("worker", "worker-api-bind", "worker", space_id=space_id)
+        assert require_worker_work_access(db, machine, run_id=run.run_id).actor_id == auth["user"]["id"]
+        assert require_worker_work_access(db, machine, project_id=project_id).actor_id == auth["user"]["id"]
+        for scope in ({"run_id": "other-run"}, {"project_id": "other-project"},
+                      {"run_id": run.run_id, "workspace_root": "E:/other"}):
+            with pytest.raises(HTTPException) as denied:
+                require_worker_work_access(db, machine, **scope)
+            assert denied.value.status_code == 403
+        delegation = db.scalar(select(ResourceAccessDelegation).where(
+            ResourceAccessDelegation.resource_type == "execution_link",
+            ResourceAccessDelegation.resource_id == response.json()["execution_link_id"]))
+        db.delete(delegation)
+        db.flush()
+        with pytest.raises(HTTPException):
+            require_worker_work_access(db, machine, run_id=run.run_id)
+        db.rollback()
+        grant = db.scalar(select(ProjectGrant).where(ProjectGrant.space_id == space_id,
+            ProjectGrant.project_id == project_id, ProjectGrant.user_id == auth["user"]["id"]))
+        grant.version += 1
+        db.flush()
+        with pytest.raises(HTTPException):
+            require_worker_work_access(db, machine, project_id=project_id)
+        db.rollback()
     other_worker = create_worker(enabled_work_graph_client, "worker-api-other")
     wrong_worker = enabled_work_graph_client.post(
         "/api/worker/work-graph/v2/steps/transition",
@@ -467,7 +499,7 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
         },
     )
     assert wrong_worker.status_code == 403
-    assert wrong_worker.json()["detail"]["code"] == "WORK_GRAPH_RUNTIME_WORKER_MISMATCH"
+    assert wrong_worker.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
     public_transition = enabled_work_graph_client.post(
         "/api/worker/work-graph/v2/steps/transition",
         headers=worker_headers,
@@ -734,6 +766,8 @@ def test_shadow_comparison_read_is_tenant_scoped_and_payload_free(
     headers = auth_headers(auth)
     space_id = auth["space"]["space_id"]
     with enabled_work_graph_client.app.state.SessionLocal() as db:
+        db.add(AgentTask(space_id=space_id, task_id="tsk-shadow-source", title="Visible source",
+                         created_by=auth["user"]["id"]))
         db.add(
             WorkShadowComparison(
                 shadow_comparison_id="wsc-api-visible",
@@ -947,7 +981,7 @@ def test_cross_tenant_project_id_is_not_disclosed(
         headers=auth_headers(auth),
     )
     assert response.status_code == 404
-    assert response.json()["detail"]["code"] == "WORK_GRAPH_PROJECT_NOT_FOUND"
+    assert response.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
 
 
 def test_cookie_mutation_requires_csrf(

@@ -39,8 +39,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [themeReady, setThemeReady] = useState(false);
   const api = useMemo(
-    () => runtime.config ? createMobileApi(runtime.config.serverUrl) : null,
-    [runtime.config],
+    () => runtime.config ? createMobileApi(runtime.config.serverUrl, undefined,
+      runtime.auth?.space === null ? null : runtime.auth?.space?.space_id) : null,
+    [runtime.config, runtime.auth?.user.id, runtime.auth?.space?.space_id, runtime.auth?.space === null],
   );
 
   useEffect(() => {
@@ -93,13 +94,14 @@ export default function App() {
   }
 
   function handleRequestError(error: unknown) {
-    if (!(error instanceof AgentHubApiError) || error.status !== 401) return;
+    if (!(error instanceof AgentHubApiError)
+      || !([401, 403, 404, 410].includes(error.status) || error.code === 'SPACE_MISMATCH')) return;
     setThemeReady(false);
     setRuntime((current) => current.config ? {
       route: 'login',
       config: current.config,
       auth: null,
-      error: '登录已过期，请重新登录',
+      error: error.status === 401 ? '登录已过期，请重新登录' : '选定资源或空间已不可访问。请重新登录以检查当前权限。',
     } : current);
   }
 

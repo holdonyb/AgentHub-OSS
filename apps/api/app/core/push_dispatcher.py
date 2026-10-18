@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import notification_access_allowed
+
 from datetime import timedelta
 import logging
 from threading import Event as ThreadEvent, Thread
@@ -210,6 +212,13 @@ def dispatch_pending_pushes(
             continue
         record = db.query(NotificationRecord).filter(NotificationRecord.id == delivery.notification_record_id).one()
         device = db.query(PushDevice).filter(PushDevice.id == delivery.push_device_id).one()
+        if not notification_access_allowed(db, record):
+            delivery.status = "disabled"
+            delivery.last_error = "Recipient resource access was revoked"
+            delivery.next_attempt_at = None
+            delivery.updated_at = utcnow()
+            result["disabled"] += 1
+            continue
         if not device.enabled or not device.push_token:
             disable_push_device(db, device, "push device is disabled")
             result["disabled"] += 1

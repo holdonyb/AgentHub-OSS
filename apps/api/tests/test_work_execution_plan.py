@@ -178,8 +178,9 @@ def test_archived_contract_or_project_rejects_plan(enabled_work_graph_client, ar
             db.scalar(select(WorkTaskHead)).lifecycle_state = "archived"
         db.commit()
     response = client.post(path, headers=headers, json=_plan_body())
-    assert response.status_code == 422
-    assert response.json()["detail"]["code"].endswith("_ARCHIVED")
+    assert response.status_code == (403 if archived_target == "project" else 422)
+    assert response.json()["detail"]["code"] == (
+        "RESOURCE_ACCESS_DENIED" if archived_target == "project" else "WORK_GRAPH_TASK_ARCHIVED")
     _assert_no_plan(client)
 
 
@@ -211,8 +212,8 @@ def test_viewer_and_foreign_space_cannot_create_plan(enabled_work_graph_client):
         db.commit()
     assert client.post(path, headers=headers, json=_plan_body()).status_code == 403
     foreign = client.post(path, headers=headers | {"X-AgentHub-Space": "spc-other-plan"}, json=_plan_body())
-    assert foreign.status_code == 409
-    assert foreign.json()["detail"]["code"] == "WORK_GRAPH_TASK_VERSION_CONFLICT"
+    assert foreign.status_code == 404
+    assert foreign.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
     _assert_no_plan(client)
 
 

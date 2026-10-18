@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from app.core.resource_access import filter_jobs_query, filter_schedules_query, require_session_access, visible_session_ids, visible_worker_ids
+
 import hashlib
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
@@ -297,6 +299,8 @@ def _latest_summary_timeline_rows(db: DbSession, session: AgentSession, last_mes
 
 
 def _materialize_summary_timeline_row(db: DbSession, session: AgentSession, last_message: str) -> AgentTimeline | None:
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, session.space_id, session.session_id, lock=True)
     role = session.last_role or "assistant"
     created_at = session.last_activity_at or session.updated_at or datetime.utcnow()
     updated_at = session.updated_at or datetime.utcnow()
@@ -425,12 +429,18 @@ def get_sync_status(
     selected_session_id: str | None = Query(default=None),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> SyncStatusOut:
-    session_rows = _session_rows(db, actor.space_id, archived)
-    worker_rows = _worker_rows(db, actor.space_id)
-    job_rows = _job_rows(db, actor.space_id)
-    schedule_rows = _schedule_rows(db, actor.space_id)
-    provider_rows = _provider_rows(db, actor.space_id)
-    permission_rows = _permission_rows(db, actor.space_id)
+    session_ids = set(visible_session_ids(db, actor))
+    worker_ids = set(visible_worker_ids(db, actor))
+    job_ids = {row[0] for row in filter_jobs_query(db, actor, db.query(Job.job_id))}
+    schedule_ids = {row[0] for row in filter_schedules_query(db, actor, db.query(Schedule.schedule_id))}
+    if selected_session_id:
+        require_session_access(db, actor, selected_session_id)
+    session_rows = [row for row in _session_rows(db, actor.space_id, archived) if row[0] in session_ids]
+    worker_rows = [row for row in _worker_rows(db, actor.space_id) if row[0] in worker_ids]
+    job_rows = [row for row in _job_rows(db, actor.space_id) if row[0] in job_ids]
+    schedule_rows = [row for row in _schedule_rows(db, actor.space_id) if row[0] in schedule_ids]
+    provider_rows = [row for row in _provider_rows(db, actor.space_id) if row[0] in worker_ids]
+    permission_rows = [row for row in _permission_rows(db, actor.space_id) if row[1] in session_ids]
     timeline_rows = _timeline_rows(db, actor.space_id, selected_session_id)
     return SyncStatusOut(
         archived=archived,
@@ -457,12 +467,16 @@ def get_sync_status(
 @router.get("/api/sync/inbox", response_model=InboxSyncOut)
 def get_inbox_sync(
     db: DbSession,
+    response: Response,
     archived: bool = Query(default=False),
     cursor: str = Query(default=""),
     limit: int = Query(default=200, ge=1, le=1000),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> InboxSyncOut:
-    rows = _session_delta_query(db, actor.space_id, cursor).limit(limit).all()
+    response.headers["Cache-Control"] = "no-store"
+    authorized_ids = sorted(visible_session_ids(db, actor))
+    rows = _session_delta_query(db, actor.space_id, cursor).filter(
+        AgentSession.session_id.in_(authorized_ids)).limit(limit).all()
     items = [
         session_summary_out(session)
         for session in rows
@@ -482,6 +496,7 @@ def get_inbox_sync(
         cursor=next_cursor,
         items=items,
         removed_session_ids=removed_session_ids,
+        authorized_session_ids=authorized_ids,
     )
 
 
@@ -501,6 +516,7 @@ def get_session_sync(
     )
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    require_session_access(db, actor, session_id)
     legacy_updated_since = session.last_activity_at or session.updated_at
     timeline_rows = _timeline_delta_query(
         db,
@@ -530,7 +546,7 @@ def get_session_sync(
     has_more = len(timeline_rows) > limit
     page_rows = timeline_rows[:limit]
     job_rows = (
-        db.query(Job)
+        filter_jobs_query(db, actor, db.query(Job))
         .filter(Job.space_id == actor.space_id, Job.target_session_id == session_id)
         .order_by(Job.updated_at.desc(), Job.created_at.desc())
         .limit(20)
@@ -560,7 +576,7 @@ def get_permission_sync(
     limit: int = Query(default=200, ge=1, le=1000),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> PermissionSyncOut:
-    rows = _permission_delta_query(db, actor.space_id, cursor).limit(limit).all()
+    rows = _permission_delta_query(db, actor.space_id, cursor).filter(AgentPermission.session_id.in_(visible_session_ids(db, actor))).limit(limit).all()
     next_cursor = cursor
     if rows:
         _, changed_at = rows[-1]

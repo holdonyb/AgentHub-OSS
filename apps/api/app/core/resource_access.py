@@ -1,0 +1,763 @@
+"""Explicit human resource authorization and durable execution delegation.
+
+Space membership is a role ceiling, never a grant to every machine/project.
+Delegations capture grant epochs so revoke/regrant cannot resurrect queued work.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import PurePosixPath, PureWindowsPath
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.deps import Actor, ROLE_RANK
+from app.core.json import dumps_json, loads_json
+from app.models import (
+    AgentSession, AgentTask, Job, ProjectGrant, ResourceAccessBootstrap, ResourceAccessDelegation,
+    Space, SpaceMembership, User, Worker, WorkerGrant, WorkProject, WorkspaceBinding,
+    WorkRun, WorkRunControl, WorkTaskHead, utcnow,
+)
+
+PROJECT_CAPABILITIES = frozenset({
+    "project.read", "project.manage", "work.create", "work.dispatch", "work.review", "agent.use",
+    "session.read", "session.input", "session.control", "file.read", "file.write", "file.download",
+})
+WORKER_CAPABILITIES = frozenset({
+    "worker.read", "worker.execute", "worker.manage", "session.read", "session.input",
+    "session.control", "file.read", "file.write", "file.download",
+})
+READ_ACTIONS = frozenset({"project.read", "worker.read", "session.read", "file.read", "file.download"})
+SNAPSHOT_JOB_KINDS = frozenset({"workspace_snapshot_prepare", "workspace_snapshot_apply"})
+RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare"}) | SNAPSHOT_JOB_KINDS
+
+
+def _deny(message: str = "Resource access is not granted", *, status: int = 403):
+    raise HTTPException(status_code=status, detail={"code": "RESOURCE_ACCESS_DENIED", "message": message})
+
+
+def load_delegated_actor(db: Session, space_id: str, actor_id: str) -> Actor:
+    user = db.get(User, actor_id, populate_existing=True)
+    space = db.get(Space, space_id, populate_existing=True)
+    membership = db.scalar(select(SpaceMembership).where(
+        SpaceMembership.space_id == space_id, SpaceMembership.user_id == actor_id,
+    ).execution_options(populate_existing=True))
+    if user is None or not user.is_active or space is None or space.archived_at is not None or membership is None:
+        _deny("The delegating member no longer has access")
+    return Actor("user", actor_id, "delegated", user=user, space_id=space_id,
+                 space_role=membership.role, space=space, space_membership=membership)
+
+
+def _member(db: Session, actor: Actor, action: str) -> Actor:
+    if actor.actor_type != "user" or not actor.space_id:
+        _deny()
+    current = load_delegated_actor(db, str(actor.space_id), actor.actor_id)
+    rank = ROLE_RANK.get(current.space_role or "", 0)
+    required = 10 if action in READ_ACTIONS else 20
+    if action == "worker.manage":
+        required = 30
+    if rank < required:
+        _deny("Your current Space role does not permit this action")
+    return current
+
+
+def initialize_space_access(db: Session, space_id: str) -> ResourceAccessBootstrap:
+    """Run once at migration/Space creation, never infer personal mode repeatedly."""
+    marker = db.get(ResourceAccessBootstrap, space_id)
+    if marker is not None:
+        return marker
+    members = db.execute(select(SpaceMembership, User).join(User, User.id == SpaceMembership.user_id)
+                         .where(SpaceMembership.space_id == space_id)).all()
+    if not members:
+        # A new installation can register a Worker before its first owner.
+        # Leave initialization pending until bootstrap_owner creates membership.
+        return ResourceAccessBootstrap(space_id=space_id, legacy_owner_id=None)
+    owner_id = None
+    if len(members) == 1 and members[0][1].is_active and members[0][0].role in {"owner", "admin"}:
+        owner_id = members[0][1].id
+    marker = ResourceAccessBootstrap(space_id=space_id, legacy_owner_id=owner_id)
+    db.add(marker)
+    db.flush()
+    if owner_id:
+        for worker in db.scalars(select(Worker).where(Worker.space_id == space_id)):
+            grant_worker_creator(db, worker, owner_id)
+        for project in db.scalars(select(WorkProject).where(WorkProject.space_id == space_id)):
+            grant_project_creator(db, project, owner_id)
+    return marker
+
+
+def bootstrap_resource_access(engine) -> None:
+    with Session(engine) as db:
+        for space_id in db.scalars(select(Space.space_id)).all():
+            if db.scalar(select(SpaceMembership.id).where(SpaceMembership.space_id == space_id).limit(1)):
+                initialize_space_access(db, space_id)
+        db.commit()
+
+
+def grant_worker_creator(db: Session, worker: Worker, user_id: str | None) -> WorkerGrant | None:
+    """Provision once for a real enrollment creator, never revive a revoked row."""
+    if not user_id or not worker.space_id:
+        return None
+    try:
+        _member(db, load_delegated_actor(db, worker.space_id, user_id), "worker.execute")
+    except HTTPException:
+        return None
+    existing = db.scalar(select(WorkerGrant).where(WorkerGrant.space_id == worker.space_id,
+        WorkerGrant.worker_id == worker.worker_id, WorkerGrant.user_id == user_id))
+    if existing is not None:
+        return existing
+    db.flush()
+    grant = WorkerGrant(space_id=worker.space_id, worker_id=worker.worker_id, user_id=user_id,
+                        capabilities_json=dumps_json(sorted(WORKER_CAPABILITIES)), created_by=user_id)
+    db.add(grant)
+    db.flush()
+    return grant
+
+
+def grant_project_creator(db: Session, project: WorkProject, user_id: str) -> ProjectGrant | None:
+    try:
+        _member(db, load_delegated_actor(db, project.space_id, user_id), "work.create")
+    except HTTPException:
+        return None
+    existing = db.scalar(select(ProjectGrant).where(ProjectGrant.space_id == project.space_id,
+        ProjectGrant.project_id == project.project_id, ProjectGrant.user_id == user_id))
+    if existing is not None:
+        return existing
+    db.flush()
+    grant = ProjectGrant(space_id=project.space_id, project_id=project.project_id, user_id=user_id,
+                         capabilities_json=dumps_json(sorted(PROJECT_CAPABILITIES)), created_by=user_id)
+    db.add(grant)
+    db.flush()
+    return grant
+
+
+def _capable(grant, action: str) -> bool:
+    if grant is None or grant.state != "active":
+        return False
+    if getattr(grant, "expires_at", None) is not None and grant.expires_at <= utcnow():
+        return False
+    capabilities = loads_json(grant.capabilities_json, [])
+    # Legacy project grants used work.* without a separate project.read bit.
+    # Reading project metadata is implied by an explicit Work/project action.
+    if action == "project.read":
+        return bool(set(capabilities) & PROJECT_CAPABILITIES)
+    if action == "worker.read":
+        return bool(set(capabilities) & WORKER_CAPABILITIES)
+    return action in capabilities
+
+
+def require_project_access(db: Session, actor: Actor, project_id: str, action: str = "work.dispatch") -> ProjectGrant:
+    if action not in PROJECT_CAPABILITIES:
+        _deny()
+    _member(db, actor, action)
+    project = db.scalar(select(WorkProject).where(WorkProject.space_id == actor.space_id,
+                         WorkProject.project_id == project_id).execution_options(populate_existing=True))
+    if project is None:
+        _deny(status=404)
+    grant = db.scalar(select(ProjectGrant).where(ProjectGrant.space_id == actor.space_id,
+        ProjectGrant.project_id == project_id, ProjectGrant.user_id == actor.actor_id)
+        .execution_options(populate_existing=True))
+    if not _capable(grant, action):
+        _deny(status=404 if action in READ_ACTIONS else 403)
+    # Archived projects remain inspectable/manageable; dispatch and edits stop.
+    if project.archived_at is not None and action not in READ_ACTIONS | {"project.manage"}:
+        _deny("The project is archived")
+    return grant
+
+
+def _path_parts(value: str):
+    windows = bool("\\" in value or (len(value) > 1 and value[1] == ":"))
+    path = PureWindowsPath(value) if windows else PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts:
+        _deny("Invalid workspace root")
+    parts = tuple(part.casefold() for part in path.parts) if windows else path.parts
+    return windows, parts
+
+
+def _contains_root(parent: str, child: str) -> bool:
+    p_windows, p = _path_parts(parent)
+    c_windows, c = _path_parts(child)
+    return p_windows == c_windows and c[:len(p)] == p
+
+
+def _bound_projects(db: Session, space_id: str, worker_id: str, root: str) -> list[str]:
+    # Inactive bindings still protect their private roots from falling back to
+    # Worker-wide access after unbinding. All overlapping projects must permit it.
+    return sorted({row.project_id for row in db.scalars(select(WorkspaceBinding).where(
+        WorkspaceBinding.space_id == space_id, WorkspaceBinding.worker_id == worker_id,
+    )) if _contains_root(row.workspace_root, root) or _contains_root(root, row.workspace_root)})
+
+
+def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str,
+                          workspace_root: str | None = None) -> WorkerGrant:
+    if action not in WORKER_CAPABILITIES:
+        _deny()
+    _member(db, actor, action)
+    worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == worker_id))
+    if worker is None:
+        _deny(status=404)
+    grant = db.scalar(select(WorkerGrant).where(WorkerGrant.space_id == actor.space_id,
+        WorkerGrant.worker_id == worker_id, WorkerGrant.user_id == actor.actor_id)
+        .execution_options(populate_existing=True))
+    if not _capable(grant, action):
+        _deny(status=404 if action in READ_ACTIONS else 403)
+    if workspace_root:
+        _path_parts(workspace_root)
+        project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
+        if project_action in PROJECT_CAPABILITIES:
+            for project_id in _bound_projects(db, str(actor.space_id), worker_id, workspace_root):
+                require_project_access(db, actor, project_id, project_action)
+    return grant
+
+
+def require_session_access(db: Session, actor: Actor, session_id: str,
+                           action: str = "session.read") -> AgentSession:
+    session = db.scalar(select(AgentSession).where(AgentSession.space_id == actor.space_id,
+                                                   AgentSession.session_id == session_id))
+    if session is None:
+        _deny(status=404)
+    require_worker_access(db, actor, session.worker_id, action, session.workspace_root)
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, actor.space_id, session_id, lock=action not in READ_ACTIONS)
+    return session
+
+
+def visible_worker_ids(db: Session, actor: Actor, action: str = "worker.read") -> list[str]:
+    _member(db, actor, action)
+    return [g.worker_id for g in db.scalars(select(WorkerGrant).where(
+        WorkerGrant.space_id == actor.space_id, WorkerGrant.user_id == actor.actor_id)) if _capable(g, action)]
+
+
+def visible_project_ids(db: Session, actor: Actor, action: str = "project.read") -> list[str]:
+    _member(db, actor, action)
+    return [g.project_id for g in db.scalars(select(ProjectGrant).where(
+        ProjectGrant.space_id == actor.space_id, ProjectGrant.user_id == actor.actor_id)) if _capable(g, action)]
+
+
+def filter_sessions_query(db: Session, actor: Actor, query, action: str = "session.read"):
+    from app.privacy_deletion_models import SessionPrivacyTombstone
+    worker_ids = visible_worker_ids(db, actor, action)
+    ids = []
+    for session_id, worker_id, root in db.execute(select(AgentSession.session_id,
+            AgentSession.worker_id, AgentSession.workspace_root).where(
+                AgentSession.space_id == actor.space_id, AgentSession.worker_id.in_(worker_ids),
+                ~AgentSession.session_id.in_(select(SessionPrivacyTombstone.session_id).where(
+                    SessionPrivacyTombstone.space_id == actor.space_id)))):
+        try:
+            require_worker_access(db, actor, worker_id, action, root)
+            ids.append(session_id)
+        except HTTPException:
+            pass
+    return query.filter(AgentSession.space_id == actor.space_id, AgentSession.session_id.in_(ids))
+
+
+def _epoch(grant, action: str) -> dict:
+    is_worker = isinstance(grant, WorkerGrant)
+    return {"kind": "worker" if is_worker else "project", "grant_id":
+            grant.worker_grant_id if is_worker else grant.project_grant_id,
+            "resource_id": grant.worker_id if is_worker else grant.project_id,
+            "action": action, "version": grant.version}
+
+
+def visible_session_ids(db: Session, actor: Actor, action: str = "session.read") -> list[str]:
+    return [row[0] for row in filter_sessions_query(db, actor, db.query(AgentSession.session_id), action).all()]
+
+
+def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = False) -> None:
+    if job.space_id != actor.space_id or not job.worker_id:
+        _deny(status=404)
+    if job.target_session_id:
+        require_session_access(db, actor, job.target_session_id, "session.control" if write else "session.read")
+    read_action = "file.read" if job.kind.startswith("file_") else "worker.manage" if job.kind.startswith("provider_") else "session.read"
+    require_worker_access(db, actor, job.worker_id, "worker.execute" if write else read_action, job.workspace_root)
+    # Payloads/results may contain file bytes or project data; target Worker
+    # metadata permission alone is insufficient to reveal these contents.
+    if job.kind.startswith("file_"):
+        require_worker_access(db, actor, job.worker_id, "file.write" if write else "file.read", job.workspace_root)
+    execution = loads_json(job.payload_json, {}).get("work_execution")
+    if isinstance(execution, dict):
+        run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id,
+                                              WorkRun.run_id == execution.get("run_id")))
+        if run is None:
+            _deny(status=404)
+        require_project_access(db, actor, run.project_id, "work.dispatch" if write else "project.read")
+
+
+def filter_jobs_query(db: Session, actor: Actor, query):
+    ids = []
+    for job in db.scalars(select(Job).where(Job.space_id == actor.space_id,
+        Job.worker_id.in_(visible_worker_ids(db, actor)))):
+        try:
+            require_job_access(db, actor, job)
+            ids.append(job.job_id)
+        except HTTPException:
+            pass
+    return query.filter(Job.space_id == actor.space_id, Job.job_id.in_(ids))
+
+
+def require_task_access(db: Session, actor: Actor, task: AgentTask, *, write: bool = False):
+    if task.space_id != actor.space_id:
+        _deny(status=404)
+    head = db.scalar(select(WorkTaskHead).where(WorkTaskHead.space_id == actor.space_id,
+                                              WorkTaskHead.task_id == task.task_id))
+    if head:
+        require_project_access(db, actor, head.project_id, "work.review" if write else "project.read")
+    if task.target_worker_id:
+        require_worker_access(db, actor, task.target_worker_id, "worker.execute" if write else "session.read", task.workspace_root)
+    elif head is None and task.created_by != actor.actor_id:
+        _deny(status=404)
+
+
+def filter_tasks_query(db: Session, actor: Actor, query):
+    ids = []
+    for task in db.scalars(select(AgentTask).where(AgentTask.space_id == actor.space_id)):
+        try:
+            require_task_access(db, actor, task)
+            ids.append(task.task_id)
+        except HTTPException:
+            pass
+    return query.filter(AgentTask.space_id == actor.space_id, AgentTask.task_id.in_(ids))
+
+
+def require_work_resource_access(db: Session, actor: Actor, kind: str, resource_id: str,
+                                 action: str = "project.read"):
+    from app import models
+    mapping = {"task": (models.WorkTaskHead, "task_head_id"), "run": (models.WorkRun, "run_id"),
+               "step": (models.WorkStep, "step_id"), "review": (models.WorkReviewDecision, "review_decision_id"),
+               "evidence": (models.WorkArtifactEvidence, "artifact_evidence_id"),
+               "handoff": (models.WorkHandoff, "handoff_id"), "adoption": (models.WorkAdoptionRun, "adoption_run_id"),
+               "lease": (models.WorkStepLease, "lease_id")}
+    if kind == "project":
+        return require_project_access(db, actor, resource_id, action)
+    model, field = mapping[kind]
+    row = db.scalar(select(model).where(model.space_id == actor.space_id, getattr(model, field) == resource_id))
+    if row is None:
+        _deny(status=404)
+    if hasattr(row, "project_id"):
+        return require_project_access(db, actor, row.project_id, action)
+    if hasattr(row, "run_id"):
+        return require_work_resource_access(db, actor, "run", row.run_id, action)
+    if hasattr(row, "task_head_id"):
+        return require_work_resource_access(db, actor, "task", row.task_head_id, action)
+    _deny(status=404)
+
+
+def _snapshot_source_job(db: Session, job: Job, payload: dict) -> Job:
+    from app.models import WorkExecutionLink, WorkspaceSnapshot
+    link_id = payload.get("source_execution_link_id")
+    if job.kind == "workspace_snapshot_apply":
+        snapshot = db.scalar(select(WorkspaceSnapshot).where(WorkspaceSnapshot.space_id == job.space_id,
+            WorkspaceSnapshot.snapshot_id == payload.get("snapshot_id")))
+        if snapshot is None or snapshot.project_id != payload.get("project_id"):
+            _deny("Snapshot source is no longer available")
+        link_id = snapshot.source_execution_link_id
+    link = db.scalar(select(WorkExecutionLink).where(WorkExecutionLink.space_id == job.space_id,
+        WorkExecutionLink.execution_link_id == link_id))
+    run = db.get(WorkRun, link.run_id) if link is not None else None
+    source = db.scalar(select(Job).where(Job.space_id == job.space_id, Job.job_id == link.job_id)) if link is not None and link.job_id else None
+    if (run is None or run.space_id != job.space_id or run.project_id != payload.get("project_id")
+        or source is None or source.space_id != job.space_id or source.job_id == job.job_id
+        or source.kind in SNAPSHOT_JOB_KINDS):
+        _deny("Snapshot has no current source execution")
+    revalidate_job_authorization(db, source)
+    return source
+
+
+def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | None = None) -> list[dict]:
+    payload = loads_json(job.payload_json, {})
+    if not isinstance(payload, dict) or not job.worker_id:
+        _deny("Job has no authorized target")
+    if job.kind in SNAPSHOT_JOB_KINDS:
+        _snapshot_source_job(db, job, payload)
+        project_id = payload.get("project_id")
+    action = ("worker.manage" if job.kind.startswith("provider_") else
+              "worker.execute" if isinstance(payload.get("work_execution"), dict) or job.kind == "workspace_prepare" else
+              "file.write" if job.kind in {"file_write", "file_upload", "file_create", "file_mkdir", "file_rename", "file_delete", "file_transfer_apply"} else
+              "file.download" if job.kind in {"file_download", "file_transfer_prepare"} else
+              "file.read" if job.kind.startswith("file_") else
+              "session.control" if job.kind in {"session_interrupt", "session_terminate", "session_control"} else
+              "session.input" if job.kind in {"send_input", "session_input", "session_btw"} else "worker.execute")
+    root = job.workspace_root
+    source_requirements = []
+    if job.target_session_id:
+        from app.privacy_deletion import guard_session_content
+        guard_session_content(db, actor.space_id, job.target_session_id, lock=True)
+        session = require_session_access(db, actor, job.target_session_id,
+            action if action.startswith("session.") else "session.read")
+        if job.kind == "session_fork":
+            source_requirements.append(_epoch(require_worker_access(db, actor, session.worker_id,
+                "session.read", session.workspace_root), "session.read"))
+            for pid in _bound_projects(db, str(actor.space_id), session.worker_id, session.workspace_root):
+                source_requirements.append(_epoch(require_project_access(db, actor, pid, "session.read"), "session.read"))
+        elif session.worker_id != job.worker_id or (root and root != session.workspace_root):
+            _deny("Job target does not match its session")
+        else:
+            root = session.workspace_root
+    grant = require_worker_access(db, actor, job.worker_id, action, root)
+    requirements = [_epoch(grant, action), *source_requirements]
+    projects = _bound_projects(db, str(actor.space_id), job.worker_id, root) if root else []
+    if job.kind == "workspace_prepare":
+        project_id = payload.get("project_id")
+        if not isinstance(project_id, str):
+            _deny("Workspace preparation has no project")
+        requirements.append(_epoch(require_project_access(db, actor, project_id, "project.manage"), "project.manage"))
+    execution = payload.get("work_execution")
+    if isinstance(execution, dict):
+        run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id,
+                          WorkRun.run_id == execution.get("run_id")))
+        if run is None:
+            _deny("Work execution has no current project")
+        project_id = run.project_id
+    if project_id:
+        projects.append(project_id)
+    project_action = "work.dispatch" if action == "worker.execute" else action
+    for pid in sorted(set(projects)):
+        requirements.append(_epoch(require_project_access(db, actor, pid, project_action), project_action))
+    return requirements
+
+
+def _external_delegation(db: Session, *, run_id: str | None = None, task_id: str | None = None) -> dict | None:
+    if not run_id and not task_id:
+        return None
+    from app.external.service import external_delegation_for_run, external_delegation_for_task
+    return external_delegation_for_run(db, run_id) if run_id else external_delegation_for_task(db, task_id)
+
+
+def _save_delegation(db: Session, actor: Actor, resource_type: str, resource_id: str,
+                     requirements: list[dict], *, external: dict | None = None) -> ResourceAccessDelegation:
+    row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == actor.space_id,
+        ResourceAccessDelegation.resource_type == resource_type, ResourceAccessDelegation.resource_id == resource_id))
+    context = {"schema": "resource-access.delegation.v1", "grants": requirements}
+    if external is not None:
+        if external.get("user_id") != actor.actor_id or external.get("space_id") != actor.space_id:
+            _deny("External delegation principal does not match")
+        from app.external.service import revalidate_external_delegation
+        revalidate_external_delegation(db, external)
+        context["external"] = external
+    if row is not None:
+        # Existing envelopes are immutable. Capturing again must never refresh epochs.
+        _revalidate_delegation(db, row)
+        if row.actor_id != actor.actor_id or loads_json(row.context_json, {}) != context:
+            _deny("Delegation identity cannot be replaced")
+        return row
+    row = ResourceAccessDelegation(space_id=str(actor.space_id), resource_type=resource_type,
+        resource_id=resource_id, actor_id=actor.actor_id, context_json=dumps_json(context))
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _revalidate_delegation(db: Session, row: ResourceAccessDelegation) -> Actor:
+    actor = load_delegated_actor(db, row.space_id, row.actor_id)
+    context = loads_json(row.context_json, {})
+    if context.get("schema") != "resource-access.delegation.v1" or not context.get("grants"):
+        _deny("Invalid execution delegation")
+    for requirement in context["grants"]:
+        if requirement["kind"] == "worker":
+            grant = require_worker_access(db, actor, requirement["resource_id"], requirement["action"])
+            grant_id = grant.worker_grant_id
+        else:
+            grant = require_project_access(db, actor, requirement["resource_id"], requirement["action"])
+            grant_id = grant.project_grant_id
+        if grant_id != requirement["grant_id"] or grant.version != requirement["version"]:
+            _deny("Execution authorization was changed; start a new execution explicitly")
+    if "external" in context:
+        from app.external.service import revalidate_external_delegation
+        external = context["external"]
+        if not isinstance(external, dict) or external.get("user_id") != actor.actor_id or external.get("space_id") != actor.space_id:
+            _deny("Invalid external delegation principal")
+        revalidate_external_delegation(db, external)
+    return actor
+
+
+def capture_job_authorization(db: Session, job: Job, actor: Actor, project_id: str | None = None):
+    if job.space_id != actor.space_id or job.created_by != actor.actor_id:
+        _deny("Job principal does not match its creator")
+    payload = loads_json(job.payload_json, {})
+    execution = payload.get("work_execution") if isinstance(payload, dict) else None
+    external = _external_delegation(db, run_id=execution.get("run_id") if isinstance(execution, dict) else None,
+        task_id=payload.get("task_id") if isinstance(payload, dict) else None)
+    if job.kind in SNAPSHOT_JOB_KINDS:
+        source = _snapshot_source_job(db, job, payload)
+        source_delegation = db.scalar(select(ResourceAccessDelegation).where(
+            ResourceAccessDelegation.space_id == source.space_id, ResourceAccessDelegation.resource_type == "job",
+            ResourceAccessDelegation.resource_id == source.job_id))
+        external = loads_json(source_delegation.context_json, {}).get("external")
+    return _save_delegation(db, actor, "job", job.job_id, _job_requirements(db, job, actor, project_id), external=external)
+
+
+def revalidate_job_authorization(db: Session, job: Job) -> Actor:
+    row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == job.space_id,
+        ResourceAccessDelegation.resource_type == "job", ResourceAccessDelegation.resource_id == job.job_id))
+    if row is None:
+        # Pre-ACL queued jobs have no durable human delegation. Do not infer one
+        # at claim time, particularly after revoke/re-authorize.
+        _deny("This job needs to be submitted again with current resource access")
+    actor = _revalidate_delegation(db, row)
+    if actor.actor_id != job.created_by:
+        _deny("Job creator changed")
+    current = _job_requirements(db, job, actor)
+    previous = loads_json(row.context_json, {})["grants"]
+    if current != previous:
+        _deny("Job authorization target changed")
+    return actor
+
+
+def capture_snapshot_job_authorization(db: Session, actor: Actor, job_id: str):
+    job = db.scalar(select(Job).where(Job.space_id == actor.space_id, Job.job_id == job_id))
+    if job is None:
+        return
+    if job.kind not in SNAPSHOT_JOB_KINDS:
+        _deny("Invalid snapshot job")
+    source = _snapshot_source_job(db, job, loads_json(job.payload_json, {}))
+    if job.created_by not in {source.worker_id, actor.actor_id}:
+        _deny("Snapshot principal cannot be replaced")
+    job.created_by = actor.actor_id
+    capture_job_authorization(db, job, actor)
+
+
+def capture_run_control_authorization(db: Session, control: WorkRunControl, actor: Actor, project_id: str, *, replace: bool = False):
+    requirements = [_epoch(require_project_access(db, actor, project_id, "work.dispatch"), "work.dispatch")]
+    if replace:
+        row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == actor.space_id,
+            ResourceAccessDelegation.resource_type == "run_control", ResourceAccessDelegation.resource_id == control.control_id))
+        if row:
+            db.delete(row)
+            db.flush()
+    return _save_delegation(db, actor, "run_control", control.control_id,
+        requirements, external=_external_delegation(db, run_id=control.run_id))
+
+
+def revalidate_run_control_authorization(db: Session, control: WorkRunControl) -> Actor:
+    row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == control.space_id,
+        ResourceAccessDelegation.resource_type == "run_control", ResourceAccessDelegation.resource_id == control.control_id))
+    if row is None:
+        _deny("This run needs a new explicit authorization")
+    return _revalidate_delegation(db, row)
+
+
+def _schedule_job(schedule) -> Job:
+    payload = loads_json(schedule.payload_json, {})
+    if schedule.job_kind in RESERVED_JOB_KINDS or not isinstance(payload, dict) or "work_execution" in payload:
+        _deny("Use the Work execution endpoint")
+    return Job(space_id=schedule.space_id, kind=schedule.job_kind, worker_id=schedule.target_worker_id,
+        target_session_id=payload.get("target_session_id"), workspace_root=payload.get("workspace_root"),
+        payload_json=schedule.payload_json, created_by=schedule.created_by)
+
+
+def capture_schedule_authorization(db: Session, schedule, actor: Actor, *, replace: bool = False):
+    requirements = _job_requirements(db, _schedule_job(schedule), actor)
+    if replace:
+        # Only an explicit authenticated schedule edit can renew delegation.
+        row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == actor.space_id,
+            ResourceAccessDelegation.resource_type == "schedule", ResourceAccessDelegation.resource_id == schedule.schedule_id))
+        if row:
+            db.delete(row)
+            db.flush()
+    schedule.created_by = actor.actor_id
+    return _save_delegation(db, actor, "schedule", schedule.schedule_id, requirements)
+
+
+def revalidate_schedule_authorization(db: Session, schedule) -> Actor:
+    row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == schedule.space_id,
+        ResourceAccessDelegation.resource_type == "schedule", ResourceAccessDelegation.resource_id == schedule.schedule_id))
+    if row is None or row.actor_id != schedule.created_by:
+        _deny("This schedule needs an explicit access confirmation")
+    actor = _revalidate_delegation(db, row)
+    if _job_requirements(db, _schedule_job(schedule), actor) != loads_json(row.context_json, {})["grants"]:
+        _deny("Schedule target changed")
+    return actor
+
+
+def capture_transfer_authorization(db: Session, transfer, actor: Actor):
+    action = "file.write" if transfer.direction == "upload" else "file.download"
+    requirements = [_epoch(require_worker_access(db, actor, transfer.worker_id, action, transfer.workspace_root), action)]
+    for project_id in _bound_projects(db, transfer.space_id, transfer.worker_id, transfer.workspace_root):
+        requirements.append(_epoch(require_project_access(db, actor, project_id, action), action))
+    return _save_delegation(db, actor, "file_transfer", transfer.transfer_id, requirements)
+
+
+def revalidate_transfer_authorization(db: Session, transfer):
+    row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == transfer.space_id,
+        ResourceAccessDelegation.resource_type == "file_transfer", ResourceAccessDelegation.resource_id == transfer.transfer_id))
+    if row is None or row.actor_id != transfer.created_by:
+        _deny("Create a new transfer with current access")
+    return _revalidate_delegation(db, row)
+
+
+def filter_schedules_query(db: Session, actor: Actor, query):
+    from app.models import Schedule
+    ids = []
+    for schedule in db.scalars(select(Schedule).where(Schedule.space_id == actor.space_id)):
+        try:
+            require_job_access(db, actor, _schedule_job(schedule))
+            ids.append(schedule.schedule_id)
+        except HTTPException:
+            pass
+    return query.filter(Schedule.space_id == actor.space_id, Schedule.schedule_id.in_(ids))
+
+
+def require_source_access(db: Session, actor: Actor, source_type: str, source_id: str):
+    from app.models import AgentPermission, FileTransfer, Schedule
+    if source_type == "session":
+        return require_session_access(db, actor, source_id)
+    if source_type == "worker":
+        return require_worker_access(db, actor, source_id, "worker.read")
+    if source_type in {"project", "work_project"}:
+        return require_project_access(db, actor, source_id, "project.read")
+    if source_type in {"work_task", "work_run", "work_step", "work_review", "work_evidence"}:
+        return require_work_resource_access(db, actor, source_type.removeprefix("work_"), source_id)
+    model_key = {"job": (Job, Job.job_id), "task": (AgentTask, AgentTask.task_id),
+        "permission": (AgentPermission, AgentPermission.permission_id),
+        "file_transfer": (FileTransfer, FileTransfer.transfer_id), "schedule": (Schedule, Schedule.schedule_id)}
+    if source_type not in model_key:
+        _deny(status=404)
+    model, key = model_key[source_type]
+    row = db.scalar(select(model).where(model.space_id == actor.space_id, key == source_id))
+    if row is None:
+        _deny(status=404)
+    if source_type == "job":
+        return require_job_access(db, actor, row)
+    if source_type == "task":
+        return require_task_access(db, actor, row)
+    if source_type == "permission":
+        return require_session_access(db, actor, row.session_id)
+    if source_type == "file_transfer":
+        if row.created_by != actor.actor_id:
+            _deny(status=404)
+        return require_worker_access(db, actor, row.worker_id, "file.read", row.workspace_root)
+    return require_job_access(db, actor, _schedule_job(row))
+
+
+def filter_events_query(db: Session, actor: Actor, query):
+    from app.models import Event
+    ids = []
+    private_sources = {"session", "worker", "project", "work_project", "work_task", "work_run", "work_step",
+                       "work_review", "work_evidence", "job", "task", "permission", "file_transfer", "schedule"}
+    for event_id, source_type, source_id, creator in db.execute(select(Event.event_id, Event.source_type,
+        Event.source_id, Event.actor_id).where(Event.space_id == actor.space_id)):
+        try:
+            if source_type in private_sources:
+                require_source_access(db, actor, source_type, source_id)
+            elif creator != actor.actor_id:
+                continue
+            ids.append(event_id)
+        except HTTPException:
+            pass
+    return query.filter(Event.space_id == actor.space_id, Event.event_id.in_(ids))
+
+
+def notification_access_allowed(db: Session, record) -> bool:
+    try:
+        actor = load_delegated_actor(db, record.space_id, record.recipient_user_id)
+        if record.session_id:
+            require_session_access(db, actor, record.session_id)
+        else:
+            require_source_access(db, actor, record.source_type, record.source_id)
+        return True
+    except HTTPException:
+        return False
+
+
+def require_worker_work_access(db: Session, actor: Actor, *, project_id: str | None = None,
+                              run_id: str | None = None, execution_link_id: str | None = None,
+                              execution_id: str | None = None, workspace_root: str | None = None,
+                              prepare_only: bool = False) -> Actor:
+    """A Worker token identifies a machine, not a human project delegation."""
+    from app.models import WorkExecutionLink
+    if actor.actor_type != "worker":
+        _deny()
+    jobs = select(Job).where(Job.space_id == actor.space_id, Job.worker_id == actor.actor_id)
+    link = None
+    if execution_link_id or execution_id:
+        link_query = select(WorkExecutionLink).where(WorkExecutionLink.space_id == actor.space_id)
+        link_query = link_query.where(WorkExecutionLink.execution_link_id == execution_link_id) if execution_link_id else link_query.where(WorkExecutionLink.execution_id == execution_id)
+        link = db.scalar(link_query)
+        if link is None or not link.job_id:
+            _deny()
+        linked_run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id, WorkRun.run_id == link.run_id))
+        if (linked_run is None or (run_id and run_id != link.run_id)
+            or (project_id and project_id != linked_run.project_id)):
+            _deny("Execution does not belong to the requested project or run")
+        jobs = jobs.where(Job.job_id == link.job_id)
+        run_id = link.run_id
+    for job in db.scalars(jobs):
+        payload = loads_json(job.payload_json, {})
+        if not isinstance(payload, dict):
+            continue
+        if workspace_root and (not job.workspace_root or _path_parts(job.workspace_root) != _path_parts(workspace_root)):
+            continue
+        execution = payload.get("work_execution")
+        if job.kind == "workspace_prepare" or job.kind in SNAPSHOT_JOB_KINDS:
+            if run_id or project_id != payload.get("project_id"):
+                continue
+            if prepare_only and job.kind != "workspace_prepare":
+                continue
+        else:
+            if prepare_only:
+                continue
+            if not isinstance(execution, dict):
+                # Operator-bound legacy Jobs have no work_execution payload.
+                # Project/run-only endpoints must resolve their server-created
+                # links too; a Worker token or task_id alone never delegates work.
+                links = select(WorkExecutionLink).join(WorkRun,
+                    (WorkRun.space_id == WorkExecutionLink.space_id) &
+                    (WorkRun.run_id == WorkExecutionLink.run_id)).where(
+                    WorkExecutionLink.space_id == actor.space_id,
+                    WorkExecutionLink.job_id == job.job_id)
+                if link is not None:
+                    links = links.where(WorkExecutionLink.execution_link_id == link.execution_link_id)
+                if run_id:
+                    links = links.where(WorkRun.run_id == run_id)
+                if project_id:
+                    links = links.where(WorkRun.project_id == project_id)
+                if link is None and not run_id and not project_id:
+                    continue
+                for candidate in db.scalars(links):
+                    delegation = db.scalar(select(ResourceAccessDelegation).where(
+                        ResourceAccessDelegation.space_id == actor.space_id,
+                        ResourceAccessDelegation.resource_type == "execution_link",
+                        ResourceAccessDelegation.resource_id == candidate.execution_link_id))
+                    if delegation is None:
+                        continue
+                    try:
+                        delegated = _revalidate_delegation(db, delegation)
+                        revalidate_job_authorization(db, job)
+                        return delegated
+                    except HTTPException:
+                        continue
+                continue
+            if run_id and execution.get("run_id") != run_id:
+                continue
+            run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id,
+                                                  WorkRun.run_id == execution.get("run_id")))
+            if run is None or (project_id and run.project_id != project_id):
+                continue
+        try:
+            return revalidate_job_authorization(db, job)
+        except HTTPException:
+            continue
+    _deny("Worker has no current human delegation for this project")
+
+
+def capture_execution_link_authorization(db: Session, actor: Actor, execution_link_id: str):
+    from app.models import WorkExecutionLink
+    link = db.scalar(select(WorkExecutionLink).where(WorkExecutionLink.space_id == actor.space_id,
+                                                   WorkExecutionLink.execution_link_id == execution_link_id))
+    if link is None or not link.job_id:
+        _deny()
+    job = db.scalar(select(Job).where(Job.space_id == actor.space_id, Job.job_id == link.job_id))
+    if job is None:
+        _deny()
+    revalidate_job_authorization(db, job)
+    require_job_access(db, actor, job, write=True)
+    from app.privacy_deletion import guard_runtime_content, guard_session_content
+    if link.session_id:
+        guard_session_content(db, actor.space_id, link.session_id, lock=True)
+    if link.runtime_id:
+        guard_runtime_content(db, str(actor.space_id), link.runtime_id)
+    project_grant = require_work_resource_access(db, actor, "run", link.run_id, "work.dispatch")
+    worker_grant = require_worker_access(db, actor, str(job.worker_id), "worker.execute", job.workspace_root)
+    return _save_delegation(db, actor, "execution_link", execution_link_id,
+                            [_epoch(project_grant, "work.dispatch"), _epoch(worker_grant, "worker.execute")])

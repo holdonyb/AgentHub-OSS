@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -8,7 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import reset_database
+from app.core.resource_access import capture_job_authorization, load_delegated_actor
 from app.factory import create_app
+from app.models import AgentSession, Job
 from tests.conftest import auth_headers, bootstrap_owner, create_worker
 
 
@@ -58,6 +61,23 @@ def _create_project_and_repository(
     return project_id, repository.json()
 
 
+def _authorize_workspace_worker(client, auth, project_id, worker_id):
+    """A Worker binding is backed by an explicit, durable human preparation."""
+    with client.app.state.SessionLocal() as db:
+        session_id = "prepare-" + worker_id
+        db.add(AgentSession(space_id=auth["space"]["space_id"], session_id=session_id, worker_id=worker_id,
+            backend="codex", workspace_root="E:/work/AgentHub-OSS", project_name="Synthetic workspace",
+            runtime_session_ref=session_id))
+        job = Job(space_id=auth["space"]["space_id"], kind="workspace_prepare", worker_id=worker_id,
+            target_session_id=session_id, workspace_root="E:/work/AgentHub-OSS", created_by=auth["user"]["id"],
+            payload_json=json.dumps({"project_id": project_id, "session_id": session_id}), status="running")
+        db.add(job)
+        db.flush()
+        actor = load_delegated_actor(db, auth["space"]["space_id"], auth["user"]["id"])
+        capture_job_authorization(db, job, actor, project_id=project_id)
+        db.commit()
+
+
 def test_workspace_api_closes_text_to_hash_bound_file_ref_loop(
     workspace_api_client: TestClient,
 ) -> None:
@@ -67,6 +87,7 @@ def test_workspace_api_closes_text_to_hash_bound_file_ref_loop(
         workspace_api_client, user_headers
     )
     worker = create_worker(workspace_api_client, "workspace-worker")
+    _authorize_workspace_worker(workspace_api_client, auth, project_id, "workspace-worker")
     worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
 
     binding_payload = {
@@ -136,6 +157,7 @@ def test_workspace_api_rejects_stale_digest_without_creating_file_ref(
         workspace_api_client, user_headers
     )
     worker = create_worker(workspace_api_client, "workspace-stale-worker")
+    _authorize_workspace_worker(workspace_api_client, auth, project_id, "workspace-stale-worker")
     worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
     binding = workspace_api_client.post(
         f"/api/worker/work-graph/v2/projects/{project_id}/workspace-bindings",
@@ -206,7 +228,7 @@ def test_workspace_snapshot_pull_ticket_route_requires_worker_authentication(
     assert response.status_code == 401
 
 
-def test_workspace_snapshot_route_maps_invalid_contract_payload_to_422(
+def test_workspace_snapshot_route_denies_undelegated_worker_before_contract_details(
     workspace_api_client: TestClient,
 ) -> None:
     worker = create_worker(workspace_api_client, "workspace-invalid-snapshot-worker")
@@ -233,5 +255,5 @@ def test_workspace_snapshot_route_maps_invalid_contract_payload_to_422(
         },
     )
 
-    assert response.status_code == 422
-    assert response.json()["detail"]["code"] == "WORKSPACE_SNAPSHOT_OBJECT_INVALID"
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
