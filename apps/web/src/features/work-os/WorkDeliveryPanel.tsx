@@ -17,7 +17,7 @@ interface Props {
   onBusyChange?: (busy: boolean) => void;
 }
 
-type Action = 'criterion_verified' | 'rejected' | 'accept' | 'reject' | 'request_changes';
+type Action = 'criterion_verified' | 'rejected' | 'accept' | 'reject' | 'request_changes' | 'propose';
 type Envelope = { path: string; body: Record<string, unknown>; action: Action };
 
 function mutationId() {
@@ -82,6 +82,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
     && evidence?.criterion_keys.includes(criterion.key) && evidence.verification_state !== 'unverified'
     && (!verification || verification.artifact_verification_id));
   const allVerified = criteria.length > 0 && criteria.every((item) => item.state === 'verified');
+  const canSubmit = Boolean(detail.completion_submission_available && !proposal && run?.state === 'active' && allVerified);
 
   useEffect(() => {
     const generation = ++lifecycle.current;
@@ -225,6 +226,16 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
     });
   };
 
+  const submitDelivery = () => {
+    if (blocked || !canSubmit || !run) return;
+    void execute({ action: 'propose', path: '/api/work-graph/v2/completion-proposals', body: {
+      mutation_id: mutationId(), run_id: run.run_id, expected_task_version: detail.task.version,
+      expected_run_revision: run.revision,
+      artifact_evidence_ids: detail.evidence.map((item) => item.artifact_evidence_id).sort(),
+      note_markdown: reviewNote.trim(),
+    } });
+  };
+
   const stateLabel = (state: string) => state === 'verified' ? t('已验证', 'Verified', '已驗證')
     : state === 'rejected' ? t('已拒绝', 'Rejected', '已拒絕')
       : state === 'missing' ? t('缺少证据', 'Missing evidence', '缺少證據') : t('待人工核验', 'Needs human verification', '待人工核驗');
@@ -241,6 +252,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
       ? t('修改要求已保存，已建立下一轮执行。', 'Changes requested. A successor Run has been created.', '修改要求已儲存，已建立下一輪執行。')
       : saved === 'accept' ? t('交付已验收。', 'Delivery accepted.', '交付已驗收。')
         : saved === 'reject' ? t('交付已拒绝。', 'Delivery rejected.', '交付已拒絕。')
+          : saved === 'propose' ? t('交付已提交，请进行最终验收。', 'Delivery submitted. Review it for final acceptance.', '交付已提交，請進行最終驗收。')
           : t('核验结果已保存。', 'Verification saved.', '核驗結果已儲存。')}</p> : null}
     {saving ? <p role="status">{t('正在保存…', 'Saving…', '正在儲存…')}</p> : null}
     {uncertain ? <button type="button" disabled={saving || accessDenied || accessLoading || !writable} onClick={() => { void execute(); }}>{t('重试同一次操作', 'Retry same action', '重試同一次操作')}</button> : null}
@@ -301,7 +313,16 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
             <button type="button" disabled={blocked || !proposalCurrent} onClick={() => decide('reject')}>{t('拒绝交付', 'Reject delivery', '拒絕交付')}</button>
           </div>
         </> : null}
-      </> : <p className="work-delivery__hint">{t('当前没有待验收的交付提案。', 'There is no current delivery proposal awaiting review.', '目前沒有待驗收的交付提案。')}</p>}
+      </> : <>
+        <p className="work-delivery__hint">{detail.completion_submission_available
+          ? t('步骤已完成。逐项核验证据后，提交交付以进行最终验收。', 'Steps are complete. Verify each criterion, then submit the delivery for final acceptance.', '步驟已完成。逐項核驗證據後，提交交付以進行最終驗收。')
+          : t('当前没有待验收的交付提案。', 'There is no current delivery proposal awaiting review.', '目前沒有待驗收的交付提案。')}</p>
+        {writable && detail.completion_submission_available ? <>
+          <label htmlFor={`${id}-delivery-note`}>{t('交付说明', 'Delivery note', '交付說明')}</label>
+          <textarea id={`${id}-delivery-note`} rows={3} maxLength={20 * 1024} value={reviewNote} disabled={locked} onChange={(event) => setReviewNote(event.target.value)} />
+          <button type="button" disabled={blocked || !canSubmit} onClick={submitDelivery}>{t('提交交付', 'Submit delivery', '提交交付')}</button>
+        </> : null}
+      </>}
       {detail.reviews.some((review) => review.decision !== 'propose_completion') ? <details className="work-delivery__history">
         <summary>{t('验收记录', 'Review history', '驗收紀錄')}</summary>
         <ol>{detail.reviews.filter((review) => review.decision !== 'propose_completion').map((review) => <li key={review.review_decision_id}>

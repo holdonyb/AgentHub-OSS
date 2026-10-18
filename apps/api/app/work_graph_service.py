@@ -411,6 +411,89 @@ def _canonical_json_snapshot(value: str, expected_type: type, code: str) -> str:
 
 
 @dataclass(frozen=True)
+class WorkExecutionPlanStep:
+    key: str
+    kind: str
+    title: str
+    objective_markdown: str
+    required_capabilities: tuple[str, ...]
+    authority_ceiling: str
+    depends_on: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if any(
+            not _is_bounded_utf8(value, bound) or not value.strip()
+            for value, bound in (
+                (self.key, 120), (self.title, 240),
+                (self.objective_markdown, 64 * 1024),
+            )
+        ) or self.kind not in {"plan", "research", "implement", "test", "review"}:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_PLAN")
+        if self.authority_ceiling not in {"read_workspace", "write_workspace"}:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_STEP_POLICY")
+        for values, limit in ((self.required_capabilities, 128), (self.depends_on, 31)):
+            if (
+                not isinstance(values, tuple) or len(values) > limit
+                or any(not _is_bounded_utf8(value, 120) or not value.strip() for value in values)
+                or len(set(values)) != len(values)
+            ):
+                raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_PLAN")
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "key": self.key, "kind": self.kind, "title": self.title,
+            "objective_markdown": self.objective_markdown,
+            "required_capabilities": list(self.required_capabilities),
+            "authority_ceiling": self.authority_ceiling,
+            "depends_on": list(self.depends_on),
+        }
+
+
+@dataclass(frozen=True)
+class CreateWorkExecutionPlanCommand:
+    mutation_id: str
+    task_head_id: str
+    expected_task_version: int
+    steps: tuple[WorkExecutionPlanStep, ...]
+
+    def __post_init__(self) -> None:
+        if not _is_bounded_utf8(self.mutation_id, 128):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_MUTATION")
+        if not _is_bounded_utf8(self.task_head_id, 64):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_TASK")
+        if type(self.expected_task_version) is not int or self.expected_task_version < 1:
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
+        if (
+            not isinstance(self.steps, tuple) or not 1 <= len(self.steps) <= 32
+            or any(not isinstance(step, WorkExecutionPlanStep) for step in self.steps)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_INVALID_EXECUTION_PLAN")
+        keys = {step.key for step in self.steps}
+        if len(keys) != len(self.steps):
+            raise WorkGraphServiceError("WORK_GRAPH_STEP_KEY_EXISTS")
+        edges: list[tuple[str, str]] = []
+        for step in self.steps:
+            for prerequisite in step.depends_on:
+                if prerequisite not in keys:
+                    raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_INVALID")
+                edge = (prerequisite, step.key)
+                try:
+                    validate_directed_edge(edges, edge, 32)
+                except WorkGraphContractError as error:
+                    raise WorkGraphServiceError("WORK_GRAPH_DEPENDENCY_CYCLE") from error
+                edges.append(edge)
+        _canonical_json(self.to_canonical_request(), 64 * 1024)
+
+    def to_canonical_request(self) -> dict[str, object]:
+        return {
+            "schema": "work-graph.create-execution-plan.v1",
+            "task_head_id": self.task_head_id,
+            "expected_task_version": self.expected_task_version,
+            "steps": [step.to_canonical_request() for step in self.steps],
+        }
+
+
+@dataclass(frozen=True)
 class CreateWorkRunCommand:
     mutation_id: str
     task_head_id: str
@@ -2012,6 +2095,89 @@ class WorkGraphService:
         )
         return result
 
+    def create_execution_plan(
+        self, actor: WorkGraphActor, command: CreateWorkExecutionPlanCommand
+    ) -> WorkRunResult:
+        if actor.actor_class not in {"user", "server", "system"}:
+            raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_PLAN_FORBIDDEN")
+        request_sha256 = self._request_sha256(command.to_canonical_request())
+
+        def replay_result() -> WorkRunResult | None:
+            receipt = self._load_receipt(actor, command.mutation_id)
+            if receipt is None:
+                return None
+            self._require_exact_replay(
+                receipt, actor=actor, operation="create_execution_plan",
+                request_sha256=request_sha256,
+            )
+            return WorkRunResult.from_receipt_response(json.loads(receipt.response_json))
+
+        replay = replay_result()
+        if replay is not None:
+            return replay
+        # Serialize plan creation on the head without changing the frozen contract.
+        acquired = self.db.execute(
+            update(WorkTaskHead)
+            .where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == command.task_head_id,
+                WorkTaskHead.version == command.expected_task_version,
+            )
+            .values(updated_at=utcnow())
+        )
+        if acquired.rowcount != 1:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_VERSION_CONFLICT")
+        # A competing identical request may have committed while acquiring the row.
+        replay = replay_result()
+        if replay is not None:
+            return replay
+        head = self.db.scalar(
+            select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id == command.task_head_id,
+            ).execution_options(populate_existing=True)
+        )
+        assert head is not None
+        if head.current_run_id is not None:
+            raise WorkGraphServiceError("WORK_GRAPH_ACTIVE_RUN_EXISTS")
+        if len(command.steps) > self.limits.max_steps_per_run or sum(
+            len(step.depends_on) for step in command.steps
+        ) > self.limits.max_dependencies_per_run:
+            raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+
+        def child_mutation(label: str) -> str:
+            material = f"execution-plan:{command.mutation_id}:{label}".encode("utf-8")
+            return "execution_plan_" + hashlib.sha256(material).hexdigest()
+
+        run = self.create_run(actor, CreateWorkRunCommand(
+            child_mutation("run"), command.task_head_id, command.expected_task_version,
+        ))
+        step_ids: dict[str, str] = {}
+        for index, step in enumerate(command.steps):
+            run = self.add_step(actor, AddWorkStepCommand(
+                child_mutation(f"step:{index}"), run.run_id, run.version,
+                step.key, step.kind, step.title, step.objective_markdown, index,
+                json.dumps(step.required_capabilities, ensure_ascii=False),
+                json.dumps({"ceiling": step.authority_ceiling, "enforce_workspace_controls": True}),
+            ))
+            assert run.step_id is not None
+            step_ids[step.key] = run.step_id
+        for index, step in enumerate(command.steps):
+            for dependency_index, prerequisite in enumerate(step.depends_on):
+                run = self.add_step_dependency(actor, AddWorkStepDependencyCommand(
+                    child_mutation(f"dependency:{index}:{dependency_index}"),
+                    run.run_id, run.version, step_ids[prerequisite], step_ids[step.key],
+                ))
+        result = self.activate_run(actor, ActivateWorkRunCommand(
+            child_mutation("activate"), run.run_id, run.version,
+        ))
+        self._store_receipt(
+            actor=actor, mutation_id=command.mutation_id,
+            operation="create_execution_plan", request_sha256=request_sha256,
+            result=result, target_type="run",
+        )
+        return result
+
     def create_run(
         self, actor: WorkGraphActor, command: CreateWorkRunCommand
     ) -> WorkRunResult:
@@ -3397,7 +3563,7 @@ class WorkGraphService:
     def propose_completion(
         self, actor: WorkGraphActor, command: ProposeWorkCompletionCommand
     ) -> WorkReviewResult:
-        if actor.actor_class not in {"worker", "server", "compat_adapter", "system"}:
+        if actor.actor_class not in {"user", "worker", "server", "compat_adapter", "system"}:
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_FORBIDDEN")
         request_sha256 = self._request_sha256(command.to_canonical_request())
         replay = self._load_receipt(actor, command.mutation_id)

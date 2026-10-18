@@ -20,11 +20,14 @@ from app.models import (
     AgentTaskExecution,
     Job,
     WorkExecutionLink,
+    WorkRun,
     WorkShadowComparison,
     WorkStep,
     WorkTaskHead,
+    WorkTaskRevision,
 )
 from app.work_graph_service import (
+    AttachArtifactEvidenceCommand,
     TransitionLinkedStepCommand,
     WorkGraphActor,
     WorkGraphService,
@@ -86,13 +89,18 @@ def _ensure_terminal_artifact(
     *,
     state: TaskJobState,
     detail_text: str,
-) -> None:
+) -> AgentArtifact | None:
     if state == "running":
         return
     artifact_key = f"{job.job_id}:{state}".encode("utf-8")
     artifact_id = f"art_{sha256(artifact_key).hexdigest()[:32]}"
-    if db.query(AgentArtifact.id).filter(AgentArtifact.artifact_id == artifact_id).first() is not None:
-        return
+    existing = db.query(AgentArtifact).filter(
+        AgentArtifact.space_id == job.space_id,
+        AgentArtifact.task_id == task.task_id,
+        AgentArtifact.artifact_id == artifact_id,
+    ).one_or_none()
+    if existing is not None:
+        return existing
     if state == "succeeded":
         title = "交付报告"
         content = report_artifact_content(detail_text) or "任务已完成，但没有返回文本报告。"
@@ -108,17 +116,69 @@ def _ensure_terminal_artifact(
         content = detail_text or "任务失败，但没有返回错误信息。"
         created_by = "system"
         kind = "log"
-    db.add(
-        AgentArtifact(
-            artifact_id=artifact_id,
-            space_id=job.space_id,
-            task_id=task.task_id,
-            kind=kind,
-            title=title,
-            content_markdown=content,
-            mime_type="text/markdown",
-            created_by=created_by,
-        )
+    artifact = AgentArtifact(
+        artifact_id=artifact_id,
+        space_id=job.space_id,
+        task_id=task.task_id,
+        kind=kind,
+        title=title,
+        content_markdown=content,
+        mime_type="text/markdown",
+        created_by=created_by,
+    )
+    db.add(artifact)
+    return artifact
+
+
+def _attach_terminal_work_evidence(
+    db: Session, job: Job, link: WorkExecutionLink,
+    artifact: AgentArtifact | None, *, state: TaskJobState, detail_text: str,
+) -> None:
+    """Bind real terminal bytes to the fenced attempt without verifying its claims."""
+    payload = loads_json(job.payload_json, {})
+    reported_content = report_artifact_content(detail_text).strip()
+    if (
+        state != "succeeded" or job.kind != "session_input"
+        or artifact is None or not job.worker_id
+        or not isinstance(payload, dict) or payload.get("dry_run")
+        or not isinstance(payload.get("work_execution"), dict)
+        or not reported_content
+        or reported_content == "已送达后端 CLI，等待 transcript 同步"
+        or reported_content.startswith("dry_run:")
+    ):
+        return
+    content = artifact.content_markdown.encode("utf-8")
+    # Oversized/empty reports remain legacy artifacts, but cannot become delivery
+    # evidence that the bounded content reader cannot actually inspect.
+    if not content or len(content) > 1024 * 1024:
+        return
+    run = db.query(WorkRun).filter(
+        WorkRun.space_id == job.space_id, WorkRun.run_id == link.run_id,
+    ).one()
+    revision = db.query(WorkTaskRevision).filter(
+        WorkTaskRevision.space_id == job.space_id,
+        WorkTaskRevision.task_revision_id == run.task_revision_id,
+    ).one()
+    criteria = loads_json(revision.acceptance_criteria_json, [])
+    criterion_keys = tuple(sorted(
+        {item["key"] for item in criteria if isinstance(item, dict) and item.get("key")},
+        key=lambda value: value.encode("utf-8"),
+    ))
+    db.flush()
+    WorkGraphService(db).attach_artifact_evidence(
+        WorkGraphActor(space_id=str(job.space_id), actor_class="worker", actor_id=job.worker_id),
+        AttachArtifactEvidenceCommand(
+            mutation_id="terminal_evidence_" + sha256(
+                f"{job.job_id}:{link.execution_link_id}".encode("utf-8")
+            ).hexdigest(),
+            artifact_id=artifact.artifact_id, run_id=link.run_id,
+            step_id=link.step_id, checkpoint_id=None,
+            execution_link_id=link.execution_link_id, runtime_id=link.runtime_id,
+            runtime_generation=link.runtime_generation, content_kind="report",
+            source_kind="inline", mime_type=artifact.mime_type,
+            byte_size=len(content), sha256=sha256(content).hexdigest(),
+            criterion_keys=criterion_keys,
+        ),
     )
 
 
@@ -166,9 +226,6 @@ def project_task_job_lifecycle(
         execution = _task_execution_for_job(db, job, task.task_id)
         if execution is not None and job.target_session_id:
             execution.session_id = job.target_session_id
-        _ensure_terminal_artifact(
-            db, job, task, state=state, detail_text=detail_text,
-        )
         link = (
             db.query(WorkExecutionLink)
             .filter(
@@ -178,6 +235,9 @@ def project_task_job_lifecycle(
             .one_or_none()
         )
         if link is None or execution is None:
+            _ensure_terminal_artifact(db, job, task, state=state, detail_text=detail_text)
+            return True
+        if link.execution_id != execution.execution_id or link.run_id != graph_head.current_run_id:
             return True
         step = (
             db.query(WorkStep)
@@ -190,6 +250,20 @@ def project_task_job_lifecycle(
         )
         if step is None:
             return True
+        payload = loads_json(job.payload_json, {})
+        if state == "succeeded" and isinstance(payload, dict) and "work_execution" in payload:
+            if (
+                job.status != "succeeded" or job.completed_at is None
+                or detail_text != (job.result_text or "")
+            ):
+                return True
+            # Lifecycle calls recheck the server-owned claim/complete fence before
+            # adding evidence, including when called outside the HTTP adapter.
+            from app.orchestration_service import WorkStepLeaseService
+
+            WorkStepLeaseService(db).validate_job_lease(
+                space_id=str(job.space_id), worker_id=job.worker_id or "", job=job,
+            )
         mutation_material = (
             f"{job.space_id}:{job.job_id}:{execution.execution_id}:"
             f"{state}:{at.isoformat()}"
@@ -208,6 +282,12 @@ def project_task_job_lifecycle(
                 runtime_id=link.runtime_id,
                 runtime_generation=link.runtime_generation,
             ),
+        )
+        artifact = _ensure_terminal_artifact(
+            db, job, task, state=state, detail_text=detail_text,
+        )
+        _attach_terminal_work_evidence(
+            db, job, link, artifact, state=state, detail_text=detail_text,
         )
         return True
 

@@ -338,8 +338,9 @@ def test_project_versions_fence_stale_updates_and_archive_restore(
     assert restored.status_code == 200 and restored.json()["version"] == 4
 
 
+@pytest.mark.parametrize("proposal_actor", ["worker", "user"])
 def test_operator_bind_route_links_existing_execution_without_dispatch(
-    enabled_work_graph_client: TestClient,
+    enabled_work_graph_client: TestClient, proposal_actor: str,
 ) -> None:
     auth = bootstrap_owner(enabled_work_graph_client)
     headers = auth_headers(auth)
@@ -573,6 +574,17 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
         },
     )
     assert evidence.status_code == 200, evidence.text
+    if proposal_actor == "user":
+        unverified = enabled_work_graph_client.post(
+            "/api/work-graph/v2/completion-proposals", headers=headers,
+            json={
+                "mutation_id": "mut-api-unverified-proposal", "run_id": run.run_id,
+                "expected_task_version": 1, "expected_run_revision": run.revision,
+                "artifact_evidence_ids": [evidence.json()["artifact_evidence_id"]],
+            },
+        )
+        assert unverified.status_code == 422, unverified.text
+        assert unverified.json()["detail"]["code"] == "WORK_GRAPH_ARTIFACT_UNVERIFIED"
     verification = enabled_work_graph_client.post(
         f"/api/work-graph/v2/evidence/{evidence.json()['artifact_evidence_id']}/verify",
         headers=headers,
@@ -597,8 +609,9 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
     )
     assert second_verification.status_code == 200, second_verification.text
     proposal = enabled_work_graph_client.post(
-        "/api/internal/work-graph/v2/completion-proposals",
-        headers=worker_headers,
+        "/api/internal/work-graph/v2/completion-proposals" if proposal_actor == "worker"
+        else "/api/work-graph/v2/completion-proposals",
+        headers=worker_headers if proposal_actor == "worker" else headers,
         json={
             "mutation_id": "mut-api-proposal", "run_id": run.run_id,
             "expected_task_version": 1, "expected_run_revision": run.revision,

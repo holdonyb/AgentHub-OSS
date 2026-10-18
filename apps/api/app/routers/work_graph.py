@@ -35,6 +35,7 @@ from app.schemas import (
     WorkCheckpointCreateIn,
     WorkCompletionProposalIn,
     WorkExecutionBindIn,
+    WorkExecutionPlanCreateIn,
     WorkHandoffAcknowledgeIn,
     WorkHandoffCreateIn,
     WorkProjectCreateIn,
@@ -60,6 +61,7 @@ from app.work_graph_service import (
     AttachArtifactEvidenceCommand,
     BindExistingExecutionCommand,
     CreateWorkCheckpointCommand,
+    CreateWorkExecutionPlanCommand,
     CreateWorkHandoffCommand,
     CreateWorkProjectCommand,
     CreateWorkRunCommand,
@@ -75,6 +77,7 @@ from app.work_graph_service import (
     UpdateWorkProjectCommand,
     VerifyArtifactEvidenceCommand,
     WorkGraphActor,
+    WorkExecutionPlanStep,
     WorkGraphService,
     WorkGraphServiceError,
     WorkProjectResult,
@@ -775,6 +778,12 @@ def get_task_detail(
         ],
         "evidence": evidence_items,
         "current_proposal": current_proposal,
+        "completion_submission_available": bool(
+            current_run is not None and current_run.state == "active"
+            and head.lifecycle_state == "active"
+            and head.review_state in {"not_requested", "changes_requested"}
+            and steps and all(step.execution_state == "succeeded" for step in steps)
+        ),
         "reviews": [
             {
                 "review_decision_id": review.review_decision_id,
@@ -930,6 +939,34 @@ def delete_relation(
         db.rollback()
         _raise_domain_error(error)
     return result.to_receipt_response() | {"schema": "work-graph.task-relation.v2"}
+
+
+@router.post("/tasks/{task_head_id}/execution-plan")
+def create_execution_plan(
+    task_head_id: str,
+    payload: WorkExecutionPlanCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).create_execution_plan(
+            _domain_actor(actor),
+            CreateWorkExecutionPlanCommand(
+                payload.mutation_id, task_head_id, payload.expected_task_version,
+                tuple(WorkExecutionPlanStep(
+                    step.key, step.kind, step.title, step.objective_markdown,
+                    tuple(step.required_capabilities), step.authority_ceiling,
+                    tuple(step.depends_on),
+                ) for step in payload.steps),
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.run.v2"}
 
 
 @router.post("/runs")
@@ -1306,6 +1343,30 @@ def propose_completion(
     request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
+):
+    _require_api(request, writes=True)
+    try:
+        result = WorkGraphService(db, limits=_limits(request)).propose_completion(
+            _domain_actor(actor),
+            ProposeWorkCompletionCommand(
+                payload.mutation_id, payload.run_id,
+                payload.expected_task_version, payload.expected_run_revision,
+                tuple(payload.artifact_evidence_ids), payload.note_markdown,
+            ),
+        )
+        db.commit()
+    except WorkGraphServiceError as error:
+        db.rollback()
+        _raise_domain_error(error)
+    return result.to_receipt_response() | {"schema": "work-graph.review-proposal.v2"}
+
+
+@router.post("/completion-proposals")
+def submit_verified_delivery(
+    payload: WorkCompletionProposalIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
 ):
     _require_api(request, writes=True)
     try:

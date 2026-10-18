@@ -149,6 +149,7 @@ class WorkerRuntime:
         self.heartbeat_interval_seconds = self._normalize_interval_seconds(self.heartbeat_interval_seconds)
         self._executor: ThreadPoolExecutor | None = self._build_executor() if self.background_jobs else None
         self._active_jobs: dict[Future[None], str] = {}
+        self._synchronous_job_ids: set[str] = set()
         self._active_jobs_lock = threading.Lock()
         self._job_poller_stop: threading.Event | None = None
         self._job_poller_thread: threading.Thread | None = None
@@ -293,6 +294,8 @@ class WorkerRuntime:
             if job is None:
                 break
             job_id = job["job_id"]
+            with self._active_jobs_lock:
+                self._synchronous_job_ids.add(str(job_id))
             try:
                 self.client.complete_job(
                     job_id,
@@ -305,6 +308,9 @@ class WorkerRuntime:
                 )
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
                 self.client.fail_job(job_id, str(exc))
+            finally:
+                with self._active_jobs_lock:
+                    self._synchronous_job_ids.discard(str(job_id))
 
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
@@ -338,11 +344,9 @@ class WorkerRuntime:
             self._swap_executor_locked(self._pending_max_concurrent_jobs)
 
     def _active_job_ids_snapshot(self) -> list[str]:
-        if not self.background_jobs:
-            return []
         with self._active_jobs_lock:
             self._collect_finished_jobs()
-            return sorted(self._active_jobs.values())
+            return sorted(set(self._active_jobs.values()) | self._synchronous_job_ids)
 
     def _drain_jobs_background(self) -> None:
         if self._executor is None:
@@ -387,6 +391,7 @@ class WorkerRuntime:
         workspace_roots = [normalize_workspace_root(str(root)) for root in self.workspace_roots]
         reachable_backends = [name for name, available in capabilities.items() if available]
         advertised_capabilities = dict(capabilities)
+        advertised_capabilities["work_execution_workspace_controls_v1"] = True
         if self.runtime_event_outbox is not None:
             advertised_capabilities["runtime_events_v1"] = True
         outbox_degraded = (

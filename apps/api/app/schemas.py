@@ -312,6 +312,22 @@ class WorkReviewChangesIn(WorkGraphStrictModel):
     reason: str = Field(min_length=1, max_length=20 * 1024)
 
 
+class WorkExecutionPlanStepIn(WorkGraphStrictModel):
+    key: str = Field(min_length=1, max_length=120)
+    kind: Literal["plan", "research", "implement", "test", "review"]
+    title: str = Field(min_length=1, max_length=240)
+    objective_markdown: str = Field(min_length=1, max_length=64 * 1024)
+    required_capabilities: list[str] = Field(default_factory=list, max_length=128)
+    authority_ceiling: Literal["read_workspace", "write_workspace"]
+    depends_on: list[str] = Field(default_factory=list, max_length=31)
+
+
+class WorkExecutionPlanCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_task_version: int = Field(ge=1)
+    steps: list[WorkExecutionPlanStepIn] = Field(min_length=1, max_length=32)
+
+
 class WorkRunCreateIn(WorkGraphStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     task_head_id: str = Field(min_length=1, max_length=64)

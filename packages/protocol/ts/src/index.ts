@@ -470,6 +470,35 @@ export interface WorkTaskCreatedV2 {
   graph_version: number;
 }
 
+export interface WorkExecutionPlanStepV2 {
+  key: string;
+  kind: 'plan' | 'research' | 'implement' | 'test' | 'review';
+  title: string;
+  objective_markdown: string;
+  required_capabilities: string[];
+  authority_ceiling: 'read_workspace' | 'write_workspace';
+  depends_on: string[];
+}
+
+export interface WorkExecutionPlanCreateV2 {
+  mutation_id: string;
+  expected_task_version: number;
+  /** Saves and activates the graph; scheduling remains a separate action. */
+  steps: WorkExecutionPlanStepV2[];
+}
+
+export interface WorkRunMutationResultV2 {
+  schema: 'work-graph.run.v2';
+  run_id: string;
+  version: number;
+  topology_revision: number;
+  state: WorkRunState;
+  revision: number;
+  predecessor_run_id: string | null;
+  step_id: string | null;
+  dependency_id: string | null;
+}
+
 export interface WorkTaskHeadV2 {
   task_head_id: string;
   task_id: string;
@@ -614,6 +643,7 @@ export interface WorkReviewDecisionV2 {
 
 export interface WorkTaskDetailV2 {
   schema: 'work-graph.task-detail.v2';
+  completion_submission_available?: boolean;
   task: WorkTaskDetailHeadV2;
   runs: WorkRunV2[];
   steps: WorkStepV2[];

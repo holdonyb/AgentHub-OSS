@@ -215,4 +215,77 @@ describe('useRunOrchestration', () => {
       expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }),
     );
   });
+
+  it('replays the exact uncertain start while blocking other mutations', async () => {
+    mockedApiGet.mockImplementation(async (path) => {
+      if (path.endsWith('/control')) throw missingControl();
+      return readiness;
+    });
+    mockedApiPost.mockRejectedValueOnce(new TypeError('connection lost')).mockResolvedValueOnce(control);
+    const onBusyChange = vi.fn();
+    const { result } = renderHook(() => useRunOrchestration({ spaceId: 'space-1', run, enabled: true, writable: true, onBusyChange }));
+    await waitFor(() => expect(result.current.readiness).toEqual(readiness));
+    await act(async () => { await expect(result.current.start()).rejects.toThrow('connection lost'); });
+    expect(result.current.uncertain).toBe(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => { await expect(result.current.start()).rejects.toThrow('RUN_CONTROL_NOT_WRITABLE'); });
+    expect(mockedApiPost).toHaveBeenCalledTimes(1);
+    const original = mockedApiPost.mock.calls[0];
+    await act(async () => { await result.current.retryMutation(); });
+    expect(mockedApiPost.mock.calls[1]).toEqual(original);
+    expect(result.current.uncertain).toBe(false);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('prevents a double dispatch and ignores a late response after changing scope', async () => {
+    mockedApiGet.mockImplementation(async (path) => path.endsWith('/control') ? control : readiness);
+    let resolve!: (value: WorkRunDispatchV1) => void;
+    mockedApiPost.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const onChanged = vi.fn();
+    const { result, rerender } = renderHook(({ spaceId }) => useRunOrchestration({ spaceId, run, enabled: true, writable: true, onChanged }), { initialProps: { spaceId: 'space-1' } });
+    await waitFor(() => expect(result.current.control).toEqual(control));
+    let first!: Promise<void>;
+    await act(async () => {
+      first = result.current.dispatch();
+      await expect(result.current.dispatch()).rejects.toThrow('RUN_CONTROL_NOT_WRITABLE');
+    });
+    expect(mockedApiPost).toHaveBeenCalledTimes(1);
+    rerender({ spaceId: 'space-2' });
+    await act(async () => { resolve(dispatchResult); await first; });
+    expect(result.current.lastDispatch).toBeNull();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(result.current.activeAction).toBeNull();
+  });
+
+  it('retains uncertain dispatch across denied retry until access is rechecked', async () => {
+    mockedApiGet.mockImplementation(async (path) => path.endsWith('/control') ? control : readiness);
+    mockedApiPost.mockRejectedValueOnce(new TypeError('offline')).mockRejectedValueOnce(new AgentHubApiError({ status: 403, code: 'DENIED', message: 'denied' })).mockResolvedValueOnce(dispatchResult);
+    const { result } = renderHook(() => useRunOrchestration({ spaceId: 'space-1', run, enabled: true, writable: true }));
+    await waitFor(() => expect(result.current.control).toEqual(control));
+    await act(async () => { await expect(result.current.dispatch()).rejects.toThrow(); });
+    const original = mockedApiPost.mock.calls[0];
+    await act(async () => { await expect(result.current.retryMutation()).rejects.toThrow(); });
+    expect(result.current.uncertain).toBe(true);
+    expect(result.current.control).toBeNull();
+    await act(async () => { await expect(result.current.retryMutation()).rejects.toThrow('RUN_CONTROL_NOT_WRITABLE'); });
+    expect(mockedApiPost).toHaveBeenCalledTimes(2);
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.control).toEqual(control));
+    await act(async () => { await result.current.retryMutation(); });
+    expect(mockedApiPost.mock.calls[2]).toEqual(original);
+    expect(result.current.lastDispatch).toEqual(dispatchResult);
+  });
+
+  it('does not resolve an uncertain action with a success response for another Run', async () => {
+    mockedApiGet.mockImplementation(async (path) => path.endsWith('/control') ? control : readiness);
+    mockedApiPost.mockResolvedValueOnce({ ...dispatchResult, run_id: 'other-run' }).mockResolvedValueOnce(dispatchResult);
+    const { result } = renderHook(() => useRunOrchestration({ spaceId: 'space-1', run, enabled: true, writable: true }));
+    await waitFor(() => expect(result.current.control).toEqual(control));
+    await act(async () => { await expect(result.current.dispatch()).rejects.toThrow('RUN_CONTROL_RESULT_UNCONFIRMED'); });
+    expect(result.current.uncertain).toBe(true);
+    expect(result.current.lastDispatch).toBeNull();
+    await act(async () => { await result.current.retryMutation(); });
+    expect(mockedApiPost.mock.calls[1]).toEqual(mockedApiPost.mock.calls[0]);
+    expect(result.current.uncertain).toBe(false);
+  });
 });

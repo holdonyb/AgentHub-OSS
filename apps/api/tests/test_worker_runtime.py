@@ -107,7 +107,7 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
             "status": "online",
             "reachable_backends": ["codex"],
             "workspace_roots": ["E:/work"],
-            "capabilities": {"codex": True, "claude": False},
+            "capabilities": {"codex": True, "claude": False, "work_execution_workspace_controls_v1": True},
             "active_job_ids": [],
         }
     ]
@@ -133,7 +133,7 @@ def test_worker_advertises_runtime_events_flat_capability_and_requires_server_op
 
     runtime.heartbeat_once()
 
-    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "runtime_events_v1": True}
+    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "runtime_events_v1": True, "work_execution_workspace_controls_v1": True}
     assert client.heartbeats[-1]["reachable_backends"] == ["codex"]
     assert runtime.runtime_fabric_enabled is False
     runtime.shutdown()

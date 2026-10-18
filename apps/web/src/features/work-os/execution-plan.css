@@ -1,0 +1,45 @@
+.execution-plan-dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); padding: 0; overflow: hidden; color: var(--ah-text); background: var(--ah-bg-elevated); border: 1px solid var(--ah-border); border-radius: 18px; box-shadow: 0 24px 96px rgb(0 0 0 / 40%); }
+.execution-plan-dialog::backdrop { background: rgb(3 9 18 / 70%); backdrop-filter: blur(4px); }
+.execution-plan-dialog form { display: flex; flex-direction: column; max-height: calc(100dvh - 48px); }
+.execution-plan-dialog header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 26px 28px 20px; }
+.execution-plan-eyebrow { display: flex; align-items: center; gap: 8px; color: var(--ah-accent); font-size: 12px; font-weight: 650; }
+.execution-plan-eyebrow svg, .execution-plan-add svg { width: 17px; height: 17px; }
+.execution-plan-dialog h2 { margin: 10px 0 8px; font-size: 25px; letter-spacing: -0.03em; }
+.execution-plan-dialog header p, .execution-plan-help { margin: 0; color: var(--ah-muted-strong); font-size: 13px; line-height: 1.65; }
+.execution-plan-close { flex-shrink: 0; display: grid; place-items: center; width: 44px; height: 44px; color: var(--ah-muted-strong); background: transparent; border: 0; border-radius: 9px; }
+.execution-plan-close svg { width: 20px; height: 20px; }
+.execution-plan-body { min-height: 0; overflow-y: auto; display: grid; gap: 18px; padding: 0 28px 24px; }
+.execution-plan-work { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.execution-plan-body fieldset { min-width: 0; margin: 0; padding: 18px; display: grid; gap: 14px; border: 1px solid var(--ah-border); border-radius: 10px; }
+.execution-plan-body legend { padding: 0 7px; font-size: 13px; font-weight: 650; }
+.execution-plan-body label { min-width: 0; display: grid; gap: 7px; font-size: 13px; font-weight: 600; }
+.execution-plan-body input, .execution-plan-body select, .execution-plan-body textarea { min-width: 0; width: 100%; box-sizing: border-box; min-height: 44px; padding: 10px 11px; color: var(--ah-text); background: var(--ah-surface-soft); border: 1px solid var(--ah-border); border-radius: 8px; font: inherit; font-weight: 400; line-height: 1.6; }
+.execution-plan-body textarea { resize: vertical; }
+.execution-plan-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.execution-plan-dialog button { cursor: pointer; }
+.execution-plan-add, .execution-plan-body > button { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 14px; color: var(--ah-text); background: var(--ah-surface-soft); border: 1px solid var(--ah-border); border-radius: 8px; }
+.execution-plan-remove { justify-self: end; min-height: 36px; padding: 5px 10px; color: var(--ah-muted-strong); border: 0; background: transparent; }
+.execution-plan-dialog :focus-visible { outline: 2px solid var(--ah-accent); outline-offset: 3px; }
+.execution-plan-dialog button:disabled, .execution-plan-dialog fieldset:disabled { opacity: .6; cursor: not-allowed; }
+.execution-plan-dialog footer { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 28px; border-top: 1px solid var(--ah-border-soft); }
+.execution-plan-dialog footer > span { color: var(--ah-muted-strong); font-size: 12px; }
+.execution-plan-save { min-height: 44px; padding: 10px 18px; border: 1px solid transparent; border-radius: 9px; color: #071322; background: var(--ah-accent); font-size: 13px; font-weight: 750; white-space: nowrap; }
+.execution-plan-error { margin: 0; padding: 12px 14px; font-size: 13px; line-height: 1.65; color: var(--ah-status-failed); background: var(--ah-status-failed-bg); border-radius: 8px; }
+.work-os-plan-entry { margin: 0 24px 16px; }
+.work-os-plan-entry button { padding: 10px 16px; border: 1px solid var(--ah-border); border-radius: 10px; background: var(--ah-surface); color: var(--ah-text); cursor: pointer; }
+.work-os-plan-entry button:disabled { opacity: .5; cursor: default; }
+.execution-plan-existing { margin: 0; padding-left: 24px; }
+.execution-plan-existing li { padding: 8px 0 14px 6px; overflow-wrap: anywhere; }
+.execution-plan-existing li > span { display: block; margin-top: 5px; color: var(--ah-muted-strong); font-size: 12px; }
+.execution-plan-existing p { white-space: pre-wrap; font-size: 14px; line-height: 1.65; }
+.execution-plan-existing small { display: block; color: var(--ah-muted-strong); line-height: 1.6; }
+@media (max-width: 600px) {
+  .execution-plan-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); border-radius: 14px; }
+  .execution-plan-dialog form { max-height: calc(100dvh - 16px); }
+  .execution-plan-dialog header { padding: 20px 18px 18px; }
+  .execution-plan-body { padding: 0 18px 20px; }
+  .execution-plan-body fieldset { padding: 12px; }
+  .execution-plan-row { grid-template-columns: minmax(0, 1fr); }
+  .execution-plan-body input, .execution-plan-body select, .execution-plan-body textarea { font-size: 16px; }
+  .execution-plan-dialog footer { padding: 14px 18px max(14px, env(safe-area-inset-bottom)); }
+}

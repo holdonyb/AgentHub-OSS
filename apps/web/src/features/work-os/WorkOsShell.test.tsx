@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { AgentHubApiError } from '@agenthub/client-core';
 import type {
   WorkInboxV2,
   WorkRunControlV1,
@@ -62,7 +63,7 @@ describe('Work creation entry', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Create Work' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(state.retryInbox).toHaveBeenCalledWith('new-work');
-    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work' });
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work', freezeSelection: false });
   });
 
   it('offers a first Work action in the mobile empty queue only when writes are enabled', () => {
@@ -219,7 +220,7 @@ const readyRun: WorkRunReadinessV1 = {
 function runOrchestrationState(overrides: Partial<RunOrchestrationState> = {}): RunOrchestrationState {
   return {
     control: null, readiness: null, lastDispatch: null, loading: false, error: null,
-    activeAction: null, actionError: null, retry: vi.fn(), start: vi.fn().mockResolvedValue(undefined),
+    activeAction: null, actionError: null, uncertain: false, retryMutation: vi.fn().mockResolvedValue(undefined), retry: vi.fn(), start: vi.fn().mockResolvedValue(undefined),
     pause: vi.fn().mockResolvedValue(undefined), resume: vi.fn().mockResolvedValue(undefined),
     cancel: vi.fn().mockResolvedValue(undefined), dispatch: vi.fn().mockResolvedValue(undefined),
     updateBudget: vi.fn().mockResolvedValue(undefined),
@@ -257,10 +258,86 @@ describe('WorkOsShell', () => {
     expect(screen.getByRole('heading', { name: 'Freeze release plan' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Needs attention/ }));
-    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'needs_attention' });
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'needs_attention', freezeSelection: false });
 
     fireEvent.click(screen.getByRole('button', { name: 'Sessions' }));
     expect(onOpenSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides private Work content after access loss while preserving the exact pending plan save', async () => {
+    const detail = workDetail();
+    detail.task.current_run_id = null;
+    detail.task.execution_state = 'not_started';
+    detail.task.review_state = 'not_requested';
+    detail.task.attention_state = 'none';
+    detail.runs = []; detail.steps = []; detail.dependencies = []; detail.executions = [];
+    detail.checkpoints = []; detail.handoffs = []; detail.evidence = []; detail.reviews = [];
+    const state = dataState({ detail });
+    mockedUseWorkOs.mockReturnValue(state);
+    const post = vi.mocked(apiPost).mockReset();
+    post.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({
+      schema: 'work-graph.run.v2', run_id: 'saved-run', version: 3,
+      topology_revision: 1, state: 'active', revision: 1,
+      predecessor_run_id: null, step_id: null, dependency_id: null,
+    });
+    const onBusyChange = vi.fn();
+    const props = {
+      spaceId: 'space-1', spaceName: 'Team', locale: 'en-US' as const,
+      workGraphWritable: true, orchestrationEnabled: true, orchestrationWritable: true,
+      csrfToken: 'csrf', onBusyChange,
+    };
+    const { rerender } = render(<WorkOsShell {...props} />);
+    const privateHeading = screen.getByRole('heading', { name: detail.task.title });
+    fireEvent.click(screen.getByRole('button', { name: 'Create execution plan' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save plan' }));
+    await within(dialog).findByRole('button', { name: 'Retry save' });
+    const originalRequest = post.mock.calls[0];
+    expect(originalRequest).toEqual([
+      '/api/work-graph/v2/tasks/work-1/execution-plan',
+      expect.objectContaining({ mutation_id: expect.any(String), expected_task_version: 4 }),
+      'csrf', { headers: { 'X-AgentHub-Space': 'space-1' } },
+    ]);
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work', freezeSelection: true });
+
+    mockedUseWorkOs.mockReturnValue({
+      ...state, detail: null, retainedDetail: detail,
+      detailError: new AgentHubApiError({ message: 'Access denied', status: 403, code: 'ACCESS_UNAVAILABLE' }),
+    });
+    rerender(<WorkOsShell {...props} />);
+
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(within(dialog).getByRole('heading', { name: 'Work access is unavailable' })).toBeVisible();
+    expect(within(dialog).queryByLabelText('Title')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(detail.task.title)).not.toBeInTheDocument();
+    expect(privateHeading).toBeInTheDocument();
+    expect(privateHeading).not.toBeVisible();
+    expect(screen.queryByRole('heading', { name: detail.task.title })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Repair stale lease/ })).not.toBeInTheDocument();
+    for (const node of screen.getAllByText(detail.task.brief_markdown)) expect(node).not.toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Close' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Agent Pool' })).toBeDisabled();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    expect(post).toHaveBeenCalledOnce();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recheck Work access' }));
+    expect(state.retryDetail).toHaveBeenCalledOnce();
+    expect(state.retryInbox).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledOnce();
+    mockedUseWorkOs.mockReturnValue({ ...state, retainedDetail: detail });
+    rerender(<WorkOsShell {...props} />);
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(privateHeading).toBeVisible();
+    expect(within(dialog).getByLabelText('Title')).toHaveValue(detail.task.title);
+    expect(within(dialog).getByLabelText('Title')).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry save' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1]).toEqual(originalRequest);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work', freezeSelection: false });
   });
 
   it('shares Step selection and command impact between Canvas and Inspector', () => {

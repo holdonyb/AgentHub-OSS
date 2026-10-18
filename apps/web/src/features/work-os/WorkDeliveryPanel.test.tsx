@@ -153,6 +153,38 @@ describe('WorkDeliveryPanel', () => {
     expect(screen.getByLabelText('Review notes')).toHaveValue('Validated the reproduction and fix.');
   });
 
+  it('submits verified delivery with exact snapshot and replays a lost response', async () => {
+    const detail = fixture();
+    detail.current_proposal = null;
+    detail.completion_submission_available = true;
+    detail.task.review_state = 'not_requested';
+    post.mockRejectedValueOnce(new TypeError('response lost')).mockResolvedValueOnce({ proposal_id: 'proposal1' });
+    const { onChanged } = setup(detail);
+    fireEvent.change(screen.getByLabelText('Delivery note'), { target: { value: 'Checked the returned report.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit delivery' }));
+    await screen.findByRole('alert');
+    expect(post.mock.calls[0]).toEqual(['/api/work-graph/v2/completion-proposals', {
+      mutation_id: expect.any(String), run_id: 'run1', expected_task_version: 7,
+      expected_run_revision: 3, artifact_evidence_ids: ['e1'], note_markdown: 'Checked the returned report.',
+    }, 'csrf', { headers: { 'X-AgentHub-Space': 's1' } }]);
+    const original = post.mock.calls[0];
+    fireEvent.click(screen.getByRole('button', { name: /Retry/ }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(post.mock.calls[1]).toEqual(original);
+    expect(screen.getByText('Delivery submitted. Review it for final acceptance.')).toBeInTheDocument();
+  });
+
+  it('requires server eligibility and verified criteria before submitting delivery', () => {
+    const detail = fixture(false);
+    detail.completion_submission_available = true;
+    const { rerender, props } = setup(detail);
+    expect(screen.getByRole('button', { name: 'Submit delivery' })).toBeDisabled();
+    delete detail.completion_submission_available;
+    rerender(<WorkDeliveryPanel {...props} detail={structuredClone(detail)} />);
+    expect(screen.queryByRole('button', { name: 'Submit delivery' })).not.toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('requires a request-changes reason and sends it to the successor Run endpoint', async () => {
     post.mockResolvedValue({ review_decision_id: 'd1', review_state: 'changes_requested', successor_run_id: 'run2' });
     const { onChanged } = setup();

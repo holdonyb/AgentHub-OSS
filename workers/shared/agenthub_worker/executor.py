@@ -1042,6 +1042,9 @@ def _supports_psmux_interactive_bridge() -> bool:
 
 
 def _resolve_claude_interactive_bridge(payload: dict[str, Any]) -> str:
+    envelope = payload.get("work_execution")
+    if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+        return ""
     mode = _claude_interactive_bridge_mode(payload)
     if mode in {"", "compatibility", "none"}:
         return ""
@@ -1936,6 +1939,7 @@ def _run_backend_command(
     *,
     output_file: str | None = None,
     env: dict[str, str] | None = None,
+    require_terminal_output: bool = False,
 ) -> str:
     executable = resolve_codex_executable() if args[0] == "codex" else shutil.which(args[0])
     if executable is None:
@@ -1971,6 +1975,15 @@ def _run_backend_command(
         raise RuntimeError(_format_backend_failure(args[0], completed.returncode, output, captured_file_output))
     if _looks_like_backend_auth_error(output or captured_file_output):
         raise RuntimeError(_format_backend_failure(args[0], completed.returncode, output, captured_file_output))
+    if require_terminal_output:
+        # Codex's output file is its final assistant message; Claude print mode
+        # returns that message on stdout. Diagnostics alone are not a delivery.
+        terminal_output = captured_file_output if args[0] == "codex" else (stdout or "").strip()
+        if not terminal_output:
+            raise RuntimeError("Work execution completed without a terminal assistant report")
+        if len(terminal_output.encode("utf-8")) > 1024 * 1024:
+            raise RuntimeError("Work terminal assistant report exceeds the 1 MiB evidence limit")
+        return terminal_output
     return captured_file_output or output or "已送达后端 CLI，等待 transcript 同步"
 
 
@@ -2612,6 +2625,12 @@ def _execute_session_input_cli(job: dict[str, Any], payload: dict[str, Any], sec
         process_env = _backend_process_env(job, secret_env)
         if payload.get("dry_run"):
             return f"dry_run: {_format_command(args)}"
+        envelope = payload.get("work_execution")
+        if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+            return _run_backend_command(
+                args, workspace_root, timeout_seconds, output_file=output_file,
+                env=process_env, require_terminal_output=True,
+            )
         run_backend = _run_codex_command_with_capacity_fallback if backend == "codex" else _run_backend_command
         if process_env:
             return run_backend(
@@ -2623,6 +2642,11 @@ def _execute_session_input_cli(job: dict[str, Any], payload: dict[str, Any], sec
             )
         return run_backend(args, workspace_root, timeout_seconds, output_file=output_file)
     except RuntimeError as exc:
+        envelope = payload.get("work_execution")
+        if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+            # A context-full fallback forks a new conversation. Work evidence must
+            # remain bound to the leased runtime, so fail rather than silently fork.
+            raise
         if backend == "codex" and _is_codex_context_full_error(str(exc)):
             if output_file:
                 Path(output_file).write_text("", encoding="utf-8")
@@ -2721,6 +2745,30 @@ def execute_job(
     if kind == "session_input":
         backend = str(job.get("backend") or "").lower()
         secret_env = _resolve_job_secrets(client, job, payload)
+        envelope = payload.get("work_execution")
+        if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+            ceiling = envelope.get("authority_ceiling")
+            controls = _controls(job)
+            if ceiling not in {"read_workspace", "write_workspace"}:
+                raise ValueError("Work authority is not supported by this worker")
+            expected_controls: dict[str, Any]
+            if backend == "codex":
+                expected_controls = {
+                    "yolo": False, "approval_mode": "never",
+                    "sandbox_mode": "read-only" if ceiling == "read_workspace" else "workspace-write",
+                }
+            elif backend == "claude":
+                expected_controls = {
+                    "yolo": False, "interaction_bridge": "none",
+                    "permission_mode": "plan" if ceiling == "read_workspace" else "acceptEdits",
+                }
+            else:
+                raise ValueError("Work workspace controls are unsupported for this provider")
+            if controls != expected_controls:
+                raise ValueError("Work runtime controls do not match the leased authority")
+            # Native owner bridges and pre-existing interactive sessions can carry
+            # different permissions. Strict Work jobs use a fresh controlled CLI.
+            return _execute_session_input_cli(job, payload, secret_env)
         native_turn_mode = str(payload.get("native_turn_mode") or "").strip().lower()
         if backend == "codex" and native_turn_mode == "default":
             timeout_seconds = _job_timeout_seconds(payload)

@@ -39,6 +39,7 @@ import { pickLocale, type LocaleCode } from '../../i18n';
 import { WorkCanvas } from './WorkCanvas';
 import { CreateWorkDialog } from './CreateWorkDialog';
 import { WorkContractSummary } from './WorkContractSummary';
+import { ExecutionPlanDialog } from './ExecutionPlanDialog';
 import { AgentPoolPanel } from './AgentPoolPanel';
 import { WorkDeliveryPanel } from './WorkDeliveryPanel';
 import { attentionLabel, orderSteps, shortHash } from './workOsModel';
@@ -296,6 +297,8 @@ function assignmentReason(code: string, locale: LocaleCode) {
   if (code === 'source_lease_inactive') return pickLocale(locale, '当前租约已失效，请刷新', 'Current lease is no longer active', '目前租約已失效，請重新整理');
   if (code === 'no_eligible_agent') return pickLocale(locale, '没有符合条件的 Agent', 'No eligible Agent', '沒有符合條件的 Agent');
   if (code === 'authority_exceeded') return pickLocale(locale, '授权范围不足', 'Authority ceiling is too low', '授權範圍不足');
+  if (code === 'provider_controls_unsupported') return pickLocale(locale, '此工具尚不支持计划要求的工作区权限', 'This tool does not support the required workspace controls', '此工具尚不支援計畫要求的工作區權限');
+  if (code === 'worker_controls_unsupported') return pickLocale(locale, '请更新此 Worker，以支持计划要求的工作区权限', 'Update this Worker to support the required workspace controls', '請更新此 Worker，以支援計畫要求的工作區權限');
   if (code === 'retry_requires_handoff') return pickLocale(locale, '再次执行前需要确认交接', 'An acknowledged Handoff is required before retry', '再次執行前需要確認交接');
   if (code === 'budget_exhausted') return pickLocale(locale, 'Run 预算已用尽，需要授权用户调整后才能继续', 'Run budget is exhausted and must be adjusted by an authorized user', 'Run 預算已用盡，需要授權使用者調整後才能繼續');
   if (code.startsWith('missing_capability:')) return pickLocale(locale, `缺少能力：${code.slice(19)}`, `Missing capability: ${code.slice(19)}`, `缺少能力：${code.slice(19)}`);
@@ -329,7 +332,7 @@ function RunControlBar({
   const readyCount = readiness?.ready_step_ids.length ?? 0;
   const inProgressCount = readiness?.steps.filter((step) => step.status === 'in_progress').length ?? 0;
   const blockedCount = readiness?.steps.filter((step) => step.status === 'blocked').length ?? 0;
-  const busy = orchestration.activeAction !== null;
+  const busy = orchestration.activeAction !== null || Boolean(orchestration.uncertain);
   const reservedAttempts = control?.reserved_attempts ?? 0;
   const reservedCostUnits = control?.reserved_cost_units ?? 0;
   const attemptLimit = control?.max_attempts ?? null;
@@ -370,7 +373,7 @@ function RunControlBar({
     return (
       <section className="work-os-run-control is-error" role="alert">
         <CircleAlert aria-hidden="true" />
-        <span>{pickLocale(locale, '运行状态暂时不可用。刷新后再执行调度操作。', 'Run status is temporarily unavailable. Reload before scheduling.', '執行狀態暫時不可用。重新整理後再執行調度操作。')}</span>
+        <span>{orchestration.uncertain ? pickLocale(locale, '原操作结果仍未确认。恢复访问后重新载入，再重试同一次操作。', 'The original result is unconfirmed. Restore access and reload, then retry the same action.', '原操作結果仍未確認。恢復存取後重新整理，再重試同一次操作。') : pickLocale(locale, '运行状态暂时不可用。刷新后再执行调度操作。', 'Run status is temporarily unavailable. Reload before scheduling.', '執行狀態暫時不可用。重新整理後再執行調度操作。')}</span>
         <button type="button" onClick={orchestration.retry}>{pickLocale(locale, '重新载入', 'Reload', '重新載入')}</button>
       </section>
     );
@@ -454,7 +457,10 @@ function RunControlBar({
           ))}
         </div>
       ) : null}
-      {orchestration.actionError ? <p className="work-os-run-control__error" role="alert">{pickLocale(locale, '操作未执行，运行状态可能已经变化。请刷新后重试。', 'The action was not applied because Run state may have changed. Reload and try again.', '操作未執行，執行狀態可能已變更。請重新整理後重試。')}</p> : null}
+      {orchestration.actionError ? <p className="work-os-run-control__error" role="alert">{orchestration.uncertain
+        ? pickLocale(locale, '操作结果尚未确认。重试会继续原操作。', 'The result is unconfirmed. Retry continues the original action.', '操作結果尚未確認。重試會繼續原操作。')
+        : pickLocale(locale, '未能完成操作。请检查最新运行状态后重试。', 'Unable to complete the action. Check the latest Run state and try again.', '未能完成操作。請檢查最新執行狀態後重試。')}</p> : null}
+      {orchestration.uncertain ? <button type="button" disabled={!writable || orchestration.loading || orchestration.activeAction !== null} onClick={() => invoke(orchestration.retryMutation)}>{pickLocale(locale, '重试同一次操作', 'Retry same action', '重試同一次操作')}</button> : null}
       {editBudget && control ? (
         <div className="work-os-run-cancel is-budget" role="dialog" aria-modal="true" aria-labelledby="work-os-budget-title" aria-describedby="work-os-budget-description">
           <div>
@@ -707,7 +713,11 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   const [showAgentPool, setShowAgentPool] = useState(false);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
   const [poolBusy, setPoolBusy] = useState(false);
-  const navigationLocked = deliveryBusy || poolBusy;
+  const [runBusy, setRunBusy] = useState(false);
+  const [planBusy, setPlanBusy] = useState(false);
+  const [planningTaskId, setPlanningTaskId] = useState<string | null>(null);
+  useEffect(() => { setPlanningTaskId(null); }, [spaceId]);
+  const navigationLocked = deliveryBusy || poolBusy || runBusy || planBusy;
   useEffect(() => { onBusyChange?.(navigationLocked); }, [navigationLocked, onBusyChange]);
   useEffect(() => () => { onBusyChange?.(false); }, [onBusyChange]);
   useEffect(() => {
@@ -721,7 +731,9 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [command, setCommand] = useState('');
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
-  const data = useWorkOs({ spaceId, lens });
+  const liveData = useWorkOs({ spaceId, lens, freezeSelection: navigationLocked });
+  const accessUnavailable = !liveData.detail && Boolean(liveData.retainedDetail);
+  const data = { ...liveData, detail: liveData.detail ?? liveData.retainedDetail ?? null };
   const compact = useCompactLayout(compactOverride);
   const contractOnly = Boolean(data.detail && !data.detail.steps.length
     && !data.detail.task.current_run_id && data.detail.task.execution_state === 'not_started');
@@ -747,9 +759,19 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
     run: selectedRun,
     csrfToken,
     enabled: orchestrationEnabled && !showAgentPool,
-    writable: orchestrationWritable,
+    writable: orchestrationWritable && !accessUnavailable && !deliveryBusy && !poolBusy && !planBusy,
     onChanged: handleRunChanged,
+    onBusyChange: setRunBusy,
   });
+  const hasActiveSteps = Boolean(data.detail?.steps.some((step) => step.execution_state === 'running' || step.execution_state === 'queued'));
+  useEffect(() => {
+    if (!hasActiveSteps || navigationLocked || showAgentPool) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      handleRunChanged(); runOrchestration.retry();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveSteps, navigationLocked, showAgentPool, handleRunChanged, runOrchestration.retry]);
   const orchestration = useStepOrchestration({
     spaceId,
     stepId: orchestrationEnabled && !showAgentPool ? selectedStepId : null,
@@ -778,8 +800,9 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   return (
     <div className={`work-os-shell${compact ? ' is-compact' : ''}${compact && mobilePane === 'list' ? ' is-mobile-list' : ''}${view === 'canvas' ? ' is-canvas-view' : ''}`}>
       {navigation}
-      <WorkQueue locale={locale} lens={lens} data={data} compact={compact} navigationLocked={navigationLocked} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
-      <main className="work-os-main">
+      <WorkQueue locale={locale} lens={lens} data={accessUnavailable ? { ...data, inbox: null, detail: null } : data} compact={compact} navigationLocked={navigationLocked} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
+      {accessUnavailable ? <main className="work-os-main"><div className="work-os-detail-state" role="alert"><CircleAlert /><strong>{pickLocale(locale, '暂时无法访问这项工作，原操作仍待确认。', 'Work access is unavailable. The original action is still pending confirmation.', '暫時無法存取這項工作，原操作仍待確認。')}</strong><button type="button" disabled={liveData.detailLoading} onClick={data.retryDetail}>{pickLocale(locale, '重新检查访问权限', 'Recheck Work access', '重新檢查存取權限')}</button></div></main> : null}
+      <main className="work-os-main" style={accessUnavailable ? { display: 'none' } : undefined}>
         <header className="work-os-topbar">
           {compact ? (
             <button
@@ -833,7 +856,8 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               <div><span>{data.inbox?.items.find((item) => item.task_head_id === data.detail?.task.task_head_id)?.project_name ?? pickLocale(locale, '项目', 'Project', '項目')}</span><h1>{data.detail.task.title}</h1></div>
               <span className={`work-os-status tone-${stateTone(data.detail.task.attention_state || data.detail.task.execution_state)}`}>{attentionLabel(data.detail.task, locale)}</span>
             </section>
-            {orchestrationEnabled && selectedRun ? <RunControlBar orchestration={runOrchestration} locale={locale} writable={orchestrationWritable && !navigationLocked && !data.detailLoading && !data.detailError} /> : null}
+            {workGraphWritable && orchestrationEnabled && (!data.detail.task.current_run_id || selectedRun?.state === 'draft') ? <div className="work-os-plan-entry"><button type="button" disabled={navigationLocked || data.detailLoading || Boolean(data.detailError)} onClick={() => setPlanningTaskId(data.detail!.task.task_head_id)}>{selectedRun?.state === 'draft' ? pickLocale(locale, '确认返工计划', 'Confirm rework plan', '確認返工計畫') : pickLocale(locale, '建立执行计划', 'Create execution plan', '建立執行計畫')}</button></div> : null}
+            {orchestrationEnabled && selectedRun?.state === 'active' ? <RunControlBar orchestration={runOrchestration} locale={locale} writable={orchestrationWritable && !deliveryBusy && !poolBusy && !planBusy && !data.detailLoading && !data.detailError} /> : null}
             <div className="work-os-tabs" role="tablist" aria-label={pickLocale(locale, '工作视图', 'Work views', '工作檢視')}>
               {(['overview', 'canvas', 'evidence'] as WorkView[]).map((item) => (
                 <button key={item} type="button" role="tab" aria-selected={view === item} onClick={() => setView(item)}>
@@ -845,7 +869,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               <section className="work-os-stage">
                 {view === 'overview' ? contractOnly ? <WorkContractSummary detail={data.detail} locale={locale} /> : <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
                 {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} /> : null}
-                <div hidden={view !== 'evidence'}><WorkDeliveryPanel key={`${spaceId}:${data.detail.task.task_head_id}`} detail={data.detail} spaceId={spaceId} locale={locale} csrfToken={csrfToken} writable={workGraphWritable && !data.detailLoading && !data.detailError} onChanged={handleRunChanged} onBusyChange={setDeliveryBusy} /></div>
+                <div hidden={view !== 'evidence'}><WorkDeliveryPanel key={`${spaceId}:${data.detail.task.task_head_id}`} detail={data.detail} spaceId={spaceId} locale={locale} csrfToken={csrfToken} writable={workGraphWritable && !accessUnavailable && !runBusy && !planBusy && !data.detailLoading && !data.detailError} onChanged={handleRunChanged} onBusyChange={setDeliveryBusy} /></div>
               </section>
               {!contractOnly ? <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable && !navigationLocked && !data.detailLoading && !data.detailError} /> : null}
             </div>
@@ -856,6 +880,13 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
           <div className="work-os-detail-state"><LayoutDashboard /><strong>{pickLocale(locale, '从队列中选择一项工作。', 'Select a Work item from the queue.', '從佇列中選擇一項工作。')}</strong><span>{pickLocale(locale, '目标、执行路径和证据会显示在这里。', 'Its objective, execution path, and evidence will appear here.', '目標、執行路徑和證據會顯示在這裡。')}</span></div>
         )}
       </main>
+      {planningTaskId === data.detail?.task.task_head_id ? <ExecutionPlanDialog
+        key={`${spaceId}:${planningTaskId}`} detail={data.detail} spaceId={spaceId} locale={locale} csrfToken={csrfToken}
+        writable={workGraphWritable && !accessUnavailable && !deliveryBusy && !poolBusy && !runBusy && !data.detailLoading && !data.detailError}
+        accessUnavailable={accessUnavailable}
+        onBusyChange={setPlanBusy} onClose={() => setPlanningTaskId(null)} onReload={handleRunChanged}
+        onSaved={() => { setPlanningTaskId(null); setView('overview'); handleRunChanged(); }}
+      /> : null}
       {workGraphWritable && creatingSpaceId === spaceId ? <CreateWorkDialog
         key={spaceId} spaceId={spaceId} locale={locale} csrfToken={csrfToken}
         onClose={() => setCreatingSpaceId(null)}

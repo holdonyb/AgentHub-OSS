@@ -8,6 +8,7 @@ from app.core.security import hash_token
 from app.core.settings_store import get_worker_runtime_defaults
 from app.core.spaces import ensure_default_space
 from app.models import Worker, WorkerEnrollment, utcnow
+from app.orchestration_service import WorkStepLeaseService
 from app.routers.internal import (
     _assert_worker_binding,
     _recover_orphaned_running_jobs,
@@ -143,6 +144,11 @@ def heartbeat_public(
     if payload.active_job_ids is not None:
         _recover_orphaned_running_jobs(db, worker.worker_id, worker.space_id, payload.active_job_ids)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
+    if payload.active_job_ids is not None and request.app.state.settings.orchestration_v1_api_enabled:
+        WorkStepLeaseService(db).renew_active_job_leases(
+            space_id=str(worker.space_id), worker_id=worker.worker_id,
+            active_job_ids=payload.active_job_ids,
+        )
     write_event(
         db,
         space_id=worker.space_id,

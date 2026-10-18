@@ -55,6 +55,30 @@ class OrchestrationServiceError(ValueError):
     """Stable, tenant-scoped orchestration failure."""
 
 
+def _workspace_execution_controls(provider: str, policy: object) -> dict[str, object]:
+    if not isinstance(policy, dict) or policy.get("enforce_workspace_controls") is not True:
+        return {}
+    ceiling = policy.get("ceiling")
+    if ceiling not in {"read_workspace", "write_workspace"}:
+        raise OrchestrationServiceError("STEP_LEASE_AUTHORITY_UNSUPPORTED")
+    if provider == "codex":
+        return {
+            "yolo": False, "approval_mode": "never",
+            "sandbox_mode": "read-only" if ceiling == "read_workspace" else "workspace-write",
+        }
+    if provider == "claude":
+        return {
+            "yolo": False, "interaction_bridge": "none",
+            "permission_mode": "plan" if ceiling == "read_workspace" else "acceptEdits",
+        }
+    raise OrchestrationServiceError("STEP_LEASE_PROVIDER_CONTROLS_UNSUPPORTED")
+
+
+def _worker_supports_workspace_controls(worker: Worker | None) -> bool:
+    capabilities = loads_json(worker.capabilities_json, {}) if worker is not None else {}
+    return isinstance(capabilities, dict) and capabilities.get("work_execution_workspace_controls_v1") is True
+
+
 @dataclass(frozen=True)
 class AcquireWorkStepLeaseCommand:
     mutation_id: str
@@ -1445,6 +1469,12 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
         if lease.state != "active" or lease.expires_at <= utcnow():
             raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
+        timeout = payload.get("timeout_seconds", get_settings().default_session_job_timeout_seconds)
+        if job.claimed_at is not None and (
+            type(timeout) is not int or timeout <= 0
+            or job.claimed_at + timedelta(seconds=timeout) <= utcnow()
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_TIMED_OUT")
         link = (
             self.db.query(WorkExecutionLink)
             .filter(
@@ -1524,6 +1554,33 @@ class WorkStepLeaseService:
             or step is None
         ):
             raise OrchestrationServiceError("STEP_LEASE_AGENT_UNAVAILABLE")
+        head = self.db.query(WorkTaskHead).filter(
+            WorkTaskHead.space_id == space_id,
+            WorkTaskHead.task_head_id == run.task_head_id,
+            WorkTaskHead.current_run_id == run.run_id,
+        ).one_or_none()
+        latest_attempt = self.db.query(func.max(WorkExecutionLink.attempt_number)).filter(
+            WorkExecutionLink.space_id == space_id,
+            WorkExecutionLink.step_id == lease.step_id,
+        ).scalar()
+        if run.state != "active" or head is None:
+            raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
+        if latest_attempt != lease.attempt_number or execution.task_id != run.task_id:
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        policy = loads_json(step.authority_policy_json, {})
+        expected_controls = _workspace_execution_controls(profile.provider, policy)
+        if expected_controls and not _worker_supports_workspace_controls(
+            self.db.query(Worker).filter(
+                Worker.space_id == space_id, Worker.worker_id == worker_id,
+            ).one_or_none()
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
+        if expected_controls and (
+            envelope.get("enforce_workspace_controls") is not True
+            or envelope.get("authority_ceiling") != policy.get("ceiling")
+            or payload.get("controls") != expected_controls
+        ):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
         self._require_authorization(
             space_id=space_id,
             profile=profile,
@@ -1545,6 +1602,78 @@ class WorkStepLeaseService:
             ),
         )
         return lease
+
+    def renew_active_job_leases(
+        self, *, space_id: str, worker_id: str, active_job_ids: list[str],
+    ) -> int:
+        """Extend only live reported attempts; a heartbeat never revives a fence."""
+        now = utcnow()
+        worker = self.db.query(Worker).filter(
+            Worker.space_id == space_id, Worker.worker_id == worker_id,
+        ).one_or_none()
+        if (
+            worker is None or worker.status != "online"
+            or worker.last_heartbeat_at is None
+            or worker.last_heartbeat_at <= now - timedelta(seconds=get_settings().heartbeat_offline_seconds)
+        ):
+            return 0
+        # Runtime concurrency is capped at 32. Bound untrusted heartbeat work too.
+        reported_ids = sorted(set(active_job_ids))[:64]
+        if not reported_ids:
+            return 0
+        jobs = self.db.query(Job).filter(
+            Job.space_id == space_id, Job.worker_id == worker_id,
+            Job.job_id.in_(reported_ids), Job.status == "running",
+            Job.claimed_at.is_not(None),
+        ).all()
+        renewed = 0
+        for job in jobs:
+            payload = loads_json(job.payload_json, {})
+            if not isinstance(payload, dict) or "work_execution" not in payload:
+                continue
+            try:
+                lease = self.validate_job_lease(space_id=space_id, worker_id=worker_id, job=job)
+            except OrchestrationServiceError:
+                continue
+            if lease is None:
+                continue
+            step = self.db.query(WorkStep).filter(
+                WorkStep.space_id == space_id, WorkStep.step_id == lease.step_id,
+            ).one()
+            control = self.db.query(WorkRunControl).filter(
+                WorkRunControl.space_id == space_id, WorkRunControl.run_id == lease.run_id,
+            ).one_or_none()
+            if step.execution_state not in {"queued", "running", "blocked"} or (
+                control is not None and control.state == "cancelled"
+            ):
+                continue
+            timeout = payload.get("timeout_seconds", get_settings().default_session_job_timeout_seconds)
+            if type(timeout) is not int or timeout <= 0:
+                continue
+            assert job.claimed_at is not None
+            deadline = job.claimed_at + timedelta(seconds=timeout)
+            expires_at = min(deadline, now + timedelta(seconds=max(300, worker.heartbeat_interval_seconds * 3)))
+            if expires_at <= now or (
+                expires_at <= lease.expires_at and lease.expires_at <= deadline
+            ):
+                continue
+            # Compare the active version so a concurrent revocation cannot be
+            # overwritten by a renewal computed from an older read.
+            changed = self.db.query(WorkStepLease).filter(
+                WorkStepLease.space_id == space_id,
+                WorkStepLease.lease_id == lease.lease_id,
+                WorkStepLease.state == "active", WorkStepLease.version == lease.version,
+                WorkStepLease.expires_at > now,
+            ).update({
+                WorkStepLease.expires_at: expires_at,
+                WorkStepLease.version: WorkStepLease.version + 1,
+                WorkStepLease.updated_at: now,
+            }, synchronize_session=False)
+            if changed:
+                self.db.expire(lease)
+                renewed += 1
+        self.db.flush()
+        return renewed
 
     def release_job_lease(
         self,
@@ -2000,6 +2129,7 @@ class WorkStepLeaseService:
         )
         if profile is None or profile.status != "ready":
             raise OrchestrationServiceError("STEP_LEASE_AGENT_UNAVAILABLE")
+        execution_controls = _workspace_execution_controls(profile.provider, loads_json(step.authority_policy_json, {}))
         profile_roles = set(loads_json(profile.allowed_roles_json, []))
         profile_capabilities = set(loads_json(profile.capabilities_json, []))
         required_capabilities = set(loads_json(step.required_capabilities_json, []))
@@ -2025,6 +2155,8 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_RUNTIME_FENCED")
         if worker is None or runtime.owner_worker_id != command.worker_id:
             raise OrchestrationServiceError("STEP_LEASE_WORKER_MISMATCH")
+        if execution_controls and not _worker_supports_workspace_controls(worker):
+            raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
         if worker.status != "online":
             raise OrchestrationServiceError("STEP_LEASE_WORKER_UNAVAILABLE")
         selector = loads_json(profile.worker_selector_json, {})
@@ -2238,12 +2370,20 @@ class WorkStepLeaseService:
             and run_control.reserved_attempts >= run_control.max_attempts
         ):
             return None, ("budget_exhausted",)
-        reachable_worker_ids = [
-            worker_id
-            for (worker_id,) in self.db.query(Worker.worker_id)
+        reachable_workers = (
+            self.db.query(Worker)
             .filter(Worker.space_id == space_id, Worker.status == "online")
             .order_by(Worker.worker_id.asc())
             .all()
+        )
+        policy = loads_json(step.authority_policy_json, {})
+        strict_controls = isinstance(policy, dict) and policy.get("enforce_workspace_controls") is True
+        unsupported_workers = strict_controls and any(
+            not _worker_supports_workspace_controls(worker) for worker in reachable_workers
+        )
+        reachable_worker_ids = [
+            worker.worker_id for worker in reachable_workers
+            if not strict_controls or _worker_supports_workspace_controls(worker)
         ]
         explanation = AgentPoolService(self.db).explain_project_assignment(
             space_id=space_id,
@@ -2261,7 +2401,7 @@ class WorkStepLeaseService:
             .filter(AgentProfile.space_id == space_id)
             .all()
         }
-        rejected_reasons: list[str] = []
+        rejected_reasons: list[str] = ["worker_controls_unsupported"] if unsupported_workers else []
 
         def reject(reason: str) -> None:
             if reason not in rejected_reasons:
@@ -2275,6 +2415,11 @@ class WorkStepLeaseService:
             profile = profiles.get(explained.profile_id)
             if profile is None:
                 reject("profile_unavailable")
+                continue
+            try:
+                _workspace_execution_controls(profile.provider, loads_json(step.authority_policy_json, {}))
+            except OrchestrationServiceError:
+                reject("provider_controls_unsupported")
                 continue
             if (
                 run_control is not None
@@ -2608,6 +2753,13 @@ class WorkStepLeaseService:
             "handoff_id": lease.handoff_id,
             "handoff_sha256": lease.handoff_sha256,
         }
+        policy = loads_json(step.authority_policy_json, {})
+        execution_controls = _workspace_execution_controls(profile.provider, policy)
+        if execution_controls:
+            execution_envelope.update({
+                "enforce_workspace_controls": True,
+                "authority_ceiling": policy["ceiling"],
+            })
         job = Job(
             space_id=space_id,
             kind="session_input",
@@ -2623,7 +2775,7 @@ class WorkStepLeaseService:
                     "task_id": task.task_id,
                     "prompt": prompt,
                     "title": step.title,
-                    "controls": {},
+                    "controls": execution_controls,
                     "work_execution": execution_envelope,
                     "namespace": task.namespace or "default",
                     "start_mode": "resume",

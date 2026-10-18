@@ -74,6 +74,112 @@ function deferred<T>() {
 describe('useWorkOs', () => {
   beforeEach(() => { mockedApiGet.mockReset(); });
 
+  it('freezes selection when an already pending inbox refresh removes the selected Work', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['a', 'b']) : detail(url.split('/').at(-1)!));
+    const { result, rerender } = renderHook(({ frozen }) => useWorkOs({ spaceId: 'alpha', lens: 'my_work', freezeSelection: frozen }), { initialProps: { frozen: false } });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    const refresh = deferred<WorkInboxV2>();
+    mockedApiGet.mockReturnValueOnce(refresh.promise);
+    act(() => result.current.retryInbox());
+    rerender({ frozen: true });
+    await act(async () => refresh.resolve(inbox('alpha', ['b'])));
+    expect(result.current.selectedTaskHeadId).toBe('a');
+    expect(result.current.detail?.task.task_head_id).toBe('a');
+    act(() => result.current.selectWork('b'));
+    expect(result.current.selectedTaskHeadId).toBe('a');
+    rerender({ frozen: false });
+    await waitFor(() => expect(result.current.selectedTaskHeadId).toBe('b'));
+    expect(result.current.retainedDetail).toBeNull();
+  });
+
+  it.each([401, 403, 404])('hides private detail after a late %i without losing pending-mutation identity', async (status) => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['a']) : detail('a'));
+    const { result, rerender } = renderHook(({ frozen }) => useWorkOs({ spaceId: 'alpha', lens: 'my_work', freezeSelection: frozen }), { initialProps: { frozen: false } });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    const snapshot = result.current.detail;
+    const refresh = deferred<WorkTaskDetailV2>();
+    mockedApiGet.mockReturnValueOnce(refresh.promise);
+    act(() => result.current.retryDetail());
+    rerender({ frozen: true });
+    await act(async () => refresh.reject({ status }));
+    expect(result.current.detail).toBeNull();
+    expect(result.current.selectedTaskHeadId).toBe('a');
+    expect(result.current.retainedDetail).toBe(snapshot);
+    expect(result.current.detailError).toBeInstanceOf(Error);
+    rerender({ frozen: false });
+    expect(result.current.retainedDetail).toBeNull();
+    expect(result.current.detail).toBeNull();
+  });
+
+  it('keeps the original Run identity during a pending mutation and applies the refreshed Run after resolution', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['a']) : detail('a'));
+    const { result, rerender } = renderHook(({ frozen }) => useWorkOs({ spaceId: 'alpha', lens: 'my_work', freezeSelection: frozen }), { initialProps: { frozen: false } });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    const snapshot = result.current.detail;
+    rerender({ frozen: true });
+    const changed = detail('a'); changed.task.current_run_id = 'a-new-run';
+    mockedApiGet.mockResolvedValueOnce(changed);
+    act(() => result.current.retryDetail());
+    await waitFor(() => expect(result.current.detailLoading).toBe(false));
+    expect(result.current.detail).toBe(snapshot);
+    rerender({ frozen: false });
+    await waitFor(() => expect(result.current.detail?.task.current_run_id).toBe('a-new-run'));
+    expect(result.current.retainedDetail).toBeNull();
+  });
+
+  it('can recheck access while frozen without replacing the pending Run context', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['a']) : detail('a'));
+    const { result, rerender } = renderHook(({ frozen }) => useWorkOs({ spaceId: 'alpha', lens: 'my_work', freezeSelection: frozen }), { initialProps: { frozen: false } });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    const snapshot = result.current.detail;
+    rerender({ frozen: true });
+    mockedApiGet.mockRejectedValueOnce({ status: 403 });
+    act(() => result.current.retryDetail());
+    await waitFor(() => expect(result.current.detail).toBeNull());
+    const changed = detail('a'); changed.task.current_run_id = 'committed-run';
+    mockedApiGet.mockResolvedValueOnce(changed);
+    act(() => result.current.retryDetail());
+    await waitFor(() => expect(result.current.detailError).toBeNull());
+    await waitFor(() => expect(result.current.detail).toBe(snapshot));
+    expect(result.current.selectedTaskHeadId).toBe('a');
+    rerender({ frozen: false });
+    await waitFor(() => expect(result.current.detail?.task.current_run_id).toBe('committed-run'));
+  });
+
+  it('clears private inbox/detail on inbox access loss and ignores a late older detail response', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['a']) : detail('a'));
+    const { result, rerender } = renderHook(({ frozen }) => useWorkOs({ spaceId: 'alpha', lens: 'my_work', freezeSelection: frozen }), { initialProps: { frozen: false } });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    const snapshot = result.current.detail;
+    const lateDetail = deferred<WorkTaskDetailV2>();
+    mockedApiGet.mockReturnValueOnce(lateDetail.promise);
+    act(() => result.current.retryDetail());
+    rerender({ frozen: true });
+    mockedApiGet.mockRejectedValueOnce({ status: 401 });
+    act(() => result.current.retryInbox());
+    await waitFor(() => expect(result.current.inboxError).toBeInstanceOf(Error));
+    expect(result.current.inbox).toBeNull();
+    expect(result.current.detail).toBeNull();
+    expect(result.current.retainedDetail).toBe(snapshot);
+    await act(async () => lateDetail.resolve(detail('a')));
+    expect(result.current.detail).toBeNull();
+    expect(result.current.selectedTaskHeadId).toBe('a');
+  });
+
+  it('drops retained context on a forced Space change even while frozen', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['a']) : detail('a'));
+    const { result, rerender } = renderHook(({ frozen, spaceId }) => useWorkOs({ spaceId, lens: 'my_work', freezeSelection: frozen }), { initialProps: { frozen: false, spaceId: 'alpha' } });
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    rerender({ frozen: true, spaceId: 'alpha' });
+    expect(result.current.retainedDetail?.task.task_head_id).toBe('a');
+    const beta = deferred<WorkInboxV2>();
+    mockedApiGet.mockReturnValueOnce(beta.promise);
+    rerender({ frozen: true, spaceId: 'beta' });
+    expect(result.current.detail).toBeNull();
+    expect(result.current.retainedDetail).toBeNull();
+    expect(result.current.selectedTaskHeadId).toBeNull();
+  });
+
   it('keeps the current detail mounted during refresh and ignores an old refresh after selection changes', async () => {
     const refresh = deferred<WorkTaskDetailV2>();
     mockedApiGet.mockImplementation(async (url) => url.includes('/inbox')
