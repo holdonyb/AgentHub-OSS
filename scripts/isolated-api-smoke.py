@@ -24,7 +24,16 @@ import time
 def isolation_check():
     if sys.platform != "linux":
         raise RuntimeError("Linux systemd isolation is required")
-    if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
+    # With all capabilities dropped, Linux may deny dereferencing PID 1's
+    # namespace. The privileged launcher records its inode before isolation.
+    recorded_host = os.environ.get("AGENTHUB_REHEARSAL_HOST_NETNS")
+    if recorded_host is not None:
+        if not recorded_host.isdecimal() or int(recorded_host) <= 0:
+            raise RuntimeError("Invalid host network namespace identity")
+        host_network = int(recorded_host)
+    else:
+        host_network = os.stat("/proc/1/ns/net").st_ino
+    if os.stat("/proc/self/ns/net").st_ino == host_network:
         raise RuntimeError("PrivateNetwork is not active")
     status = Path("/proc/self/status").read_text()
     cap = next(line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("CapEff:"))
