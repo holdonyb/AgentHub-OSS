@@ -239,16 +239,23 @@ def filter_sessions_query(db: Session, actor: Actor, query, action: str = "sessi
     from app.privacy_deletion_models import SessionPrivacyTombstone
     worker_ids = visible_worker_ids(db, actor, action)
     ids = []
+    # Historical sessions often share one root. Reuse a decision only within
+    # this listing; later requests and every execution still recheck live grants.
+    root_access: dict[tuple[str, str], bool] = {}
     for session_id, worker_id, root in db.execute(select(AgentSession.session_id,
             AgentSession.worker_id, AgentSession.workspace_root).where(
                 AgentSession.space_id == actor.space_id, AgentSession.worker_id.in_(worker_ids),
                 ~AgentSession.session_id.in_(select(SessionPrivacyTombstone.session_id).where(
                     SessionPrivacyTombstone.space_id == actor.space_id)))):
-        try:
-            require_worker_access(db, actor, worker_id, action, root)
+        key = (worker_id, root)
+        if key not in root_access:
+            try:
+                require_worker_access(db, actor, worker_id, action, root)
+                root_access[key] = True
+            except HTTPException:
+                root_access[key] = False
+        if root_access[key]:
             ids.append(session_id)
-        except HTTPException:
-            pass
     return query.filter(AgentSession.space_id == actor.space_id, AgentSession.session_id.in_(ids))
 
 

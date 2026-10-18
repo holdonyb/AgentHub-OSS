@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.core.deps import CSRF_COOKIE, SESSION_COOKIE
 from app.core.json import dumps_json
@@ -79,6 +79,42 @@ def test_space_membership_does_not_expose_other_machine_or_project(resource_clie
     assert catalog.status_code == 200
     assert catalog.json()["workers"][0]["worker_id"] == "win-main"
     assert "workspace_root" not in catalog.text and "private-project-content" not in catalog.text
+
+
+def test_session_listing_bounds_repeated_root_queries_and_rechecks_revocation(resource_clients):
+    client, headers, owner, other, member_headers, _ = resource_clients
+    assert _grant(client, headers).status_code == 200
+    space_id = owner["space"]["space_id"]
+    with client.app.state.SessionLocal() as db:
+        repository = RepositoryRef(repository_ref_id="list-repository", space_id=space_id, project_id="acl-project",
+            remote_fingerprint="a" * 64, base_commit="b" * 40, created_by_actor_class="user",
+            created_by_actor_id=owner["user"]["id"])
+        db.add(repository)
+        db.flush()
+        db.add(WorkspaceBinding(space_id=space_id, project_id="acl-project", repository_ref_id=repository.repository_ref_id,
+            worker_id="win-main", workspace_root="E:/private", workspace_root_key="d" * 64,
+            remote_fingerprint="a" * 64, observed_base_commit="b" * 40,
+            created_by_actor_class="worker", created_by_actor_id="win-main"))
+        for number in range(120):
+            db.add(AgentSession(space_id=space_id, session_id=f"list-{number}", worker_id="win-main",
+                workspace_root="E:/work" if number % 2 == 0 else "E:/private", backend="codex", project_name="Synthetic list",
+                runtime_session_ref=f"list-runtime-{number}"))
+        db.commit()
+    statements = []
+    def count_sql(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement.split(None, 1)[0])
+    engine = client.app.state.db_engine
+    event.listen(engine, "before_cursor_execute", count_sql)
+    try:
+        response = other.get("/api/sessions", headers=member_headers)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_sql)
+    assert response.status_code == 200
+    assert {row["session_id"] for row in response.json()["items"]} == {"acl-session-id"} | {f"list-{i}" for i in range(0, 120, 2)}
+    # Two distinct roots must not require a SQL round trip per historical session.
+    assert len(statements) < 50
+    assert _grant(client, headers, version=1, state="revoked", mutation="list-revoke").status_code == 200
+    assert other.get("/api/sessions", headers=member_headers).json()["items"] == []
 
 
 def test_explicit_grants_enable_only_confirmed_actions_and_roles_remain_a_ceiling(resource_clients):
