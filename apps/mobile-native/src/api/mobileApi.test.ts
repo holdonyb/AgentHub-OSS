@@ -10,6 +10,24 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('mobile API', () => {
+  it('shows a connection hint without exposing native transport diagnostics', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockRejectedValue(new TypeError('fetch failed: java.net.ConnectException: /127.0.0.1:61675'));
+    await expect(createMobileApi('https://agenthub.example.com', fetcher).me())
+      .rejects.toThrow('无法连接服务器，请检查网络或服务器地址后重试。');
+  });
+
+  it('preserves cancellation and HTTP authentication errors', async () => {
+    const abort = new Error('Cancelled');
+    abort.name = 'AbortError';
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockRejectedValueOnce(abort)
+      .mockResolvedValueOnce(jsonResponse({ detail: { code: 'AUTH_REQUIRED', message: 'Sign in required' } }, 401));
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+    await expect(api.me()).rejects.toBe(abort);
+    await expect(api.me()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+  });
+
   const scopedAuth = (spaceId = 'space-a', role = 'viewer') => ({
     user: { id: 'user-1', email: 'owner@example.com', role: 'owner' },
     csrf_token: 'csrf',

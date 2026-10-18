@@ -714,7 +714,15 @@ export interface MobileApi {
 export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpaceId?: string | null): MobileApi {
   // Undefined is the legacy server contract; null explicitly has no accessible Space.
   let spaceId = initialSpaceId;
-  const transport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
+  const fetchTransport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
+  const transport: FetchLike = async (input, init) => {
+    try {
+      return await fetchTransport(input, init);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      throw new Error('无法连接服务器，请检查网络或服务器地址后重试。');
+    }
+  };
   const client = createAgentHubClient({ baseUrl, fetcher: (input, init) => {
     const path = new URL(String(input), baseUrl).pathname;
     const accountAction = path === '/api/auth/login' || path === '/api/auth/logout';
