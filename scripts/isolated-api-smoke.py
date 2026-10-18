@@ -7,6 +7,7 @@ the JSON report contains status codes, counts and durations only.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import logging
@@ -67,6 +68,7 @@ def main():
     parser.add_argument("--kind", choices=("current", "rollback"), required=True)
     args = parser.parse_args()
     isolation = isolation_check()
+    import resource  # Linux-only measurements, after the platform/isolation guard.
     checkout = args.checkout.resolve(strict=True)
     source = args.source_database.resolve(strict=True)
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
@@ -113,9 +115,9 @@ def main():
             cookie_secure=False, rate_limit_enabled=False, environment="isolated-rehearsal",
             file_transfer_dir=str(output / "transfers"), notification_webhook_url="", expo_push_enabled=False,
             openai_api_key="", secret_encryption_key="", work_graph_v2_api_enabled=args.kind == "current",
-            work_graph_v2_canonical_writes_enabled=False, orchestration_v1_api_enabled=False,
+            work_graph_v2_canonical_writes_enabled=False, orchestration_v1_api_enabled=args.kind == "current",
             orchestration_v1_writes_enabled=False, orchestration_v1_scheduler_enabled=False,
-            runtime_fabric_enabled=False, external_mcp_enabled=False)
+            runtime_fabric_enabled=args.kind == "current", external_mcp_enabled=False)
         started = time.monotonic()
         app = create_app(settings)
         # Reset only the disposable copy's owner password to a random value. The
@@ -153,9 +155,12 @@ def main():
                 begin = time.monotonic()
                 response = client.request(method, path, **kwargs)
                 item = {"check": label, "status_code": response.status_code, "seconds": round(time.monotonic() - begin, 3)}
+                item["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                 report["checks"].append(item)
                 if response.status_code != expected:
                     raise RuntimeError("Isolated API check failed: " + label)
+                if args.kind == "current" and item["seconds"] > 15:
+                    raise RuntimeError("Isolated API latency budget exceeded: " + label)
                 return response
             request("health", "GET", "/healthz")
             auth = request("login", "POST", "/api/auth/login", json={"email": email, "password": password}).json()
@@ -176,6 +181,36 @@ def main():
                 report["checks"][-1]["legacy_delegation_policy"] = "expired_or_requires_new_authorization" if args.kind == "current" else "old_behavior"
             if args.kind == "current":
                 request("work_projects", "GET", "/api/work-graph/v2/projects", headers=headers)
+                # Match actual page startup and background polling. Historical
+                # event/job permission scans were invisible to the old smoke.
+                for label, path in (
+                    ("events", "/api/events"), ("jobs", "/api/jobs"),
+                    ("schedules", "/api/schedules"), ("providers", "/api/providers"),
+                    ("permissions", "/api/permissions"), ("notifications", "/api/notifications"),
+                    ("inbox_sync", "/api/sync/inbox"), ("permission_sync", "/api/sync/permissions"),
+                    ("status_sync", "/api/sync/status"), ("settings", "/api/settings"),
+                    ("event_slo", "/api/events/slo-source?days=7&limit=5000"),
+                ):
+                    body = request(label, "GET", path, headers=headers).json()
+                    if "items" in body:
+                        report["checks"][-1]["item_count"] = len(body["items"])
+                if largest:
+                    request("largest_session_sync", "GET", f"/api/sync/session/{largest[0]}?limit=100", headers=headers)
+                for poll in range(3):
+                    request(f"events_poll_{poll}", "GET", "/api/events", headers=headers)
+                    request(f"status_poll_{poll}", "GET", "/api/sync/status", headers=headers)
+                # Browser startup requests these together. The shared httpx
+                # client keeps the isolated test login; no browser state is read.
+                startup_paths = ["/api/sessions", "/api/workers", "/api/jobs", "/api/schedules",
+                                 "/api/providers", "/api/permissions", "/api/notifications", "/api/events"]
+                with ThreadPoolExecutor(max_workers=len(startup_paths)) as pool:
+                    futures = [pool.submit(request, f"concurrent_startup_{number}", "GET", path, headers=headers)
+                               for number, path in enumerate(startup_paths)]
+                    for future in futures:
+                        future.result()
+                report["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                if report["peak_rss_kib"] > 512 * 1024:
+                    raise RuntimeError("Isolated API process memory budget exceeded")
         report["status"] = "isolated_http_smoke_passed"
     except BaseException as exc:
         report["status"] = "failed"

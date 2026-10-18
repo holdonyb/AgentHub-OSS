@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends
 from fastapi import Query
+from sqlalchemy.orm import defer
 
 from app.core.deps import Actor, DbSession, require_min_role
 from app.models import Event, Job, utcnow
@@ -51,6 +52,7 @@ def reliability_slo_source(
     )
     jobs = (
         filter_jobs_query(db, actor, db.query(Job))
+        .options(defer(Job.result_text, raiseload=True))
         .filter(Job.space_id == actor.space_id)
         .filter(Job.created_at >= cutoff)
         .order_by(Job.created_at.asc(), Job.id.asc())
@@ -70,6 +72,6 @@ def reliability_slo_source(
 
 @router.get("/api/events")
 def list_events(db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
-    events = filter_events_query(db, actor, db.query(Event)).order_by(Event.created_at.desc()).limit(200).all()
+    events = filter_events_query(db, actor, db.query(Event)).order_by(Event.created_at.desc(), Event.id.desc()).limit(200).all()
     return {"items": _events_out(db, events)}
 

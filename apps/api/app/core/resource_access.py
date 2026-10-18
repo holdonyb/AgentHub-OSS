@@ -9,8 +9,8 @@ from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 
 from fastapi import HTTPException
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session, load_only
 
 from app.core.deps import Actor, ROLE_RANK
 from app.core.json import dumps_json, loads_json
@@ -271,32 +271,75 @@ def visible_session_ids(db: Session, actor: Actor, action: str = "session.read")
     return [row[0] for row in filter_sessions_query(db, actor, db.query(AgentSession.session_id), action).all()]
 
 
-def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = False) -> None:
+class _JobListingAccess:
+    """Read decisions scoped to one listing, never shared with writes or later requests."""
+
+    def __init__(self, db: Session, actor: Actor, session_ids: set[str] | None = None):
+        self.db, self.actor = db, actor
+        self.sessions = session_ids
+        self.decisions: dict[tuple, bool] = {}
+
+    def session(self, session_id: str):
+        if self.sessions is None:
+            self.sessions = set(visible_session_ids(self.db, self.actor))
+        if session_id not in self.sessions:
+            _deny(status=404)
+
+    def check(self, function, *args):
+        key = (function, *args)
+        if key not in self.decisions:
+            try:
+                function(self.db, self.actor, *args)
+                self.decisions[key] = True
+            except HTTPException:
+                self.decisions[key] = False
+        if not self.decisions[key]:
+            _deny(status=404)
+
+
+def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = False,
+                       _listing: _JobListingAccess | None = None) -> None:
+    if _listing is not None and write:
+        raise ValueError("Listing decisions cannot authorize writes")
+    def check(function, *args):
+        if _listing is None:
+            return function(db, actor, *args)
+        return _listing.check(function, *args)
+
     if job.space_id != actor.space_id or not job.worker_id:
         _deny(status=404)
     if job.target_session_id:
-        require_session_access(db, actor, job.target_session_id, "session.control" if write else "session.read")
+        if _listing is None:
+            require_session_access(db, actor, job.target_session_id, "session.control" if write else "session.read")
+        else:
+            _listing.session(job.target_session_id)
     read_action = "file.read" if job.kind.startswith("file_") else "worker.manage" if job.kind.startswith("provider_") else "session.read"
-    require_worker_access(db, actor, job.worker_id, "worker.execute" if write else read_action, job.workspace_root)
+    check(require_worker_access, job.worker_id, "worker.execute" if write else read_action, job.workspace_root)
     # Payloads/results may contain file bytes or project data; target Worker
     # metadata permission alone is insufficient to reveal these contents.
     if job.kind.startswith("file_"):
-        require_worker_access(db, actor, job.worker_id, "file.write" if write else "file.read", job.workspace_root)
+        check(require_worker_access, job.worker_id, "file.write" if write else "file.read", job.workspace_root)
     execution = loads_json(job.payload_json, {}).get("work_execution")
     if isinstance(execution, dict):
         run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id,
                                               WorkRun.run_id == execution.get("run_id")))
         if run is None:
             _deny(status=404)
-        require_project_access(db, actor, run.project_id, "work.dispatch" if write else "project.read")
+        check(require_project_access, run.project_id, "work.dispatch" if write else "project.read")
 
 
-def filter_jobs_query(db: Session, actor: Actor, query):
+def filter_jobs_query(db: Session, actor: Actor, query, *, _session_ids: set[str] | None = None):
     ids = []
+    listing = _JobListingAccess(db, actor, _session_ids)
+    # Historical job results can contain large transcripts. Authorization needs
+    # only target metadata and the execution envelope, in bounded batches.
     for job in db.scalars(select(Job).where(Job.space_id == actor.space_id,
-        Job.worker_id.in_(visible_worker_ids(db, actor)))):
+        Job.worker_id.in_(visible_worker_ids(db, actor))).options(load_only(
+            Job.space_id, Job.job_id, Job.worker_id, Job.kind, Job.target_session_id,
+            Job.workspace_root, Job.payload_json, raiseload=True,
+        )).execution_options(yield_per=16)):
         try:
-            require_job_access(db, actor, job)
+            require_job_access(db, actor, job, _listing=listing)
             ids.append(job.job_id)
         except HTTPException:
             pass
@@ -638,21 +681,61 @@ def require_source_access(db: Session, actor: Actor, source_type: str, source_id
 
 
 def filter_events_query(db: Session, actor: Actor, query):
-    from app.models import Event
-    ids = []
+    from app.models import (
+        AgentPermission, Event, FileTransfer, Schedule, WorkArtifactEvidence,
+        WorkReviewDecision, WorkStep,
+    )
+    # Authorize source resources, never materialize historical Event IDs. Keep
+    # ordering, time windows and LIMIT in SQL even for millions of audit rows.
+    # All decisions are request-local; later polls recheck grants and tombstones.
     private_sources = {"session", "worker", "project", "work_project", "work_task", "work_run", "work_step",
                        "work_review", "work_evidence", "job", "task", "permission", "file_transfer", "schedule"}
-    for event_id, source_type, source_id, creator in db.execute(select(Event.event_id, Event.source_type,
-        Event.source_id, Event.actor_id).where(Event.space_id == actor.space_id)):
-        try:
-            if source_type in private_sources:
-                require_source_access(db, actor, source_type, source_id)
-            elif creator != actor.actor_id:
-                continue
-            ids.append(event_id)
-        except HTTPException:
-            pass
-    return query.filter(Event.space_id == actor.space_id, Event.event_id.in_(ids))
+    sessions = filter_sessions_query(db, actor, db.query(AgentSession.session_id)).statement
+    session_ids = set(db.scalars(sessions))
+    workers = select(Worker.worker_id).where(
+        Worker.space_id == actor.space_id, Worker.worker_id.in_(visible_worker_ids(db, actor)))
+    projects = select(WorkProject.project_id).where(
+        WorkProject.space_id == actor.space_id, WorkProject.project_id.in_(visible_project_ids(db, actor)))
+    runs = select(WorkRun.run_id).where(WorkRun.space_id == actor.space_id, WorkRun.project_id.in_(projects))
+
+    def source(kinds, ids):
+        return and_(Event.source_type.in_(kinds), Event.source_id.in_(ids))
+
+    visible = [
+        source(["session"], sessions), source(["worker"], workers),
+        source(["project", "work_project"], projects), source(["work_run"], runs),
+        source(["work_task"], select(WorkTaskHead.task_head_id).where(
+            WorkTaskHead.space_id == actor.space_id, WorkTaskHead.project_id.in_(projects))),
+        source(["permission"], select(AgentPermission.permission_id).where(
+            AgentPermission.space_id == actor.space_id, AgentPermission.session_id.in_(sessions))),
+        source(["job"], filter_jobs_query(db, actor, db.query(Job.job_id), _session_ids=session_ids).statement),
+        source(["task"], filter_tasks_query(db, actor, db.query(AgentTask.task_id)).statement),
+        source(["schedule"], filter_schedules_query(db, actor, db.query(Schedule.schedule_id)).statement),
+        and_(Event.source_type.not_in(private_sources), Event.actor_id == actor.actor_id),
+    ]
+    for kind, model, key in [
+        ("work_step", WorkStep, WorkStep.step_id),
+        ("work_review", WorkReviewDecision, WorkReviewDecision.review_decision_id),
+        ("work_evidence", WorkArtifactEvidence, WorkArtifactEvidence.artifact_evidence_id),
+    ]:
+        visible.append(source([kind], select(key).where(model.space_id == actor.space_id, model.run_id.in_(runs))))
+
+    transfer_ids = []
+    transfer_roots = {}
+    for transfer_id, worker_id, root in db.execute(select(
+        FileTransfer.transfer_id, FileTransfer.worker_id, FileTransfer.workspace_root,
+    ).where(FileTransfer.space_id == actor.space_id, FileTransfer.created_by == actor.actor_id)):
+        key = (worker_id, root)
+        if key not in transfer_roots:
+            try:
+                require_worker_access(db, actor, worker_id, "file.read", root)
+                transfer_roots[key] = True
+            except HTTPException:
+                transfer_roots[key] = False
+        if transfer_roots[key]:
+            transfer_ids.append(transfer_id)
+    visible.append(source(["file_transfer"], transfer_ids))
+    return query.filter(Event.space_id == actor.space_id, or_(*visible))
 
 
 def notification_access_allowed(db: Session, record) -> bool:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+
 from datetime import timedelta
 from threading import Barrier
 
@@ -297,3 +298,132 @@ def test_ordinary_job_and_schedule_cannot_forge_server_owned_work(resource_clien
         "target_worker_id": "win-main", "interval_seconds": 60, "payload": payload})
     assert job.status_code in {400, 403}
     assert schedule.status_code in {400, 403}
+
+
+@pytest.mark.parametrize("endpoint,expected_count", [("/api/events", 200), ("/api/events/slo-source?days=7&limit=51", 51)])
+def test_events_limit_in_database_without_scanning_history_and_recheck_revocation(resource_clients, endpoint, expected_count):
+    from app.models import Event
+    client, headers, owner, other, member_headers, _ = resource_clients
+    assert _grant(client, headers, caps=["session.read"]).status_code == 200
+    space_id = owner["space"]["space_id"]
+    now = utcnow()
+    with client.app.state.SessionLocal() as db:
+        # More denied recent rows than the response limit must not hide older
+        # authorized rows. Repeated history must not expand ACL work or SQL binds.
+        db.query(Event).delete()
+        rows = []
+        for n in range(3000):
+            rows.append(dict(id=f"history-{n}", event_id=f"history-{n}", space_id=space_id,
+                actor_type="user", actor_id="acl-member", source_type="session",
+                source_id="acl-session-id" if n < 1000 else "missing-private-session",
+                event_type="synthetic.history", payload_json="{}", created_at=now - timedelta(seconds=4000-n)))
+        rows.append(dict(id="outside-window", event_id="outside-window", space_id=space_id,
+            actor_type="user", actor_id="acl-member", source_type="session", source_id="acl-session-id",
+            event_type="synthetic.history", payload_json="{}", created_at=now - timedelta(days=8)))
+        db.execute(Event.__table__.insert(), rows)
+        db.commit()
+    statements = []
+    loaded = []
+    def sql(connection, cursor, statement, parameters, context, executemany):
+        statements.append((statement, parameters))
+    def load(session, instance):
+        if isinstance(instance, Event):loaded.append(instance.event_id)
+    engine = client.app.state.db_engine
+    session_class = client.app.state.SessionLocal.class_
+    event.listen(engine, "before_cursor_execute", sql)
+    event.listen(session_class, "loaded_as_persistent", load)
+    try:
+        response = other.get(endpoint, headers=member_headers)
+    finally:
+        event.remove(engine, "before_cursor_execute", sql)
+        event.remove(session_class, "loaded_as_persistent", load)
+    assert response.status_code == 200, response.text
+    items = response.json()["events" if "slo-source" in endpoint else "items"]
+    expected = [f"history-{n}" for n in (range(51) if "slo-source" in endpoint else range(999, 799, -1))]
+    assert [item["event_id"] for item in items] == expected
+    assert len(loaded) == expected_count
+    history_queries = [(s, p) for s, p in statements if "FROM events" in s]
+    assert len(history_queries) == 1
+    assert "LIMIT" in history_queries[0][0]
+    assert len(history_queries[0][1]) < 150
+    assert len(statements) < 80
+    assert _grant(client, headers, version=1, state="revoked", mutation="event-revoke").status_code == 200
+    revoked = other.get(endpoint, headers=member_headers)
+    assert revoked.status_code == 200
+    assert revoked.json()["events" if "slo-source" in endpoint else "items"] == []
+
+
+def test_event_sql_visibility_matches_source_authorization_and_tombstones(resource_clients):
+    from app.models import Event
+    from app.core.resource_access import filter_events_query, require_source_access
+    from app.privacy_deletion_models import SessionPrivacyTombstone
+    client, headers, owner, other, member_headers, _ = resource_clients
+    assert _grant(client, headers, caps=["session.read"]).status_code == 200
+    space_id = owner["space"]["space_id"]
+    sources = [("session", "acl-session-id"), ("session", "missing"), ("worker", "win-main"),
+        ("project", "acl-project"), ("work_project", "acl-project"), ("work_run", "missing"),
+        ("work_step", "missing"), ("work_task", "missing"), ("work_review", "missing"),
+        ("work_evidence", "missing"), ("permission", "missing"), ("job", "missing"),
+        ("task", "missing"), ("schedule", "missing"), ("file_transfer", "missing")]
+    with client.app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, space_id, "acl-member")
+        db.query(Event).delete()
+        expected = set()
+        for n, (kind, key) in enumerate(sources):
+            db.add(Event(event_id=f"source-{n}", space_id=space_id, actor_type="user", actor_id=actor.actor_id,
+                source_type=kind, source_id=key, event_type="synthetic.authorization"))
+            try:
+                require_source_access(db, actor, kind, key)
+                expected.add(f"source-{n}")
+            except HTTPException:pass
+        for creator in [actor.actor_id, owner["user"]["id"]]:
+            db.add(Event(event_id=f"unknown-{creator}", space_id=space_id, actor_type="user", actor_id=creator,
+                source_type="synthetic", source_id="unknown", event_type="synthetic.authorization"))
+        expected.add(f"unknown-{actor.actor_id}")
+        db.commit()
+        actual = {e.event_id for e in filter_events_query(db, actor, db.query(Event)).all()}
+        assert actual == expected
+        db.add(SessionPrivacyTombstone(space_id=space_id, session_id="acl-session-id", worker_id="win-main",
+            deleted_by=owner["user"]["id"], deleted_at=utcnow(), mutation_id="event-tombstone"))
+        db.commit()
+        actual = {e.event_id for e in filter_events_query(db, actor, db.query(Event)).all()}
+        assert actual == expected - {"source-0"}
+
+
+def test_job_listing_bounds_authorization_queries_excludes_results_and_rechecks_grants(resource_clients):
+    from app.core.resource_access import filter_jobs_query, require_job_access
+    client, headers, owner, other, member_headers, _ = resource_clients
+    assert _grant(client, headers, caps=["session.read", "file.read"]).status_code == 200
+    space_id = owner["space"]["space_id"]
+    with client.app.state.SessionLocal() as db:
+        for n in range(240):
+            db.add(Job(job_id=f"history-job-{n}", space_id=space_id, worker_id="win-main",
+                target_session_id="acl-session-id", workspace_root="E:/work",
+                kind=["session_input", "file_read", "provider_probe"][n % 3], status="succeeded",
+                payload_json="{}", result_text="synthetic-result-" * 2048))
+        db.commit()
+    statements = []
+    def sql(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+    with client.app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, space_id, "acl-member")
+        engine = client.app.state.db_engine
+        event.listen(engine, "before_cursor_execute", sql)
+        try:
+            actual = {row[0] for row in filter_jobs_query(db, actor, db.query(Job.job_id)).all()}
+        finally:
+            event.remove(engine, "before_cursor_execute", sql)
+        assert actual == {f"history-job-{n}" for n in range(240) if n % 3 != 2}
+        assert len(statements) < 60
+        assert not any("jobs.result_text" in s or "jobs.error_text" in s for s in statements)
+        # The cached listing must agree with the uncached resource guard.
+        for job in db.scalars(select(Job).where(Job.job_id.in_([f"history-job-{n}" for n in range(6)]))):
+            try:
+                require_job_access(db, actor, job)
+                assert job.job_id in actual
+            except HTTPException:
+                assert job.job_id not in actual
+    assert _grant(client, headers, version=1, state="revoked", mutation="history-job-revoke").status_code == 200
+    with client.app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, space_id, "acl-member")
+        assert filter_jobs_query(db, actor, db.query(Job.job_id)).all() == []
