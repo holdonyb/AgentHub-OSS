@@ -98,6 +98,9 @@ Evaluation uses real repositories and consenting internal users. Synthetic scree
 - [x] Preserve existing worktree and original dirty files.
 - [x] Write phased plan and creation acceptance contract.
 - [x] Slice 1 implementation and validation.
-- [ ] Delivery, execution and evaluation slices.
+- [x] Slice 2 delivery UI and Agent Pool onboarding implemented and locally exercised; final regression evidence is recorded in the October 18 checkpoint.
+- [ ] Execution and evaluation slices.
 
 Slice 1 checkpoint: `docs/next/2026-09-08-work-create-local-acceptance.md`. Browser verification also led to explicit bidirectional Tab containment and title focus; a regression test covers request IDs without secure-context randomUUID. PostgreSQL and real-device validation remain unrun. Save-only contracts are displayed without empty execution metrics or Inspector.
+
+Slice 2 checkpoint: `docs/next/2026-10-18-delivery-agent-pool-local-acceptance.md`. Added bounded evidence content, current proposal checks, human verification/acceptance/rejection/rework, exact retry and navigation protection. Agent Pool now supports profiles and personal project grant/revocation. Synthetic real-API browser checks cover lost responses after server commit, notes, desktop/mobile layouts and grant history. Stale proposal replacement, revoked-scope reauthorization, full human/machine/project authorization and real-Agent execution remain explicit later work.

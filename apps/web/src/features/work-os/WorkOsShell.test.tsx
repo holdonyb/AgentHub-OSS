@@ -39,7 +39,7 @@ describe('Work creation entry', () => {
     mockedUseRunOrchestration.mockReturnValue({ readiness: null } as RunOrchestrationState);
     render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" />);
     expect(screen.getByRole('heading', { name: 'Acceptance criteria' })).toBeInTheDocument();
-    expect(screen.getByText('The canonical DAG is visible')).toBeInTheDocument();
+    expect(within(screen.getByRole('heading', { name: 'Acceptance criteria' }).parentElement!).getByText('The canonical DAG is visible')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: 'Command Work' })).not.toBeInTheDocument();
     expect(screen.queryByText('0/0')).not.toBeInTheDocument();
     expect(screen.queryByRole('complementary', { name: 'Step Inspector' })).not.toBeInTheDocument();

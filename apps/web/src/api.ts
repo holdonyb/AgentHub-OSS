@@ -10,8 +10,8 @@ export function apiPost<T>(url: string, body: unknown, csrfToken?: string, optio
   return client.post<T>(url, body, { ...options, csrfToken: csrfToken ?? options?.csrfToken });
 }
 
-export function apiPatch<T>(url: string, body: unknown, csrfToken?: string): Promise<T> {
-  return client.patch<T>(url, body, { csrfToken });
+export function apiPatch<T>(url: string, body: unknown, csrfToken?: string, options?: RequestOptions): Promise<T> {
+  return client.patch<T>(url, body, { ...options, csrfToken: csrfToken ?? options?.csrfToken });
 }
 
 export function apiPutRaw<T>(url: string, body: BodyInit, contentType: string, csrfToken?: string): Promise<T> {

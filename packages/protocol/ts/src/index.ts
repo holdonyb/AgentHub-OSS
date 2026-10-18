@@ -539,9 +539,11 @@ export interface WorkArtifactEvidenceV2 {
   sha256: string;
   criterion_keys: string[];
   criterion_verifications: Array<{
+    artifact_verification_id?: string;
     criterion_key: string;
     decision: 'criterion_verified' | 'rejected';
     sequence: number;
+    reason_classification?: string;
   }>;
   verification_state: 'unverified' | 'hash_verified' | 'criterion_verified' | 'rejected';
 }
@@ -556,6 +558,7 @@ export interface WorkProjectGraphV2 {
 }
 
 export interface WorkTaskDetailHeadV2 extends WorkTaskHeadV2 {
+  latest_review_decision_id?: string | null;
   brief_markdown: string;
   acceptance_criteria: Array<Record<string, unknown>>;
   criterion_digest: string;
@@ -620,6 +623,31 @@ export interface WorkTaskDetailV2 {
   handoffs: WorkHandoffSummaryV2[];
   evidence: WorkArtifactEvidenceV2[];
   reviews: WorkReviewDecisionV2[];
+  current_proposal?: WorkCurrentProposalV2 | null;
+}
+
+export interface WorkCurrentProposalV2 {
+  proposal_id: string;
+  run_id: string;
+  task_version: number;
+  run_revision: number;
+  artifact_set_digest: string;
+  artifact_evidence_ids: string[];
+  note_markdown: string;
+  is_current: boolean;
+}
+
+export interface WorkEvidenceContentV2 {
+  schema: 'work-graph.evidence-content.v2';
+  task_head_id: string;
+  run_id: string;
+  artifact_evidence_id: string;
+  artifact_id: string;
+  content_kind: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  content_markdown: string;
 }
 
 export type OrchestrationAgentProvider = 'codex' | 'claude' | 'opencode';

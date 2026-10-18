@@ -74,6 +74,32 @@ function deferred<T>() {
 describe('useWorkOs', () => {
   beforeEach(() => { mockedApiGet.mockReset(); });
 
+  it('keeps the current detail mounted during refresh and ignores an old refresh after selection changes', async () => {
+    const refresh = deferred<WorkTaskDetailV2>();
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox')
+      ? inbox('alpha', ['a', 'b']) : detail(url.split('/').at(-1)!));
+    const { result } = renderHook(() => useWorkOs({ spaceId: 'alpha', lens: 'my_work' }));
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    mockedApiGet.mockReturnValueOnce(refresh.promise);
+    act(() => result.current.retryDetail());
+    expect(result.current.detailLoading).toBe(true);
+    expect(result.current.detail?.task.task_head_id).toBe('a');
+    act(() => result.current.selectWork('b'));
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('b'));
+    await act(async () => refresh.resolve(detail('a')));
+    expect(result.current.detail?.task.task_head_id).toBe('b');
+  });
+
+  it('retains detail on a failed refresh so review notes can survive recovery', async () => {
+    mockedApiGet.mockResolvedValueOnce(inbox('alpha', ['a'])).mockResolvedValueOnce(detail('a'));
+    const { result } = renderHook(() => useWorkOs({ spaceId: 'alpha', lens: 'my_work' }));
+    await waitFor(() => expect(result.current.detail?.task.task_head_id).toBe('a'));
+    mockedApiGet.mockRejectedValueOnce(new Error('offline'));
+    act(() => result.current.retryDetail());
+    await waitFor(() => expect(result.current.detailError?.message).toBe('offline'));
+    expect(result.current.detail?.task.task_head_id).toBe('a');
+  });
+
   it('preserves the current Work during a same-Space inbox refresh', async () => {
     const refreshed = deferred<WorkInboxV2>();
     mockedApiGet.mockImplementation(async (url) => url.includes('/inbox')

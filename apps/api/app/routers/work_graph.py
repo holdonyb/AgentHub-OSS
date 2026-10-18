@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import and_, case, or_
 
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
@@ -632,9 +632,11 @@ def get_task_detail(
             )
             if latest is not None:
                 criterion_verifications.append({
+                    "artifact_verification_id": latest.artifact_verification_id,
                     "criterion_key": criterion_key,
                     "decision": latest.decision,
                     "sequence": latest.sequence,
+                    "reason_classification": latest.reason_classification,
                 })
         decisions = {
             verification["criterion_key"]: verification["decision"]
@@ -673,6 +675,23 @@ def get_task_detail(
         .order_by(WorkReviewDecision.created_at.asc())
         .all()
     )
+    proposal = next((
+        review for review in reviews
+        if review.review_decision_id == head.latest_review_decision_id
+        and review.decision == "propose_completion" and head.review_state == "pending"
+    ), None)
+    current_proposal = None if proposal is None else {
+        "proposal_id": proposal.review_decision_id,
+        "run_id": proposal.run_id,
+        "task_version": proposal.task_version,
+        "run_revision": proposal.run_revision,
+        "artifact_set_digest": proposal.artifact_set_digest,
+        "artifact_evidence_ids": json.loads(proposal.artifact_evidence_ids_json),
+        "note_markdown": proposal.note_markdown,
+        "is_current": WorkGraphService(db).review_proposal_is_current(
+            head, current_run, proposal, evidence,
+        ),
+    }
     return {
         "schema": "work-graph.task-detail.v2",
         "task": {
@@ -684,6 +703,7 @@ def get_task_detail(
             "review_state": head.review_state,
             "attention_state": head.attention_state,
             "current_run_id": head.current_run_id,
+            "latest_review_decision_id": head.latest_review_decision_id,
             "title": revision.canonical_title,
             "brief_markdown": revision.canonical_brief_markdown,
             "acceptance_criteria": json.loads(revision.acceptance_criteria_json),
@@ -754,6 +774,7 @@ def get_task_detail(
             for handoff in handoffs
         ],
         "evidence": evidence_items,
+        "current_proposal": current_proposal,
         "reviews": [
             {
                 "review_decision_id": review.review_decision_id,
@@ -768,6 +789,27 @@ def get_task_detail(
             for review in reviews
         ],
     }
+
+
+@router.get("/tasks/{task_head_id}/evidence/{artifact_evidence_id}/content")
+def get_evidence_content(
+    task_head_id: str,
+    artifact_evidence_id: str,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    _require_api(request)
+    try:
+        content = WorkGraphService(db).evidence_content(
+            _domain_actor(actor), task_head_id, artifact_evidence_id,
+        )
+    except WorkGraphServiceError as error:
+        _raise_domain_error(error)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return content
 
 
 @router.patch("/projects/{project_id}")

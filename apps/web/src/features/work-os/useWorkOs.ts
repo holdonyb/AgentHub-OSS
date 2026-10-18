@@ -44,6 +44,7 @@ export function useWorkOs({ spaceId, lens }: UseWorkOsOptions): WorkOsDataState 
   const [detailRetry, setDetailRetry] = useState(0);
   const inboxGeneration = useRef(0);
   const detailGeneration = useRef(0);
+  const detailScope = useRef({ spaceId, taskHeadId: selectedTaskHeadId });
   const previousScope = useRef({ spaceId, lens });
   const preferredSelection = useRef<{ spaceId: string; taskHeadId: string } | null>(null);
 
@@ -90,7 +91,10 @@ export function useWorkOs({ spaceId, lens }: UseWorkOsOptions): WorkOsDataState 
   useEffect(() => {
     const generation = ++detailGeneration.current;
     const controller = new AbortController();
-    setDetail(null);
+    if (detailScope.current.spaceId !== spaceId || detailScope.current.taskHeadId !== selectedTaskHeadId) {
+      setDetail(null);
+    }
+    detailScope.current = { spaceId, taskHeadId: selectedTaskHeadId };
     setDetailError(null);
     setDetailLoading(Boolean(spaceId && selectedTaskHeadId));
 
@@ -106,6 +110,8 @@ export function useWorkOs({ spaceId, lens }: UseWorkOsOptions): WorkOsDataState 
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || generation !== detailGeneration.current) return;
+        const status = error && typeof error === 'object' && 'status' in error ? error.status : null;
+        if (status === 401 || status === 403 || status === 404) setDetail(null);
         setDetailError(asError(error));
       })
       .finally(() => {

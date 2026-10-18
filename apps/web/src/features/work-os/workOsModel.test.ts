@@ -204,7 +204,18 @@ describe('Work OS view model', () => {
 
     expect(attentionLabel(task, 'zh-CN')).toBe('已阻塞');
     expect(attentionLabel({ ...task, attention_state: 'review_required' }, 'en-US')).toBe('Ready for review');
+    expect(attentionLabel({ ...task, attention_state: 'review_required', review_state: 'changes_requested' }, 'zh-CN')).toBe('待修改');
+    expect(attentionLabel({ ...task, attention_state: 'review_required', review_state: 'changes_requested' }, 'en-US')).toBe('Changes requested');
+    expect(attentionLabel({ ...task, attention_state: 'none', review_state: 'rejected' }, 'zh-TW')).toBe('已拒絕');
     expect(shortHash('a'.repeat(64))).toBe('aaaaaaaaaaaa');
     expect(shortHash('short')).toBe('short');
+  });
+
+  it('does not apply one criterion rejection to another criterion sharing an artifact', () => {
+    const detail = detailFixture();
+    detail.evidence[0].criterion_keys.push('criterion-2');
+    detail.evidence[0].criterion_verifications.push({ criterion_key: 'criterion-2', decision: 'rejected', sequence: 1 });
+    detail.evidence[0].verification_state = 'rejected';
+    expect(buildCriterionEvidence(detail).map((item) => item.state)).toEqual(['verified', 'rejected', 'missing']);
   });
 });

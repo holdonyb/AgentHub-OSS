@@ -65,8 +65,7 @@ function criterionState(key: string, evidence: WorkArtifactEvidenceV2[]): Criter
   if (evidence.length === 0) return 'missing';
   if (
     evidence.some((item) =>
-      item.verification_state === 'rejected'
-      || item.criterion_verifications.some(
+      item.criterion_verifications.some(
         (verification) => verification.criterion_key === key && verification.decision === 'rejected',
       ))
   ) return 'rejected';
@@ -167,6 +166,8 @@ export function buildCanvasGraph(detail: WorkTaskDetailV2): WorkCanvasGraph {
 export function attentionLabel(item: WorkTaskHeadV2, locale: LocaleCode): string {
   if (item.attention_state === 'blocked') return pickLocale(locale, '已阻塞', 'Blocked', '已阻塞');
   if (item.attention_state === 'approval_required') return pickLocale(locale, '待批准', 'Approval needed', '待批准');
+  if (item.review_state === 'changes_requested') return pickLocale(locale, '待修改', 'Changes requested', '待修改');
+  if (item.review_state === 'rejected') return pickLocale(locale, '已拒绝', 'Rejected', '已拒絕');
   if (item.attention_state === 'review_required') return pickLocale(locale, '待验收', 'Ready for review', '待驗收');
   if (item.review_state === 'accepted') return pickLocale(locale, '已验收', 'Accepted', '已驗收');
   if (item.execution_state === 'running') return pickLocale(locale, '执行中', 'In progress', '執行中');

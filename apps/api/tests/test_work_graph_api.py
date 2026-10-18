@@ -607,6 +607,59 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
         },
     )
     assert proposal.status_code == 200, proposal.text
+    pending_detail = enabled_work_graph_client.get(
+        "/api/work-graph/v2/tasks/wth-api-bind", headers=headers,
+    ).json()
+    assert pending_detail["task"]["latest_review_decision_id"] == proposal.json()["review_decision_id"]
+    assert pending_detail["current_proposal"] == {
+        "proposal_id": proposal.json()["review_decision_id"],
+        "run_id": run.run_id,
+        "task_version": proposal.json()["task_version"],
+        "run_revision": run.revision,
+        "artifact_set_digest": proposal.json()["artifact_set_digest"],
+        "artifact_evidence_ids": [evidence.json()["artifact_evidence_id"]],
+        "note_markdown": "Ready for human review.",
+        "is_current": True,
+    }
+    content_url = (
+        "/api/work-graph/v2/tasks/wth-api-bind/evidence/"
+        f"{evidence.json()['artifact_evidence_id']}/content"
+    )
+    content = enabled_work_graph_client.get(content_url, headers=headers)
+    assert content.status_code == 200, content.text
+    assert content.headers["cache-control"] == "no-store"
+    assert content.headers["x-content-type-options"] == "nosniff"
+    assert content.headers["content-type"] == "application/json"
+    assert content.json() == {
+        "schema": "work-graph.evidence-content.v2",
+        "task_head_id": "wth-api-bind", "run_id": run.run_id,
+        "artifact_evidence_id": evidence.json()["artifact_evidence_id"],
+        "artifact_id": "artifact-api-bind", "content_kind": "report",
+        "mime_type": "text/markdown", "byte_size": len(evidence_body.encode("utf-8")),
+        "sha256": hashlib.sha256(evidence_body.encode("utf-8")).hexdigest(),
+        "content_markdown": evidence_body,
+    }
+    assert enabled_work_graph_client.get(
+        content_url.replace("wth-api-bind", "wrong-task"), headers=headers,
+    ).status_code == 404
+    with session_local() as db:
+        artifact = db.scalar(select(AgentArtifact).where(
+            AgentArtifact.artifact_id == "artifact-api-bind"
+        ))
+        artifact.content_markdown = "Changed after the proposal."
+        db.commit()
+    changed_content = enabled_work_graph_client.get(content_url, headers=headers)
+    assert changed_content.status_code == 409
+    assert changed_content.json()["detail"]["code"] == "WORK_GRAPH_ARTIFACT_CONTENT_STALE"
+    assert enabled_work_graph_client.get(
+        "/api/work-graph/v2/tasks/wth-api-bind", headers=headers,
+    ).json()["current_proposal"]["is_current"] is False
+    with session_local() as db:
+        artifact = db.scalar(select(AgentArtifact).where(
+            AgentArtifact.artifact_id == "artifact-api-bind"
+        ))
+        artifact.content_markdown = evidence_body
+        db.commit()
     accepted = enabled_work_graph_client.post(
         f"/api/work-graph/v2/reviews/{proposal.json()['review_decision_id']}/decision",
         headers=headers,
@@ -646,10 +699,15 @@ def test_operator_bind_route_links_existing_execution_without_dispatch(
     assert detail.json()["handoffs"][0]["receipt_decision"] == "accepted"
     assert detail.json()["evidence"][0]["verification_state"] == "criterion_verified"
     assert detail.json()["evidence"][0]["criterion_verifications"] == [
-        {"criterion_key": "review-clear", "decision": "criterion_verified", "sequence": 1},
-        {"criterion_key": "tests-pass", "decision": "criterion_verified", "sequence": 1},
+        {"artifact_verification_id": second_verification.json()["artifact_verification_id"],
+         "criterion_key": "review-clear", "decision": "criterion_verified", "sequence": 1,
+         "reason_classification": "manual_review"},
+        {"artifact_verification_id": verification.json()["artifact_verification_id"],
+         "criterion_key": "tests-pass", "decision": "criterion_verified", "sequence": 1,
+         "reason_classification": "manual_review"},
     ]
     assert detail.json()["task"]["review_state"] == "accepted"
+    assert detail.json()["current_proposal"] is None
     with session_local() as db:
         job = db.scalar(select(Job).where(Job.job_id == "job-api-bind"))
         assert db.scalar(select(func.count()).select_from(Job)) == jobs_before

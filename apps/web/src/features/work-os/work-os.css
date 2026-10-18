@@ -12,6 +12,26 @@
   grid-template-columns: 184px minmax(0, 1fr);
 }
 
+.work-os-shell.is-pool-view {
+  grid-template-columns: 184px minmax(0, 1fr);
+}
+
+.work-os-pool-main {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+@media (max-width: 860px) {
+  .work-os-shell.is-pool-view {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .work-os-pool-main {
+    grid-row: 1;
+  }
+}
+
 .work-os-shell.is-canvas-view:not(.is-compact) .work-os-queue {
   display: none;
 }

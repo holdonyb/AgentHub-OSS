@@ -42,7 +42,7 @@ import {
   UserCircle,
   Users,
 } from 'lucide-react';
-import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -3301,7 +3301,13 @@ function App() {
   const [user, setUser] = useState<User | null>(null);
   const [activeSpace, setActiveSpace] = useState<NonNullable<AuthPayload['space']> | null>(null);
   const [csrfToken, setCsrfToken] = useState('');
-  const [appMode, setAppMode] = useState<AppMode>(() => initialAppMode());
+  const [appMode, updateAppMode] = useState<AppMode>(() => initialAppMode());
+  const [workOsBusy, setWorkOsBusy] = useState(false);
+  const workOsBusyRef = useRef(false);
+  workOsBusyRef.current = workOsBusy;
+  const setAppMode = useCallback((mode: AppMode) => {
+    if (!workOsBusyRef.current) updateAppMode(mode);
+  }, []);
   const hadStoredAppModeRef = useRef(hasStoredAppMode());
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
@@ -7139,6 +7145,7 @@ function App() {
                 type="button"
                 role="menuitem"
                 className={appMode === 'session' ? 'selected' : ''}
+                disabled={workOsBusy}
                 onClick={() => {
                   setAppMode('session');
                   setMobileModeMenuOpen(false);
@@ -7155,6 +7162,7 @@ function App() {
                 type="button"
                 role="menuitem"
                 className={appMode === 'cockpit' ? 'selected' : ''}
+                disabled={workOsBusy}
                 onClick={() => {
                   setAppMode('cockpit');
                   setMobileModeMenuOpen(false);
@@ -7171,6 +7179,7 @@ function App() {
                 type="button"
                 role="menuitem"
                 className={appMode === 'workbench' ? 'selected' : ''}
+                disabled={workOsBusy}
                 onClick={() => {
                   setAppMode('workbench');
                   setMobileModeMenuOpen(false);
@@ -7195,6 +7204,7 @@ function App() {
             type="button"
             className={appMode === 'cockpit' ? 'selected' : ''}
             aria-pressed={appMode === 'cockpit'}
+            disabled={workOsBusy}
             onClick={() => setAppMode('cockpit')}
           >
             {pickLocale(locale, '运行总览', 'Runtime')}
@@ -7203,6 +7213,7 @@ function App() {
             type="button"
             className={appMode === 'workbench' ? 'selected' : ''}
             aria-pressed={appMode === 'workbench'}
+            disabled={workOsBusy}
             onClick={() => setAppMode('workbench')}
           >
             {workOsAvailable ? pickLocale(locale, '工作', 'Work') : pickLocale(locale, '任务工作台', 'Workbench')}
@@ -7211,6 +7222,7 @@ function App() {
             type="button"
             className={appMode === 'session' ? 'selected' : ''}
             aria-pressed={appMode === 'session'}
+            disabled={workOsBusy}
             onClick={() => setAppMode('session')}
           >
             {pickLocale(locale, '会话', 'Sessions')}
@@ -7353,9 +7365,12 @@ function App() {
               spaceName={activeSpace.name}
               locale={locale}
               csrfToken={csrfToken}
-              workGraphWritable={Boolean(settings.features?.work_graph_v2_canonical_writes_enabled && canOperate(user))}
+              workGraphWritable={Boolean(settings.features?.work_graph_v2_canonical_writes_enabled && ['owner', 'admin', 'operator'].includes(activeSpace.role ?? user?.role ?? 'viewer'))}
               orchestrationEnabled={Boolean(settings.features?.orchestration_v1_api_enabled)}
-              orchestrationWritable={Boolean(settings.features?.orchestration_v1_writes_enabled)}
+              orchestrationWritable={Boolean(settings.features?.orchestration_v1_writes_enabled && ['owner', 'admin', 'operator'].includes(activeSpace.role ?? user?.role ?? 'viewer'))}
+              agentPoolWritable={Boolean(settings.features?.orchestration_v1_writes_enabled)}
+              canManageTeam={['owner', 'admin'].includes(activeSpace.role ?? user?.role ?? 'viewer')}
+              onBusyChange={setWorkOsBusy}
               onOpenSessions={() => setAppMode('session')}
             />
           </Suspense>

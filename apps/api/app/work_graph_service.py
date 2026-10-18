@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.core.audit import write_event
 from app.core.work_graph import (
@@ -68,6 +68,11 @@ _LEGACY_STATUS_DIMENSIONS: dict[str, tuple[str, str, str, str]] = {
 }
 
 _MAX_PROJECT_DESCRIPTION_BYTES = 64 * 1024
+_MAX_EVIDENCE_CONTENT_BYTES = 1024 * 1024
+_EVIDENCE_PREVIEW_MIME_TYPES = frozenset({
+    "text/plain", "text/markdown", "text/x-markdown", "text/x-diff",
+    "text/x-patch", "application/json", "application/diff", "application/x-diff",
+})
 
 
 def _is_bounded_utf8(value: object, maximum_bytes: int, *, allow_empty: bool = False) -> bool:
@@ -1086,7 +1091,7 @@ class RequestWorkReviewChangesCommand:
             raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERSION")
         if not _is_bounded_utf8(
             self.reason, WorkGraphLimits().max_review_note_bytes
-        ):
+        ) or not self.reason.strip():
             raise WorkGraphServiceError("WORK_GRAPH_INVALID_REVIEW")
 
     def to_canonical_request(self) -> dict[str, object]:
@@ -3355,6 +3360,7 @@ class WorkGraphService:
             raise WorkGraphServiceError("WORK_GRAPH_VERIFICATION_PREDECESSOR_STALE")
         if not evidence.hash_verified_at_creation:
             raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_UNVERIFIED")
+        self._require_evidence_content(evidence)
         verification = WorkArtifactVerification(
             artifact_verification_id=new_id("wav"), space_id=actor.space_id,
             artifact_evidence_id=evidence.artifact_evidence_id,
@@ -3585,18 +3591,7 @@ class WorkGraphService:
             or self._artifact_set_digest(evidence) != proposal.artifact_set_digest
         ):
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
-        revision = self.db.scalar(
-            select(WorkTaskRevision).where(
-                WorkTaskRevision.space_id == actor.space_id,
-                WorkTaskRevision.task_revision_id == proposal.task_revision_id,
-            )
-        )
-        if (
-            revision is None
-            or revision.envelope_sha256 != proposal.task_revision_digest
-            or run.criterion_snapshot_digest != proposal.criterion_snapshot_digest
-        ):
-            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        self._require_review_snapshot(head, run, proposal, evidence)
         self._require_verified_criteria(actor.space_id, run, evidence)
         review_state = "accepted" if command.decision == "accept" else "rejected"
         changed = self.db.execute(
@@ -3724,6 +3719,7 @@ class WorkGraphService:
             or self._artifact_set_digest(evidence) != proposal.artifact_set_digest
         ):
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        self._require_review_snapshot(head, run, proposal, evidence)
         successor = self.request_run_changes(
             actor,
             RequestWorkRunChangesCommand(
@@ -3804,6 +3800,134 @@ class WorkGraphService:
                      "successor_run_id": successor.run_id},
         )
         return result
+
+    def evidence_content(
+        self, actor: WorkGraphActor, task_head_id: str, artifact_evidence_id: str,
+    ) -> dict[str, object]:
+        evidence = self.db.scalar(select(WorkArtifactEvidence).where(
+            WorkArtifactEvidence.space_id == actor.space_id,
+            WorkArtifactEvidence.task_head_id == task_head_id,
+            WorkArtifactEvidence.artifact_evidence_id == artifact_evidence_id,
+        ))
+        if evidence is None:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
+        if evidence.mime_type.split(";", 1)[0].strip().lower() not in _EVIDENCE_PREVIEW_MIME_TYPES:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_PREVIEW_UNSUPPORTED")
+        artifact = self._require_evidence_content(evidence)
+        return {
+            "schema": "work-graph.evidence-content.v2",
+            "task_head_id": evidence.task_head_id,
+            "run_id": evidence.run_id,
+            "artifact_evidence_id": evidence.artifact_evidence_id,
+            "artifact_id": evidence.artifact_id,
+            "content_kind": evidence.content_kind,
+            "mime_type": evidence.mime_type,
+            "byte_size": evidence.byte_size,
+            "sha256": evidence.sha256,
+            "content_markdown": artifact.content_markdown,
+        }
+
+    def _require_evidence_content(
+        self, evidence: WorkArtifactEvidence,
+    ) -> AgentArtifact:
+        # Never dereference artifact.path. The captured bytes and full task/run
+        # identity are authoritative even when an old artifact row is modified.
+        if evidence.byte_size > _MAX_EVIDENCE_CONTENT_BYTES:
+            raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+        artifact = self.db.scalar(
+            select(AgentArtifact)
+            .options(defer(AgentArtifact.content_markdown))
+            .join(WorkTaskHead, (
+                (WorkTaskHead.space_id == AgentArtifact.space_id)
+                & (WorkTaskHead.task_id == AgentArtifact.task_id)
+            ))
+            .join(WorkRun, (
+                (WorkRun.space_id == WorkTaskHead.space_id)
+                & (WorkRun.task_head_id == WorkTaskHead.task_head_id)
+                & (WorkRun.task_id == WorkTaskHead.task_id)
+            ))
+            .where(
+                AgentArtifact.space_id == evidence.space_id,
+                AgentArtifact.artifact_id == evidence.artifact_id,
+                WorkTaskHead.task_head_id == evidence.task_head_id,
+                WorkRun.run_id == evidence.run_id,
+                WorkRun.criterion_snapshot_digest == evidence.criterion_snapshot_digest,
+            )
+        )
+        if artifact is not None:
+            stored_length = self.db.scalar(select(func.length(AgentArtifact.content_markdown)).where(
+                AgentArtifact.id == artifact.id,
+                AgentArtifact.space_id == evidence.space_id,
+            ))
+            if stored_length is not None and stored_length > _MAX_EVIDENCE_CONTENT_BYTES:
+                raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+        if (
+            artifact is None or evidence.source_kind != "inline"
+            or not evidence.hash_verified_at_creation
+            or not isinstance(artifact.content_markdown, str)
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_CONTENT_STALE")
+        if (
+            len(artifact.content_markdown) > _MAX_EVIDENCE_CONTENT_BYTES
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+        try:
+            content = artifact.content_markdown.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_CONTENT_STALE") from error
+        if len(content) > _MAX_EVIDENCE_CONTENT_BYTES:
+            raise WorkGraphServiceError("WORK_GRAPH_LIMIT_EXCEEDED")
+        if len(content) != evidence.byte_size or hashlib.sha256(content).hexdigest() != evidence.sha256:
+            raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_CONTENT_STALE")
+        return artifact
+
+    def _require_review_snapshot(
+        self, head: WorkTaskHead, run: WorkRun, proposal: WorkReviewDecision,
+        evidence: list[WorkArtifactEvidence],
+    ) -> None:
+        revision = self.db.scalar(select(WorkTaskRevision).where(
+            WorkTaskRevision.space_id == proposal.space_id,
+            WorkTaskRevision.task_revision_id == proposal.task_revision_id,
+            WorkTaskRevision.task_head_id == head.task_head_id,
+        ))
+        if (
+            revision is None
+            or head.current_task_revision_id != proposal.task_revision_id
+            or run.task_revision_id != proposal.task_revision_id
+            or revision.envelope_sha256 != proposal.task_revision_digest
+            or revision.criterion_digest != run.criterion_snapshot_digest
+            or run.criterion_snapshot_digest != proposal.criterion_snapshot_digest
+            or run.task_head_id != head.task_head_id
+            or run.state != "active" or head.lifecycle_state != "active"
+        ):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        try:
+            for item in evidence:
+                self._require_evidence_content(item)
+        except WorkGraphServiceError as error:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE") from error
+
+    def review_proposal_is_current(
+        self, head: WorkTaskHead, run: WorkRun | None,
+        proposal: WorkReviewDecision, evidence: list[WorkArtifactEvidence],
+    ) -> bool:
+        if (
+            run is None or proposal.decision != "propose_completion"
+            or head.review_state != "pending"
+            or head.latest_review_decision_id != proposal.review_decision_id
+            or head.current_run_id != proposal.run_id or run.run_id != proposal.run_id
+            or head.version != proposal.task_version or run.revision != proposal.run_revision
+        ):
+            return False
+        try:
+            self._require_review_snapshot(head, run, proposal, evidence)
+            return (
+                sorted(json.loads(proposal.artifact_evidence_ids_json))
+                == sorted(item.artifact_evidence_id for item in evidence)
+                and self._artifact_set_digest(evidence) == proposal.artifact_set_digest
+            )
+        except WorkGraphServiceError:
+            return False
 
     def artifact_summary(
         self, actor: WorkGraphActor, artifact_id: str
@@ -4070,6 +4194,7 @@ class WorkGraphService:
         verified_keys: set[str] = set()
         latest_verifications = self._latest_artifact_verifications(evidence)
         for item in evidence:
+            self._require_evidence_content(item)
             if (
                 not item.hash_verified_at_creation
                 or item.criterion_snapshot_digest != run.criterion_snapshot_digest

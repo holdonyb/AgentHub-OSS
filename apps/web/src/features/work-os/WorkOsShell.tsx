@@ -39,7 +39,9 @@ import { pickLocale, type LocaleCode } from '../../i18n';
 import { WorkCanvas } from './WorkCanvas';
 import { CreateWorkDialog } from './CreateWorkDialog';
 import { WorkContractSummary } from './WorkContractSummary';
-import { attentionLabel, buildCriterionEvidence, orderSteps, shortHash } from './workOsModel';
+import { AgentPoolPanel } from './AgentPoolPanel';
+import { WorkDeliveryPanel } from './WorkDeliveryPanel';
+import { attentionLabel, orderSteps, shortHash } from './workOsModel';
 import { useWorkOs } from './useWorkOs';
 import {
   useStepOrchestration,
@@ -63,7 +65,10 @@ interface WorkOsShellProps {
   csrfToken?: string;
   orchestrationEnabled?: boolean;
   orchestrationWritable?: boolean;
+  agentPoolWritable?: boolean;
   workGraphWritable?: boolean;
+  canManageTeam?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 const lensOrder: WorkInboxLens[] = ['my_work', 'needs_attention', 'needs_review', 'team_queue'];
@@ -141,12 +146,18 @@ function Navigation({
   counts,
   onLens,
   onOpenSessions,
+  onOpenAgentPool,
+  agentPoolSelected = false,
+  navigationLocked = false,
 }: {
   locale: LocaleCode;
   lens: WorkInboxLens;
   counts: Record<WorkInboxLens, number> | undefined;
   onLens: (lens: WorkInboxLens) => void;
   onOpenSessions?: () => void;
+  onOpenAgentPool?: () => void;
+  agentPoolSelected?: boolean;
+  navigationLocked?: boolean;
 }) {
   return (
     <nav className="work-os-nav" aria-label={pickLocale(locale, '产品导航', 'Product navigation', '產品導航')}>
@@ -159,8 +170,9 @@ function Navigation({
           <button
             type="button"
             key={item}
+            disabled={navigationLocked}
             aria-label={`${lensLabel(item, locale)} · ${counts?.[item] ?? 0}`}
-            aria-current={item === lens ? 'page' : undefined}
+            aria-current={!agentPoolSelected && item === lens ? 'page' : undefined}
             onClick={() => onLens(item)}
           >
             <LensIcon lens={item} />
@@ -173,13 +185,13 @@ function Navigation({
         <button type="button" aria-label={pickLocale(locale, '项目', 'Projects', '項目')} disabled title={pickLocale(locale, '项目中心即将开放', 'Project center is coming soon', '項目中心即將開放')}>
           <FolderKanban aria-hidden="true" /><span>{pickLocale(locale, '项目', 'Projects', '項目')}</span>
         </button>
-        <button type="button" aria-label={pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')} disabled title={pickLocale(locale, 'Agent Pool 即将开放', 'Agent Pool is coming soon', 'Agent Pool 即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')} disabled={navigationLocked || !onOpenAgentPool} onClick={onOpenAgentPool} aria-current={agentPoolSelected ? 'page' : undefined}>
           <Bot aria-hidden="true" /><span>{pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')}</span>
         </button>
         <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
           <Brain aria-hidden="true" /><span>{pickLocale(locale, '知识', 'Knowledge', '知識')}</span>
         </button>
-        <button type="button" aria-label={pickLocale(locale, '会话', 'Sessions', '工作階段')} disabled={!onOpenSessions} onClick={onOpenSessions}>
+        <button type="button" aria-label={pickLocale(locale, '会话', 'Sessions', '工作階段')} disabled={navigationLocked || !onOpenSessions} onClick={onOpenSessions}>
           <TerminalSquare aria-hidden="true" /><span>{pickLocale(locale, '会话', 'Sessions', '工作階段')}</span>
         </button>
       </div>
@@ -194,6 +206,7 @@ function WorkQueue({
   onOpenWork,
   onCreate,
   compact,
+  navigationLocked = false,
 }: {
   locale: LocaleCode;
   lens: WorkInboxLens;
@@ -201,6 +214,7 @@ function WorkQueue({
   onOpenWork?: (taskHeadId: string) => void;
   onCreate?: () => void;
   compact: boolean;
+  navigationLocked?: boolean;
 }) {
   return (
     <aside className="work-os-queue" aria-label={pickLocale(locale, '工作队列', 'Work queue', '工作佇列')}>
@@ -223,7 +237,7 @@ function WorkQueue({
         <div className="work-os-state is-error" role="alert">
           <CircleAlert aria-hidden="true" />
           <strong>{pickLocale(locale, '无法载入工作。当前选择没有变化。', 'Work could not be loaded. Your current selection is unchanged.', '無法載入工作。目前選擇沒有變化。')}</strong>
-          <button type="button" onClick={() => data.retryInbox()}>{pickLocale(locale, '重试', 'Try again', '重試')}</button>
+          <button type="button" disabled={navigationLocked} onClick={() => data.retryInbox()}>{pickLocale(locale, '重试', 'Try again', '重試')}</button>
         </div>
       ) : data.inbox && data.inbox.items.length === 0 ? (
         <div className="work-os-state">
@@ -243,9 +257,11 @@ function WorkQueue({
             <button
               type="button"
               key={item.task_head_id}
+              disabled={navigationLocked}
               className={`work-os-work-card tone-${stateTone(item.attention_state || item.execution_state)}`}
               aria-current={item.task_head_id === data.selectedTaskHeadId ? 'true' : undefined}
               onClick={() => {
+                if (navigationLocked) return;
                 data.selectWork(item.task_head_id);
                 onOpenWork?.(item.task_head_id);
               }}
@@ -686,35 +702,20 @@ function Overview({ detail, selectedStepId, onSelectStep, locale, readiness }: {
   );
 }
 
-function EvidencePack({ detail, locale }: { detail: WorkTaskDetailV2; locale: LocaleCode }) {
-  const criteria = buildCriterionEvidence(detail);
-  const label = (state: (typeof criteria)[number]['state']) => {
-    if (state === 'verified') return pickLocale(locale, '已验证', 'Verified', '已驗證');
-    if (state === 'hash_verified') return pickLocale(locale, '哈希已验证', 'Hash verified', '雜湊已驗證');
-    if (state === 'rejected') return pickLocale(locale, '已拒绝', 'Rejected', '已拒絕');
-    if (state === 'unverified') return pickLocale(locale, '待验证', 'Unverified', '待驗證');
-    return pickLocale(locale, '缺少证据', 'Missing evidence', '缺少證據');
-  };
-  return (
-    <div className="work-os-evidence">
-      <header><FileCheck2 aria-hidden="true" /><div><span>{pickLocale(locale, '验收证据包', 'Evidence Pack', '驗收證據包')}</span><strong>{criteria.filter((item) => item.state === 'verified').length}/{criteria.length} {pickLocale(locale, '项标准已验证', 'criteria verified', '項標準已驗證')}</strong></div></header>
-      <div className="work-os-evidence__criteria">
-        {criteria.map((criterion) => (
-          <article key={criterion.key} className={`tone-${stateTone(criterion.state)}`}>
-            <header><span>{criterion.key}</span><strong>{label(criterion.state)}</strong></header>
-            <h3>{criterion.label}</h3>
-            {criterion.evidence.length ? (
-              <ul>{criterion.evidence.map((item) => <li key={item.artifact_evidence_id}><FileCheck2 aria-hidden="true" /><span><strong>{item.title}</strong><small>SHA-256 · {shortHash(item.sha256)}</small></span></li>)}</ul>
-            ) : <p>{pickLocale(locale, '还没有绑定到这项标准的证据。', 'No evidence is bound to this criterion yet.', '還沒有綁定到這項標準的證據。')}</p>}
-          </article>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, workGraphWritable = false }: WorkOsShellProps) {
+export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange }: WorkOsShellProps) {
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
+  const [showAgentPool, setShowAgentPool] = useState(false);
+  const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [poolBusy, setPoolBusy] = useState(false);
+  const navigationLocked = deliveryBusy || poolBusy;
+  useEffect(() => { onBusyChange?.(navigationLocked); }, [navigationLocked, onBusyChange]);
+  useEffect(() => () => { onBusyChange?.(false); }, [onBusyChange]);
+  useEffect(() => {
+    if (!navigationLocked) return;
+    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [navigationLocked]);
   const [lens, setLens] = useState<WorkInboxLens>('my_work');
   const [view, setView] = useState<WorkView>('overview');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
@@ -745,32 +746,46 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
     spaceId,
     run: selectedRun,
     csrfToken,
-    enabled: orchestrationEnabled,
+    enabled: orchestrationEnabled && !showAgentPool,
     writable: orchestrationWritable,
     onChanged: handleRunChanged,
   });
   const orchestration = useStepOrchestration({
     spaceId,
-    stepId: orchestrationEnabled ? selectedStepId : null,
+    stepId: orchestrationEnabled && !showAgentPool ? selectedStepId : null,
     csrfToken,
     onReassigned: data.retryDetail,
   });
   const previewStepIds = useMemo(() => commandTargets(command, data.detail), [command, data.detail]);
   const openLens = (nextLens: WorkInboxLens) => {
+    if (navigationLocked) return;
+    setShowAgentPool(false);
     setLens(nextLens);
     if (compact) setMobilePane('list');
   };
 
+  const navigation = <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions} onOpenAgentPool={orchestrationEnabled ? () => setShowAgentPool(true) : undefined} agentPoolSelected={showAgentPool && orchestrationEnabled} navigationLocked={navigationLocked} />;
+
+  if (showAgentPool && orchestrationEnabled) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}
+      <main className="work-os-pool-main">
+        <AgentPoolPanel key={spaceId} spaceId={spaceId} locale={locale} csrfToken={csrfToken} enabled={orchestrationEnabled} writable={agentPoolWritable} canManageTeam={canManageTeam} onBusyChange={setPoolBusy} onBack={() => { if (!navigationLocked) setShowAgentPool(false); }} />
+      </main>
+    </div>;
+  }
+
   return (
     <div className={`work-os-shell${compact ? ' is-compact' : ''}${compact && mobilePane === 'list' ? ' is-mobile-list' : ''}${view === 'canvas' ? ' is-canvas-view' : ''}`}>
-      <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions} />
-      <WorkQueue locale={locale} lens={lens} data={data} compact={compact} onCreate={workGraphWritable ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
+      {navigation}
+      <WorkQueue locale={locale} lens={lens} data={data} compact={compact} navigationLocked={navigationLocked} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
       <main className="work-os-main">
         <header className="work-os-topbar">
           {compact ? (
             <button
               className="work-os-mobile-back"
               type="button"
+              disabled={navigationLocked}
               aria-label={pickLocale(locale, '返回工作列表', 'Back to Work list', '返回工作列表')}
               onClick={() => setMobilePane('list')}
             >
@@ -798,7 +813,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               </button>
             </div>
           ) : null}
-          {workGraphWritable && !compact ? <button type="button" className="work-os-create-button" onClick={() => setCreatingSpaceId(spaceId)}><Plus aria-hidden="true" />{pickLocale(locale, '新建工作', 'Create Work', '建立工作')}</button> : null}
+          {workGraphWritable && !compact ? <button type="button" disabled={navigationLocked} className="work-os-create-button" onClick={() => setCreatingSpaceId(spaceId)}><Plus aria-hidden="true" />{pickLocale(locale, '新建工作', 'Create Work', '建立工作')}</button> : null}
         </header>
         {command.trim() ? (
           <div className="work-os-command__status" role="status">
@@ -807,17 +822,18 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               : pickLocale(locale, '没有匹配到步骤。请使用步骤名称或角色。', 'No Step matched. Use a Step name or role.', '沒有符合的步驟。請使用步驟名稱或角色。')}
           </div>
         ) : null}
-        {data.detailLoading ? (
+        {data.detailLoading && !data.detail ? (
           <div className="work-os-detail-state" role="status"><RotateCcw className="is-spinning" /><strong>{pickLocale(locale, '正在载入工作图…', 'Loading the Work Graph…', '正在載入工作圖…')}</strong></div>
-        ) : data.detailError ? (
+        ) : data.detailError && !data.detail ? (
           <div className="work-os-detail-state is-error" role="alert"><CircleAlert /><strong>{pickLocale(locale, '无法载入这项工作的详情。', 'This Work detail could not be loaded.', '無法載入這項工作的詳情。')}</strong><button type="button" onClick={data.retryDetail}>{pickLocale(locale, '重试', 'Try again', '重試')}</button></div>
         ) : data.detail ? (
           <>
+            {data.detailError ? <div className="work-os-command__status" role="alert">{pickLocale(locale, '详情暂未刷新，恢复连接后再继续验收。', 'Details could not be refreshed. Reconnect before continuing review.', '詳情暫未重新整理，恢復連線後再繼續驗收。')} <button type="button" onClick={data.retryDetail}>{pickLocale(locale, '重新载入', 'Reload', '重新載入')}</button></div> : null}
             <section className="work-os-work-head">
               <div><span>{data.inbox?.items.find((item) => item.task_head_id === data.detail?.task.task_head_id)?.project_name ?? pickLocale(locale, '项目', 'Project', '項目')}</span><h1>{data.detail.task.title}</h1></div>
               <span className={`work-os-status tone-${stateTone(data.detail.task.attention_state || data.detail.task.execution_state)}`}>{attentionLabel(data.detail.task, locale)}</span>
             </section>
-            {orchestrationEnabled && selectedRun ? <RunControlBar orchestration={runOrchestration} locale={locale} writable={orchestrationWritable} /> : null}
+            {orchestrationEnabled && selectedRun ? <RunControlBar orchestration={runOrchestration} locale={locale} writable={orchestrationWritable && !navigationLocked && !data.detailLoading && !data.detailError} /> : null}
             <div className="work-os-tabs" role="tablist" aria-label={pickLocale(locale, '工作视图', 'Work views', '工作檢視')}>
               {(['overview', 'canvas', 'evidence'] as WorkView[]).map((item) => (
                 <button key={item} type="button" role="tab" aria-selected={view === item} onClick={() => setView(item)}>
@@ -829,9 +845,9 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
               <section className="work-os-stage">
                 {view === 'overview' ? contractOnly ? <WorkContractSummary detail={data.detail} locale={locale} /> : <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
                 {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} /> : null}
-                {view === 'evidence' ? <EvidencePack detail={data.detail} locale={locale} /> : null}
+                <div hidden={view !== 'evidence'}><WorkDeliveryPanel key={`${spaceId}:${data.detail.task.task_head_id}`} detail={data.detail} spaceId={spaceId} locale={locale} csrfToken={csrfToken} writable={workGraphWritable && !data.detailLoading && !data.detailError} onChanged={handleRunChanged} onBusyChange={setDeliveryBusy} /></div>
               </section>
-              {!contractOnly ? <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable} /> : null}
+              {!contractOnly ? <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable && !navigationLocked && !data.detailLoading && !data.detailError} /> : null}
             </div>
           </>
         ) : workGraphWritable && data.inbox?.counts.team_queue === 0 ? (

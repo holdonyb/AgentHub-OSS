@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -666,3 +667,179 @@ def test_artifact_verification_requires_exact_predecessor_sequence(
                     "tests-pass", None, 2, "rejected", "manual_review",
                 ),
             )
+
+
+def _pending_delivery(db: Session):
+    run, step_id, link = _active_execution(db)
+    checkpoint = _checkpoint(db, run, step_id, link)
+    service = WorkGraphService(db)
+    evidence = _attach_evidence(
+        db, service, run, step_id, link, checkpoint.checkpoint_id,
+        "artifact-delivery", "Delivery evidence.", "mut-delivery-evidence",
+    )
+    service.verify_artifact_evidence(
+        OPERATOR, VerifyArtifactEvidenceCommand(
+            "mut-delivery-verify", evidence.artifact_evidence_id, "tests-pass",
+            None, 1, "criterion_verified", "manual_review",
+        ),
+    )
+    service.transition_linked_step(
+        WORKER, TransitionLinkedStepCommand(
+            "mut-delivery-finish", "tex-evidence", checkpoint.step_version,
+            "succeeded", "rtm-evidence", 1,
+        ),
+    )
+    proposal = service.propose_completion(
+        WORKER, ProposeWorkCompletionCommand(
+            "mut-delivery-propose", run.run_id, 1, run.revision,
+            (evidence.artifact_evidence_id,), "Please review the delivery.",
+        ),
+    )
+    return service, run, evidence, proposal
+
+
+@pytest.mark.parametrize("action", ["accept", "reject", "request_changes"])
+@pytest.mark.parametrize("change", ["content", "task_revision", "criterion_digest"])
+def test_delivery_decisions_fence_changed_content_and_contract(
+    evidence_session_factory: sessionmaker[Session], action: str, change: str,
+) -> None:
+    with evidence_session_factory() as db:
+        service, run, evidence, proposal = _pending_delivery(db)
+        if change == "content":
+            artifact = db.scalar(select(AgentArtifact).where(
+                AgentArtifact.artifact_id == "artifact-delivery"
+            ))
+            artifact.content_markdown = "A different unreviewed delivery."
+        elif change == "task_revision":
+            revision = db.get(WorkTaskRevision, "wtr-evidence")
+            revision.envelope_sha256 = "b" * 64
+        else:
+            db.get(WorkRun, run.run_id).criterion_snapshot_digest = "c" * 64
+        db.flush()
+        with pytest.raises(WorkGraphServiceError, match="WORK_GRAPH_REVIEW_TARGET_STALE"):
+            if action == "request_changes":
+                service.request_review_changes(OPERATOR, RequestWorkReviewChangesCommand(
+                    "mut-delivery-decision", proposal.review_decision_id,
+                    proposal.task_version, run.revision, "Please add a regression.",
+                ))
+            else:
+                service.decide_review(OPERATOR, DecideWorkReviewCommand(
+                    "mut-delivery-decision", proposal.review_decision_id,
+                    proposal.task_version, run.revision, action, "Human review note.",
+                ))
+        assert db.get(WorkTaskHead, "wth-evidence").review_state == "pending"
+        assert db.scalar(select(func.count()).select_from(WorkRun)) == 1
+
+
+@pytest.mark.parametrize("action", ["accept", "reject", "request_changes"])
+def test_delivery_decisions_replay_exactly_and_preserve_notes(
+    evidence_session_factory: sessionmaker[Session], action: str,
+) -> None:
+    with evidence_session_factory() as db:
+        service, run, evidence, proposal = _pending_delivery(db)
+        note = "Please check the recovery path.\nKeep this exact note."
+        if action == "request_changes":
+            command = RequestWorkReviewChangesCommand(
+                "mut-delivery-decision", proposal.review_decision_id,
+                proposal.task_version, run.revision, note,
+            )
+            invoke = service.request_review_changes
+        else:
+            command = DecideWorkReviewCommand(
+                "mut-delivery-decision", proposal.review_decision_id,
+                proposal.task_version, run.revision, action, note,
+            )
+            invoke = service.decide_review
+        result = invoke(OPERATOR, command)
+        db.commit()
+        assert invoke(OPERATOR, command) == result
+        changed_command = replace(command, **{
+            "reason" if action == "request_changes" else "note_markdown": "Changed note.",
+        })
+        with pytest.raises(WorkGraphServiceError, match="WORK_GRAPH_MUTATION_ID_REUSED"):
+            invoke(OPERATOR, changed_command)
+        assert db.scalar(select(func.count()).select_from(WorkReviewDecision)) == 2
+        assert db.get(WorkReviewDecision, result.review_decision_id).note_markdown == note
+        assert db.scalar(select(func.count()).select_from(WorkRun)) == (
+            2 if action == "request_changes" else 1
+        )
+
+
+def test_evidence_content_is_bound_to_task_space_and_immutable_bytes(
+    evidence_session_factory: sessionmaker[Session],
+) -> None:
+    with evidence_session_factory() as db:
+        service, run, evidence, proposal = _pending_delivery(db)
+        content = service.evidence_content(
+            OPERATOR, "wth-evidence", evidence.artifact_evidence_id,
+        )
+        assert content["content_markdown"] == "Delivery evidence."
+        assert content["sha256"] == evidence.sha256
+        assert content["run_id"] == run.run_id
+        for actor, task_id in [
+            (OPERATOR, "wrong-task"),
+            (WorkGraphActor("spc-foreign", "user", "usr-operator"), "wth-evidence"),
+        ]:
+            with pytest.raises(WorkGraphServiceError, match="WORK_GRAPH_ARTIFACT_NOT_FOUND"):
+                service.evidence_content(actor, task_id, evidence.artifact_evidence_id)
+        artifact = db.scalar(select(AgentArtifact).where(
+            AgentArtifact.artifact_id == "artifact-delivery"
+        ))
+        artifact.content_markdown = "Replaced after verification."
+        db.flush()
+        with pytest.raises(WorkGraphServiceError, match="WORK_GRAPH_ARTIFACT_CONTENT_STALE"):
+            service.evidence_content(OPERATOR, "wth-evidence", evidence.artifact_evidence_id)
+
+
+def test_evidence_content_never_reads_legacy_paths(
+    evidence_session_factory: sessionmaker[Session], tmp_path: Path,
+) -> None:
+    with evidence_session_factory() as db:
+        service, run, evidence, proposal = _pending_delivery(db)
+        secret = tmp_path / "private.txt"
+        secret.write_text("private local body", encoding="utf-8")
+        artifact = db.scalar(select(AgentArtifact).where(
+            AgentArtifact.artifact_id == "artifact-delivery"
+        ))
+        artifact.content_markdown = None
+        artifact.path = str(secret)
+        db.flush()
+        with pytest.raises(WorkGraphServiceError, match="WORK_GRAPH_ARTIFACT_CONTENT_STALE"):
+            service.evidence_content(OPERATOR, "wth-evidence", evidence.artifact_evidence_id)
+
+
+@pytest.mark.parametrize("change,error", [
+    ("oversize", "WORK_GRAPH_LIMIT_EXCEEDED"),
+    ("utf8_oversize", "WORK_GRAPH_LIMIT_EXCEEDED"),
+    ("non_utf8", "WORK_GRAPH_ARTIFACT_CONTENT_STALE"),
+    ("mime", "WORK_GRAPH_ARTIFACT_PREVIEW_UNSUPPORTED"),
+    ("task_binding", "WORK_GRAPH_ARTIFACT_CONTENT_STALE"),
+])
+def test_evidence_preview_enforces_content_bounds_and_binding(
+    evidence_session_factory: sessionmaker[Session], change: str, error: str,
+) -> None:
+    with evidence_session_factory() as db:
+        service, run, evidence, proposal = _pending_delivery(db)
+        artifact = db.scalar(select(AgentArtifact).where(
+            AgentArtifact.artifact_id == "artifact-delivery"
+        ))
+        if change == "oversize":
+            artifact.content_markdown = "x" * (1024 * 1024 + 1)
+        elif change == "utf8_oversize":
+            artifact.content_markdown = "中" * (400 * 1024)
+        elif change == "non_utf8":
+            # SQL text is ordinarily Unicode. Exercise corrupted in-memory data
+            # too, without asking SQLite to encode an invalid surrogate.
+            artifact.content_markdown = "\ud800"
+        elif change == "mime":
+            db.get(WorkArtifactEvidence, evidence.artifact_evidence_id).mime_type = "text/html"
+        else:
+            artifact.task_id = "different-task"
+            db.flush()
+        with pytest.raises(WorkGraphServiceError, match=error):
+            service.evidence_content(OPERATOR, "wth-evidence", evidence.artifact_evidence_id)
+
+
+def test_request_changes_requires_meaningful_feedback() -> None:
+    with pytest.raises(WorkGraphServiceError, match="WORK_GRAPH_INVALID_REVIEW"):
+        RequestWorkReviewChangesCommand("mut-blank", "proposal", 1, 1, " \n\t ")
