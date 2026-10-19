@@ -1,5 +1,47 @@
 # Project Status
 
+## Forward native session-start discovery repair — 2026-10-20
+
+This independent worktree is `E:/Work/AgentHub-OSS/.worktrees/claude-start-discovery-20261020`,
+branch `fix/claude-start-discovery-20261020`, based on sealed release
+`aee68d8f51af768c33e84de505edeea1c26b62af`. The sealed manager-reading tree and
+running services are not modified by this work.
+
+Real release acceptance found that Claude print mode completed its synthetic
+reply and wrote a transcript, but session-start failed because the incremental
+discovery path did not see a new project bucket absent from Claude history.
+The focused repair adds that exact bucket to before/after discovery (even if the
+entire native provider root is created by the first launch), parses its
+complete direct-file baseline, and retains global fallback, new-ID checks,
+exact workspace matching and normal session publication. It does not recursively
+scan other projects. A large existing target bucket still incurs a complete
+baseline read; avoiding old IDs falsely becoming new takes precedence over
+paging this baseline.
+
+The original source reproduced the failure with the first added regression.
+The initial repair passes **180 tests**: seven new file-based cases plus the full
+worker executor and discovery suites. After adding the missing-provider-root
+case, the final affected start/root coverage passes **19 tests**, including all
+eight new file-based cases; the unchanged broader suite is not claimed rerun.
+Tests use temporary native homes
+and isolated caches; CLI execution and publication are replaced by test doubles.
+No real model call, production update or real-session publication is claimed.
+Evidence: `E:/Work/AgentHub-artifacts/2026-10-20/manager-reading/validation/claude-start-forward-tests.log`
+and its XML report; final coverage is in `claude-start-forward-final-focused.log`
+and XML beside it. A separate Codex start had a similar symptom, but its current
+rollout/index probe succeeds and its original transient cause is unproven. This
+repair deliberately does not claim to fix Codex or general background discovery.
+
+The only runtime changes are `workers/shared/agenthub_worker/paths.py` and
+`workers/shared/agenthub_worker/executor.py`. The new paths option defaults to the
+old behavior, allowing an additive update in paths-then-executor order and
+rollback in reverse order. Versioned Windows/Linux/macOS bundles are being
+prepared locally for the release owner; no publication or service update is
+authorized by a successful build alone.
+
+The older deployment checkpoints below are historical; current production
+operations are owned by `E:/Work/AgentHub-overlay/PROJECT_STATUS.md`.
+
 ## Manager and reading implementation — 2026-10-20
 
 User explicitly requested implementation and deployment. Active worktree is

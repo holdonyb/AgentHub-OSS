@@ -29,6 +29,7 @@ from agenthub_worker.codex_app_server import (
 )
 from agenthub_worker.codex_owner_bridge import is_codex_active_writer_error, run_codex_owner_turn
 from agenthub_worker.discovery import (
+    _claude_project_bucket,
     discover_opencode_sessions,
     parse_claude_jsonl,
     parse_codex_jsonl,
@@ -1452,7 +1453,22 @@ def _build_session_btw_prompt(job: dict[str, Any]) -> str:
 def _discover_local_sessions(search_roots: list[Path]) -> list[dict[str, Any]]:
     sessions: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for backend, path in recent_session_files(search_roots):
+    session_files: list[tuple[str, Path]] = []
+    for root in search_roots:
+        if root.parent.name == "projects" and root.parent.parent.name == ".claude":
+            # Print-mode sessions need not appear in history.jsonl. Read this
+            # exact workspace bucket before the capped global index. Keep its
+            # complete baseline: a rotating page could mistake an old ID for new.
+            try:
+                session_files.extend(("claude", path) for path in root.glob("*.jsonl"))
+            except OSError:
+                continue
+    session_files.extend(recent_session_files(search_roots))
+    seen_paths: set[Path] = set()
+    for backend, path in session_files:
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
         try:
             if backend == "codex":
                 snapshot = parse_codex_jsonl(path)
@@ -1480,9 +1496,15 @@ def _discover_local_sessions(search_roots: list[Path]) -> list[dict[str, Any]]:
     return sessions
 
 
-def _session_discovery_roots(workspace_root: str) -> list[Path]:
+def _session_discovery_roots(workspace_root: str, *, backend: str = "") -> list[Path]:
     roots = [Path(workspace_root)] if workspace_root else []
-    for path in default_agent_session_roots():
+    for path in default_agent_session_roots(include_missing=backend == "claude"):
+        if backend == "claude" and workspace_root and path.name == "projects" and path.parent.name == ".claude":
+            # Include the path even before the first session creates its bucket.
+            # The parser's cwd and the new-ID check still decide admissibility.
+            bucket = path / _claude_project_bucket(workspace_root)
+            if bucket not in roots:
+                roots.append(bucket)
         if path not in roots:
             roots.append(path)
     return roots
@@ -1654,7 +1676,7 @@ def _execute_session_start(
         if backend == "claude" and bridge_mode:
             if payload.get("dry_run"):
                 return f"dry_run: claude interactive bridge ({bridge_mode}) start {_truncate_text(prompt_override or _prompt(job), 240)}"
-            roots = _session_discovery_roots(workspace_root)
+            roots = _session_discovery_roots(workspace_root, backend=backend)
             before = _discover_local_sessions(roots)
             process_env = _backend_process_env(job, {})
             session_name = _claude_interactive_job_session_name(job)
@@ -1697,7 +1719,7 @@ def _execute_session_start(
         timeout_seconds = _job_timeout_seconds(payload)
         if payload.get("dry_run"):
             return f"dry_run: {_format_command(args)}"
-        roots = _session_discovery_roots(workspace_root)
+        roots = _session_discovery_roots(workspace_root, backend=backend)
         before = _discover_local_sessions(roots)
         if backend == "codex":
             cli_output = _run_codex_command_with_capacity_fallback(
