@@ -1,5 +1,30 @@
 # Project Status
 
+## Native source session names fixed locally — 2026-10-19 09:18 China
+
+User requested existing Codex/Claude names instead of the first input/command.
+Implemented and committed at **3a51b20e040f17d4d83b3802a27f134c4d93909a** on
+`fix/source-session-titles-20261019`, based on native fixes `6b3b9f7`, in
+`E:/Work/AgentHub-OSS/.worktrees/source-session-titles-20261019`.
+
+Codex now reads native DB `name`, session_index `thread_name`, then legacy title;
+Claude reads custom-title/ai-title and compatible index/summary metadata. Renames
+invalidate the individual cached publication without unrelated DB writes causing
+mass republishing. Existing AgentHub manual names remain preferred. API title
+validation now preserves ordinary names such as Database refresh.
+
+**97 tests passed** (19 new naming, 73 discovery, 5 related API), including actual
+API list/detail/rename round trips. Actual local native-name metadata matched;
+counts/timings only were saved, with no real names/history/session IDs exported.
+All three Worker archives contain the exact committed module and discovery code.
+Report: `E:/Work/AgentHub-artifacts/2026-10-19/session-titles/SESSION_NAMES.md`.
+
+No running API/Worker/site/device update, push or public release occurred. Sealed
+eee54a5 production inputs are unchanged and **exclude both this naming repair and
+the 6b3b9f7 native repairs**. A release including them needs a new candidate and
+corresponding verification/seal; do not reuse the old manifest as evidence for
+these changes. Previous production approval/temporary-disk state is unchanged.
+
 ## Failed production canary — 2026-10-19 00:16 China
 
 **00:48 repair validation:** Event/Job permission repair passes 32 focused regressions and 35 same-host isolated real HTTP checks. Peak RSS 418 MiB; first event request 10.829 s, steady polls 1.281–1.360 s, slowest of 8 concurrent startup requests 6.503 s. Detailed evidence/limits: `docs/next/2026-10-19-event-query-release-recovery.md`. Full API suite with disposable PostgreSQL is currently running (`output/validation/integration-api-event-repair-full.log`). Old b1 production remains open and healthy; no repaired release deployment yet. Source edits are limited to resource access, event routes, focused tests and the expanded isolated smoke.
