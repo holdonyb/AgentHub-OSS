@@ -80,6 +80,30 @@ def test_reading_answer_persists_and_identical_retry_has_no_jobs(setup):
     assert send(setup, text="changed").status_code == 409
 
 
+def test_absent_reading_is_null_and_legacy_empty_objects_are_normalized(setup, monkeypatch):
+    response = send(setup)
+    assert response.status_code == 200, response.text
+    assert response.json()["turns"][0]["reading"] is None
+    with setup[0].app.state.SessionLocal() as db:
+        turn = db.scalar(select(AssistantTurn))
+        assert turn.reading_json == "null"
+        turn.reading_json = "{}"
+        db.commit()
+    assert read(setup).json()["turns"][0]["reading"] is None
+    observed = []
+    async def complete(settings, messages, **kwargs):
+        contexts = [json.loads(m["content"]) for m in messages if m["role"] == "user"]
+        assert len(contexts) == 2
+        assert all(c["reading"] is None for c in contexts)
+        observed.extend(contexts)
+        return {"role": "assistant", "content": "没有引用文章。"}
+    monkeypatch.setattr("app.assistant_provider.complete", complete)
+    followup = send(setup, request_key="followup-no-reading", text="继续问答")
+    assert followup.status_code == 200, followup.text
+    assert observed
+    assert all(t["reading"] is None for t in followup.json()["turns"])
+
+
 @pytest.mark.parametrize("name,args", [("find_sessions", {"query": "Voice"}), ("list_projects", {}),
     ("list_workers", {}), ("read_session", {"session_id": "voice-session"})])
 def test_real_tool_loop_reads_without_jobs(setup, monkeypatch, name, args):

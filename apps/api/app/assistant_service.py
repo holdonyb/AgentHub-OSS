@@ -160,6 +160,12 @@ def normalize_reading(db, actor, reading):
     return reading, reference
 
 
+def _stored_reading(encoded):
+    value = loads_json(encoded, None)
+    # Older turns used the general JSON helper, which encoded None as {}.
+    return value if isinstance(value, dict) and value else None
+
+
 def target_snapshot(db, actor, session_id, *, dispatch=False):
     if not session_id:
         return {}
@@ -219,7 +225,7 @@ def detail(db, actor, thread_id, settings):
             "context_available": accessible,
             "text": turn.text if accessible else "引用来源已不可用。", "answer": turn.answer if accessible else "",
             "error": error if accessible else "来源权限已变更，原引用及回答已隐藏。",
-            "reading": loads_json(turn.reading_json, None) if accessible else None,
+            "reading": _stored_reading(turn.reading_json) if accessible else None,
             "target_session_id": target.get("session_id") if accessible else None,
             "created_at": turn.created_at, "dispatches": dispatches})
     result.update(turns=turns, provider_ready=assistant_provider.provider_ready(settings))
@@ -273,7 +279,7 @@ def begin_turn(db, actor, thread_id, payload):
         reading, reference = normalize_reading(db, actor, payload.get("reading"))
         target = target_snapshot(db, actor, payload.get("target_session_id"), dispatch=payload["allow_dispatch"])
         turn = AssistantTurn(thread_id=thread_id, request_key=payload["request_key"], request_sha256=digest,
-            text=payload["text"].strip(), reading_json=dumps_json(reading), target_json=dumps_json(target),
+            text=payload["text"].strip(), reading_json=dumps_json(reading) if reading is not None else "null", target_json=dumps_json(target),
             lease_token=token, lease_until=utcnow() + timedelta(seconds=120))
         db.add(turn)
         db.flush()
@@ -378,7 +384,7 @@ def _messages(db, actor, thread_id, turn_id, token):
         # Derivative replies inherit every source dependency from their conversational context.
         for ref in db.scalars(select(AssistantReference).where(AssistantReference.turn_id == prior.turn_id)).all():
             add_reference(db, actor, turn_id, ref.resource_type, ref.resource_id)
-        old_reading = loads_json(prior.reading_json, None)
+        old_reading = _stored_reading(prior.reading_json)
         if old_reading:
             old_reading["content"] = (old_reading.get("selection") or old_reading.get("content", ""))[:4000]
         messages.extend([{"role": "user", "content": dumps_json({"text": prior.text[:4000], "reading": old_reading})},
@@ -387,7 +393,7 @@ def _messages(db, actor, thread_id, turn_id, token):
             messages.append({"role": "user", "content": "Prior dispatch receipt (reference data): " + dumps_json(_dispatch_out(db, actor, prior, for_model=True))})
     target = loads_json(turn.target_json, {})
     current = {"text": turn.text, "target_session_id": target.get("session_id"),
-               "allow_dispatch": target.get("allow_dispatch", False), "reading": loads_json(turn.reading_json, None)}
+               "allow_dispatch": target.get("allow_dispatch", False), "reading": _stored_reading(turn.reading_json)}
     messages.append({"role": "user", "content": dumps_json(current)})
     if turn.job_id:
         messages.append({"role": "user", "content": "This request already dispatched once. Do not resend: " + dumps_json(_dispatch_out(db, actor, turn, for_model=True))})
