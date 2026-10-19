@@ -1,5 +1,34 @@
 # Project Status
 
+## Manager and reading implementation — 2026-10-20
+
+User explicitly requested implementation and deployment. Active worktree is
+`E:/Work/AgentHub-OSS/.worktrees/manager-reading-20261020`, branch
+`feature/manager-reading-20261020`, based on `85672d17` and including the native
+source-name repairs below. The new candidate adds persistent manager threads,
+bounded model tool calls, article/selection context, exactly-once selected-session
+dispatch and durable Job receipts. Migration head is `0023_assistant`.
+
+Focused API, migration, concurrency, privacy and provider-protocol checks passed.
+Independent review reproduced and closed session-file privacy/deletion gaps and
+CLI delivery misclassification. Final Web focused tests: 31 passed; typecheck and
+production build passed. A full Web run had 500 passed and one existing timing
+failure; the complete affected WorkOsShell file passed 17 tests when rerun.
+Full current API regression is running. Browser has verified selection questions
+and reload recovery; final dispatch and responsive acceptance remains in progress.
+
+Production remains old `b1eb9f9`; no maintenance, service, code or DB switch yet.
+Three exact old eee rehearsal database copies were hash-verified and reclaimed
+(7,796,207,616 bytes) while retaining the formal frozen source, source code and
+all receipts. The configured old model gateway timed out; an existing self-hosted
+gateway is being tested with synthetic inputs before applying any provider change.
+
+Next: seal this clean candidate, complete real-provider and UI checks, run two
+same-host legacy migrations and isolated current/old HTTP smokes, then deploy
+under the user's current authorization. Current phase, artifacts and rollback
+preparation: `E:/Work/AgentHub-artifacts/2026-10-20/manager-reading/RELEASE_PREFLIGHT.md`.
+Do not reuse the old eee release manifest for this candidate.
+
 ## Native source session names fixed locally — 2026-10-19 09:18 China
 
 User requested existing Codex/Claude names instead of the first input/command.

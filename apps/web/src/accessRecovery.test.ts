@@ -23,6 +23,7 @@ describe('access recovery request boundary', () => {
     ['/api/sync/session/private-session', 503, undefined],
     ['/api/sessions/private-session/controls', 409, 'SESSION_STALE'],
     ['/api/auth/login', 401, undefined],
+    ['/api/assistant/threads/thread-1/turns', 403, 'ASSISTANT_CONTEXT_NOT_ALLOWED'],
     ['/api/orchestration/v1/work-runs/run-1/control', 404, 'ORCHESTRATION_RUN_CONTROL_NOT_FOUND'],
   ])('preserves the view for optional, transient, or ordinary conflict responses: %s %s', async (path, status, code) => {
     const lost = vi.fn();

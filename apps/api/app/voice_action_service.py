@@ -158,7 +158,7 @@ def save_preview(db: Session, actor: Actor, *, context_id: str, target_revision:
     return result
 
 
-def _queue_action(db: Session, actor: Actor, session: AgentSession, action: dict):
+def _queue_action(db: Session, actor: Actor, session: AgentSession, action: dict, *, source: str = "voice_action"):
     r = session_routes
     r._reject_unsupported_virtual_session(session, action="btw" if action["name"] == "create_btw" else "session_input")
     r._require_worker_backend(db, session)
@@ -195,11 +195,11 @@ def _queue_action(db: Session, actor: Actor, session: AgentSession, action: dict
         session.updated_at = utcnow()
         r.expire_superseded_pending_permissions(db, session, reason="new_session_input", superseded_by_job_id=job.job_id)
         r.upsert_timeline_items(db, session.session_id, [{"item_type": "user_message", "role": "user",
-            "text": prompt, "payload": {"source": "voice_action", "job_id": job.job_id,
+            "text": prompt, "payload": {"source": source, "job_id": job.job_id,
                 "reply_mode": mode, "native_plan_mode": native_plan, "attachments": []}}], space_id=session.space_id)
         r.sync_session_from_timeline(db, session)
     r.write_event(db, space_id=actor.space_id, actor_type="user", actor_id=actor.actor_id,
-        source_type="job", source_id=job.job_id, event_type="voice.action.queued",
+        source_type="job", source_id=job.job_id, event_type="assistant.action.queued" if source == "assistant" else "voice.action.queued",
         payload={"kind": kind, "session_id": session.session_id})
     return {"name": action["name"], "status": "queued", "job_id": job.job_id}
 

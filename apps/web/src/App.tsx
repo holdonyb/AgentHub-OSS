@@ -69,6 +69,7 @@ import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
 import { ExternalConnectionsPanel } from './ExternalConnectionsPanel';
 import { clearPrivacyRecoveryForUser, PrivacySettingsPanel } from './PrivacySettingsPanel';
+import { clearAssistantRecovery, type ReadingContext } from './features/assistant/assistantTypes';
 import { oauthAuthorizationResume } from './externalOAuth';
 import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
 import {
@@ -102,6 +103,7 @@ import {
 } from './messageRenderPreview';
 
 const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
+const AssistantPanel = lazy(() => import('./features/assistant/AssistantPanel').then((module) => ({ default: module.AssistantPanel })));
 
 type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
@@ -2605,10 +2607,12 @@ function TimelineText({
   text,
   allowRenderPreview = false,
   onOpenWorkspaceFile,
+  onReadWithAssistant,
 }: {
   text?: string | null;
   allowRenderPreview?: boolean;
   onOpenWorkspaceFile?: (href: string) => boolean;
+  onReadWithAssistant?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -2732,6 +2736,7 @@ function TimelineText({
           </>
         ) : null}
         <footer>
+          {onReadWithAssistant ? <button className="message-action-button" type="button" onClick={() => { setViewerOpen(false); onReadWithAssistant(); }}><Bot size={13} />与管家一起读</button> : null}
           <button className="message-action-button" type="button" onClick={copyText}>
             <Copy size={13} />
             {copied ? '已复制' : '复制全文'}
@@ -2747,6 +2752,7 @@ function TimelineText({
       {wasTruncated && <span className="message-truncation-warning">内容已截断</span>}
       {hasText && (
         <div className="message-actions" aria-label="消息操作">
+          {onReadWithAssistant ? <button className="message-action-button" type="button" onClick={onReadWithAssistant}><Bot size={13} /><span className="message-action-label">与管家一起读</span></button> : null}
           {shouldCollapse && (
             <button
               className="message-action-button"
@@ -3346,6 +3352,13 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }, []);
   const hadStoredAppModeRef = useRef(hasStoredAppMode());
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantVisited, setAssistantVisited] = useState(false);
+  const [assistantReading, setAssistantReading] = useState<ReadingContext | null>(null);
+  const openAssistant = (reading?: ReadingContext) => {
+    if (reading) setAssistantReading(reading);
+    setAssistantVisited(true); setAssistantOpen(true); setMobileModeMenuOpen(false);
+  };
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -5198,6 +5211,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   async function handleLogout() {
     if (user?.id) clearPrivacyRecoveryForUser(user.id);
+    if (user?.id) clearAssistantRecovery(user.id);
+    setAssistantOpen(false); setAssistantVisited(false); setAssistantReading(null);
     setAuthenticatedUser(null, true);
     stopNativeNotificationService();
     rememberLocalSignOut('pending');
@@ -7241,6 +7256,13 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   return (
     <main className={`app-shell mode-${appMode} theme-${themeMode} ${workOsAvailable ? 'work-os-enabled' : ''} text-ink bg-paper`}>
+      {assistantVisited && activeSpace && user?.id ? <Suspense fallback={assistantOpen ? <div className="fulltext-backdrop"><p role="status">{pickLocale(locale, '正在打开管家…', 'Opening assistant…')}</p></div> : null}><AssistantPanel
+        key={`${user.id}:${activeSpace.space_id}`} userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
+        open={assistantOpen} readingRequest={assistantReading} sessions={sessions} canDispatch={canOperate(user)}
+        onClose={() => setAssistantOpen(false)}
+        onPrivacy={() => { setAssistantOpen(false); setPrivacySettingsOpen(true); }}
+        onOpenSession={(sessionId) => { setAssistantOpen(false); setAppMode('session'); openSession(sessionId); }}
+      /></Suspense> : null}
       {externalConnectionsOpen && activeSpace && user?.id ? <ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /> : null}
       {privacySettingsOpen && activeSpace && user?.id ? <PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
         setSessions((current) => current.filter((item) => item.session_id !== sessionId));
@@ -7356,6 +7378,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 {appMode === 'workbench' ? <Check size={17} /> : null}
               </button>
               {user?.id && activeSpace ? <>
+                <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => openAssistant()}><Bot size={19} /><span><strong>{pickLocale(locale, '管家', 'Assistant')}</strong><small>{pickLocale(locale, '找任务、读文章、跟进结果', 'Find tasks, read articles and follow results')}</small></span></button>
                 <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setExternalConnectionsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Shield size={19} /><span><strong>{pickLocale(locale, '外部连接', 'External connections', '外部連線')}</strong><small>{pickLocale(locale, '管理应用与项目授权', 'Manage applications and project consent', '管理應用與項目授權')}</small></span>
                 </button>
@@ -7400,6 +7423,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           </button>
         </div>
         <div className="topbar-actions">
+          {user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy} aria-label={pickLocale(locale, '打开管家', 'Open assistant')} title={pickLocale(locale, '管家', 'Assistant')} onClick={() => openAssistant()}><Bot size={19} /></button> : null}
           <button
             className="icon-button desktop-workspace-action"
             type="button"
@@ -7946,6 +7970,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                                 text={message.text}
                                 allowRenderPreview={message.item_type === 'assistant_message'}
                                 onOpenWorkspaceFile={handleOpenWorkspaceFileLink}
+                                onReadWithAssistant={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? () => openAssistant({ source_type: 'session_message', source_id: String(message.seq), session_id: selectedSession.session_id, title: `${(selectedSession.display_title || selectedSession.title || '会话文章').slice(0, 210)}${message.text.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : ''}`, content: message.text.slice(0, 32000) }) : undefined}
                               />
                               {attachments.length > 0 && (
                                 <div className="timeline-attachments" aria-label="消息附件">
@@ -8828,6 +8853,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           onCopyText={(value) => void copyTextToClipboard(value, '文件内容已复制')}
           onDownload={handleDownloadWorkspaceFile}
           onEdit={handleOpenFileEditor}
+          onReadWithAssistant={openAssistant}
           onList={(path) => void handleFileList(path)}
           onRead={(path, capability) => void handleFileRead(path, undefined, capability)}
           onUpload={(path, file, overwrite) => handleFileUpload(path, file, overwrite)}
@@ -9201,6 +9227,7 @@ function MobileFilesPane({
   onCopyText,
   onDownload,
   onEdit,
+  onReadWithAssistant,
   onList,
   onRead,
   onUpload,
@@ -9224,6 +9251,7 @@ function MobileFilesPane({
   onCopyText: (value: string) => void;
   onDownload: (file: WorkspaceFileReadResult) => void;
   onEdit: (file: WorkspaceFileReadResult) => void;
+  onReadWithAssistant: (reading: ReadingContext) => void;
   onList: (path: string) => void;
   onRead: (path: string, capability?: WorkspaceFileEntry['preview_capability']) => void;
   onUpload: (path: string, file: File, overwrite?: boolean) => Promise<WorkspaceFileMutationResult | null>;
@@ -9549,6 +9577,7 @@ function MobileFilesPane({
               </small>
             </span>
             <div className="file-toolbar">
+              {readResult.preview_kind === 'text' && readResult.text && latestCompletedJobByKinds(jobs, ['file_read', 'file_write', 'file_transfer_prepare'])?.kind === 'file_read' ? <button type="button" className="message-action-button" onClick={() => onReadWithAssistant({ source_type: 'workspace_file', source_id: latestCompletedJob(jobs, 'file_read')!.job_id, title: `${(readResult.filename || readResult.path).slice(0, 210)}${readResult.text.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : readResult.truncated ? pickLocale(locale, '（内容片段）', ' (excerpt)') : ''}`, content: readResult.text.slice(0, 32000) })}><Bot size={13} />{pickLocale(locale, '与管家一起读', 'Read with assistant')}</button> : null}
               {readResult.preview_kind === 'text' && (
                 <button type="button" className="native-icon-button small" aria-label={t(locale, 'copyFileContent')} onClick={() => onCopyText(readResult.text || '')}>
                   <Copy size={14} />

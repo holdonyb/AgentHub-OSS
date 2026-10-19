@@ -1,0 +1,390 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { BookOpen, Bot, Check, ChevronLeft, Plus, Send, X } from 'lucide-react';
+import { AgentHubApiError } from '@agenthub/client-core';
+import { apiGet, apiPost } from '../../api';
+import { subscribeAccessLoss } from '../../accessRecovery';
+import { pickLocale, type LocaleCode } from '../../i18n';
+import { renderAssistantMarkdown } from './assistantMarkdown';
+import { assistantRequestKey, assistantStorageKey, type AssistantDetail, type AssistantThread, type AssistantTurnInput, type ReadingContext } from './assistantTypes';
+import './assistant.css';
+
+interface Props {
+  userId: string;
+  spaceId: string;
+  csrfToken: string;
+  locale: LocaleCode;
+  open: boolean;
+  readingRequest?: ReadingContext | null;
+  sessions: { session_id: string; display_title?: string | null; title: string; worker_id: string }[];
+  canDispatch?: boolean;
+  onClose: () => void;
+  onOpenSession: (sessionId: string) => void;
+  onPrivacy: () => void;
+}
+interface Pending { threadId: string; input: AssistantTurnInput }
+interface Draft { text: string; reading: ReadingContext | null; target: string; allow: boolean }
+const emptyDraft = (): Draft => ({ text: '', reading: null, target: '', allow: false });
+const base = '/api/assistant/threads';
+
+function stored(key: string): { threadId: string; pending?: Pending } | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    if (!value || typeof value.threadId !== 'string') return null;
+    const pending = value.pending;
+    if (pending && (pending.threadId !== value.threadId || typeof pending.input?.request_key !== 'string'
+      || typeof pending.input?.text !== 'string' || pending.input.text.length > 8000)) return { threadId: value.threadId };
+    return value;
+  } catch { return null; }
+}
+
+export function AssistantPanel(props: Props) {
+  return <AssistantConversation key={`${props.userId}:${props.spaceId}`} {...props} />;
+}
+
+function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readingRequest, sessions, canDispatch = true, onClose, onOpenSession, onPrivacy }: Props) {
+  const t = (zh: string, en: string) => pickLocale(locale, zh, en);
+  const storageKey = assistantStorageKey(userId, spaceId);
+  const saved = useRef(stored(storageKey));
+  const [threads, setThreads] = useState<AssistantThread[]>([]);
+  const [threadId, setThreadId] = useState(saved.current?.threadId ?? '');
+  const [detail, setDetail] = useState<AssistantDetail | null>(null);
+  const [providerReady, setProviderReady] = useState(true);
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [pending, setPending] = useState<Pending | null>(saved.current?.pending ?? null);
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const [denied, setDenied] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [importing, setImporting] = useState(false);
+  const [articleDraft, setArticleDraft] = useState({ title: '', content: '' });
+  const [mobileView, setMobileView] = useState<'conversation' | 'reading'>('conversation');
+  const [selectionNotice, setSelectionNotice] = useState('');
+  const dialog = useRef<HTMLElement>(null);
+  const article = useRef<HTMLDivElement>(null);
+  const conversation = useRef<HTMLDivElement>(null);
+  const mounted = useRef(true);
+  const inFlight = useRef(false);
+  const generation = useRef(0);
+  const mutationEpoch = useRef(0);
+  const activeId = useRef(threadId);
+  const pendingRef = useRef(pending);
+  const drafts = useRef(new Map<string, Draft>());
+  const readingScroll = useRef(new Map<string, number>());
+  const withheldTurns = useRef(new Set<string>());
+  const stickToEnd = useRef(true);
+  const lastReadingRequest = useRef<ReadingContext | null | undefined>(undefined);
+  const wasOpen = useRef(open);
+  activeId.current = threadId;
+  pendingRef.current = pending;
+  const options = useMemo(() => ({ headers: { 'X-AgentHub-Space': spaceId } }), [spaceId]);
+  const processing = Boolean(detail?.turns.some((turn) => turn.status === 'processing'));
+  const locked = sending || processing || Boolean(pending);
+  const reading = draft.reading;
+  const articleKey = reading ? `${reading.source_type}:${reading.source_id ?? reading.title}:${reading.version ?? reading.content.length}` : '';
+  const markdown = useMemo(() => reading ? renderAssistantMarkdown(reading.content) : '', [reading?.content]);
+
+  const remember = useCallback((id: string, request: Pending | null) => {
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ threadId: id, ...(request ? { pending: request } : {}) })); }
+    catch { /* Keep retry identity in memory if storage is unavailable. */ }
+  }, [storageKey]);
+
+  const showDetail = useCallback((next: AssistantDetail) => {
+    if (!mounted.current || next.thread_id !== activeId.current) return;
+    setDetail(next);
+    setProviderReady(next.provider_ready);
+    const newlyWithheld = next.turns.filter((turn) => turn.context_available === false && !withheldTurns.current.has(turn.turn_id));
+    if (newlyWithheld.length) {
+      newlyWithheld.forEach((turn) => withheldTurns.current.add(turn.turn_id));
+      drafts.current.clear(); setDraft((current) => ({ ...current, reading: null }));
+      if (pendingRef.current && next.turns.some((turn) => turn.context_available === false && turn.request_key === pendingRef.current?.input.request_key)) {
+        pendingRef.current = null; setPending(null); setDraft(emptyDraft()); remember(next.thread_id, null);
+      }
+    }
+    setThreads((current) => [next, ...current.filter((item) => item.thread_id !== next.thread_id)]);
+    const request = pendingRef.current;
+    const turn = request && next.turns.find((item) => item.request_key === request.input.request_key);
+    if (turn?.status === 'completed') {
+      pendingRef.current = null; setPending(null); remember(next.thread_id, null);
+      setDraft((current) => ({ ...current, text: '', allow: false }));
+      setError('');
+    } else if (turn?.status === 'failed') {
+      setError(turn.error || (locale === 'en-US' ? 'The assistant could not finish. You can retry this request.' : '这次回答未完成，可以重试原请求。'));
+    }
+  }, [locale, remember]);
+
+  const fail = useCallback((failure: unknown) => {
+    if (!mounted.current) return;
+    if (failure instanceof DOMException && failure.name === 'AbortError') return;
+    if (failure instanceof AgentHubApiError && failure.code === 'ASSISTANT_CONTEXT_NOT_ALLOWED') {
+      // This rejection occurs before creating a turn, so editing cannot replay
+      // an accepted action. Unknown transport outcomes keep their exact key.
+      pendingRef.current = null; setPending(null); remember(activeId.current, null);
+      setError(locale === 'en-US' ? 'Allow model context in Privacy settings to discuss this source.' : '请在隐私设置中允许将此来源的内容发给模型，再继续讨论。');
+    } else if (failure instanceof AgentHubApiError && ['ASSISTANT_TARGET_CHANGED', 'ASSISTANT_SOURCE_CHANGED', 'ASSISTANT_RETRY_LIMIT', 'ASSISTANT_BUSY', 'ASSISTANT_REQUEST_CONFLICT', 'ASSISTANT_SELECTION_INVALID', 'ASSISTANT_TEXT_REQUIRED', 'ASSISTANT_TARGET_REQUIRED'].includes(failure.code ?? '')) {
+      pendingRef.current = null; setPending(null); remember(activeId.current, null);
+      setDraft((current) => ({ ...current, allow: false, ...(failure.code === 'ASSISTANT_SOURCE_CHANGED' ? { reading: null } : {}), ...(failure.code === 'ASSISTANT_SELECTION_INVALID' && current.reading ? { reading: { ...current.reading, selection: undefined, anchor: undefined } } : {}), ...(failure.code === 'ASSISTANT_TARGET_CHANGED' ? { target: '' } : {}) }));
+      setError(failure.code === 'ASSISTANT_SELECTION_INVALID' ? (locale === 'en-US' ? 'This quote no longer matches the article. Select the text again and resend.' : '选段与当前文章不一致，请重新选中文字后发送。') : locale === 'en-US' ? 'The conversation or source has changed. Review the current context before sending again.' : '当前对话、目标或来源已发生变化，请核对后重新发送。');
+      setRefreshVersion((value) => value + 1);
+    } else if (failure instanceof AgentHubApiError && [401, 403, 404, 410].includes(failure.status)) {
+      setDetail(null); setThreads([]); setDraft(emptyDraft()); setPending(null); setDenied(true);
+      try { sessionStorage.removeItem(storageKey); } catch { /* Optional storage. */ }
+      setError(locale === 'en-US' ? 'This conversation is no longer available. Check access and refresh the page.' : '当前对话已不可访问，请确认空间和权限后刷新页面。');
+    } else if (failure instanceof AgentHubApiError && failure.code === 'ASSISTANT_PROVIDER_UNAVAILABLE') {
+      setProviderReady(false); setError(locale === 'en-US' ? 'The assistant model is unavailable. Ask the server administrator to configure it.' : '管家模型暂不可用，请联系管理员检查模型配置。');
+    } else {
+      setError(locale === 'en-US' ? 'Could not confirm the result. Your message is kept; retry uses the same request.' : '暂时无法确认结果。消息已保留，重试会继续同一次请求。');
+    }
+  }, [locale, storageKey, remember]);
+
+  useEffect(() => {
+    mounted.current = true;
+    const unsubscribe = subscribeAccessLoss(() => {
+      ++generation.current; setDenied(true); setDetail(null); setThreads([]); setDraft(emptyDraft()); setPending(null);
+      drafts.current.clear(); pendingRef.current = null;
+      try { sessionStorage.removeItem(storageKey); } catch { /* Optional storage. */ }
+    });
+    return () => { mounted.current = false; ++generation.current; unsubscribe(); };
+  }, [storageKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<{ threads: AssistantThread[]; provider_ready: boolean }>(base, { ...options, signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return;
+      setThreads(result.threads); setProviderReady(result.provider_ready);
+      const selected = result.threads.some((item) => item.thread_id === activeId.current) ? activeId.current : result.threads[0]?.thread_id ?? '';
+      if (saved.current?.pending && saved.current.pending.threadId !== selected) { setPending(null); pendingRef.current = null; }
+      activeId.current = selected; setThreadId(selected);
+      if (!selected) setLoading(false);
+    }).catch(fail).finally(() => { if (!controller.signal.aborted && !activeId.current) setLoading(false); });
+    return () => controller.abort();
+  }, [options, fail]);
+
+  useEffect(() => {
+    if (!threadId || denied) return;
+    const controller = new AbortController();
+    setLoading(true); setDetail(null);
+    const readEpoch = mutationEpoch.current;
+    void apiGet<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}`, { ...options, signal: controller.signal }).then((next) => {
+      if (controller.signal.aborted || readEpoch !== mutationEpoch.current) return;
+      const request = pendingRef.current;
+      if (request?.threadId === next.thread_id) {
+        setDraft({ text: request.input.text, reading: request.input.reading ?? null, target: request.input.target_session_id ?? '', allow: request.input.allow_dispatch });
+      }
+      showDetail(next); remember(next.thread_id, pendingRef.current);
+    }).catch(fail).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [threadId, denied, options, showDetail, remember, fail, refreshVersion]);
+
+  useEffect(() => {
+    if (!threadId || denied || !detail) return;
+    const active = processing || detail.turns.some((turn) => turn.dispatches.some((job) => ['queued', 'pending', 'running', 'leased', 'delivered'].includes(job.status)));
+    if (!open && !active) return;
+    const interval = active ? 2500 : 10000;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      const readEpoch = mutationEpoch.current;
+      try {
+        const next = await apiGet<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}`, options);
+        if (!stopped && readEpoch === mutationEpoch.current) showDetail(next);
+      } catch (failure) { if (!stopped) fail(failure); }
+      if (!stopped) timer = setTimeout(poll, interval);
+    };
+    timer = setTimeout(poll, interval);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [threadId, denied, processing, detail, options, showDetail, fail, open]);
+
+  useEffect(() => {
+    if (!readingRequest || readingRequest === lastReadingRequest.current) return;
+    lastReadingRequest.current = readingRequest;
+    if (pendingRef.current) return;
+    setDraft((current) => ({ ...current, reading: readingRequest })); setMobileView('reading');
+  }, [readingRequest]);
+
+  useEffect(() => {
+    if (article.current) article.current.scrollTop = readingScroll.current.get(articleKey) ?? 0;
+  }, [articleKey]);
+
+  useEffect(() => {
+    if (stickToEnd.current && conversation.current) conversation.current.scrollTop = conversation.current.scrollHeight;
+  }, [detail?.turns, sending]);
+
+  useEffect(() => {
+    if (open && !wasOpen.current && threadId) setRefreshVersion((value) => value + 1);
+    wasOpen.current = open;
+    if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    dialog.current?.focus();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = previousOverflow; previous?.focus(); };
+  }, [open]);
+
+  const selectThread = (id: string) => {
+    if (locked || id === threadId) return;
+    drafts.current.set(threadId, draft); setDraft(drafts.current.get(id) ?? emptyDraft());
+    setError(''); setThreadId(id); activeId.current = id; stickToEnd.current = true; remember(id, null);
+  };
+
+  const createThread = async () => {
+    if (inFlight.current || locked || denied) return;
+    inFlight.current = true; setLoading(true); setError('');
+    const started = generation.current;
+    try {
+      const next = await apiPost<AssistantThread>(base, {}, csrfToken, options);
+      if (!mounted.current || generation.current !== started) return;
+      drafts.current.set(threadId, draft); setDraft({ ...emptyDraft(), reading: draft.reading });
+      setThreads((current) => [next, ...current]); activeId.current = next.thread_id; setThreadId(next.thread_id); remember(next.thread_id, null);
+    } catch (failure) { if (generation.current === started) fail(failure); }
+    finally { inFlight.current = false; if (mounted.current) setLoading(false); }
+  };
+
+  const send = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (inFlight.current || sending || processing || denied || loading || !providerReady) return;
+    if (!pendingRef.current && (!draft.text.trim() || (draft.allow && !draft.target))) return;
+    inFlight.current = true; setSending(true); setError(''); stickToEnd.current = true;
+    const started = generation.current;
+    try {
+      let id = threadId;
+      if (!id) {
+        const created = await apiPost<AssistantThread>(base, {}, csrfToken, options);
+        if (!mounted.current || generation.current !== started) return;
+        id = created.thread_id; activeId.current = id; setThreadId(id); setThreads((current) => [created, ...current]);
+      }
+      const request = pendingRef.current ?? { threadId: id, input: {
+        request_key: assistantRequestKey(), text: draft.text.trim(), allow_dispatch: draft.allow,
+        ...(draft.reading ? { reading: draft.reading } : {}), ...(draft.target ? { target_session_id: draft.target } : {}),
+      } };
+      pendingRef.current = request; setPending(request); remember(id, request);
+      ++mutationEpoch.current;
+      const next = await apiPost<AssistantDetail>(`${base}/${encodeURIComponent(id)}/turns`, request.input, csrfToken, options);
+      ++mutationEpoch.current;
+      if (mounted.current && generation.current === started) showDetail(next);
+    } catch (failure) { if (generation.current === started) fail(failure); }
+    finally { inFlight.current = false; if (mounted.current) setSending(false); }
+  };
+
+  const refresh = async () => {
+    if (sending) return;
+    setError('');
+    const readEpoch = mutationEpoch.current;
+    try {
+      if (!threadId) {
+        const next = await apiGet<{ provider_ready: boolean }>(base, options); if (mounted.current) setProviderReady(next.provider_ready);
+      } else { const next = await apiGet<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}`, options); if (readEpoch === mutationEpoch.current) showDetail(next); }
+    }
+    catch (failure) { fail(failure); }
+  };
+
+  const abandonFailed = () => {
+    const previous = pendingRef.current;
+    const turn = previous && detail?.turns.find((item) => item.request_key === previous.input.request_key);
+    if (turn?.status !== 'failed') return;
+    pendingRef.current = null; setPending(null); remember(threadId, null); setError('');
+  };
+
+  const captureSelection = () => {
+    if (!reading || locked) return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !article.current?.contains(selection.anchorNode) || !article.current.contains(selection.focusNode)) return;
+    const quote = selection.toString().trim();
+    if (!quote) return;
+    const start = reading.content.indexOf(quote);
+    if (start < 0 || quote.length > 8000) { setSelectionNotice(t('请选择同一段中的文字，最多 8000 字。', 'Select text within one paragraph, up to 8,000 characters.')); return; }
+    setSelectionNotice('');
+    setDraft((current) => ({ ...current, reading: current.reading ? { ...current.reading, selection: quote, anchor: `char:${start}-${start + quote.length}` } : null }));
+  };
+
+  useEffect(() => {
+    if (!open || !reading || locked) return;
+    document.addEventListener('selectionchange', captureSelection);
+    return () => document.removeEventListener('selectionchange', captureSelection);
+  }, [open, reading, locked]);
+
+  const showSource = (source: ReadingContext) => {
+    if (locked) return;
+    setDraft((current) => ({ ...current, reading: source })); setMobileView('reading');
+    requestAnimationFrame(() => {
+      const needle = source.selection?.trim();
+      if (!needle || !article.current) return;
+      const block = [...article.current.querySelectorAll('p, li, pre, h1, h2, h3, blockquote')].find((node) => node.textContent?.includes(needle));
+      block?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    });
+  };
+
+  const handleKey = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape') { event.stopPropagation(); onClose(); }
+    if (event.key !== 'Tab') return;
+    const nodes = [...(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), select:not(:disabled), textarea:not(:disabled), input:not(:disabled), a[href]') ?? [])].filter((node) => node.getClientRects().length > 0);
+    if (!nodes.length) return;
+    if (event.shiftKey && (document.activeElement === nodes[0] || document.activeElement === dialog.current)) { event.preventDefault(); nodes.at(-1)?.focus(); }
+    else if (!event.shiftKey && document.activeElement === nodes.at(-1)) { event.preventDefault(); nodes[0].focus(); }
+  };
+
+  const jobLabel = (status: string) => ({ queued: t('已排队', 'Queued'), pending: t('等待执行', 'Pending'), leased: t('已领取', 'Claimed'), delivered: t('已送达，等待结果', 'Delivered, awaiting result'), running: t('执行中', 'Running'), succeeded: t('执行完成', 'Completed'), completed: t('执行完成', 'Completed'), failed: t('执行失败', 'Failed'), canceled: t('已取消', 'Canceled'), cancelled: t('已取消', 'Canceled') }[status] ?? t('状态待确认', 'Status unavailable'));
+  const recoverableFailed = Boolean(pending && detail?.turns.some((turn) => turn.request_key === pending.input.request_key && turn.status === 'failed'));
+
+  return <div className="assistant-backdrop" hidden={!open}>
+    <section ref={dialog} className={`assistant-panel ${reading ? 'has-reading' : ''}`} role="dialog" aria-modal="true" aria-label={t('AgentHub 管家', 'AgentHub assistant')} tabIndex={-1} onKeyDown={handleKey}>
+      <header className="assistant-header">
+        <div><Bot size={21} /><strong>{t('管家', 'Assistant')}</strong><span>{t('找任务 · 读文章 · 跟进结果', 'Tasks · Reading · Results')}</span></div>
+        <button type="button" className="icon-button" aria-label={t('关闭管家', 'Close assistant')} onClick={onClose}><X size={19} /></button>
+      </header>
+      <div className="assistant-toolbar">
+        <label className="sr-only" htmlFor="assistant-thread">{t('管家对话', 'Assistant conversation')}</label>
+        <select id="assistant-thread" value={threadId} disabled={locked || loading || denied} onChange={(event) => selectThread(event.target.value)}>
+          {!threadId ? <option value="">{t('新对话', 'New conversation')}</option> : null}
+          {threads.map((thread) => <option key={thread.thread_id} value={thread.thread_id}>{thread.title || t('新对话', 'New conversation')}</option>)}
+        </select>
+        <button type="button" onClick={() => void createThread()} disabled={locked || loading || denied}><Plus size={15} />{t('新对话', 'New')}</button>
+        <button type="button" onClick={() => setImporting((value) => !value)} disabled={locked || denied}><BookOpen size={15} />{t('粘贴文章', 'Paste article')}</button>
+        <button type="button" onClick={onPrivacy}>{t('隐私设置', 'Privacy')}</button>
+      </div>
+      {!providerReady ? <div className="assistant-notice" role="status">{t('管家模型暂不可用，请联系管理员检查模型配置。', 'The assistant model is unavailable. Ask the server administrator to check its configuration.')} <button type="button" onClick={() => void refresh()}>{t('重新检查', 'Check again')}</button></div> : null}
+      {importing ? <form className="assistant-import" onSubmit={(event) => {
+        event.preventDefault(); if (!articleDraft.content.trim() || locked) return;
+        setDraft((current) => ({ ...current, reading: { source_type: 'pasted', title: articleDraft.title.trim() || t('粘贴的文章', 'Pasted article'), content: articleDraft.content } }));
+        setImporting(false); setArticleDraft({ title: '', content: '' }); setMobileView('reading');
+      }}>
+        <label>{t('文章标题', 'Article title')}<input maxLength={160} value={articleDraft.title} onChange={(event) => setArticleDraft((current) => ({ ...current, title: event.target.value }))} /></label>
+        <label>{t('文章正文', 'Article text')}<textarea rows={6} maxLength={32000} value={articleDraft.content} onChange={(event) => setArticleDraft((current) => ({ ...current, content: event.target.value }))} /></label>
+        <div><small>{t('最多 32000 字；提问时会发送给当前配置的模型。', 'Up to 32,000 characters; sent to the configured model when you ask a question.')}</small><button type="submit" disabled={!articleDraft.content.trim()}>{t('开始阅读', 'Read article')}</button><button type="button" onClick={() => setImporting(false)}>{t('取消', 'Cancel')}</button></div>
+      </form> : null}
+      {reading ? <nav className="assistant-mobile-tabs" aria-label={t('阅读与对话', 'Reading and conversation')}>
+        <button type="button" aria-pressed={mobileView === 'reading'} onClick={() => setMobileView('reading')}>{t('文章', 'Article')}</button>
+        <button type="button" aria-pressed={mobileView === 'conversation'} onClick={() => setMobileView('conversation')}>{t('问答', 'Conversation')}{processing ? ' · …' : ''}</button>
+      </nav> : null}
+      <div className={`assistant-body view-${mobileView}`}>
+        {reading ? <section className="assistant-reader" aria-label={t('当前文章', 'Current article')}>
+          <header><div><strong>{reading.title}</strong><small>{reading.source_type === 'workspace_file' ? t('工作区文件', 'Workspace file') : reading.source_type === 'session_message' ? t('会话原文', 'Session message') : t('粘贴的文章', 'Pasted article')}{reading.version ? ` · ${reading.version.slice(0, 8)}` : ''}</small></div><button type="button" className="icon-button" disabled={locked} aria-label={t('关闭文章', 'Close article')} onClick={() => setDraft((current) => ({ ...current, reading: null }))}><X size={16} /></button></header>
+          <p className="assistant-reader-hint">{t('选中文字即可引用；不选时讨论当前文章。', 'Select text to quote it, or ask about the whole article.')}</p>
+          {selectionNotice ? <p role="status" className="assistant-reader-hint">{selectionNotice}</p> : null}
+          <div ref={article} className="assistant-article rich-preview" onMouseUp={captureSelection} onTouchEnd={captureSelection} onKeyUp={captureSelection} onScroll={() => { if (article.current) readingScroll.current.set(articleKey, article.current.scrollTop); }} dangerouslySetInnerHTML={{ __html: markdown }} />
+        </section> : null}
+        <section className="assistant-chat" aria-label={t('管家问答', 'Assistant conversation')}>
+          <div className="assistant-messages" ref={conversation} onScroll={() => { const node = conversation.current; if (node) stickToEnd.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80; }} aria-busy={loading || sending || processing}>
+            {loading ? <p className="empty">{t('正在恢复对话…', 'Restoring conversation…')}</p> : null}
+            {!loading && !detail?.turns.length && !denied ? <div className="assistant-empty"><Bot size={30} /><h2>{t('今天想推进什么？', 'What would you like to move forward?')}</h2><p>{t('可以问任务进展，也可以打开文章，边读边聊。', 'Ask about a task, or open an article and discuss it as you read.')}</p><button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, text: t('帮我看看当前有哪些任务在进行。', 'Which tasks are in progress?') }))}>{t('看看任务进展', 'Check task progress')}</button></div> : null}
+            {detail?.turns.map((turn) => <article className="assistant-turn" key={turn.turn_id}>
+              <div className="assistant-user-message"><strong>{t('你', 'You')}</strong><p>{turn.text}</p>{turn.reading ? <button type="button" className="assistant-source" disabled={locked} onClick={() => showSource(turn.reading!)}><BookOpen size={13} />{turn.reading.title}{turn.reading.selection ? ` · ${turn.reading.selection.slice(0, 60)}` : ''}</button> : null}</div>
+              <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : turn.answer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderAssistantMarkdown(turn.answer) }} /> : <p>{turn.status === 'processing' ? t('正在了解上下文…', 'Reviewing the context…') : t('这次回答未完成。', 'This response did not complete.')}</p>}
+                {turn.status === 'failed' ? <p className="assistant-turn-error">{t('回答失败', 'Response failed')}{turn.error ? ` · ${turn.error}` : ''}</p> : null}
+                {turn.dispatches.map((job) => <div className={`assistant-dispatch status-${job.status}`} key={job.job_id}><div><span><Check size={14} />{jobLabel(job.status)}</span><button type="button" onClick={() => onOpenSession(job.session_id)}>{job.session_title || t('打开目标任务', 'Open target task')}</button></div>{job.result ? <p>{job.result}</p> : null}<small>{t('回执', 'Receipt')} · {job.job_id}</small></div>)}
+              </div>
+            </article>)}
+            {sending && !detail?.turns.some((turn) => turn.request_key === pending?.input.request_key) ? <p role="status">{t('正在发送…', 'Sending…')}</p> : null}
+          </div>
+        </section>
+      </div>
+      <form className="assistant-composer" onSubmit={(event) => void send(event)}>
+        {error ? <div className="assistant-error" role="alert"><span>{error}</span>{pending && !processing && !denied ? <button type="button" disabled={sending} onClick={() => void refresh()}>{t('核对结果', 'Check result')}</button> : null}{recoverableFailed ? <button type="button" disabled={sending} onClick={abandonFailed}>{t('修改后重发', 'Edit request')}</button> : null}</div> : null}
+        {reading ? <div className="assistant-quote"><button type="button" onClick={() => showSource(reading)}><BookOpen size={14} /><span><strong>{reading.title}</strong><small>{reading.selection || t('引用当前文章', 'Using this article')}</small></span></button><button type="button" disabled={locked} aria-label={t('移除引用', 'Remove reference')} onClick={() => setDraft((current) => ({ ...current, reading: null }))}><X size={15} /></button>{reading.selection ? <button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, reading: current.reading ? { ...current.reading, selection: undefined, anchor: undefined } : null }))}>{t('改用全文', 'Whole article')}</button> : null}</div> : null}
+        <div className="assistant-target"><label>{t('目标任务', 'Target task')}<select value={draft.target} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, target: event.target.value, allow: false }))}><option value="">{t('由管家查找', 'Let the assistant find it')}</option>{sessions.map((session) => <option key={session.session_id} value={session.session_id}>{session.display_title || session.title} · {session.worker_id}</option>)}</select></label><label><input type="checkbox" checked={draft.allow} disabled={!canDispatch || !draft.target || locked || denied} onChange={(event) => setDraft((current) => ({ ...current, allow: event.target.checked }))} />{t('允许本次向此任务发送指令', 'Allow this request to send instructions to this task')}</label></div>
+        <div className="assistant-input-row"><textarea aria-label={t('给管家的消息', 'Message to assistant')} placeholder={reading ? t('问问这篇文章，或把建议交给任务…', 'Ask about this article, or send an idea to a task…') : t('找任务、问进展，或交代下一步…', 'Find a task, ask for progress, or plan the next step…')} rows={2} maxLength={8000} value={draft.text} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, text: event.target.value }))} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><button type="submit" disabled={loading || sending || processing || denied || !providerReady || (!pending && !draft.text.trim())}><Send size={17} />{sending || processing ? t('处理中', 'Working') : pending ? t('重试原请求', 'Retry request') : t('发送', 'Send')}</button></div>
+        {mobileView === 'reading' && reading && detail?.turns.length ? <button className="assistant-show-answer" type="button" onClick={() => setMobileView('conversation')}><ChevronLeft size={13} />{t('查看管家回答', 'View assistant response')}</button> : null}
+      </form>
+    </section>
+  </div>;
+}

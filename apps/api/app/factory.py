@@ -22,6 +22,7 @@ from app.core.work_dispatch import work_dispatch_loop
 from app.external.router import router as external_router
 from app.privacy_deletion import router as privacy_deletion_router
 from app.routers import (
+    assistant,
     auth,
     events,
     internal,
@@ -303,6 +304,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sync.router)
     app.include_router(voice.router)
     app.include_router(voice_actions.router)
+    app.include_router(assistant.router)
     app.include_router(internal.router)
     app.include_router(worker_relay.router)
 

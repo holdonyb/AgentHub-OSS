@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "scripts/schema/legacy-sqlite-b1eb9f9.json"
 KNOWN_SCHEMA_SHA256 = "8b53ffeaba974ec0cbd591c03514465ffdcab728b48a9ceeeec063e8a1fb7e52"
 BASELINE = "0008_file_transfers"
-TARGET = "0022_session_privacy"
+TARGET = "0023_assistant"
 PARENT_INDEXES = {
     "uq_workers_space_worker_id": ("workers", ("space_id", "worker_id")),
     "uq_agent_sessions_space_session_id": ("agent_sessions", ("space_id", "session_id")),

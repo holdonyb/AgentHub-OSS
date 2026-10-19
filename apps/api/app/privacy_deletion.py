@@ -126,6 +126,8 @@ def delete_session_content(session_id: str, payload: DeleteSessionContentIn, res
         deleted_by=actor.actor_id, deleted_at=now, mutation_id=payload.mutation_id))
     db.flush()
     counts = {}
+    from app.assistant_service import erase_session_references
+    erase_session_references(db, str(actor.space_id), session_id)
     permission_ids = list(db.scalars(select(AgentPermission.permission_id).where(
         AgentPermission.space_id == actor.space_id, AgentPermission.session_id == session_id)))
     for label, model in (("timeline", AgentTimeline), ("permissions", AgentPermission)):

@@ -18,6 +18,9 @@ export function invalidateAccessContext() {
 
 function accessWasLost(path: string, error: unknown): boolean {
   if (!(error instanceof AgentHubApiError) || path.startsWith('/api/auth/')) return false;
+  // Missing model-context consent is an actionable preference, not lost access
+  // to the source or account. Keep the draft so the user can enable it and retry.
+  if (error.code === 'ASSISTANT_CONTEXT_NOT_ALLOWED') return false;
   if (error.code === 'SPACE_MISMATCH') return true;
   if ([401, 403, 410].includes(error.status)) return true;
   if (error.status !== 404) return false;

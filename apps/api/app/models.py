@@ -2306,3 +2306,4 @@ class ResourceAccessReceipt(Base):
 from app.voice_action_models import VoiceActionContext, VoiceActionPreview  # noqa: E402,F401
 from app.external import models as _external_models  # noqa: E402,F401
 from app.privacy_deletion_models import SessionPrivacyTombstone  # noqa: E402,F401
+from app.assistant_models import AssistantThread, AssistantTurn, AssistantReference  # noqa: E402,F401

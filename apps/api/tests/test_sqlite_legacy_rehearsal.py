@@ -58,6 +58,7 @@ def test_exact_legacy_snapshot_rehearses_twice_preserves_rows_and_restores(legac
     original_hash = rehearsal.sha256(legacy_snapshot)
     report = rehearsal.rehearse(legacy_snapshot, original_hash, tmp_path / "rehearsal")
     assert report["status"] == "schema_rehearsal_passed_pending_isolated_api_and_old_binary_rollback"
+    assert report["target_revision"] == "0023_assistant"
     assert len(report["rounds"]) == 2
     assert rehearsal.sha256(legacy_snapshot) == original_hash
     assert report["rollback_copy"]["sha256"] == original_hash
@@ -69,6 +70,9 @@ def test_exact_legacy_snapshot_rehearses_twice_preserves_rows_and_restores(legac
                    for value in result["legacy_row_comparison"].values())
     with sqlite3.connect(tmp_path / "rehearsal/round-1.db") as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == rehearsal.TARGET
+        assert connection.execute("SELECT COUNT(*) FROM assistant_threads").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM assistant_turns").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM assistant_references").fetchone()[0] == 0
         for name in rehearsal.PARENT_INDEXES:
             assert connection.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
 
