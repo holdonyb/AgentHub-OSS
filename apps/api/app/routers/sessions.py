@@ -124,8 +124,9 @@ def _is_machine_title(value: str) -> bool:
         return True
     if normalized in ACK_TITLES:
         return True
-    machine_chars = sum(ch.isdigit() or ch in "abcdef-_" for ch in normalized)
-    return machine_chars >= max(12, int(len(normalized) * 0.65))
+    # Ordinary names such as "Database refresh" contain many hex letters too.
+    # Require the complete value to look like a runtime identifier.
+    return re.fullmatch(r"[0-9a-f][0-9a-f_:t.\-]{7,}", normalized) is not None
 
 
 def _naive_utc(value: datetime | None) -> datetime | None:

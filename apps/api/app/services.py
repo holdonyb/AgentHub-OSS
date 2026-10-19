@@ -108,8 +108,8 @@ def _is_machine_title(value: str) -> bool:
         return True
     if normalized in ACK_TITLES:
         return True
-    machine_chars = sum(ch.isdigit() or ch in "abcdef-_:t." for ch in normalized)
-    return machine_chars >= max(8, int(len(normalized) * 0.62))
+    # Match identifiers, rather than counting hex letters in a human name.
+    return re.fullmatch(r"[0-9a-f][0-9a-f_:t.\-]{7,}", normalized) is not None
 
 
 def _backend_label(backend: str) -> str:
