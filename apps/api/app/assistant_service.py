@@ -215,6 +215,7 @@ def detail(db, actor, thread_id, settings):
         from app.assistant_execution_models import AssistantExecution
         from app.job_receipts import receipt
         execution = db.get(AssistantExecution, turn.turn_id)
+        execution_route = loads_json(execution.route_json, {}) if execution else {}
         accessible = references_accessible(db, actor, turn.turn_id, cache=access_cache)
         inference_job = db.scalar(select(Job).where(Job.job_id == execution.job_id, Job.space_id == actor.space_id)) if execution and accessible else None
         target = loads_json(turn.target_json, {})
@@ -229,6 +230,10 @@ def detail(db, actor, thread_id, settings):
         if status == "processing" and turn.lease_until <= utcnow():
             status, error = "failed", "处理被中断，请重试；已派发的工作不会重复提交。"
         turns.append({"turn_id": turn.turn_id, "request_key": turn.request_key, "status": status,
+            "api_progress": ({"stage": execution_route.get("state", "queued") if status == "processing" else status,
+                "round": execution.round_number + 1, "received_at": turn.created_at, "updated_at": execution.updated_at,
+                "model": execution_route.get("model"), "billing_source": "configured_api", "cost": None}
+                if execution_route.get("kind") == "api" and accessible else None),
             "inference": ({"source": loads_json(execution.route_json, {}), "billing_source": "existing_subscription",
                 "cost": None, "receipt": receipt(db, inference_job, offline_seconds=settings.heartbeat_offline_seconds)}
                 if execution and inference_job and accessible else None),

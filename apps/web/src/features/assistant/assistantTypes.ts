@@ -31,6 +31,7 @@ export interface AssistantTurn {
   created_at: string;
   dispatches: AssistantDispatch[];
   inference?: { source: AssistantRuntime; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
+  api_progress?: { stage: string; round: number; model: string; billing_source: string; cost: number | null; received_at: string; updated_at: string } | null;
 }
 
 export interface AssistantRuntime { worker_id: string; backend: 'claude' | 'codex'; model?: string }

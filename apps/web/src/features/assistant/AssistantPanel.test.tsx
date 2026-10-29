@@ -53,7 +53,7 @@ describe('assistant conversation', () => {
     fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '网站进展怎么样？' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByText('已经阅读，目标与回执需要分别核对。');
-    expect(api.apiPost).toHaveBeenCalledWith('/api/assistant/threads/thread-a/turns', expect.objectContaining({ text: '网站进展怎么样？', allow_dispatch: false, request_key: expect.stringMatching(/^assistant-/) }), 'csrf', { headers: { 'X-AgentHub-Space': 'space-a' } });
+    expect(api.apiPost).toHaveBeenCalledWith('/api/assistant/threads/thread-a/turns', expect.objectContaining({ text: '网站进展怎么样？', allow_dispatch: false, request_key: expect.stringMatching(/^assistant-/) }), 'csrf', { headers: { 'X-AgentHub-Space': 'space-a', Prefer: 'respond-async' } });
     expect(screen.getByLabelText('给管家的消息')).toHaveValue('');
   });
 

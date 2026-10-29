@@ -100,7 +100,13 @@ async def turn(thread_id: str, payload: TurnIn, request: Request, response: Resp
             from app.assistant_execution import start
             start(db, actor, thread_id, *claimed, payload.runtime.model_dump())
         else:
-            await service.process_turn(db, actor, thread_id, *claimed, settings)
+            if "respond-async" in request.headers.get("prefer", "").lower():
+                from app.assistant_api_execution import start
+                start(db, actor, thread_id, *claimed, settings)
+                response.headers["Preference-Applied"] = "respond-async"
+            else:
+                # Existing clients can retain their synchronous response contract.
+                await service.process_turn(db, actor, thread_id, *claimed, settings)
     return service.detail(db, actor, thread_id, settings)
 
 

@@ -89,6 +89,8 @@ def advance(db, turn_id):
     turn = db.get(AssistantTurn, turn_id)
     if not run or not turn or turn.status != "processing":
         return
+    if loads_json(run.route_json, {}).get("kind") == "api":
+        return
     # A conditional write serializes schedulers across API processes.
     changed = db.execute(update(AssistantTurn).where(AssistantTurn.turn_id == turn_id,
         AssistantTurn.status == "processing").values(lease_until=utcnow() + timedelta(seconds=120)))
@@ -157,7 +159,7 @@ def consume_result(db, turn, run):
 def tick(app):
     with app.state.SessionLocal() as db:
         ids = db.scalars(select(AssistantExecution.turn_id).join(AssistantTurn).where(
-            AssistantTurn.status == "processing").order_by(AssistantExecution.updated_at).limit(32)).all()
+            AssistantTurn.status == "processing", AssistantExecution.job_id.is_not(None)).order_by(AssistantExecution.updated_at).limit(32)).all()
     for turn_id in ids:
         with app.state.SessionLocal() as db:
             try:

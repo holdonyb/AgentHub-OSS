@@ -105,6 +105,7 @@ import {
 
 const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
 const AssistantPanel = lazy(() => import('./features/assistant/AssistantPanel').then((module) => ({ default: module.AssistantPanel })));
+const SessionHandoff = lazy(() => import('./features/assistant/SessionHandoff').then((module) => ({ default: module.SessionHandoff })));
 
 type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
@@ -3354,6 +3355,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const hadStoredAppModeRef = useRef(hasStoredAppMode());
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [sessionHandoffOpen, setSessionHandoffOpen] = useState(false);
   const [assistantVisited, setAssistantVisited] = useState(false);
   const [assistantReading, setAssistantReading] = useState<ReadingContext | null>(null);
   const openAssistant = (reading?: ReadingContext) => {
@@ -7269,6 +7271,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         onPrivacy={() => { setAssistantOpen(false); setPrivacySettingsOpen(true); }}
         onOpenSession={(sessionId) => { setAssistantOpen(false); setAppMode('session'); openSession(sessionId); }}
       /></Suspense> : null}
+      {sessionHandoffOpen && selectedSession && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在准备交接…', 'Preparing handoff…')}</p>}><SessionHandoff
+        key={`${user.id}:${activeSpace.space_id}:${selectedSession.session_id}`} sessionId={selectedSession.session_id}
+        userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
+        onClose={() => setSessionHandoffOpen(false)} onOpenSession={(sessionId) => { setAppMode('session'); openSession(sessionId); }}
+      /></Suspense> : null}
       {externalConnectionsOpen && activeSpace && user?.id ? <ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /> : null}
       {privacySettingsOpen && activeSpace && user?.id ? <PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
         setSessions((current) => current.filter((item) => item.session_id !== sessionId));
@@ -7833,6 +7840,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                     <GitFork size={16} />
                     Fork
                   </button>
+                  <button type="button" className="icon-button desktop-session-action" onClick={() => setSessionHandoffOpen(true)} disabled={!canOperate(user)}>
+                    <GitFork size={16} />{pickLocale(locale, '接续 / 审查', 'Continue / Review')}
+                  </button>
                   <button
                     type="button"
                     className="icon-button desktop-session-action"
@@ -7879,6 +7889,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                         >
                           <GitFork size={16} />
                           Fork
+                        </button>
+                        <button type="button" role="menuitem" onClick={() => { setMobileSessionActionsOpen(false); setSessionHandoffOpen(true); }} disabled={!canOperate(user)}>
+                          <GitFork size={16} />{pickLocale(locale, '接续 / 审查', 'Continue / Review')}
                         </button>
                         <button
                           type="button"

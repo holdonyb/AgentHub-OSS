@@ -310,6 +310,15 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
         _deny(status=404)
     if job.kind == "assistant_inference" and job.created_by != actor.actor_id:
         _deny(status=404)
+    if job.kind == "session_fork" and loads_json(job.payload_json, {}).get("handoff_authorization"):
+        # Explicit handoffs can contain the sender's private model context.
+        if job.created_by != actor.actor_id:
+            _deny(status=404)
+        from app.session_handoff import revalidate_handoff
+        try:
+            revalidate_handoff(db, actor, job)
+        except HTTPException:
+            _deny(status=404)
     if job.target_session_id:
         if _listing is None:
             require_session_access(db, actor, job.target_session_id, "session.control" if write else "session.read")
@@ -556,6 +565,9 @@ def revalidate_job_authorization(db: Session, job: Job) -> Actor:
     if job.kind == "assistant_inference":
         from app.assistant_execution import validate_job
         validate_job(db, job)
+    if job.kind == "session_fork":
+        from app.session_handoff import revalidate_handoff
+        revalidate_handoff(db, actor, job)
     return actor
 
 

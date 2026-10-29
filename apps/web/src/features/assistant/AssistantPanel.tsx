@@ -53,6 +53,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const [detail, setDetail] = useState<AssistantDetail | null>(null);
   const [providerReady, setProviderReady] = useState(true);
   const [runtimes, setRuntimes] = useState<AssistantRuntimeOption[]>([]);
+  const [runtimeRefresh, setRuntimeRefresh] = useState(0);
   const [runtime, setRuntime] = useState<AssistantRuntime | null>(saved.current?.pending?.input.runtime ?? null);
   const inferenceReady = runtime ? runtimes.some((item) => item.worker_id === runtime.worker_id && item.backend === runtime.backend && item.supported) : providerReady;
   const [draft, setDraft] = useState<Draft>(emptyDraft);
@@ -97,13 +98,13 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       if (controller.signal.aborted) return;
       const items = Array.isArray(result.items) ? result.items : [];
       setRuntimes(items);
-      if (!result.api_available && !saved.current?.pending) {
+      if (!result.api_available && !pendingRef.current) {
         const ready = items.find((item) => item.supported && item.status === 'online');
-        if (ready) setRuntime({ worker_id: ready.worker_id, backend: ready.backend });
+        if (ready) setRuntime((current) => current ?? { worker_id: ready.worker_id, backend: ready.backend });
       }
     }).catch(() => { /* Older servers retain the existing API mode. */ });
     return () => controller.abort();
-  }, [options]);
+  }, [options, runtimeRefresh]);
 
   const remember = useCallback((id: string, request: Pending | null) => {
     try { sessionStorage.setItem(storageKey, JSON.stringify({ threadId: id, ...(request ? { pending: request } : {}) })); }
@@ -289,7 +290,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       } };
       pendingRef.current = request; setPending(request); remember(id, request);
       ++mutationEpoch.current;
-      const next = await apiPost<AssistantDetail>(`${base}/${encodeURIComponent(id)}/turns`, request.input, csrfToken, options);
+      const next = await apiPost<AssistantDetail>(`${base}/${encodeURIComponent(id)}/turns`, request.input, csrfToken, { headers: { ...options.headers, Prefer: 'respond-async' } });
       ++mutationEpoch.current;
       if (mounted.current && generation.current === started) showDetail(next);
     } catch (failure) { if (generation.current === started) fail(failure); }
@@ -378,7 +379,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         const selected = runtimes.find((item) => `${item.worker_id}:${item.backend}` === event.target.value);
         setRuntime(selected ? { worker_id: selected.worker_id, backend: selected.backend } : null);
       }}><option value="api">{t('服务器 API / 网关', 'Server API / gateway')}{!providerReady ? t(' · 未配置', ' · Not configured') : ''}</option>{runtimes.map((item) => <option key={`${item.worker_id}:${item.backend}`} value={`${item.worker_id}:${item.backend}`} disabled={!item.supported}>{item.worker_name} · {item.backend} · {t('已有订阅', 'Existing subscription')}{!item.supported ? t(' · 需要更新', ' · Update required') : item.status !== 'online' ? t(' · 离线', ' · Offline') : ''}</option>)}</select></label><small>{runtime ? t('使用此电脑原生登录的订阅；费用未知。', 'Uses the native subscription on this computer; cost unknown.') : t('使用服务器配置的模型服务；费用未知。', 'Uses the server model service; cost unknown.')}</small></div>
-      {!inferenceReady ? <div className="assistant-notice" role="status">{t('管家模型暂不可用，请联系管理员检查模型配置。', 'The assistant model is unavailable. Ask the server administrator to check its configuration.')} <button type="button" onClick={() => void refresh()}>{t('重新检查', 'Check again')}</button></div> : null}
+      {!inferenceReady ? <div className="assistant-notice" role="status">{t('管家模型暂不可用，请检查所选电脑或模型配置。', 'The assistant model is unavailable. Check the selected computer or model configuration.')} <button type="button" onClick={() => { setRuntimeRefresh((value) => value + 1); void refresh(); }}>{t('重新检查', 'Check again')}</button></div> : null}
       {importing ? <form className="assistant-import" onSubmit={(event) => {
         event.preventDefault(); if (!articleDraft.content.trim() || locked) return;
         setDraft((current) => ({ ...current, reading: { source_type: 'pasted', title: articleDraft.title.trim() || t('粘贴的文章', 'Pasted article'), content: articleDraft.content } }));
@@ -405,7 +406,8 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
             {!loading && !detail?.turns.length && !denied ? <div className="assistant-empty"><Bot size={30} /><h2>{t('今天想推进什么？', 'What would you like to move forward?')}</h2><p>{t('可以问任务进展，也可以打开文章，边读边聊。', 'Ask about a task, or open an article and discuss it as you read.')}</p><button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, text: t('帮我看看当前有哪些任务在进行。', 'Which tasks are in progress?') }))}>{t('看看任务进展', 'Check task progress')}</button></div> : null}
             {detail?.turns.map((turn) => <article className="assistant-turn" key={turn.turn_id}>
               <div className="assistant-user-message"><strong>{t('你', 'You')}</strong><p>{turn.text}</p>{turn.reading ? <button type="button" className="assistant-source" disabled={locked} onClick={() => showSource(turn.reading!)}><BookOpen size={13} />{turn.reading.title}{turn.reading.selection ? ` · ${turn.reading.selection.slice(0, 60)}` : ''}</button> : null}</div>
-              <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : turn.answer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderAssistantMarkdown(turn.answer) }} /> : <p>{turn.status === 'processing' ? t('正在了解上下文…', 'Reviewing the context…') : t('这次回答未完成。', 'This response did not complete.')}</p>}
+              <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : turn.answer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderAssistantMarkdown(turn.answer) }} /> : turn.status !== 'processing' ? <p>{t('这次回答未完成。', 'This response did not complete.')}</p> : !turn.inference ? <p role="status">{turn.api_progress?.stage === 'calling' ? t('模型正在回答…', 'The model is responding…') : t('已收到，等待开始推理。', 'Received. Waiting to start inference.')}</p> : null}
+                {turn.api_progress ? <small>{t('API 服务', 'API service')} · {turn.api_progress.model} · {t('费用未知', 'Cost unknown')} · {t('第', 'Round')} {turn.api_progress.round} {t('轮', '')}</small> : null}
                 {turn.status === 'failed' ? <p className="assistant-turn-error">{t('回答失败', 'Response failed')}{turn.error ? ` · ${turn.error}` : ''}</p> : null}
                 {turn.status === 'cancelled' ? <p>{t('已停止本轮推理。', 'This response was stopped.')}</p> : null}
                 {turn.status === 'processing' ? <button type="button" onClick={() => {
