@@ -104,3 +104,13 @@
 .companion-settings input:not([type=checkbox]), .companion-settings textarea, .companion-settings select { width: 100%; min-width: 0; box-sizing: border-box; }
 .companion-projects { display: flex; flex-wrap: wrap; gap: 10px; font-size: 13px; }
 .companion-projects label { display: flex; align-items: center; gap: 5px; }
+.assistant-project-dispatch { font-size: 13px; margin-bottom: 8px; }
+.assistant-project-dispatch fieldset { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--ah-border); border-radius: 8px; max-height: 180px; overflow-y: auto; }
+.assistant-project-dispatch label { display: flex; align-items: center; gap: 8px; }
+.assistant-project-dispatch input[type="checkbox"] { width: auto; }
+.assistant-project-dispatch p { margin: 0; }
+.assistant-project-dispatch small { color: var(--ah-muted); }
+.assistant-project-work { margin-top: 12px; padding: 12px; border: 1px solid var(--ah-border); border-radius: 10px; }
+.assistant-project-work p { margin: 6px 0; }
+.assistant-project-work summary { cursor: pointer; }
+.assistant-work-step { margin: 10px 0; padding: 8px; background: var(--ah-surface); border-radius: 8px; }

@@ -28,6 +28,9 @@ TOOLS = [
     tool("send_session_input", "Send one instruction only when this turn explicitly permits dispatch to this exact session.",
          {"session_id": STR, "prompt": STR}, ["session_id", "prompt"]),
     tool("read_dispatch", "Read an actual job receipt from this private manager conversation.", {"job_id": STR}, ["job_id"]),
+    tool("create_project_work", "Create at most one canonical task per explicitly authorized work_scope project in this request. Execution and independent review use the existing project agents. Never invent acceptance criteria; derive them from the user's request.",
+        {"project_id": STR, "title": STR, "brief": STR, "acceptance": {"type": "array", "items": STR}}, ["project_id", "title", "brief", "acceptance"]),
+    tool("read_project_work", "Read real progress of canonical work previously created in this private conversation.", {"task_head_id": STR}, ["task_head_id"]),
 ]
 
 SYSTEM = """You are AgentHub's manager and reading assistant. Answer in the user's language.
@@ -43,6 +46,10 @@ The delivered state means an interactive agent accepted input; it is not a compl
 When referring to selected reading text use its title and anchor. If missing, ask for the relevant passage.
 Do not claim you can read another browser tab, fetch arbitrary websites, approve requests or run shell commands.
 If content is withheld by privacy policy, explain the relevant setting instead of guessing.
+Project orchestration additionally requires the explicit current work_scope. Associated projects in
+companion preferences are background, never dispatch permission. Create at most one work item per
+selected project; keep each item's scope within the user's request and selected read/write ceiling.
+Created work includes separate execution and review steps. Report acceptance only from review_state.
 """
 
 

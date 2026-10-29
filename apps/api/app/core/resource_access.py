@@ -568,6 +568,12 @@ def revalidate_job_authorization(db: Session, job: Job) -> Actor:
     if job.kind == "session_fork":
         from app.session_handoff import revalidate_handoff
         revalidate_handoff(db, actor, job)
+    execution = loads_json(job.payload_json, {}).get("work_execution")
+    if isinstance(execution, dict):
+        run = db.scalar(select(WorkRun).where(WorkRun.space_id == job.space_id, WorkRun.run_id == execution.get("run_id")))
+        if run:
+            from app.assistant_work import revalidate_origin
+            revalidate_origin(db, run.task_head_id)
     return actor
 
 
@@ -597,6 +603,10 @@ def capture_run_control_authorization(db: Session, control: WorkRunControl, acto
 
 
 def revalidate_run_control_authorization(db: Session, control: WorkRunControl) -> Actor:
+    run = db.scalar(select(WorkRun).where(WorkRun.space_id == control.space_id, WorkRun.run_id == control.run_id))
+    if run:
+        from app.assistant_work import revalidate_origin
+        revalidate_origin(db, run.task_head_id)
     row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == control.space_id,
         ResourceAccessDelegation.resource_type == "run_control", ResourceAccessDelegation.resource_id == control.control_id))
     if row is None:

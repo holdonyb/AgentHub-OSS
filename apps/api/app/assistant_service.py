@@ -223,8 +223,11 @@ def detail(db, actor, thread_id, settings):
             if target:
                 require_session_access(db, actor, target["session_id"])
             dispatches = _dispatch_out(db, actor, turn) if accessible else []
+            from app.assistant_work import outputs as work_outputs
+            work_items = work_outputs(db, actor, turn.turn_id) if accessible else []
         except HTTPException:
             accessible, dispatches = False, []
+            work_items = []
         status = turn.status
         error = turn.error
         if status == "processing" and turn.lease_until <= utcnow():
@@ -242,7 +245,7 @@ def detail(db, actor, thread_id, settings):
             "error": error if accessible else "来源权限已变更，原引用及回答已隐藏。",
             "reading": _stored_reading(turn.reading_json) if accessible else None,
             "target_session_id": target.get("session_id") if accessible else None,
-            "created_at": turn.created_at, "dispatches": dispatches})
+            "created_at": turn.created_at, "dispatches": dispatches, "work_items": work_items})
     result.update(turns=turns, provider_ready=assistant_provider.provider_ready(settings))
     return result
 
@@ -308,6 +311,8 @@ def begin_turn(db, actor, thread_id, payload):
             add_reference(db, actor, turn.turn_id, "session", target["session_id"])
         from app.companions import context_for_turn
         context_for_turn(db, actor, turn)
+        from app.assistant_work import pin_scope
+        pin_scope(db, actor, turn, payload.get("work"))
     turn_id = turn.turn_id
     db.commit()
     return turn_id, token
@@ -315,6 +320,12 @@ def begin_turn(db, actor, thread_id, payload):
 
 def _tool(db, actor, thread_id, turn_id, token, name, args):
     turn = _lock_turn(db, actor, thread_id, turn_id, token)
+    if name == "create_project_work":
+        from app.assistant_work import create
+        return create(db, actor, turn, args)
+    if name == "read_project_work":
+        from app.assistant_work import read
+        return read(db, actor, thread_id, turn_id, args)
     if name == "find_sessions":
         query = filter_sessions_query(db, actor, db.query(AgentSession))
         term = str(args.get("query") or "")[:160].strip()
@@ -412,9 +423,17 @@ def _messages(db, actor, thread_id, turn_id, token):
                          {"role": "assistant", "content": prior.answer[:6000]}])
         if prior.job_id:
             messages.append({"role": "user", "content": "Prior dispatch receipt (reference data): " + dumps_json(_dispatch_out(db, actor, prior, for_model=True))})
+        from app.assistant_work import outputs as work_outputs
+        prior_work = work_outputs(db, actor, prior.turn_id)
+        if prior_work:
+            messages.append({"role": "user", "content": "Prior project work receipts (reference data): " + dumps_json(prior_work)})
     target = loads_json(turn.target_json, {})
     current = {"text": turn.text, "target_session_id": target.get("session_id"),
                "allow_dispatch": target.get("allow_dispatch", False), "reading": _stored_reading(turn.reading_json)}
+    from app.assistant_work import scope, outputs as work_outputs
+    work_scope = scope(db, actor, turn_id)
+    current["work_scope"] = {"project_ids": list(work_scope["projects"]), "authority": work_scope["authority"]} if work_scope else None
+    current["existing_project_work"] = work_outputs(db, actor, turn_id)
     messages.append({"role": "user", "content": dumps_json(current)})
     if turn.job_id:
         messages.append({"role": "user", "content": "This request already dispatched once. Do not resend: " + dumps_json(_dispatch_out(db, actor, turn, for_model=True))})

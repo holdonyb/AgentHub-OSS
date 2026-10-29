@@ -33,7 +33,7 @@ def test_agent_pool_migration_round_trips_empty_schema(
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0025_companions"
+                == "0026_assistant_work"
             )
     finally:
         engine.dispose()
@@ -64,7 +64,7 @@ def test_agent_pool_migration_adopts_complete_bootstrap_schema(
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0025_companions"
+                == "0026_assistant_work"
             )
     finally:
         engine.dispose()

@@ -3356,6 +3356,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [sessionHandoffOpen, setSessionHandoffOpen] = useState(false);
+  const [assistantWorkTarget, setAssistantWorkTarget] = useState<string | null>(null);
   const [assistantVisited, setAssistantVisited] = useState(false);
   const [assistantReading, setAssistantReading] = useState<ReadingContext | null>(null);
   const openAssistant = (reading?: ReadingContext) => {
@@ -7270,11 +7271,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         onClose={() => setAssistantOpen(false)}
         onPrivacy={() => { setAssistantOpen(false); setPrivacySettingsOpen(true); }}
         onOpenSession={(sessionId) => { setAssistantOpen(false); setAppMode('session'); openSession(sessionId); }}
+        onOpenWork={(taskHeadId) => {
+          if (workOsBusyRef.current) { setNotice(pickLocale(locale, '请先完成工作台中的当前操作。', 'Finish the current workbench action first.')); return; }
+          setAssistantOpen(false); setAssistantWorkTarget(taskHeadId); setAppMode('workbench');
+        }}
       /></Suspense> : null}
       {sessionHandoffOpen && selectedSession && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在准备交接…', 'Preparing handoff…')}</p>}><SessionHandoff
         key={`${user.id}:${activeSpace.space_id}:${selectedSession.session_id}`} sessionId={selectedSession.session_id}
         userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
         onClose={() => setSessionHandoffOpen(false)} onOpenSession={(sessionId) => { setAppMode('session'); openSession(sessionId); }}
+        onOpenWork={(taskHeadId) => { setAssistantWorkTarget(taskHeadId); setAppMode('workbench'); }}
       /></Suspense> : null}
       {externalConnectionsOpen && activeSpace && user?.id ? <ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /> : null}
       {privacySettingsOpen && activeSpace && user?.id ? <PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
@@ -7585,6 +7591,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               agentPoolWritable={Boolean(settings.features?.orchestration_v1_writes_enabled)}
               canManageTeam={['owner', 'admin'].includes(activeSpace.role ?? user?.role ?? 'viewer')}
               onBusyChange={setWorkOsBusy}
+              requestedTaskHeadId={assistantWorkTarget}
+              onTaskRequestOpened={() => setAssistantWorkTarget(null)}
               onOpenSessions={() => setAppMode('session')}
             />
           </Suspense>

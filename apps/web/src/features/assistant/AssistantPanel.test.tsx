@@ -23,6 +23,31 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('assistant conversation', () => {
+  it('uses explicit project authority and opens canonical work without claiming acceptance', async () => {
+    api.apiGet.mockImplementation(async (url: string) => url.endsWith('/runtimes') ? { api_available: true, items: [], work_available: true }
+      : url.endsWith('/companions') ? { projects: [{ project_id: 'project-a', name: '前端仓库' }] }
+      : url.endsWith('/threads') ? { threads: [thread], provider_ready: true } : detail());
+    api.apiPost.mockImplementation(async (_url: string, input: AssistantTurnInput) => completed(input, { work_items: [{
+      task_head_id: 'work-a', project_id: 'project-a', title: '调整筛选交互', run_id: 'run-a', execution_state: 'queued',
+      review_state: 'not_requested', attention_state: 'none', control_state: 'running', steps: [],
+    }] }));
+    const openWork = vi.fn();
+    render(<AssistantPanel {...props} onOpenWork={openWork} />); await ready();
+    const disclosure = await screen.findByText('向项目派发工作');
+    fireEvent.click(disclosure);
+    const checkbox = await screen.findByRole('checkbox', { name: '前端仓库' });
+    fireEvent.click(checkbox);
+    fireEvent.change(screen.getByLabelText('允许的操作'), { target: { value: 'write_workspace' } });
+    fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '改善手机筛选交互' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await screen.findByText('调整筛选交互');
+    expect(api.apiPost.mock.calls[0][1].work).toEqual({ project_ids: ['project-a'], authority: 'write_workspace' });
+    expect(screen.getByText(/尚未验收/)).toBeInTheDocument();
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '打开任务、审查或返工' }));
+    expect(openWork).toHaveBeenCalledWith('work-a');
+  });
+
   it('uses native subscription without API and stops a pending round after reload', async () => {
     const source = { worker_id: 'worker-a', backend: 'codex' as const };
     const receipt = { job_id: 'inference-1', stage: 'queued', reason: 'worker_queue', worker_name: '我的电脑', worker_online: true, backend: 'codex', milestones: [{ stage: 'received', at: thread.created_at }], last_observed_at: thread.created_at };

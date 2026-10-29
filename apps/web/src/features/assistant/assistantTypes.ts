@@ -32,6 +32,14 @@ export interface AssistantTurn {
   dispatches: AssistantDispatch[];
   inference?: { source: AssistantRuntime; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
   api_progress?: { stage: string; round: number; model: string; billing_source: string; cost: number | null; received_at: string; updated_at: string } | null;
+  work_items?: AssistantWorkItem[];
+}
+
+export interface AssistantWorkScope { project_ids: string[]; authority: 'read_workspace' | 'write_workspace' }
+export interface AssistantWorkItem {
+  task_head_id: string; project_id: string; title: string; run_id: string;
+  execution_state: string; review_state: string; attention_state: string; control_state: string | null;
+  steps: { step_id: string; title: string; status: string; session_id: string | null; receipt: import('./JobProgress').CommandReceipt | null }[];
 }
 
 export interface AssistantRuntime { worker_id: string; backend: 'claude' | 'codex'; model?: string }
@@ -62,6 +70,7 @@ export interface AssistantTurnInput {
   target_session_id?: string;
   allow_dispatch: boolean;
   runtime?: AssistantRuntime;
+  work?: AssistantWorkScope;
 }
 
 const PREFIX = 'agenthub.assistant.v1:';

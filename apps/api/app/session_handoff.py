@@ -81,7 +81,7 @@ def build_context(db, actor, session):
         revision = db.get(WorkTaskRevision, head.current_task_revision_id) if head else None
         if revision:
             context["task"] = {"task_head_id": head.task_head_id, "run_id": run.run_id, "task_version": head.version,
-                "run_version": run.version, "revision_sha256": revision.envelope_sha256}
+                "run_version": run.version, "revision_sha256": revision.envelope_sha256, "step_id": link.step_id}
             context["goal"] = revision.canonical_brief_markdown[:8000]
             context["acceptance"] = loads_json(revision.acceptance_criteria_json, [])[:32]
         checkpoint = db.scalar(select(WorkCheckpoint).where(WorkCheckpoint.space_id == actor.space_id,
@@ -143,6 +143,12 @@ def handoff(session_id: str, payload: HandoffIn, response: Response, db: DbSessi
     context, authorization = build_context(db, actor, session)
     if sha256(dumps_json(context).encode()).hexdigest() != payload.context_sha256:
         assistant.fail("HANDOFF_CONTEXT_CHANGED", "原任务已有新进展，请刷新交接内容后再发送。")
+    if payload.mode == "continue":
+        if context.get("task"):
+            assistant.fail("HANDOFF_USE_WORK_CONTROLS", "请在项目任务中更换执行者，保留当前步骤与验收记录。")
+        if db.scalar(select(Job.job_id).where(Job.space_id == actor.space_id, Job.target_session_id == session_id,
+                Job.status == "running").limit(1)) or session.status in {"busy", "working", "running"}:
+            assistant.fail("HANDOFF_SOURCE_BUSY", "原任务仍在执行，请等待它结束或停止当前任务后再接续。")
     sessions._require_worker_backend_available(db, actor.space_id, session.worker_id, payload.backend)
     sessions._reject_unsupported_virtual_session(session, action="fork")
     controls = sessions._normalize_controls({}, backend=payload.backend)

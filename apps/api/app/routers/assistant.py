@@ -6,6 +6,7 @@ from sqlalchemy import select, update
 
 from app.assistant_models import AssistantThread
 from app.assistant_provider import provider_ready
+from app.assistant_work import WorkScopeIn
 from app import assistant_service as service
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.resource_access import load_delegated_actor
@@ -39,6 +40,7 @@ class TurnIn(StrictInput):
     target_session_id: str | None = Field(default=None, max_length=180)
     allow_dispatch: bool = False
     runtime: "RuntimeIn | None" = None
+    work: WorkScopeIn | None = None
 
 
 class RuntimeIn(StrictInput):
@@ -92,6 +94,8 @@ async def turn(thread_id: str, payload: TurnIn, request: Request, response: Resp
     elif not provider_ready(settings):
         service.fail("ASSISTANT_PROVIDER_UNAVAILABLE", "管家模型尚未配置，请在服务器配置模型地址、名称及密钥。", 503)
     values = payload.model_dump()
+    if not payload.work:
+        values.pop("work")
     if not payload.runtime:
         values.pop("runtime")  # Preserve idempotency hashes of pre-runtime requests.
     claimed = service.begin_turn(db, actor, thread_id, values)
@@ -131,7 +135,9 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
                     "backend": backend, "status": worker.status if worker.last_heartbeat_at and worker.last_heartbeat_at >= utcnow() - timedelta(seconds=request.app.state.settings.heartbeat_offline_seconds) else "offline",
                     "supported": bool(loads_json(worker.capabilities_json, {}).get("assistant_inference_v1")),
                     "billing_source": "existing_subscription", "cost": None})
-    return {"items": result, "api_available": provider_ready(request.app.state.settings)}
+    from app.assistant_work import available
+    return {"items": result, "api_available": provider_ready(request.app.state.settings),
+        "work_available": available(request.app.state.settings)}
 
 
 @router.post("/threads/{thread_id}/turns/{turn_id}/cancel")

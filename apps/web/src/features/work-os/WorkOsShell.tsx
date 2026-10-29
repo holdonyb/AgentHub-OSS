@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ReassignmentCandidateV1,
   WorkInboxLens,
@@ -74,6 +74,8 @@ interface WorkOsShellProps {
   workGraphWritable?: boolean;
   canManageTeam?: boolean;
   onBusyChange?: (busy: boolean) => void;
+  requestedTaskHeadId?: string | null;
+  onTaskRequestOpened?: () => void;
 }
 
 const lensOrder: WorkInboxLens[] = ['my_work', 'needs_attention', 'needs_review', 'team_queue'];
@@ -726,7 +728,7 @@ function Overview({ detail, selectedStepId, onSelectStep, locale, readiness }: {
   );
 }
 
-export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange }: WorkOsShellProps) {
+export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange, requestedTaskHeadId, onTaskRequestOpened }: WorkOsShellProps) {
   const mutationRecovery = useMutationRecovery(spaceId, csrfToken);
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [showAgentPool, setShowAgentPool] = useState(false);
@@ -755,6 +757,16 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
   const [command, setCommand] = useState('');
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
   const liveData = useWorkOs({ spaceId, lens, freezeSelection: navigationLocked });
+  const openedTaskRequest = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requestedTaskHeadId) { openedTaskRequest.current = null; return; }
+    const request = `${spaceId}:${requestedTaskHeadId}`;
+    if (navigationLocked || openedTaskRequest.current === request) return;
+    openedTaskRequest.current = request;
+    liveData.retryInbox(requestedTaskHeadId);
+    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false);
+    onTaskRequestOpened?.();
+  }, [requestedTaskHeadId, spaceId, navigationLocked, liveData.retryInbox, onTaskRequestOpened]);
   const accessUnavailable = !liveData.detail && Boolean(liveData.retainedDetail);
   const data = { ...liveData, detail: liveData.detail ?? liveData.retainedDetail ?? null };
   const compact = useCompactLayout(compactOverride);

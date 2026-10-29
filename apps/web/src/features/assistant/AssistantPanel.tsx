@@ -9,7 +9,9 @@ import { assistantRequestKey, assistantStorageKey, type AssistantDetail, type As
 import './assistant.css';
 import { ReceiptView } from './JobProgress';
 import { CompanionSettings } from './CompanionSettings';
-import type { AssistantRuntime, AssistantRuntimeOption } from './assistantTypes';
+import { ProjectDispatch } from './ProjectDispatch';
+import { ProjectWorkCard } from './ProjectWorkCard';
+import type { AssistantRuntime, AssistantRuntimeOption, AssistantWorkScope } from './assistantTypes';
 
 interface Props {
   userId: string;
@@ -22,10 +24,11 @@ interface Props {
   canDispatch?: boolean;
   onClose: () => void;
   onOpenSession: (sessionId: string) => void;
+  onOpenWork?: (taskHeadId: string) => void;
   onPrivacy: () => void;
 }
 interface Pending { threadId: string; input: AssistantTurnInput }
-interface Draft { text: string; reading: ReadingContext | null; target: string; allow: boolean }
+interface Draft { text: string; reading: ReadingContext | null; target: string; allow: boolean; work?: AssistantWorkScope }
 const emptyDraft = (): Draft => ({ text: '', reading: null, target: '', allow: false });
 const base = '/api/assistant/threads';
 
@@ -44,7 +47,7 @@ export function AssistantPanel(props: Props) {
   return <AssistantConversation key={`${props.userId}:${props.spaceId}`} {...props} />;
 }
 
-function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readingRequest, sessions, canDispatch = true, onClose, onOpenSession, onPrivacy }: Props) {
+function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readingRequest, sessions, canDispatch = true, onClose, onOpenSession, onOpenWork, onPrivacy }: Props) {
   const t = (zh: string, en: string) => pickLocale(locale, zh, en);
   const storageKey = assistantStorageKey(userId, spaceId);
   const saved = useRef(stored(storageKey));
@@ -54,6 +57,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const [providerReady, setProviderReady] = useState(true);
   const [runtimes, setRuntimes] = useState<AssistantRuntimeOption[]>([]);
   const [runtimeRefresh, setRuntimeRefresh] = useState(0);
+  const [workAvailable, setWorkAvailable] = useState(false);
   const [runtime, setRuntime] = useState<AssistantRuntime | null>(saved.current?.pending?.input.runtime ?? null);
   const inferenceReady = runtime ? runtimes.some((item) => item.worker_id === runtime.worker_id && item.backend === runtime.backend && item.supported) : providerReady;
   const [draft, setDraft] = useState<Draft>(emptyDraft);
@@ -94,10 +98,11 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
 
   useEffect(() => {
     const controller = new AbortController();
-    void apiGet<{ items: AssistantRuntimeOption[]; api_available: boolean }>('/api/assistant/runtimes', { ...options, signal: controller.signal }).then((result) => {
+    void apiGet<{ items: AssistantRuntimeOption[]; api_available: boolean; work_available?: boolean }>('/api/assistant/runtimes', { ...options, signal: controller.signal }).then((result) => {
       if (controller.signal.aborted) return;
       const items = Array.isArray(result.items) ? result.items : [];
       setRuntimes(items);
+      setWorkAvailable(Boolean(result.work_available));
       if (!result.api_available && !pendingRef.current) {
         const ready = items.find((item) => item.supported && item.status === 'online');
         if (ready) setRuntime((current) => current ?? { worker_id: ready.worker_id, backend: ready.backend });
@@ -128,7 +133,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     const turn = request && next.turns.find((item) => item.request_key === request.input.request_key);
     if (turn?.status === 'completed' || turn?.status === 'cancelled') {
       pendingRef.current = null; setPending(null); remember(next.thread_id, null);
-      setDraft((current) => ({ ...current, text: '', allow: false }));
+      setDraft((current) => ({ ...current, text: '', allow: false, work: undefined }));
       setError('');
     } else if (turn?.status === 'failed') {
       setError(turn.error || (locale === 'en-US' ? 'The assistant could not finish. You can retry this request.' : '这次回答未完成，可以重试原请求。'));
@@ -197,7 +202,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       if (controller.signal.aborted || readEpoch !== mutationEpoch.current) return;
       const request = pendingRef.current;
       if (request?.threadId === next.thread_id) {
-        setDraft({ text: request.input.text, reading: request.input.reading ?? null, target: request.input.target_session_id ?? '', allow: request.input.allow_dispatch });
+        setDraft({ text: request.input.text, reading: request.input.reading ?? null, target: request.input.target_session_id ?? '', allow: request.input.allow_dispatch, work: request.input.work });
       }
       if (!request && next.companion) setRuntime(next.companion.runtime);
       showDetail(next); remember(next.thread_id, pendingRef.current);
@@ -207,7 +212,8 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
 
   useEffect(() => {
     if (!threadId || denied || !detail) return;
-    const active = processing || detail.turns.some((turn) => turn.dispatches.some((job) => ['queued', 'pending', 'running', 'leased', 'delivered'].includes(job.status)));
+    const active = processing || detail.turns.some((turn) => turn.dispatches.some((job) => ['queued', 'pending', 'running', 'leased', 'delivered'].includes(job.status))
+      || turn.work_items?.some((item) => ['not_started', 'queued', 'running'].includes(item.execution_state) && item.control_state === 'running'));
     if (!open && !active) return;
     const interval = active ? 2500 : 10000;
     let stopped = false;
@@ -286,6 +292,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       const request = pendingRef.current ?? { threadId: id, input: {
         request_key: assistantRequestKey(), text: draft.text.trim(), allow_dispatch: draft.allow,
         ...(runtime ? { runtime } : {}),
+        ...(draft.work ? { work: draft.work } : {}),
         ...(draft.reading ? { reading: draft.reading } : {}), ...(draft.target ? { target_session_id: draft.target } : {}),
       } };
       pendingRef.current = request; setPending(request); remember(id, request);
@@ -415,6 +422,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
                 }}>{t('停止本轮推理', 'Stop this response')}</button> : null}
                 {turn.inference ? <><ReceiptView receipt={turn.inference.receipt} locale={locale} /><small>{t('已有订阅', 'Existing subscription')} · {turn.inference.source.model || t('原生默认模型', 'Native default model')} · {t('具体账号与费用未知', 'Account and cost unknown')}</small></> : null}
                 {turn.dispatches.map((job) => <div className={`assistant-dispatch status-${job.status}`} key={job.job_id}><div><span><Check size={14} />{jobLabel(job.status)}</span><button type="button" onClick={() => onOpenSession(job.session_id)}>{job.session_title || t('打开目标任务', 'Open target task')}</button></div>{job.receipt ? <ReceiptView receipt={job.receipt} locale={locale} /> : null}{job.result ? <p>{job.result}</p> : null}<small>{t('回执', 'Receipt')} · {job.job_id}</small></div>)}
+                {turn.work_items?.map((item) => <ProjectWorkCard key={item.task_head_id} item={item} locale={locale} onOpenWork={onOpenWork} onOpenSession={onOpenSession} />)}
               </div>
             </article>)}
             {sending && !detail?.turns.some((turn) => turn.request_key === pending?.input.request_key) ? <p role="status">{t('正在发送…', 'Sending…')}</p> : null}
@@ -422,6 +430,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         </section>
       </div>
       <form className="assistant-composer" onSubmit={(event) => void send(event)}>
+        {workAvailable || draft.work ? <ProjectDispatch spaceId={spaceId} locale={locale} disabled={locked || denied || !canDispatch} value={draft.work} onChange={(work) => setDraft((current) => ({ ...current, work }))} /> : null}
         {error ? <div className="assistant-error" role="alert"><span>{error}</span>{pending && !processing && !denied ? <button type="button" disabled={sending} onClick={() => void refresh()}>{t('核对结果', 'Check result')}</button> : null}{recoverableFailed ? <button type="button" disabled={sending} onClick={abandonFailed}>{t('修改后重发', 'Edit request')}</button> : null}</div> : null}
         {reading ? <div className="assistant-quote"><button type="button" onClick={() => showSource(reading)}><BookOpen size={14} /><span><strong>{reading.title}</strong><small>{reading.selection || t('引用当前文章', 'Using this article')}</small></span></button><button type="button" disabled={locked} aria-label={t('移除引用', 'Remove reference')} onClick={() => setDraft((current) => ({ ...current, reading: null }))}><X size={15} /></button>{reading.selection ? <button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, reading: current.reading ? { ...current.reading, selection: undefined, anchor: undefined } : null }))}>{t('改用全文', 'Whole article')}</button> : null}</div> : null}
         <div className="assistant-target"><label>{t('目标任务', 'Target task')}<select value={draft.target} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, target: event.target.value, allow: false }))}><option value="">{t('由管家查找', 'Let the assistant find it')}</option>{sessions.map((session) => <option key={session.session_id} value={session.session_id}>{session.display_title || session.title} · {session.worker_id}</option>)}</select></label><label><input type="checkbox" checked={draft.allow} disabled={!canDispatch || !draft.target || locked || denied} onChange={(event) => setDraft((current) => ({ ...current, allow: event.target.checked }))} />{t('允许本次向此任务发送指令', 'Allow this request to send instructions to this task')}</label></div>

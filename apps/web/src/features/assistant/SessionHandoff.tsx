@@ -10,6 +10,7 @@ import './sessionHandoff.css';
 interface Plan {
   context_sha256: string; backends: string[];
   context: { goal: string; title: string; worker_id: string; workspace_root: string;
+    task?: { task_head_id: string; step_id: string };
     completed: { title: string }[]; pending: { title: string }[]; acceptance: { text: string }[];
     checkpoints: { checkpoint_id: string; summary: string }[];
     workspace_versions: { binding_id: string; base_commit: string }[];
@@ -17,7 +18,7 @@ interface Plan {
 }
 interface Submission { request_key: string; context_sha256: string; backend: string; mode: string; prompt: string }
 interface Recovery { input?: Submission; job_id?: string }
-interface Props { sessionId: string; userId: string; spaceId: string; csrfToken: string; locale: LocaleCode; onClose: () => void; onOpenSession: (id: string) => void }
+interface Props { sessionId: string; userId: string; spaceId: string; csrfToken: string; locale: LocaleCode; onClose: () => void; onOpenSession: (id: string) => void; onOpenWork?: (id: string) => void }
 function recover(key: string): Recovery {
   try {
     const item = JSON.parse(sessionStorage.getItem(key) ?? '{}');
@@ -30,7 +31,7 @@ function recover(key: string): Recovery {
   return {};
 }
 
-export function SessionHandoff({ sessionId, userId, spaceId, csrfToken, locale, onClose, onOpenSession }: Props) {
+export function SessionHandoff({ sessionId, userId, spaceId, csrfToken, locale, onClose, onOpenSession, onOpenWork }: Props) {
   const t = (zh: string, en: string) => pickLocale(locale, zh, en);
   const key = `agenthub.handoff.v1:${userId}:${spaceId}:${sessionId}`;
   const initial = useRef(recover(key));
@@ -104,7 +105,7 @@ export function SessionHandoff({ sessionId, userId, spaceId, csrfToken, locale, 
   }, [jobId, options, denied]);
 
   const send = async () => {
-    if (denied || sending.current || !plan || (!pending.current && (!prompt.trim() || !backend))) return;
+    if (denied || sending.current || !plan || (!pending.current && (!prompt.trim() || !backend || (plan.context.task && mode === 'continue')))) return;
     const input = pending.current ?? { request_key: assistantRequestKey(), context_sha256: plan.context_sha256, backend, mode, prompt: prompt.trim() };
     pending.current = input; remember({ input }); sending.current = true; setBusy(true); setError('');
     try {
@@ -117,7 +118,7 @@ export function SessionHandoff({ sessionId, userId, spaceId, csrfToken, locale, 
       if (!active.current || accessLost.current) return;
       if (failure instanceof AgentHubApiError && [400, 401, 403, 404, 409, 422].includes(failure.status)) {
         pending.current = undefined; remember({}); setUncertain(false);
-        setError(failure.code === 'HANDOFF_CONTEXT_CHANGED' ? t('原任务已有新进展，请刷新交接内容后发送。', 'The source has changed. Refresh the handoff before sending.') : t('交接未提交，请核对来源权限和所选执行端。', 'Handoff was not submitted. Check source access and the selected engine.'));
+        setError(failure.code === 'HANDOFF_CONTEXT_CHANGED' ? t('原任务已有新进展，请刷新交接内容后发送。', 'The source has changed. Refresh the handoff before sending.') : failure.code === 'HANDOFF_SOURCE_BUSY' ? t('原任务仍在执行，请等待它结束或停止当前任务后再接续。', 'The source is still working. Wait for it to finish or stop it before continuing.') : t('交接未提交，请核对来源权限和所选执行端。', 'Handoff was not submitted. Check source access and the selected engine.'));
       } else { setUncertain(true); setError(t('暂时无法确认回执。重试会核对同一条交接，不会重复创建。', 'Receipt unconfirmed. Retry checks the same handoff without creating a duplicate.')); }
     } finally { sending.current = false; if (active.current) setBusy(false); }
   };
@@ -149,7 +150,8 @@ export function SessionHandoff({ sessionId, userId, spaceId, csrfToken, locale, 
       <label>{t('工作方式', 'Action')}<select value={mode} onChange={(event) => setMode(event.target.value)}><option value="continue">{t('继续完成', 'Continue')}</option><option value="review">{t('审查并给出意见', 'Review and report')}</option></select></label>
       <label>{t('接续或审查要求', 'Request')}<textarea rows={4} maxLength={8000} value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label></fieldset>
       <small>{t('使用这台电脑的原生模型配置；费用未知。', 'Uses this computer’s native model configuration; cost unknown.')}</small>
-      <footer><button type="button" disabled={busy || uncertain} onClick={() => setReload((value) => value + 1)}>{t('刷新交接内容', 'Refresh context')}</button><button type="submit" disabled={busy || !plan || (!uncertain && (!backend || !prompt.trim()))}>{busy ? t('正在提交…', 'Sending…') : uncertain ? t('重试原交接', 'Retry handoff') : t('交给执行端', 'Send handoff')}</button></footer>
+      {plan?.context.task ? <p>{t('在项目任务中更换执行者可保留当前步骤和验收记录。单独审查的意见会进入新会话。', 'Change executors in the project task to retain its steps and acceptance record. A separate review returns its findings in a new session.')}{onOpenWork ? <button type="button" onClick={() => { onOpenWork(plan.context.task!.task_head_id); onClose(); }}>{t('打开项目任务', 'Open project work')}</button> : null}</p> : null}
+      <footer><button type="button" disabled={busy || uncertain} onClick={() => setReload((value) => value + 1)}>{t('刷新交接内容', 'Refresh context')}</button><button type="submit" disabled={busy || !plan || (!uncertain && (!backend || !prompt.trim() || Boolean(plan.context.task && mode === 'continue')))}>{busy ? t('正在提交…', 'Sending…') : uncertain ? t('重试原交接', 'Retry handoff') : t('交给执行端', 'Send handoff')}</button></footer>
     </form>}
   </section></div>;
 }

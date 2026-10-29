@@ -22,6 +22,14 @@ function state(detailLoading = false) {
 }
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(useWorkOs).mockReturnValue(state()); });
 
+it('opens a manager-linked work item on the narrow-screen detail pane', () => {
+  const consumed = vi.fn();
+  render(<WorkOsShell spaceId="s1" spaceName="Team" locale="en-US" compact requestedTaskHeadId="manager-work" onTaskRequestOpened={consumed} />);
+  expect(retryInbox).toHaveBeenCalledWith('manager-work');
+  expect(consumed).toHaveBeenCalledOnce();
+  expect(screen.getByRole('heading', { name: 'Delivery' })).toBeInTheDocument();
+});
+
 it('opens the Agent Pool only with API capability and returns to the selected Work', () => {
   const { rerender } = render(<WorkOsShell spaceId="s1" spaceName="Team" locale="en-US" />);
   expect(screen.getByRole('button', { name: 'Agent Pool' })).toBeDisabled();

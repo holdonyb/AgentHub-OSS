@@ -34,7 +34,7 @@ def test_assistant_real_migration_and_bootstrap_adoption(migration):
     keys = inspect(engine).get_unique_constraints("assistant_turns")
     assert any(k["column_names"] == ["thread_id", "request_key"] for k in keys)
     with engine.connect() as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0025_companions"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0026_assistant_work"
 
 
 def test_assistant_migration_refuses_partial_bootstrap(migration):
@@ -93,3 +93,15 @@ def test_execution_downgrade_preserves_pending_round(migration):
         command.downgrade(config, "0023_assistant")
     with engine.connect() as db:
         assert db.execute(text("SELECT COUNT(*) FROM assistant_executions")).scalar_one() == 1
+
+
+def test_work_link_adoption_preserves_composite_identity_and_refuses_partial_schema(migration):
+    config, engine = migration
+    command.stamp(config, '0025_companions')
+    command.upgrade(config, 'head')
+    assert inspect(engine).get_pk_constraint('assistant_work_links')['constrained_columns'] == ['turn_id', 'project_id']
+    with engine.begin() as db:
+        db.execute(text('DROP TABLE assistant_work_links'))
+    command.stamp(config, '0025_companions')
+    with pytest.raises(RuntimeError, match='partial assistant work'):
+        command.upgrade(config, 'head')
