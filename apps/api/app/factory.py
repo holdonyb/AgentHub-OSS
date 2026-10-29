@@ -21,6 +21,8 @@ from app.core.security import generate_token
 from app.core.work_dispatch import work_dispatch_loop
 from app.external.router import router as external_router
 from app.privacy_deletion import router as privacy_deletion_router
+from app.job_receipts import router as job_receipts_router
+from app.companions import router as companions_router
 from app.routers import (
     assistant,
     auth,
@@ -79,7 +81,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        from app.assistant_execution import loop as assistant_loop
         dispatch_stop = asyncio.Event()
+        assistant_task = asyncio.create_task(assistant_loop(app, dispatch_stop))
         dispatch_task = asyncio.create_task(work_dispatch_loop(app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
         if push_dispatcher is not None:
             push_dispatcher.start()
@@ -91,6 +95,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 yield
         finally:
             dispatch_stop.set()
+            await assistant_task
             if dispatch_task is not None:
                 await dispatch_task
             file_transfer_cleanup.stop()
@@ -305,6 +310,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(voice.router)
     app.include_router(voice_actions.router)
     app.include_router(assistant.router)
+    app.include_router(job_receipts_router)
+    app.include_router(companions_router)
     app.include_router(internal.router)
     app.include_router(worker_relay.router)
 

@@ -7,6 +7,9 @@ import { pickLocale, type LocaleCode } from '../../i18n';
 import { renderAssistantMarkdown } from './assistantMarkdown';
 import { assistantRequestKey, assistantStorageKey, type AssistantDetail, type AssistantThread, type AssistantTurnInput, type ReadingContext } from './assistantTypes';
 import './assistant.css';
+import { ReceiptView } from './JobProgress';
+import { CompanionSettings } from './CompanionSettings';
+import type { AssistantRuntime, AssistantRuntimeOption } from './assistantTypes';
 
 interface Props {
   userId: string;
@@ -49,6 +52,9 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const [threadId, setThreadId] = useState(saved.current?.threadId ?? '');
   const [detail, setDetail] = useState<AssistantDetail | null>(null);
   const [providerReady, setProviderReady] = useState(true);
+  const [runtimes, setRuntimes] = useState<AssistantRuntimeOption[]>([]);
+  const [runtime, setRuntime] = useState<AssistantRuntime | null>(saved.current?.pending?.input.runtime ?? null);
+  const inferenceReady = runtime ? runtimes.some((item) => item.worker_id === runtime.worker_id && item.backend === runtime.backend && item.supported) : providerReady;
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [pending, setPending] = useState<Pending | null>(saved.current?.pending ?? null);
   const [loading, setLoading] = useState(true);
@@ -57,6 +63,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const [denied, setDenied] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [importing, setImporting] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
   const [articleDraft, setArticleDraft] = useState({ title: '', content: '' });
   const [mobileView, setMobileView] = useState<'conversation' | 'reading'>('conversation');
   const [selectionNotice, setSelectionNotice] = useState('');
@@ -84,6 +91,20 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const articleKey = reading ? `${reading.source_type}:${reading.source_id ?? reading.title}:${reading.version ?? reading.content.length}` : '';
   const markdown = useMemo(() => reading ? renderAssistantMarkdown(reading.content) : '', [reading?.content]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<{ items: AssistantRuntimeOption[]; api_available: boolean }>('/api/assistant/runtimes', { ...options, signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return;
+      const items = Array.isArray(result.items) ? result.items : [];
+      setRuntimes(items);
+      if (!result.api_available && !saved.current?.pending) {
+        const ready = items.find((item) => item.supported && item.status === 'online');
+        if (ready) setRuntime({ worker_id: ready.worker_id, backend: ready.backend });
+      }
+    }).catch(() => { /* Older servers retain the existing API mode. */ });
+    return () => controller.abort();
+  }, [options]);
+
   const remember = useCallback((id: string, request: Pending | null) => {
     try { sessionStorage.setItem(storageKey, JSON.stringify({ threadId: id, ...(request ? { pending: request } : {}) })); }
     catch { /* Keep retry identity in memory if storage is unavailable. */ }
@@ -104,7 +125,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     setThreads((current) => [next, ...current.filter((item) => item.thread_id !== next.thread_id)]);
     const request = pendingRef.current;
     const turn = request && next.turns.find((item) => item.request_key === request.input.request_key);
-    if (turn?.status === 'completed') {
+    if (turn?.status === 'completed' || turn?.status === 'cancelled') {
       pendingRef.current = null; setPending(null); remember(next.thread_id, null);
       setDraft((current) => ({ ...current, text: '', allow: false }));
       setError('');
@@ -121,6 +142,12 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       // an accepted action. Unknown transport outcomes keep their exact key.
       pendingRef.current = null; setPending(null); remember(activeId.current, null);
       setError(locale === 'en-US' ? 'Allow model context in Privacy settings to discuss this source.' : '请在隐私设置中允许将此来源的内容发给模型，再继续讨论。');
+    } else if (failure instanceof AgentHubApiError && failure.code === 'COMPANION_PROJECT_UNAVAILABLE') {
+      pendingRef.current = null; setPending(null); remember(activeId.current, null); setConfigOpen(true);
+      setError(locale === 'en-US' ? 'An associated project is no longer accessible. Update the companion settings.' : '关联项目的访问权限已改变，请在管家设置中更新关联。');
+    } else if (failure instanceof AgentHubApiError && ['ASSISTANT_RUNTIME_UNAVAILABLE', 'ASSISTANT_WORKER_UPGRADE_REQUIRED'].includes(failure.code ?? '')) {
+      pendingRef.current = null; setPending(null); remember(activeId.current, null);
+      setError(failure.code === 'ASSISTANT_WORKER_UPGRADE_REQUIRED' ? (locale === 'en-US' ? 'Update AgentHub on the selected computer, then try again.' : '请更新所选电脑上的 AgentHub 后重试。') : (locale === 'en-US' ? 'This computer cannot run the selected engine. Choose another source.' : '所选电脑暂不能运行这个执行端，请选择其他来源。'));
     } else if (failure instanceof AgentHubApiError && ['ASSISTANT_TARGET_CHANGED', 'ASSISTANT_SOURCE_CHANGED', 'ASSISTANT_RETRY_LIMIT', 'ASSISTANT_BUSY', 'ASSISTANT_REQUEST_CONFLICT', 'ASSISTANT_SELECTION_INVALID', 'ASSISTANT_TEXT_REQUIRED', 'ASSISTANT_TARGET_REQUIRED'].includes(failure.code ?? '')) {
       pendingRef.current = null; setPending(null); remember(activeId.current, null);
       setDraft((current) => ({ ...current, allow: false, ...(failure.code === 'ASSISTANT_SOURCE_CHANGED' ? { reading: null } : {}), ...(failure.code === 'ASSISTANT_SELECTION_INVALID' && current.reading ? { reading: { ...current.reading, selection: undefined, anchor: undefined } } : {}), ...(failure.code === 'ASSISTANT_TARGET_CHANGED' ? { target: '' } : {}) }));
@@ -171,6 +198,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       if (request?.threadId === next.thread_id) {
         setDraft({ text: request.input.text, reading: request.input.reading ?? null, target: request.input.target_session_id ?? '', allow: request.input.allow_dispatch });
       }
+      if (!request && next.companion) setRuntime(next.companion.runtime);
       showDetail(next); remember(next.thread_id, pendingRef.current);
     }).catch(fail).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
@@ -236,13 +264,14 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       if (!mounted.current || generation.current !== started) return;
       drafts.current.set(threadId, draft); setDraft({ ...emptyDraft(), reading: draft.reading });
       setThreads((current) => [next, ...current]); activeId.current = next.thread_id; setThreadId(next.thread_id); remember(next.thread_id, null);
+      return next.thread_id;
     } catch (failure) { if (generation.current === started) fail(failure); }
     finally { inFlight.current = false; if (mounted.current) setLoading(false); }
   };
 
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (inFlight.current || sending || processing || denied || loading || !providerReady) return;
+    if (inFlight.current || sending || processing || denied || loading || !inferenceReady) return;
     if (!pendingRef.current && (!draft.text.trim() || (draft.allow && !draft.target))) return;
     inFlight.current = true; setSending(true); setError(''); stickToEnd.current = true;
     const started = generation.current;
@@ -255,6 +284,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       }
       const request = pendingRef.current ?? { threadId: id, input: {
         request_key: assistantRequestKey(), text: draft.text.trim(), allow_dispatch: draft.allow,
+        ...(runtime ? { runtime } : {}),
         ...(draft.reading ? { reading: draft.reading } : {}), ...(draft.target ? { target_session_id: draft.target } : {}),
       } };
       pendingRef.current = request; setPending(request); remember(id, request);
@@ -327,7 +357,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const recoverableFailed = Boolean(pending && detail?.turns.some((turn) => turn.request_key === pending.input.request_key && turn.status === 'failed'));
 
   return <div className="assistant-backdrop" hidden={!open}>
-    <section ref={dialog} className={`assistant-panel ${reading ? 'has-reading' : ''}`} role="dialog" aria-modal="true" aria-label={t('AgentHub 管家', 'AgentHub assistant')} tabIndex={-1} onKeyDown={handleKey}>
+    <section ref={dialog} className={`assistant-panel ${reading ? 'has-reading' : ''} ${configOpen ? 'config-open' : ''}`} role="dialog" aria-modal="true" aria-label={t('AgentHub 管家', 'AgentHub assistant')} tabIndex={-1} onKeyDown={handleKey}>
       <header className="assistant-header">
         <div><Bot size={21} /><strong>{t('管家', 'Assistant')}</strong><span>{t('找任务 · 读文章 · 跟进结果', 'Tasks · Reading · Results')}</span></div>
         <button type="button" className="icon-button" aria-label={t('关闭管家', 'Close assistant')} onClick={onClose}><X size={19} /></button>
@@ -341,8 +371,14 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         <button type="button" onClick={() => void createThread()} disabled={locked || loading || denied}><Plus size={15} />{t('新对话', 'New')}</button>
         <button type="button" onClick={() => setImporting((value) => !value)} disabled={locked || denied}><BookOpen size={15} />{t('粘贴文章', 'Paste article')}</button>
         <button type="button" onClick={onPrivacy}>{t('隐私设置', 'Privacy')}</button>
+        <button type="button" disabled={locked || loading || denied} onClick={() => { void (async () => { if (threadId || await createThread()) setConfigOpen(true); })(); }}>{detail?.companion?.name || t('管家设置', 'Companion settings')}</button>
       </div>
-      {!providerReady ? <div className="assistant-notice" role="status">{t('管家模型暂不可用，请联系管理员检查模型配置。', 'The assistant model is unavailable. Ask the server administrator to check its configuration.')} <button type="button" onClick={() => void refresh()}>{t('重新检查', 'Check again')}</button></div> : null}
+      {configOpen && threadId && !denied ? <CompanionSettings key={threadId} threadId={threadId} spaceId={spaceId} csrfToken={csrfToken} locale={locale} companion={detail?.companion} runtime={runtime} onClose={() => setConfigOpen(false)} onSaved={(profile) => { setConfigOpen(false); setRuntime(profile?.runtime ?? null); void refresh(); }} /> : null}
+      <div className="assistant-toolbar"><label>{t('管家模型来源', 'Assistant model source')}<select aria-label={t('管家模型来源', 'Assistant model source')} disabled={locked || denied} value={runtime ? `${runtime.worker_id}:${runtime.backend}` : 'api'} onChange={(event) => {
+        const selected = runtimes.find((item) => `${item.worker_id}:${item.backend}` === event.target.value);
+        setRuntime(selected ? { worker_id: selected.worker_id, backend: selected.backend } : null);
+      }}><option value="api">{t('服务器 API / 网关', 'Server API / gateway')}{!providerReady ? t(' · 未配置', ' · Not configured') : ''}</option>{runtimes.map((item) => <option key={`${item.worker_id}:${item.backend}`} value={`${item.worker_id}:${item.backend}`} disabled={!item.supported}>{item.worker_name} · {item.backend} · {t('已有订阅', 'Existing subscription')}{!item.supported ? t(' · 需要更新', ' · Update required') : item.status !== 'online' ? t(' · 离线', ' · Offline') : ''}</option>)}</select></label><small>{runtime ? t('使用此电脑原生登录的订阅；费用未知。', 'Uses the native subscription on this computer; cost unknown.') : t('使用服务器配置的模型服务；费用未知。', 'Uses the server model service; cost unknown.')}</small></div>
+      {!inferenceReady ? <div className="assistant-notice" role="status">{t('管家模型暂不可用，请联系管理员检查模型配置。', 'The assistant model is unavailable. Ask the server administrator to check its configuration.')} <button type="button" onClick={() => void refresh()}>{t('重新检查', 'Check again')}</button></div> : null}
       {importing ? <form className="assistant-import" onSubmit={(event) => {
         event.preventDefault(); if (!articleDraft.content.trim() || locked) return;
         setDraft((current) => ({ ...current, reading: { source_type: 'pasted', title: articleDraft.title.trim() || t('粘贴的文章', 'Pasted article'), content: articleDraft.content } }));
@@ -371,7 +407,12 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
               <div className="assistant-user-message"><strong>{t('你', 'You')}</strong><p>{turn.text}</p>{turn.reading ? <button type="button" className="assistant-source" disabled={locked} onClick={() => showSource(turn.reading!)}><BookOpen size={13} />{turn.reading.title}{turn.reading.selection ? ` · ${turn.reading.selection.slice(0, 60)}` : ''}</button> : null}</div>
               <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : turn.answer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderAssistantMarkdown(turn.answer) }} /> : <p>{turn.status === 'processing' ? t('正在了解上下文…', 'Reviewing the context…') : t('这次回答未完成。', 'This response did not complete.')}</p>}
                 {turn.status === 'failed' ? <p className="assistant-turn-error">{t('回答失败', 'Response failed')}{turn.error ? ` · ${turn.error}` : ''}</p> : null}
-                {turn.dispatches.map((job) => <div className={`assistant-dispatch status-${job.status}`} key={job.job_id}><div><span><Check size={14} />{jobLabel(job.status)}</span><button type="button" onClick={() => onOpenSession(job.session_id)}>{job.session_title || t('打开目标任务', 'Open target task')}</button></div>{job.result ? <p>{job.result}</p> : null}<small>{t('回执', 'Receipt')} · {job.job_id}</small></div>)}
+                {turn.status === 'cancelled' ? <p>{t('已停止本轮推理。', 'This response was stopped.')}</p> : null}
+                {turn.status === 'processing' ? <button type="button" onClick={() => {
+                  void apiPost<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turn.turn_id)}/cancel`, {}, csrfToken, options).then(showDetail).catch(fail);
+                }}>{t('停止本轮推理', 'Stop this response')}</button> : null}
+                {turn.inference ? <><ReceiptView receipt={turn.inference.receipt} locale={locale} /><small>{t('已有订阅', 'Existing subscription')} · {turn.inference.source.model || t('原生默认模型', 'Native default model')} · {t('具体账号与费用未知', 'Account and cost unknown')}</small></> : null}
+                {turn.dispatches.map((job) => <div className={`assistant-dispatch status-${job.status}`} key={job.job_id}><div><span><Check size={14} />{jobLabel(job.status)}</span><button type="button" onClick={() => onOpenSession(job.session_id)}>{job.session_title || t('打开目标任务', 'Open target task')}</button></div>{job.receipt ? <ReceiptView receipt={job.receipt} locale={locale} /> : null}{job.result ? <p>{job.result}</p> : null}<small>{t('回执', 'Receipt')} · {job.job_id}</small></div>)}
               </div>
             </article>)}
             {sending && !detail?.turns.some((turn) => turn.request_key === pending?.input.request_key) ? <p role="status">{t('正在发送…', 'Sending…')}</p> : null}
@@ -382,7 +423,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         {error ? <div className="assistant-error" role="alert"><span>{error}</span>{pending && !processing && !denied ? <button type="button" disabled={sending} onClick={() => void refresh()}>{t('核对结果', 'Check result')}</button> : null}{recoverableFailed ? <button type="button" disabled={sending} onClick={abandonFailed}>{t('修改后重发', 'Edit request')}</button> : null}</div> : null}
         {reading ? <div className="assistant-quote"><button type="button" onClick={() => showSource(reading)}><BookOpen size={14} /><span><strong>{reading.title}</strong><small>{reading.selection || t('引用当前文章', 'Using this article')}</small></span></button><button type="button" disabled={locked} aria-label={t('移除引用', 'Remove reference')} onClick={() => setDraft((current) => ({ ...current, reading: null }))}><X size={15} /></button>{reading.selection ? <button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, reading: current.reading ? { ...current.reading, selection: undefined, anchor: undefined } : null }))}>{t('改用全文', 'Whole article')}</button> : null}</div> : null}
         <div className="assistant-target"><label>{t('目标任务', 'Target task')}<select value={draft.target} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, target: event.target.value, allow: false }))}><option value="">{t('由管家查找', 'Let the assistant find it')}</option>{sessions.map((session) => <option key={session.session_id} value={session.session_id}>{session.display_title || session.title} · {session.worker_id}</option>)}</select></label><label><input type="checkbox" checked={draft.allow} disabled={!canDispatch || !draft.target || locked || denied} onChange={(event) => setDraft((current) => ({ ...current, allow: event.target.checked }))} />{t('允许本次向此任务发送指令', 'Allow this request to send instructions to this task')}</label></div>
-        <div className="assistant-input-row"><textarea aria-label={t('给管家的消息', 'Message to assistant')} placeholder={reading ? t('问问这篇文章，或把建议交给任务…', 'Ask about this article, or send an idea to a task…') : t('找任务、问进展，或交代下一步…', 'Find a task, ask for progress, or plan the next step…')} rows={2} maxLength={8000} value={draft.text} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, text: event.target.value }))} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><button type="submit" disabled={loading || sending || processing || denied || !providerReady || (!pending && !draft.text.trim())}><Send size={17} />{sending || processing ? t('处理中', 'Working') : pending ? t('重试原请求', 'Retry request') : t('发送', 'Send')}</button></div>
+        <div className="assistant-input-row"><textarea aria-label={t('给管家的消息', 'Message to assistant')} placeholder={reading ? t('问问这篇文章，或把建议交给任务…', 'Ask about this article, or send an idea to a task…') : t('找任务、问进展，或交代下一步…', 'Find a task, ask for progress, or plan the next step…')} rows={2} maxLength={8000} value={draft.text} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, text: event.target.value }))} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><button type="submit" disabled={loading || sending || processing || denied || !inferenceReady || (!pending && !draft.text.trim())}><Send size={17} />{sending || processing ? t('处理中', 'Working') : pending ? t('重试原请求', 'Retry request') : t('发送', 'Send')}</button></div>
         {mobileView === 'reading' && reading && detail?.turns.length ? <button className="assistant-show-answer" type="button" onClick={() => setMobileView('conversation')}><ChevronLeft size={13} />{t('查看管家回答', 'View assistant response')}</button> : null}
       </form>
     </section>

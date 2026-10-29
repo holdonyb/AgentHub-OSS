@@ -34,7 +34,7 @@ def test_assistant_real_migration_and_bootstrap_adoption(migration):
     keys = inspect(engine).get_unique_constraints("assistant_turns")
     assert any(k["column_names"] == ["thread_id", "request_key"] for k in keys)
     with engine.connect() as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0023_assistant"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0025_companions"
 
 
 def test_assistant_migration_refuses_partial_bootstrap(migration):
@@ -56,3 +56,40 @@ def test_assistant_downgrade_refuses_durable_conversations(migration):
         command.downgrade(config, "0022_session_privacy")
     with engine.connect() as db:
         assert db.execute(text("SELECT COUNT(*) FROM assistant_threads")).scalar_one() == 1
+
+
+def test_execution_adoption_repairs_index_and_refuses_incompatible_columns(migration):
+    config, engine = migration
+    with engine.begin() as db:
+        db.execute(text("DROP INDEX ix_assistant_executions_job_id"))
+    command.stamp(config, "0023_assistant")
+    command.upgrade(config, "head")
+    assert any(index["column_names"] == ["job_id"] for index in inspect(engine).get_indexes("assistant_executions"))
+    with engine.begin() as db:
+        db.execute(text("ALTER TABLE assistant_executions ADD COLUMN incompatible INTEGER"))
+    command.stamp(config, "0023_assistant")
+    with pytest.raises(RuntimeError, match="incompatible assistant execution schema"):
+        command.upgrade(config, "head")
+
+
+def test_execution_downgrade_preserves_pending_round(migration):
+    from sqlalchemy.orm import Session
+    from app.models import Space, User, utcnow
+    from app.assistant_models import AssistantThread, AssistantTurn
+    from app.assistant_execution_models import AssistantExecution
+    config, engine = migration
+    with Session(engine) as db:
+        space = Space(name="Test", slug="test", mode="private")
+        user = User(email="test@example.test", password_hash="unused", role="owner")
+        db.add_all([space, user]); db.flush()
+        thread = AssistantThread(space_id=space.space_id, actor_id=user.id, title="Test")
+        db.add(thread); db.flush()
+        turn = AssistantTurn(thread_id=thread.thread_id, request_key="key", request_sha256="0" * 64,
+            text="Question", lease_token="token", lease_until=utcnow())
+        db.add(turn); db.flush()
+        db.add(AssistantExecution(turn_id=turn.turn_id, route_json="{}", messages_json="[]", deadline=utcnow()))
+        db.commit()
+    with pytest.raises(RuntimeError, match="persistent manager inference"):
+        command.downgrade(config, "0023_assistant")
+    with engine.connect() as db:
+        assert db.execute(text("SELECT COUNT(*) FROM assistant_executions")).scalar_one() == 1

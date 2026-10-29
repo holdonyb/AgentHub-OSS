@@ -2,7 +2,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.assistant_models import AssistantThread
 from app.assistant_provider import provider_ready
@@ -38,6 +38,16 @@ class TurnIn(StrictInput):
     reading: ReadingIn | None = None
     target_session_id: str | None = Field(default=None, max_length=180)
     allow_dispatch: bool = False
+    runtime: "RuntimeIn | None" = None
+
+
+class RuntimeIn(StrictInput):
+    worker_id: str = Field(min_length=1, max_length=160)
+    backend: Literal["claude", "codex"]
+    model: str = Field(default="", max_length=160, pattern=r"^([A-Za-z0-9][A-Za-z0-9._:/-]{0,159})?$")
+
+
+TurnIn.model_rebuild()
 
 
 @router.get("/threads")
@@ -76,9 +86,65 @@ async def turn(thread_id: str, payload: TurnIn, request: Request, response: Resp
     if not payload.text.strip():
         service.fail("ASSISTANT_TEXT_REQUIRED", "请输入问题或指令。", 422)
     settings = request.app.state.settings
-    if not provider_ready(settings):
+    if payload.runtime:
+        from app.assistant_execution import validate_route
+        validate_route(db, actor, payload.runtime.model_dump())
+    elif not provider_ready(settings):
         service.fail("ASSISTANT_PROVIDER_UNAVAILABLE", "管家模型尚未配置，请在服务器配置模型地址、名称及密钥。", 503)
-    claimed = service.begin_turn(db, actor, thread_id, payload.model_dump())
+    values = payload.model_dump()
+    if not payload.runtime:
+        values.pop("runtime")  # Preserve idempotency hashes of pre-runtime requests.
+    claimed = service.begin_turn(db, actor, thread_id, values)
     if claimed:
-        await service.process_turn(db, actor, thread_id, *claimed, settings)
+        if payload.runtime:
+            from app.assistant_execution import start
+            start(db, actor, thread_id, *claimed, payload.runtime.model_dump())
+        else:
+            await service.process_turn(db, actor, thread_id, *claimed, settings)
     return service.detail(db, actor, thread_id, settings)
+
+
+@router.get("/runtimes")
+def runtimes(request: Request, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
+    from datetime import timedelta
+    from app.core.json import loads_json
+    from app.core.resource_access import visible_worker_ids, require_worker_access
+    from app.models import Worker, utcnow
+    from fastapi import HTTPException
+    response.headers["Cache-Control"] = "no-store"
+    result = []
+    for worker in db.scalars(select(Worker).where(Worker.space_id == actor.space_id,
+            Worker.worker_id.in_(visible_worker_ids(db, actor)))):
+        try:
+            require_worker_access(db, actor, worker.worker_id, "worker.execute")
+        except HTTPException:
+            continue
+        for backend in loads_json(worker.reachable_backends_json, []):
+            if backend in {"claude", "codex"}:
+                result.append({"worker_id": worker.worker_id, "worker_name": worker.machine_name,
+                    "backend": backend, "status": worker.status if worker.last_heartbeat_at and worker.last_heartbeat_at >= utcnow() - timedelta(seconds=request.app.state.settings.heartbeat_offline_seconds) else "offline",
+                    "supported": bool(loads_json(worker.capabilities_json, {}).get("assistant_inference_v1")),
+                    "billing_source": "existing_subscription", "cost": None})
+    return {"items": result, "api_available": provider_ready(request.app.state.settings)}
+
+
+@router.post("/threads/{thread_id}/turns/{turn_id}/cancel")
+def cancel_turn(thread_id: str, turn_id: str, request: Request, response: Response, db: DbSession,
+                actor: Actor = Depends(require_min_role("viewer"))):
+    from app.assistant_models import AssistantTurn
+    from app.assistant_execution_models import AssistantExecution
+    from app.models import Job, utcnow
+    response.headers["Cache-Control"] = "no-store"
+    service.thread_for(db, actor, thread_id)
+    turn = db.scalar(select(AssistantTurn).where(AssistantTurn.thread_id == thread_id, AssistantTurn.turn_id == turn_id))
+    if not turn:
+        service.fail("ASSISTANT_TURN_NOT_FOUND", "这条消息不存在。", 404)
+    changed = db.execute(update(AssistantTurn).where(AssistantTurn.turn_id == turn_id,
+        AssistantTurn.status == "processing").values(status="cancelled", error="已停止本轮推理。", updated_at=utcnow()))
+    if changed.rowcount:
+        run = db.get(AssistantExecution, turn_id)
+        if run and run.job_id:
+            db.execute(update(Job).where(Job.job_id == run.job_id, Job.space_id == actor.space_id,
+                Job.status.in_(["queued", "running"])).values(status="cancelled", completed_at=utcnow(), updated_at=utcnow()))
+    db.commit()
+    return service.detail(db, actor, thread_id, request.app.state.settings)

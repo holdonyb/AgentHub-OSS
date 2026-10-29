@@ -2307,3 +2307,5 @@ from app.voice_action_models import VoiceActionContext, VoiceActionPreview  # no
 from app.external import models as _external_models  # noqa: E402,F401
 from app.privacy_deletion_models import SessionPrivacyTombstone  # noqa: E402,F401
 from app.assistant_models import AssistantThread, AssistantTurn, AssistantReference  # noqa: E402,F401
+from app.assistant_execution_models import AssistantExecution  # noqa: E402,F401
+from app.companion_models import AssistantCompanion, AssistantThreadCompanion, AssistantContextSnapshot  # noqa: E402,F401

@@ -35,7 +35,7 @@ def test_workspace_snapshot_migration_round_trips_empty_schema(
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0023_assistant"
+                == "0025_companions"
             )
     finally:
         engine.dispose()

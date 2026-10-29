@@ -1061,6 +1061,8 @@ def job_out(job: Job, *, include_private_payload: bool = False, reader_id: str |
         "namespace": job.namespace,
         "priority": job.priority,
         "status": job.status,
+        "claimed_at": job.claimed_at,
+        "completed_at": job.completed_at,
         "queue_reason": queue_reason,
         "queue_reason_text": queue_reason_text,
         "payload": payload,

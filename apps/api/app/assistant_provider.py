@@ -59,6 +59,15 @@ async def complete(settings, messages: list[dict], *, allow_tools: bool = True) 
         response.raise_for_status()
     try:
         message = response.json()["choices"][0]["message"]
+    except (ValueError, TypeError, KeyError, IndexError):
+        raise AssistantProviderError("invalid provider response") from None
+    return normalize_message(message)
+
+
+def normalize_message(message):
+    if not isinstance(message, dict):
+        raise AssistantProviderError("invalid provider response")
+    try:
         content = message.get("content") or ""
         calls = message.get("tool_calls") or []
         if not isinstance(content, str) or not isinstance(calls, list) or len(calls) > 4:

@@ -85,6 +85,29 @@ class AgentHubClient:
         response = self._post(path, json={"worker_id": self.worker_id, "result_text": result_text})
         response.raise_for_status()
 
+    def report_job_progress(self, job: dict[str, Any], stage: str) -> None:
+        """Optional bounded telemetry; old servers remain executable."""
+        from datetime import datetime
+        claimed = job.get("claimed_at")
+        if not claimed:
+            return
+        attempt = datetime.fromisoformat(str(claimed).replace("Z", "+00:00")).replace(tzinfo=None).isoformat(timespec="microseconds") + "Z"
+        path = self._worker_path(f'/api/internal/jobs/{job["job_id"]}/progress', f'/api/worker/jobs/{job["job_id"]}/progress')
+        try:
+            self._client.post(f"{self.base_url}{path}", json={"worker_id": self.worker_id,
+                "attempt": attempt, "stage": stage}, headers=self._headers(), timeout=2.0)
+        except httpx.HTTPError:
+            # Execution/terminal reporting must not depend on progress support.
+            pass
+
+    def assistant_lease(self, job_id: str, attempt: str) -> bool:
+        path = self._worker_path(f"/api/internal/jobs/{job_id}/assistant-lease", f"/api/worker/jobs/{job_id}/assistant-lease")
+        try:
+            response = self._client.get(f"{self.base_url}{path}", params={"attempt": attempt}, headers=self._headers(), timeout=2)
+            return response.status_code == 200 and response.json().get("active") is True
+        except (httpx.HTTPError, ValueError):
+            return False
+
     def fail_job(self, job_id: str, error_text: str) -> None:
         path = self._worker_path(f"/api/internal/jobs/{job_id}/fail", f"/api/worker/jobs/{job_id}/fail")
         response = self._post(path, json={"worker_id": self.worker_id, "error_text": error_text})

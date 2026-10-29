@@ -30,7 +30,7 @@ WORKER_CAPABILITIES = frozenset({
 })
 READ_ACTIONS = frozenset({"project.read", "worker.read", "session.read", "file.read", "file.download"})
 SNAPSHOT_JOB_KINDS = frozenset({"workspace_snapshot_prepare", "workspace_snapshot_apply"})
-RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare"}) | SNAPSHOT_JOB_KINDS
+RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare", "assistant_inference"}) | SNAPSHOT_JOB_KINDS
 
 
 def _deny(message: str = "Resource access is not granted", *, status: int = 403):
@@ -308,6 +308,8 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
 
     if job.space_id != actor.space_id or not job.worker_id:
         _deny(status=404)
+    if job.kind == "assistant_inference" and job.created_by != actor.actor_id:
+        _deny(status=404)
     if job.target_session_id:
         if _listing is None:
             require_session_access(db, actor, job.target_session_id, "session.control" if write else "session.read")
@@ -336,7 +338,7 @@ def filter_jobs_query(db: Session, actor: Actor, query, *, _session_ids: set[str
     for job in db.scalars(select(Job).where(Job.space_id == actor.space_id,
         Job.worker_id.in_(visible_worker_ids(db, actor))).options(load_only(
             Job.space_id, Job.job_id, Job.worker_id, Job.kind, Job.target_session_id,
-            Job.workspace_root, Job.payload_json, raiseload=True,
+            Job.workspace_root, Job.payload_json, Job.created_by, raiseload=True,
         )).execution_options(yield_per=16)):
         try:
             require_job_access(db, actor, job, _listing=listing)
@@ -551,6 +553,9 @@ def revalidate_job_authorization(db: Session, job: Job) -> Actor:
     previous = loads_json(row.context_json, {})["grants"]
     if current != previous:
         _deny("Job authorization target changed")
+    if job.kind == "assistant_inference":
+        from app.assistant_execution import validate_job
+        validate_job(db, job)
     return actor
 
 

@@ -10,6 +10,7 @@ export interface ReadingContext {
 }
 
 export interface AssistantDispatch {
+  receipt?: import('./JobProgress').CommandReceipt;
   job_id: string;
   session_id: string;
   session_title: string;
@@ -20,7 +21,7 @@ export interface AssistantDispatch {
 export interface AssistantTurn {
   turn_id: string;
   request_key: string;
-  status: 'processing' | 'completed' | 'failed';
+  status: 'processing' | 'completed' | 'failed' | 'cancelled';
   context_available?: boolean;
   text: string;
   answer: string;
@@ -29,6 +30,15 @@ export interface AssistantTurn {
   target_session_id: string | null;
   created_at: string;
   dispatches: AssistantDispatch[];
+  inference?: { source: AssistantRuntime; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
+}
+
+export interface AssistantRuntime { worker_id: string; backend: 'claude' | 'codex'; model?: string }
+export interface AssistantRuntimeOption extends AssistantRuntime { worker_name: string; status: string; supported: boolean }
+
+export interface AssistantCompanion {
+  companion_id: string; name: string; instructions: string; memory: string; project_ids: string[];
+  runtime: AssistantRuntime | null; version: number; unavailable_project_count?: number;
 }
 
 export interface AssistantThread {
@@ -39,6 +49,7 @@ export interface AssistantThread {
 }
 
 export interface AssistantDetail extends AssistantThread {
+  companion?: AssistantCompanion | null;
   turns: AssistantTurn[];
   provider_ready: boolean;
 }
@@ -49,6 +60,7 @@ export interface AssistantTurnInput {
   reading?: ReadingContext;
   target_session_id?: string;
   allow_dispatch: boolean;
+  runtime?: AssistantRuntime;
 }
 
 const PREFIX = 'agenthub.assistant.v1:';

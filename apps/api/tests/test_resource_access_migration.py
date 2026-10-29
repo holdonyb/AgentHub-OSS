@@ -55,6 +55,6 @@ def test_access_migration_preserves_persisted_ownership_on_downgrade(tmp_path, m
             command.downgrade(config, "0018_timeline_space_scope")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT COUNT(*) FROM resource_access_bootstraps")).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0023_assistant"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0025_companions"
     finally:
         engine.dispose()

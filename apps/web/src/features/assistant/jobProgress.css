@@ -1,0 +1,12 @@
+.command-receipt { margin: .45rem 0; padding: .65rem .8rem; border: 1px solid var(--border, #d9e0e6); border-radius: .6rem; background: var(--panel, transparent); font-size: .8rem; }
+.command-receipt-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem 1rem; }
+.command-receipt-heading span, .command-receipt small, .command-receipt time { opacity: .7; }
+.command-receipt p { margin: .4rem 0; }
+.command-receipt details { margin-top: .4rem; }
+.command-receipt summary { cursor: pointer; }
+.command-receipt ol { padding-left: 1.2rem; margin: .5rem 0; }
+.command-receipt li { padding: .15rem; }
+.command-receipt time { margin-left: .7rem; white-space: nowrap; }
+.command-receipt.stage-awaiting_input, .command-receipt.stage-failed { border-color: #bb823c; }
+.command-receipt small { overflow-wrap: anywhere; }
+.command-receipt-notice { font-size: .8rem; }

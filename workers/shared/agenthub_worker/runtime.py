@@ -368,6 +368,9 @@ class WorkerRuntime:
         if cancellation_event is not None and cancellation_event.is_set():
             raise WorkExecutionCancelled("Work lease is unavailable or expired; execution refused")
         kwargs = {"cancellation_event": cancellation_event} if cancellation_event is not None else {}
+        report_progress = getattr(self.client, "report_job_progress", None)
+        if callable(report_progress):
+            report_progress(job, "executing")
         try:
             result = execute_job(
                 job, client=self._runtime_aware_client, worker_id=self.worker_id,
@@ -387,6 +390,8 @@ class WorkerRuntime:
             raise
         if cancellation_event is not None and cancellation_event.is_set():
             raise WorkExecutionCancelled("Work execution was cancelled; report discarded")
+        if callable(report_progress):
+            report_progress(job, "returning_result")
         return result
 
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
@@ -471,6 +476,7 @@ class WorkerRuntime:
         workspace_roots = [normalize_workspace_root(str(root)) for root in self.workspace_roots]
         reachable_backends = [name for name, available in capabilities.items() if available]
         advertised_capabilities = dict(capabilities)
+        advertised_capabilities["assistant_inference_v1"] = True
         containment = strict_process_supported()
         advertised_capabilities["work_execution_workspace_controls_v1"] = containment
         advertised_capabilities["work_execution_cancellation_v1"] = containment

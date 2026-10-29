@@ -14,7 +14,7 @@ from app.core.database import Base, create_db_engine
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-HEAD = "0023_assistant"
+HEAD = "0025_companions"
 LEASE_REVISION = "0015_work_step_leases_v1"
 PREVIOUS = "0014_agent_pool_v1"
 

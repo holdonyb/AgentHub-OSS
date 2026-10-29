@@ -4,7 +4,7 @@ import { AssistantPanel } from './AssistantPanel';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { assistantStorageKey, type AssistantDetail, type AssistantTurnInput, type ReadingContext } from './assistantTypes';
 
-const api = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn() }));
+const api = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn(), apiPut: vi.fn() }));
 vi.mock('../../api', () => api);
 const thread = { thread_id: 'thread-a', title: '网站与阅读', created_at: '2026-10-20T00:00:00Z', updated_at: '2026-10-20T00:00:00Z' };
 const detail = (): AssistantDetail => ({ ...thread, turns: [], provider_ready: true });
@@ -23,6 +23,31 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('assistant conversation', () => {
+  it('uses native subscription without API and stops a pending round after reload', async () => {
+    const source = { worker_id: 'worker-a', backend: 'codex' as const };
+    const receipt = { job_id: 'inference-1', stage: 'queued', reason: 'worker_queue', worker_name: '我的电脑', worker_online: true, backend: 'codex', milestones: [{ stage: 'received', at: thread.created_at }], last_observed_at: thread.created_at };
+    let current: AssistantDetail = { ...detail(), provider_ready: false };
+    api.apiGet.mockImplementation(async (url: string) => url.endsWith('/runtimes') ? { api_available: false, items: [{ ...source, worker_name: '我的电脑', status: 'online', supported: true }] } : url.endsWith('/threads') ? { threads: [thread], provider_ready: false } : current);
+    api.apiPost.mockImplementation(async (url: string, input: AssistantTurnInput) => {
+      current = url.endsWith('/cancel') ? { ...current, turns: current.turns.map((turn) => ({ ...turn, status: 'cancelled' as const, inference: { ...turn.inference!, receipt: { ...receipt, stage: 'cancelled' } } })) } : { ...completed(input, { answer: '', status: 'processing', inference: { source, billing_source: 'existing_subscription', cost: null, receipt } }), provider_ready: false };
+      return current;
+    });
+    const view = render(<AssistantPanel {...props} />); await ready();
+    await waitFor(() => expect(screen.getByLabelText('管家模型来源')).toHaveValue('worker-a:codex'));
+    fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '请总结这次进展。' } } );
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await screen.findByText('正在等待这台电脑的执行名额。');
+    const original = api.apiPost.mock.calls[0][1];
+    expect(original.runtime).toEqual(source);
+    expect(screen.getByLabelText('管家模型来源')).toBeDisabled();
+    view.unmount(); render(<AssistantPanel {...props} />); await ready();
+    expect(api.apiPost).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '停止本轮推理' }));
+    await screen.findByText('已停止本轮推理。');
+    expect(screen.getByLabelText('给管家的消息')).not.toBeDisabled();
+    expect(JSON.parse(sessionStorage.getItem(assistantStorageKey('user-a', 'space-a'))!)).not.toHaveProperty('pending');
+  });
+
   it('restores a server conversation and sends a question without dispatch authority', async () => {
     render(<AssistantPanel {...props} />); await ready();
     fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '网站进展怎么样？' } });

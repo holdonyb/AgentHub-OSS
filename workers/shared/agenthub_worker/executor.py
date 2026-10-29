@@ -2789,6 +2789,9 @@ def execute_job(
 ) -> str:
     kind = job["kind"]
     payload = _payload(job)
+    if kind == "assistant_inference":
+        from agenthub_worker.assistant_inference import execute
+        return execute(job, client)
     if kind == "health_check":
         return "ok"
     if kind == "session_discovery":

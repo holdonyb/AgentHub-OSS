@@ -13,7 +13,7 @@ from app.core.database import Base, create_db_engine
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-HEAD = "0023_assistant"
+HEAD = "0025_companions"
 PREVIOUS = "0016_work_run_controls_v1"
 
 

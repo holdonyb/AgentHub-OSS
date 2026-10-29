@@ -1,3 +1,17 @@
+# Active implementation — 2026-10-30
+
+Worktree: `companions-team-20261030`; branch `feat/companions-team-20261030`; base `83705d0`.
+
+The current user request is to implement the companion, cross-repository/cross-agent continuity, native subscription inference, result/mobile workflow, and enterprise governance discussed in the Cindy research. The user additionally prioritizes visible command progress and responsiveness. The ordered product contract and acceptance ledger are in [COMPANIONS_AND_TEAM.md](docs/COMPANIONS_AND_TEAM.md).
+
+Current changes (not released): observed command receipts with worker execution/return milestones and access fencing; Web progress cards; durable native manager inference rounds using existing Jobs, explicit native model-source selection, server-mediated tool calls, source revalidation and no paid fallback. Private companion profiles now store user-authored preferences/memory, project associations and a default route; each turn pins its profile revision, and project revocation hides derived answers. Web companion settings are connected. Additive migrations `0024_assistant_execution` and `0025_companions`.
+
+Evidence so far: the broad assistant/provider/receipt/migration/worker run reported **227 passed, 2 failed**; both failures were old exact heartbeat dictionaries missing the new capability, and the corrected cases passed separately (**2 passed**). Companion integration/assistant regression run reported **48 passed, 1 failed** (revocation HTTP code expectation); the corrected companion and migration set passed (**8 passed**). Web assistant/reading tests **16 passed**, companion settings retry test **1 passed**; TypeScript passed after companion UI integration. Logs are in `.runtime/`. The first CLI probe inherited an app-isolated CODEX_HOME without CLI login. The normal native CLI home is already authenticated: one real Codex gpt-6.1-sol smoke request returned `ready` with zero tool calls; evidence is `.runtime/native-smoke.json`. No login state was modified. Claude OAuth returned 401 (expired), so further Claude sampling is suspended to conserve the user's quota. This smoke validates the native inference adapter, not the complete remote-worker workflow. No credentials copied and no production changes made.
+
+Still required: real UI inspection (in-app browser webview failed to attach twice; documented troubleshooting was exhausted, no tabs created); full worker/native e2e beyond the minimal adapter smoke; shared versioned skills; WorkGraph orchestration and cross-engine handoff/review; full results/native-mobile integration; team governance; remote-assistance integration; deployment/package validation. Preserve the complete scope across context recovery. Do not treat this handoff as completion.
+
+---
+
 # Project Status
 
 ## Forward native session-start discovery repair — 2026-10-20

@@ -70,6 +70,7 @@ import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview'
 import { ExternalConnectionsPanel } from './ExternalConnectionsPanel';
 import { clearPrivacyRecoveryForUser, PrivacySettingsPanel } from './PrivacySettingsPanel';
 import { clearAssistantRecovery, type ReadingContext } from './features/assistant/assistantTypes';
+import { JobProgress } from './features/assistant/JobProgress';
 import { oauthAuthorizationResume } from './externalOAuth';
 import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
 import {
@@ -7250,6 +7251,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     );
   }
 
+  const latestCommandJob = jobs.reduce<Job | undefined>((latest, job) => {
+    if (job.target_session_id !== selectedSession?.session_id || !['session_input', 'session_start'].includes(job.kind)) return latest;
+    return !latest || (job.created_at ?? '') > (latest.created_at ?? '') ? job : latest;
+  }, undefined);
+
   const workOsAvailable = Boolean(
     settings.features?.work_graph_v2_api_enabled && activeSpace?.space_id,
   );
@@ -8102,6 +8108,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                   </div>
                 )}
             {visibleReplyStatus && <div className="reply-status">{visibleReplyStatus}</div>}
+                {activeSpace && latestCommandJob ? <JobProgress
+                  key={`${activeSpace.space_id}:${selectedSession.session_id}`}
+                  spaceId={activeSpace.space_id} locale={locale}
+                  jobId={latestCommandJob.job_id}
+                /> : null}
                 <div
                   id="composer-options"
                   className={`composer-options ${composerOptionsOpen ? 'is-open' : ''}`}
