@@ -574,6 +574,8 @@ def revalidate_job_authorization(db: Session, job: Job) -> Actor:
         if run:
             from app.assistant_work import revalidate_origin
             revalidate_origin(db, run.task_head_id)
+            from app.organization_runtime import work_guard
+            work_guard(db, job.space_id, run.task_head_id, profile_id=execution.get("profile_id"))
     return actor
 
 
@@ -607,6 +609,8 @@ def revalidate_run_control_authorization(db: Session, control: WorkRunControl) -
     if run:
         from app.assistant_work import revalidate_origin
         revalidate_origin(db, run.task_head_id)
+        from app.organization_runtime import work_guard
+        work_guard(db, control.space_id, run.task_head_id)
     row = db.scalar(select(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == control.space_id,
         ResourceAccessDelegation.resource_type == "run_control", ResourceAccessDelegation.resource_id == control.control_id))
     if row is None:

@@ -1930,6 +1930,17 @@ class WorkGraphService:
     def create_task_relation(
         self, actor: WorkGraphActor, command: CreateWorkTaskRelationCommand
     ) -> WorkTaskRelationResult:
+        if command.kind == "blocks":
+            from app.models import Space
+            from app.organization_models import OrganizationSettings
+            if self.db.get(OrganizationSettings, actor.space_id) is not None:
+                self.db.execute(update(Space).where(Space.space_id == actor.space_id).values(name=Space.name))
+                from app.organization_runtime import check_dependency_cycle
+                from fastapi import HTTPException
+                try:
+                    check_dependency_cycle(self.db, actor.space_id, command.source_task_head_id, command.target_task_head_id)
+                except HTTPException as exc:
+                    raise WorkGraphServiceError("WORK_GRAPH_CYCLE_DETECTED") from exc
         request_sha256 = self._request_sha256(command.to_canonical_request())
         replay = self._load_receipt(actor, command.mutation_id)
         if replay is not None:

@@ -23,6 +23,33 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('assistant conversation', () => {
+  it('starts a separate organization conversation and retains its mandate across turns', async () => {
+    const scope = { project_ids: ['project-a'], authority: 'read_workspace' as const, objective_id: 'objective-a', mandate_id: 'mandate-a' };
+    api.apiGet.mockImplementation(async (url: string) => url.endsWith('/runtimes') ? { api_available: true, items: [], work_available: true }
+      : url.endsWith('/companions') ? { projects: [{ project_id: 'project-a', name: '前端仓库' }] }
+      : url.endsWith('/threads') ? { threads: [thread], provider_ready: true } : { ...detail(), thread_id: 'org-thread' });
+    api.apiPost.mockImplementation(async (url: string, input: AssistantTurnInput) => url.endsWith('/threads') ? { ...thread, thread_id: 'org-thread' } : { ...completed(input), thread_id: 'org-thread' });
+    render(<AssistantPanel {...props} workRequest={scope} />); await ready();
+    expect(screen.queryByRole('option', { name: thread.title })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('目标任务')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '管家设置' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '粘贴文章' })).toBeDisabled();
+    const project = await screen.findByRole('checkbox', { name: '前端仓库' });
+    expect(project).toBeChecked(); expect(project).toBeDisabled();
+    expect(screen.getByRole('option', { name: '修改文件并验证' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '检查共同目标' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await screen.findByText('已经阅读，目标与回执需要分别核对。');
+    expect(api.apiPost.mock.calls[0][0]).toBe('/api/assistant/threads');
+    expect(api.apiPost.mock.calls[1][1]).toMatchObject({ work: scope, allow_dispatch: false });
+    expect(sessionStorage.getItem(assistantStorageKey('user-a', 'space-a'))).toBeNull();
+    expect(sessionStorage.getItem(assistantStorageKey('user-a', 'space-a') + ':organization:objective-a')).toContain('org-thread');
+    fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '继续核对' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(api.apiPost).toHaveBeenCalledTimes(3));
+    expect(api.apiPost.mock.calls[2][1]).toMatchObject({ work: scope });
+  });
+
   it('uses explicit project authority and opens canonical work without claiming acceptance', async () => {
     api.apiGet.mockImplementation(async (url: string) => url.endsWith('/runtimes') ? { api_available: true, items: [], work_available: true }
       : url.endsWith('/companions') ? { projects: [{ project_id: 'project-a', name: '前端仓库' }] }

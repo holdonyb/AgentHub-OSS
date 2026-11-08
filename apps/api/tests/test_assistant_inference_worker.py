@@ -2,7 +2,20 @@ import json
 
 import pytest
 
-from agenthub_worker.assistant_inference import command, environment, OUTPUT_SCHEMA
+from agenthub_worker.assistant_inference import command, environment, runtime_failure, OUTPUT_SCHEMA
+
+
+@pytest.mark.parametrize("stdout,stderr,expected", [
+    ('{"type":"thread.started"}\n{"type":"error","message":"401 Unauthorized: invalid_jwt"}\n', '', 'ASSISTANT_AUTH_EXPIRED'),
+    ('', 'Failed to refresh token status=401 Unauthorized credential=do-not-disclose', 'ASSISTANT_AUTH_EXPIRED'),
+    ('{"api_error_status":429}', '', 'ASSISTANT_QUOTA_EXHAUSTED'),
+    ('', 'Error loading config.toml: unknown configuration field `features.view_image`', 'ASSISTANT_RUNTIME_UPGRADE_REQUIRED'),
+    ('{"type":"error","message":"service unavailable"}', '', 'ASSISTANT_RUNTIME_FAILED'),
+])
+def test_native_diagnostics_distinguish_login_quota_and_unsupported_runtime(stdout, stderr, expected):
+    result = runtime_failure(stdout, stderr)
+    assert result.startswith(expected + ':')
+    assert 'do-not-disclose' not in result
 
 
 def test_subscription_environment_drops_api_overrides_without_copying_credentials(monkeypatch):

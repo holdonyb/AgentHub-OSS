@@ -10,6 +10,12 @@ The user can use an already authenticated Claude/Codex installation without conf
 
 This work implements the user's October 30 request. It supersedes the older product freeze for these features, while retaining self-hosting and the separation between product delivery and public billing/deployment.
 
+## Organization operating layer — November 3 direction
+
+The user confirmed adding an organization operating layer to the existing Space. It connects shared objectives, durable responsibilities, assignments, scoped operating authority, resource limits and attributable decisions. Companions may participate while retaining private memory; WorkGraph and the existing scheduler continue to own delivery and execution. Responsibilities may span projects and survive replacement of a person, engine or session.
+
+The [organization design](superpowers/specs/2026-11-03-organization-operating-layer.md) and [implementation plan](superpowers/plans/2026-11-03-organization-operating-layer.md) define both single-person and multi-member first-release flows: at least three separately authenticated members and their agents, two projects, concurrent work, handoff, a deliberate integration failure, bounded repair and common acceptance. The user explicitly requires testing how multiple people collaborate. The [multi-member acceptance matrix](testing/ORGANIZATION_MULTI_MEMBER_ACCEPTANCE.md) covers twelve scenarios and separates automated accounts, live engines and a three-person usability exercise. This is a design addition, not implemented functionality. It extends cross-repository collaboration and team governance in the ordered contract below; existing unfinished requirements remain in scope.
+
 ## Ordered delivery and acceptance
 
 | Order | Work | Acceptance evidence |
@@ -47,6 +53,8 @@ Use temporary SQLite databases and synthetic workers for deterministic authoriza
 - [ ] WorkGraph dispatch, cross-engine handoff, review/rework and result return.
 - [ ] Unified executor/result/mobile workflows.
 - [ ] Team membership/model/skill/budget governance and audit.
+- [ ] Organization objectives, durable responsibility, scoped operating authority and cross-project feedback/acceptance loop (O1–O4).
+- [ ] Multi-member organization acceptance M01–M12, isolated browser sessions, live execution and a three-person collaborative exercise.
 - [ ] Remote-assistance entry point and deployment documentation.
 - [ ] Security/recovery/migration regressions and real UI/native acceptance.
 

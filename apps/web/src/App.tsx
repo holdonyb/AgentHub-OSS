@@ -41,6 +41,7 @@ import {
   X,
   UserCircle,
   Users,
+  UsersRound,
 } from 'lucide-react';
 import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
@@ -69,7 +70,7 @@ import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
 import { ExternalConnectionsPanel } from './ExternalConnectionsPanel';
 import { clearPrivacyRecoveryForUser, PrivacySettingsPanel } from './PrivacySettingsPanel';
-import { clearAssistantRecovery, type ReadingContext } from './features/assistant/assistantTypes';
+import { clearAssistantRecovery, type ReadingContext, type AssistantWorkScope } from './features/assistant/assistantTypes';
 import { JobProgress } from './features/assistant/JobProgress';
 import { oauthAuthorizationResume } from './externalOAuth';
 import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
@@ -104,6 +105,7 @@ import {
 } from './messageRenderPreview';
 
 const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
+const OrganizationPanel = lazy(() => import('./features/organization/OrganizationPanel').then((module) => ({ default: module.OrganizationPanel })));
 const AssistantPanel = lazy(() => import('./features/assistant/AssistantPanel').then((module) => ({ default: module.AssistantPanel })));
 const SessionHandoff = lazy(() => import('./features/assistant/SessionHandoff').then((module) => ({ default: module.SessionHandoff })));
 
@@ -270,6 +272,7 @@ interface AgentHubSettings {
   preferences: UserPreferences;
   worker_runtime_defaults: WorkerRuntimeDefaults;
   features?: {
+    organization_enabled?: boolean;
     work_graph_v2_api_enabled?: boolean;
     work_graph_v2_canonical_writes_enabled?: boolean;
     orchestration_v1_api_enabled?: boolean;
@@ -3335,6 +3338,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [activeSpace, setActiveSpace] = useState<SpaceSummary | null>(null);
   const [externalConnectionsOpen, setExternalConnectionsOpen] = useState(false);
   const [privacySettingsOpen, setPrivacySettingsOpen] = useState(false);
+  const [organizationOpen, setOrganizationOpen] = useState(false);
+  const [assistantWorkRequest, setAssistantWorkRequest] = useState<AssistantWorkScope | null>(null);
+  useEffect(() => { setAssistantWorkRequest(null); }, [user?.id, activeSpace?.space_id]);
   const [csrfToken, setCsrfToken] = useState('');
   const oauthResumeStarted = useRef(false);
   useEffect(() => {
@@ -7265,10 +7271,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   return (
     <main className={`app-shell mode-${appMode} theme-${themeMode} ${workOsAvailable ? 'work-os-enabled' : ''} text-ink bg-paper`}>
+      {organizationOpen && settings.features?.organization_enabled && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开组织…', 'Opening organization…')}</p>}><OrganizationPanel
+        key={`${user.id}:${activeSpace.space_id}`} userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
+        canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} canOperate={activeSpace.role !== 'viewer'}
+        onDiscuss={(scope) => { setOrganizationOpen(false); setAssistantWorkRequest(scope); setAssistantReading(null); setAssistantVisited(true); setAssistantOpen(true); }}
+        onClose={() => setOrganizationOpen(false)} onOpenWork={(taskHeadId) => { setOrganizationOpen(false); setAssistantWorkTarget(taskHeadId); setAppMode('workbench'); }}
+      /></Suspense> : null}
       {assistantVisited && activeSpace && user?.id ? <Suspense fallback={assistantOpen ? <div className="fulltext-backdrop"><p role="status">{pickLocale(locale, '正在打开管家…', 'Opening assistant…')}</p></div> : null}><AssistantPanel
         key={`${user.id}:${activeSpace.space_id}`} userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
-        open={assistantOpen} readingRequest={assistantReading} sessions={sessions} canDispatch={canOperate(user)}
-        onClose={() => setAssistantOpen(false)}
+        open={assistantOpen} readingRequest={assistantReading} workRequest={assistantWorkRequest} sessions={sessions} canDispatch={canOperate(user)}
+        onClose={() => { setAssistantOpen(false); setAssistantWorkRequest(null); }}
         onPrivacy={() => { setAssistantOpen(false); setPrivacySettingsOpen(true); }}
         onOpenSession={(sessionId) => { setAssistantOpen(false); setAppMode('session'); openSession(sessionId); }}
         onOpenWork={(taskHeadId) => {
@@ -7397,6 +7409,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 {appMode === 'workbench' ? <Check size={17} /> : null}
               </button>
               {user?.id && activeSpace ? <>
+                {settings.features?.organization_enabled ? <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setOrganizationOpen(true); setMobileModeMenuOpen(false); }}><UsersRound size={19} /><span><strong>{pickLocale(locale, '组织', 'Organization')}</strong><small>{pickLocale(locale, '共同目标、职责与交付', 'Shared objectives, responsibilities and delivery')}</small></span></button> : null}
                 <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => openAssistant()}><Bot size={19} /><span><strong>{pickLocale(locale, '管家', 'Assistant')}</strong><small>{pickLocale(locale, '找任务、读文章、跟进结果', 'Find tasks, read articles and follow results')}</small></span></button>
                 <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setExternalConnectionsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Shield size={19} /><span><strong>{pickLocale(locale, '外部连接', 'External connections', '外部連線')}</strong><small>{pickLocale(locale, '管理应用与项目授权', 'Manage applications and project consent', '管理應用與項目授權')}</small></span>
@@ -7442,6 +7455,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           </button>
         </div>
         <div className="topbar-actions">
+          {settings.features?.organization_enabled && user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy} aria-label={pickLocale(locale, '打开组织', 'Open organization')} title={pickLocale(locale, '组织', 'Organization')} onClick={() => setOrganizationOpen(true)}><UsersRound size={19} /></button> : null}
           {user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy} aria-label={pickLocale(locale, '打开管家', 'Open assistant')} title={pickLocale(locale, '管家', 'Assistant')} onClick={() => openAssistant()}><Bot size={19} /></button> : null}
           <button
             className="icon-button desktop-workspace-action"

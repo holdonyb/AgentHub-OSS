@@ -1,8 +1,9 @@
 """Resume native manager rounds from durable job results, without occupying a worker slot."""
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
+from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import select, update
@@ -45,6 +46,8 @@ def validate_job(db, job):
 
 
 def queue_round(db, actor, turn, run):
+    from app.organization_runtime import reserve_manager_round
+    reserve_manager_round(db, actor, turn.turn_id, run.round_number)
     route = loads_json(run.route_json, {})
     validate_route(db, actor, route)
     job = Job(space_id=actor.space_id, kind="assistant_inference", worker_id=route["worker_id"],
@@ -68,7 +71,7 @@ def start(db, actor, thread_id, turn_id, token, route):
     turn = service._lock_turn(db, actor, thread_id, turn_id, token)
     run = db.get(AssistantExecution, turn_id)
     if run:
-        if loads_json(run.route_json, {}) != route:
+        if {key: value for key, value in loads_json(run.route_json, {}).items() if key != "_remote_round"} != route:
             service.fail("ASSISTANT_ROUTE_CHANGED", "重试必须使用原模型来源。")
         run.deadline = utcnow() + timedelta(minutes=15)
         job = db.scalar(select(Job).where(Job.job_id == run.job_id, Job.space_id == actor.space_id))
@@ -101,23 +104,55 @@ def advance(db, turn_id):
     # Rotate queued runs through the bounded scheduler page as well.
     run.updated_at = utcnow()
     db.flush()
+    job = db.scalar(select(Job).where(Job.job_id == run.job_id))
+    message = loads_json(job.result_text, {}).get("message", {}) if job and job.status == "succeeded" else {}
+    remote_calls = isinstance(message, dict) and any(
+        isinstance(call, dict) and (call.get("function") or {}).get("name") in {"read_remote_file", "apply_remote_patch"}
+        for call in message.get("tool_calls", []))
+    remote_token = None
     try:
-        # Keep the outer turn lock when a tool fails. Rolling back the entire
-        # transaction here would let an old scheduler fail a newer round.
-        with db.begin_nested():
+        if remote_calls:
+            route = loads_json(run.route_json, {})
+            previous = route.get("_remote_round", {})
+            if previous.get("job_id") == run.job_id and datetime.fromisoformat(previous["lease_until"]) > utcnow():
+                return
+            # Remote tools commit a receipt BEFORE network I/O. They cannot run
+            # inside a savepoint context that Session.commit() would close.
+            # Persist ownership first so another API process cannot consume the
+            # temporary unknown receipt and queue a competing model round.
+            remote_token = uuid4().hex
+            until = utcnow() + timedelta(seconds=120)
+            route["_remote_round"] = {"job_id": run.job_id, "token": remote_token, "lease_until": until.isoformat()}
+            run.route_json = dumps_json(route)
+            turn.lease_token, turn.lease_until = remote_token, until
+            db.commit()
             consume_result(db, turn, run)
+        else:
+            # Keep the outer turn lock and atomic local side effects on failure.
+            with db.begin_nested():
+                consume_result(db, turn, run)
     except (HTTPException, assistant_provider.AssistantProviderError, ValueError, TypeError) as exc:
+        if remote_token:
+            db.rollback()  # Already committed remote receipts remain durable.
         db.refresh(turn)
+        if remote_token and (turn.lease_token != remote_token or turn.status != "processing"):
+            return
         turn.status, turn.error = "failed", "执行端或来源权限发生变化。本轮已停止；已提交的工作不会重复派发。"
         if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("code") in {
             "ASSISTANT_AUTH_EXPIRED", "ASSISTANT_AUTH_CONTEXT_MISMATCH", "ASSISTANT_QUOTA_EXHAUSTED",
             "ASSISTANT_SUBSCRIPTION_LOGIN_REQUIRED", "ASSISTANT_RUNTIME_FAILED", "ASSISTANT_TOOL_LIMIT"}:
             turn.error = exc.detail["message"]
         turn.updated_at = utcnow()
+    if remote_token:
+        route = loads_json(run.route_json, {})
+        if route.get("_remote_round", {}).get("token") == remote_token:
+            route.pop("_remote_round")
+            run.route_json = dumps_json(route)
 
 
 def consume_result(db, turn, run):
     turn_id = turn.turn_id
+    token = turn.lease_token
     job = db.scalar(select(Job).where(Job.job_id == run.job_id))
     if job is None:
         service.fail("ASSISTANT_INFERENCE_MISSING", "推理回执不可用，请重新提问。")
@@ -147,9 +182,12 @@ def consume_result(db, turn, run):
     messages.append(message)
     for call in calls:
         name, arguments = call["function"]["name"], json.loads(call["function"]["arguments"])
-        # All side effects and the next-round receipt commit atomically.
-        output = service._tool(db, actor, turn.thread_id, turn_id, turn.lease_token, name, arguments)
+        # Local effects use the round transaction; remote operations persist
+        # their own receipts before and after network I/O.
+        output = service._tool(db, actor, turn.thread_id, turn_id, token, name, arguments)
         messages.append({"role": "tool", "tool_call_id": call["id"], "content": dumps_json(output)})
+    db.flush()  # Preserve local tool links before _lock_turn refreshes the row.
+    service._lock_turn(db, actor, turn.thread_id, turn_id, token)
     run.round_number += 1
     run.tool_count += len(calls)
     run.messages_json = dumps_json(messages)

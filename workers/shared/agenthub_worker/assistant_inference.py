@@ -32,6 +32,27 @@ def environment():
     return env
 
 
+def runtime_failure(stdout, stderr):
+    """Classify bounded CLI diagnostics without returning credential-bearing text."""
+    diagnostics = (stdout[:100000] + "\n" + stderr[:100000]).lower()
+    codes = set()
+    for line in stdout[:100000].splitlines():
+        try:
+            value = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(value, dict) and type(value.get("api_error_status")) is int:
+            codes.add(value["api_error_status"])
+    if codes & {401, 403} or any(marker in diagnostics for marker in (
+            "401 unauthorized", "403 forbidden", "status=401", "status=403", "invalid_jwt")):
+        return "ASSISTANT_AUTH_EXPIRED: Sign in again on the selected computer"
+    if 429 in codes or "429 too many requests" in diagnostics or "status=429" in diagnostics:
+        return "ASSISTANT_QUOTA_EXHAUSTED: The selected subscription is rate limited or out of quota"
+    if "unknown configuration field" in diagnostics or "unexpected argument" in diagnostics:
+        return "ASSISTANT_RUNTIME_UPGRADE_REQUIRED: Update the selected native runtime"
+    return "ASSISTANT_RUNTIME_FAILED: Check native login, quota, model and runtime version"
+
+
 def command(backend, executable, directory, model):
     if not isinstance(model, str) or (model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", model)):
         raise ValueError("Invalid model identifier")
@@ -136,16 +157,9 @@ def execute(job, client):
                     time.sleep(.2)
                 if process.returncode:
                     output.seek(0)
-                    try:
-                        failure = json.loads(output.read(100000))
-                    except (ValueError, TypeError):
-                        failure = {}
-                    code = failure.get("api_error_status") if isinstance(failure, dict) else None
-                    if code in {401, 403}:
-                        raise RuntimeError("ASSISTANT_AUTH_EXPIRED: Sign in again on the selected computer")
-                    if code == 429:
-                        raise RuntimeError("ASSISTANT_QUOTA_EXHAUSTED: The selected subscription is rate limited or out of quota")
-                    raise RuntimeError("ASSISTANT_RUNTIME_FAILED: Check native login, quota, model and runtime version")
+                    errors.seek(0)
+                    raise RuntimeError(runtime_failure(output.read(100000).decode("utf-8", errors="replace"),
+                        errors.read(100000).decode("utf-8", errors="replace")))
             finally:
                 if owner is not None:
                     owner.close()

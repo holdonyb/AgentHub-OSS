@@ -1,0 +1,89 @@
+import { webcrypto } from 'node:crypto';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { OrganizationPanel } from './OrganizationPanel';
+import { organizationRequest } from './organizationRecovery';
+
+vi.mock('../../api', () => ({ apiGet: vi.fn(), apiPost: vi.fn(), apiPut: vi.fn() }));
+import { apiGet, apiPost, apiPut } from '../../api';
+const get = vi.mocked(apiGet), post = vi.mocked(apiPost), put = vi.mocked(apiPut);
+const props = { userId: 'member-b', spaceId: 'team', csrfToken: 'csrf', locale: 'zh-CN' as const, canManage: true, canOperate: true, onClose: vi.fn(), onOpenWork: vi.fn() };
+const goal = { id: 'goal', title: '可靠交付', description: '两个项目共同验收', criteria: ['兼容性通过'], project_ids: ['backend'],
+  state: 'active', version: 3, content_version: 1, priority: 50, max_attempts: 20, max_repairs: 2 };
+const overview = { settings: { version: 0, state: 'paused', purpose: '', max_attempts: 100, max_concurrency: 4 },
+  objectives: [goal], responsibilities: [{ id: 'role', title: '工程交付', description: '', project_ids: ['backend'], state: 'active', version: 2,
+    assignments: [{ id: 'assignment', user_id: 'member-b', state: 'pending', checkpoint: '接口已整理' }] }],
+  projects: [{ project_id: 'backend', name: '后端项目' }], members: [{ user_id: 'member-b', label: 'B', role: 'operator' }] };
+
+beforeEach(() => {
+  vi.resetAllMocks(); sessionStorage.clear();
+  vi.stubGlobal('crypto', webcrypto);
+  get.mockImplementation(async (path) => {
+    if (path.endsWith('/sessions')) return { enabled: false, version: 0, sessions: [] };
+    if (path.startsWith('/api/remote-projects/')) return { version: 0, enabled: false, allow_write: false, authorized: false, can_manage: false };
+    if (path.endsWith('/runtime')) return { profiles: [], mandates: [], signals: [] };
+    if (path.endsWith('/objectives/goal')) return { ...goal, work: [{ task_head_id: 'work', responsibility_id: 'role', execution_state: 'succeeded', review_state: 'accepted', objective_version: 1, task_version: 7, projection_revision: 4, current_run_id: 'run', superseded_by: null }], available_work: [{ task_head_id: 'work', title: '实现接口', project_id: 'backend' }], decisions: [] };
+    return overview;
+  });
+  post.mockResolvedValue({ id: 'saved', version: 4 }); put.mockResolvedValue({ version: 1 });
+});
+
+describe('organization collaboration', () => {
+  it('lets the intended member accept a handoff with the observed responsibility version', async () => {
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: '确认接手' }));
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    expect(post.mock.calls[0]).toEqual(['/api/organization/assignments/assignment/accept',
+      expect.objectContaining({ expected_version: 2, request_key: expect.any(String) }), 'csrf', expect.objectContaining({ headers: { 'X-AgentHub-Space': 'team' } })]);
+  });
+
+  it('binds objective acceptance to the exact task and run evidence shown', async () => {
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    const notes = await screen.findByLabelText('决定说明');
+    fireEvent.change(notes, { target: { value: '已检查完整结果' } });
+    fireEvent.click(screen.getByRole('button', { name: '验收目标' }));
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    expect(post.mock.calls[0][1]).toMatchObject({ expected_version: 3, kind: 'accept', task_head_ids: ['work'],
+      observed_work: [{ task_head_id: 'work', version: 7, projection_revision: 4, run_id: 'run' }] });
+  });
+
+  it('keeps a failed request identity for retry and reports a conflict', async () => {
+    post.mockRejectedValueOnce(new Error('记录已被其他成员修改'));
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: '确认接手' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('其他成员修改');
+    const firstKey = (post.mock.calls[0][1] as { request_key: string }).request_key;
+    fireEvent.click(screen.getByRole('button', { name: '确认接手' }));
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect((post.mock.calls[1][1] as { request_key: string }).request_key).toBe(firstKey);
+  });
+
+  it('offers a readable view to viewers without mutation controls', async () => {
+    render(<OrganizationPanel {...props} userId="viewer" canManage={false} canOperate={false} />);
+    await screen.findByRole('button', { name: /可靠交付/ });
+    expect(screen.queryByRole('button', { name: '创建目标' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '创建职责' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '确认接手' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '启用组织' })).toBeNull();
+  });
+
+  it('uses only valid settings fields when enabling the organization', async () => {
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: '启用组织' }));
+    await waitFor(() => expect(put).toHaveBeenCalled());
+    expect(put.mock.calls[0][1]).toEqual({ purpose: '', state: 'running', expected_version: 0, max_attempts: 100,
+      max_concurrency: 4, request_key: expect.any(String) });
+  });
+
+  it('persists only opaque identity, isolates accounts and spaces, and clears completed requests', async () => {
+    const first = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });
+    const retry = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });
+    expect(retry.requestKey).toBe(first.requestKey);
+    expect((await organizationRequest('c', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' })).requestKey).not.toBe(first.requestKey);
+    expect((await organizationRequest('b', 'personal', 'create', { title: 'PRIVATE_TEST_TITLE' })).requestKey).not.toBe(first.requestKey);
+    expect(JSON.stringify(sessionStorage)).not.toContain('PRIVATE_TEST_TITLE');
+    first.complete();
+    expect((await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' })).requestKey).not.toBe(first.requestKey);
+  });
+});

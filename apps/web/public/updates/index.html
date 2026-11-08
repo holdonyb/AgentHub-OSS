@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>下载与更新 · AgentHub</title>
+  <style>
+    :root { font-family: system-ui, "Microsoft YaHei", sans-serif; color: #172033; background: #f5f7fb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 56px 24px; }
+    main { max-width: 720px; margin: auto; }
+    .brand { font-weight: 650; color: #3563ca; letter-spacing: .04em; }
+    h1 { margin: 32px 0 12px; font-size: clamp(28px, 5vw, 40px); line-height: 1.25; }
+    h2 { margin: 0 0 12px; font-size: 20px; }
+    p { line-height: 1.8; color: #57647a; }
+    section { margin-top: 28px; padding: 24px; background: #fff; border: 1px solid #e2e7ef; border-radius: 16px; }
+    .links { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0 8px; }
+    a { color: #2457bf; text-underline-offset: 3px; }
+    .button { display: inline-block; border-radius: 9px; background: #285bc4; color: #fff; padding: 12px 18px; text-decoration: none; font-weight: 600; }
+    .button:focus-visible { outline: 3px solid #83b7ff; outline-offset: 3px; }
+    .date { font-size: 14px; }
+    @media (prefers-color-scheme: dark) { :root { color: #e9effb; background: #111827; } section { background: #1b2537; border-color: #334155; } p { color: #b6c3d8; } a,.brand { color: #9cbeff; } }
+  </style>
+</head>
+<body>
+<main>
+  <div class="brand">AgentHub</div>
+  <h1>下载与更新</h1>
+  <p>连接你的电脑，在一个工作台里查看 Agent 的工作、共享任务会话，并管理项目访问权限。</p>
+  <p class="date">网页与电脑连接器更新 · 2026 年 11 月 8 日</p>
+  <section>
+    <h2>使用新版网页</h2>
+    <p>登录工作台即可使用新版。已打开的页面刷新后生效。在“组织”中查看共同目标、共享完整会话和管理云端项目连接。</p>
+    <a class="button" href="/">打开 AgentHub</a>
+  </section>
+  <section>
+    <h2>电脑连接器</h2>
+    <p>下载对应平台的安装包，使用工作台中的电脑接入指引完成安装或更新。</p>
+    <div class="links">
+      <a class="button" href="/downloads/workers/agenthub-worker-windows.zip">Windows 下载</a>
+      <a class="button" href="/downloads/workers/agenthub-worker-linux.tar.gz">Linux 下载</a>
+      <a class="button" href="/downloads/workers/agenthub-worker-macos.tar.gz">macOS 下载</a>
+    </div>
+    <p><a href="/downloads/workers/worker-bundles-manifest.json">查看版本与校验信息</a></p>
+  </section>
+</main>
+</body>
+</html>

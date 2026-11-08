@@ -460,6 +460,11 @@ class FileTransfer(Base):
 
 class Event(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        Index("ix_events_job_progress", "space_id", "source_id", "created_at",
+              sqlite_where=text("source_type = 'job' AND event_type = 'job.progress'"),
+              postgresql_where=text("source_type = 'job' AND event_type = 'job.progress'")),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("evt"))
     space_id: Mapped[str | None] = mapped_column(ForeignKey("spaces.space_id"), nullable=True, index=True)
@@ -2310,3 +2315,5 @@ from app.assistant_models import AssistantThread, AssistantTurn, AssistantRefere
 from app.assistant_execution_models import AssistantExecution  # noqa: E402,F401
 from app.companion_models import AssistantCompanion, AssistantThreadCompanion, AssistantContextSnapshot  # noqa: E402,F401
 from app.assistant_work_models import AssistantWorkScope, AssistantWorkLink  # noqa: E402,F401
+from app.shared_skill_models import SharedSkill, SharedSkillRevision, CompanionSkill  # noqa: E402,F401
+from app import organization_models as _organization_models  # noqa: E402,F401

@@ -23,6 +23,8 @@ class WorkScopeIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     project_ids: list[str] = Field(min_length=1, max_length=5)
     authority: Literal["read_workspace", "write_workspace"] = "read_workspace"
+    objective_id: str | None = Field(default=None, max_length=64)
+    mandate_id: str | None = Field(default=None, max_length=64)
 
 
 class WorkCreateIn(BaseModel):
@@ -48,15 +50,54 @@ def grant(db, actor, project_id):
 
 
 def pin_scope(db, actor, turn, value):
+    from app.organization_models import OrganizationRevision
+    binding = db.scalar(select(OrganizationRevision).where(OrganizationRevision.space_id == actor.space_id,
+        OrganizationRevision.entity_kind == "manager_thread", OrganizationRevision.entity_id == turn.thread_id))
+    if binding and not (value and value.get("objective_id") == loads_json(binding.content_json, {}).get("objective_id")):
+        service.fail("ASSISTANT_ORGANIZATION_SCOPE", "这段对话需要继续使用原组织目标的运行授权。", 403)
     if value is None:
         return
     if not available(get_settings()):
         service.fail("ASSISTANT_WORK_UNAVAILABLE", "项目自动执行尚未启用，请先配置工作台和执行者。")
     parsed = WorkScopeIn.model_validate(value)
     projects = {pid: grant(db, actor, pid) for pid in sorted(set(parsed.project_ids))}
+    organization = None
+    if parsed.objective_id or parsed.mandate_id:
+        if not (parsed.objective_id and parsed.mandate_id and get_settings().organization_enabled):
+            service.fail("ASSISTANT_ORGANIZATION_SCOPE", "请选择完整的组织目标和运行授权。", 403)
+        from app.organization_runtime import mandate
+        from app.organization import entity
+        authorization = mandate(db, actor, parsed.mandate_id)
+        objective = entity(db, actor, "objective", parsed.objective_id)
+        responsibility = entity(db, actor, "responsibility", authorization.responsibility_id)
+        # Organization work starts in its own goal conversation. Personal history
+        # and companion memory cannot silently become shared task instructions.
+        from app.companion_models import AssistantContextSnapshot
+        binding = db.scalar(select(OrganizationRevision).where(OrganizationRevision.space_id == actor.space_id,
+            OrganizationRevision.entity_kind == "manager_thread", OrganizationRevision.entity_id == turn.thread_id))
+        history = db.scalar(select(AssistantTurn.turn_id).where(AssistantTurn.thread_id == turn.thread_id,
+            AssistantTurn.turn_id != turn.turn_id).limit(1))
+        private_context = db.scalar(select(AssistantContextSnapshot.turn_id).join(AssistantTurn,
+            AssistantTurn.turn_id == AssistantContextSnapshot.turn_id).where(AssistantTurn.thread_id == turn.thread_id).limit(1))
+        reading_context = db.scalar(select(AssistantTurn.turn_id).where(AssistantTurn.thread_id == turn.thread_id,
+            AssistantTurn.reading_json != "null").limit(1))
+        if private_context or reading_context or loads_json(turn.target_json, {}) or (binding is None and history):
+            service.fail("ASSISTANT_ORGANIZATION_PRIVATE_CONTEXT", "请从组织目标打开独立对话；需要共享的内容请先明确保存到目标或职责。", 403)
+        if binding and loads_json(binding.content_json, {}).get("objective_id") != objective.id:
+            service.fail("ASSISTANT_ORGANIZATION_SCOPE", "这段对话属于另一个组织目标。", 403)
+        if binding is None:
+            db.add(OrganizationRevision(space_id=actor.space_id, entity_kind="manager_thread", entity_id=turn.thread_id,
+                version=1, content_json=dumps_json({"objective_id": objective.id}), created_by=actor.actor_id))
+        if authorization.objective_id != objective.id or not set(projects) <= set(loads_json(authorization.project_ids_json, [])) \
+                or (parsed.authority == "write_workspace" and authorization.authority != "write_workspace"):
+            service.fail("ASSISTANT_ORGANIZATION_SCOPE", "本轮工作范围超出组织运行授权。", 403)
+        organization = {"objective_id": objective.id, "mandate_id": authorization.id, "mandate_version": authorization.version,
+            "objective_content_version": objective.content_version}
+        for pid in sorted(set(loads_json(objective.project_ids_json, [])) | set(loads_json(responsibility.project_ids_json, []))):
+            service.add_reference(db, actor, turn.turn_id, "project", pid)
     for pid in projects:
         service.add_reference(db, actor, turn.turn_id, "project", pid)
-    db.add(AssistantWorkScope(turn_id=turn.turn_id, context_json=dumps_json({"projects": projects, "authority": parsed.authority})))
+    db.add(AssistantWorkScope(turn_id=turn.turn_id, context_json=dumps_json({"projects": projects, "authority": parsed.authority, "organization": organization})))
 
 
 def scope(db, actor, turn_id):
@@ -67,6 +108,14 @@ def scope(db, actor, turn_id):
     for project_id, previous in context.get("projects", {}).items():
         if grant(db, actor, project_id) != previous:
             service.fail("ASSISTANT_SOURCE_CHANGED", "项目执行权限已改变，请重新选择项目。")
+    if context.get("organization"):
+        from app.organization_runtime import mandate
+        from app.organization import entity
+        selected = context["organization"]
+        mandate(db, actor, selected["mandate_id"], expected=selected["mandate_version"])
+        objective = entity(db, actor, "objective", selected["objective_id"])
+        if objective.content_version != selected["objective_content_version"]:
+            service.fail("ASSISTANT_SOURCE_CHANGED", "组织目标已改变，请重新确认工作范围。", 403)
     return context
 
 
@@ -123,6 +172,22 @@ def create(db, actor, turn, args):
     previous = db.get(AssistantWorkLink, (turn.turn_id, value.project_id))
     if previous:
         return {"already_dispatched": True, "work": summary(db, actor, previous)}
+    if context.get("organization"):
+        from app.organization_runtime import DispatchIn, create_work
+        from app.organization import entity
+        selected = context["organization"]
+        objective = entity(db, actor, "objective", selected["objective_id"])
+        # A narrower per-turn ceiling cannot be widened by the standing mandate.
+        from app.organization_runtime import mandate
+        authorization = mandate(db, actor, selected["mandate_id"], expected=selected["mandate_version"])
+        created = create_work(db, actor, DispatchIn(request_key=turn.turn_id + ":" + value.project_id,
+            expected_version=objective.version, mandate_id=authorization.id, project_id=value.project_id,
+            title=value.title, brief=value.brief, acceptance=value.acceptance, source_key=turn.turn_id + ":" + value.project_id),
+            get_settings(), authority_override=context["authority"])
+        link = AssistantWorkLink(turn_id=turn.turn_id, project_id=value.project_id, task_head_id=created["task_head_id"],
+            request_sha256=sha256(dumps_json(args).encode()).hexdigest())
+        db.add(link); db.flush()
+        return {"status": "queued", "work": summary(db, actor, link)}
     settings = get_settings()
     limits = WorkGraphLimits(**{name: getattr(settings, "work_graph_v2_" + name) for name in (
         "max_tasks_per_project", "max_relations_per_project", "max_steps_per_run", "max_dependencies_per_run",

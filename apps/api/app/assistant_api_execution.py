@@ -10,6 +10,7 @@ import json
 import logging
 from uuid import uuid4
 
+from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from app import assistant_provider as provider, assistant_service as service
@@ -71,12 +72,15 @@ def claim(app, turn_id):
         thread = db.get(AssistantThread, turn.thread_id)
         try:
             actor = load_delegated_actor(db, thread.space_id, thread.actor_id)
+            from app.organization_runtime import reserve_manager_round
+            reserve_manager_round(db, actor, turn_id, run.round_number)
             if (route.get("configuration") != fingerprint(app.state.settings)
                     or not provider.provider_ready(app.state.settings)
                     or not service.references_accessible(db, actor, turn_id)):
                 raise ValueError("source changed")
-        except Exception:
-            turn.status, turn.error = "failed", "模型配置或来源权限已改变，本轮已停止。"
+        except Exception as error:
+            message = error.detail.get("message") if isinstance(error, HTTPException) and isinstance(error.detail, dict) else None
+            turn.status, turn.error = "failed", message or "模型配置或来源权限已改变，本轮已停止。"
             db.commit()
             return None
         token = uuid4().hex

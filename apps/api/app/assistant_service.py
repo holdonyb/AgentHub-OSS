@@ -53,6 +53,12 @@ def _content_policy(db, actor, worker_id, root, session=None):
 
 
 def source_authorization(db, actor, kind, resource_id):
+    if kind == "remote_project":
+        from app.remote_projects import authorization as remote_authorization
+        return remote_authorization(db, actor, resource_id, model=True)
+    if kind == "skill":
+        from app.shared_skills import authorization as skill_authorization
+        return skill_authorization(db, actor, resource_id)
     if kind == "session":
         session = require_session_access(db, actor, resource_id)
         return {"access": authorization(db, actor, session, "session.read"),
@@ -97,6 +103,11 @@ def add_reference(db, actor, turn_id, kind, resource_id):
 
 def references_accessible(db, actor, turn_id, *, cache=None):
     try:
+        from app.assistant_work_models import AssistantWorkScope
+        selected = db.get(AssistantWorkScope, turn_id)
+        if selected and loads_json(selected.context_json, {}).get("organization"):
+            from app.assistant_work import scope
+            scope(db, actor, turn_id)
         for ref in db.scalars(select(AssistantReference).where(AssistantReference.turn_id == turn_id)):
             key = (ref.resource_type, ref.resource_id)
             if cache is not None and key in cache:
@@ -320,6 +331,13 @@ def begin_turn(db, actor, thread_id, payload):
 
 def _tool(db, actor, thread_id, turn_id, token, name, args):
     turn = _lock_turn(db, actor, thread_id, turn_id, token)
+    from app.assistant_work import scope
+    selected = scope(db, actor, turn_id)
+    if selected and selected.get("organization") and name not in {"create_project_work", "read_project_work", "list_projects", "read_remote_file", "apply_remote_patch"}:
+        return {"status": "not_sent", "reason": "组织对话只处理目标范围内的项目工作；需要共享的资料请先保存到目标或职责。"}
+    if name in {"read_remote_file", "apply_remote_patch"}:
+        from app.remote_projects import assistant_tool
+        return assistant_tool(db, actor, turn, selected, name, args)
     if name == "create_project_work":
         from app.assistant_work import create
         return create(db, actor, turn, args)
@@ -343,7 +361,7 @@ def _tool(db, actor, thread_id, turn_id, token, name, args):
     if name == "list_projects":
         result = []
         for project in db.scalars(select(WorkProject).where(WorkProject.space_id == actor.space_id,
-            WorkProject.project_id.in_(visible_project_ids(db, actor))).order_by(WorkProject.updated_at.desc()).limit(20)):
+            WorkProject.project_id.in_(list(selected["projects"]) if selected and selected.get("organization") else visible_project_ids(db, actor))).order_by(WorkProject.updated_at.desc()).limit(20)):
             add_reference(db, actor, turn_id, "project", project.project_id)
             allowed = policy(db, actor, "user", actor.actor_id)["allow_model_send"] and policy(db, actor, "project", project.project_id)["allow_model_send"]
             result.append({"project_id": project.project_id, "name": project.name if allowed else None,
@@ -433,6 +451,11 @@ def _messages(db, actor, thread_id, turn_id, token):
     from app.assistant_work import scope, outputs as work_outputs
     work_scope = scope(db, actor, turn_id)
     current["work_scope"] = {"project_ids": list(work_scope["projects"]), "authority": work_scope["authority"]} if work_scope else None
+    if work_scope and work_scope.get("organization"):
+        from fastapi.encoders import jsonable_encoder
+        from app.organization import detail as organization_detail
+        organization = work_scope["organization"]
+        current["work_scope"]["organization"] = jsonable_encoder(organization_detail(organization["objective_id"], db, actor))
     current["existing_project_work"] = work_outputs(db, actor, turn_id)
     messages.append({"role": "user", "content": dumps_json(current)})
     if turn.job_id:
@@ -447,6 +470,9 @@ async def process_turn(db, actor, thread_id, turn_id, token, settings):
         async with asyncio.timeout(90):
             tool_count = 0
             for round_number in range(5):
+                from app.organization_runtime import reserve_manager_round
+                reserve_manager_round(db, actor, turn_id, round_number)
+                db.commit()
                 # No lazy ORM attribute access between this rollback and provider completion.
                 db.rollback()
                 message = await assistant_provider.complete(settings, messages, allow_tools=round_number < 4 and tool_count < 8)

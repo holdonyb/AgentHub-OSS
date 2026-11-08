@@ -21,6 +21,10 @@ def tool(name: str, description: str, properties: dict, required=()) -> dict:
 
 STR = {"type": "string"}
 TOOLS = [
+    tool("read_remote_file", "Read an authorized WebCodex project file. Requires the explicitly selected current work_scope; returns real file content and version when available.",
+        {"project_id": STR, "path": STR, "start_line": {"type": "integer"}, "limit": {"type": "integer"}}, ["project_id", "path"]),
+    tool("apply_remote_patch", "Edit one authorized project file using the Codex patch format (Begin Patch, Add File or Update File, End Patch). Read exact current source first; updates require exact unique context matching. No delete or move. Requires a write-enabled current work_scope. Unknown outcomes must be reconciled by reading, never retried blindly. One patch per path per turn.",
+        {"project_id": STR, "path": STR, "patch": STR}, ["project_id", "path", "patch"]),
     tool("find_sessions", "Find accessible sessions. Names may be withheld by model privacy settings.", {"query": STR}),
     tool("list_projects", "List accessible project metadata.", {}),
     tool("list_workers", "List accessible worker connection state.", {}),

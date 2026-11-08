@@ -24,6 +24,7 @@ def get_settings_view(
         preferences=effective.preferences,
         worker_runtime_defaults=effective.worker_runtime_defaults,
         features={
+            "organization_enabled": app_settings.organization_enabled,
             "work_graph_v2_api_enabled": app_settings.work_graph_v2_api_enabled,
             "work_graph_v2_canonical_writes_enabled": app_settings.work_graph_v2_canonical_writes_enabled,
             "orchestration_v1_api_enabled": app_settings.orchestration_v1_api_enabled,

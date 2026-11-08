@@ -35,7 +35,7 @@ export interface AssistantTurn {
   work_items?: AssistantWorkItem[];
 }
 
-export interface AssistantWorkScope { project_ids: string[]; authority: 'read_workspace' | 'write_workspace' }
+export interface AssistantWorkScope { project_ids: string[]; authority: 'read_workspace' | 'write_workspace'; objective_id?: string; mandate_id?: string }
 export interface AssistantWorkItem {
   task_head_id: string; project_id: string; title: string; run_id: string;
   execution_state: string; review_state: string; attention_state: string; control_state: string | null;

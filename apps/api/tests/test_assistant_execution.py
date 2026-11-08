@@ -1,6 +1,8 @@
 import json
 from datetime import timedelta
 
+import pytest
+
 from sqlalchemy import select
 
 from app.assistant_execution import advance
@@ -205,3 +207,82 @@ def test_runtime_catalog_uses_heartbeat_age(setup):
     response = setup[0].get("/api/assistant/runtimes", headers=setup[1])
     assert response.status_code == 200
     assert all(item["status"] == "offline" for item in response.json()["items"])
+
+
+@pytest.mark.parametrize('crash_write', [False, True])
+def test_native_remote_result_is_durable_and_fences_competing_scheduler(setup, monkeypatch, tmp_path, crash_write):
+    from app import remote_projects as remote
+    from test_assistant_work import enable
+    from app.models import WorkMutationReceipt
+    monkeypatch.setattr('app.assistant_execution.tick', lambda app: None)
+    enable(setup, monkeypatch)
+    route = native(setup)
+    client, headers, owner, _ = setup
+    config = tmp_path / 'connections.json'
+    config.write_text(dumps_json({'local': {'url': 'https://bridge.example/mcp', 'project': 'agent:pc:only-project',
+        'space_id': owner['space']['space_id'], 'project_id': 'voice-project',
+        'token_file': str(tmp_path / 'secret'), 'allow_write': crash_write}}))
+    monkeypatch.setattr(remote, 'get_settings', lambda: client.app.state.settings)
+    client.app.state.settings.webcodex_connections_file = str(config)
+    response = client.put('/api/remote-projects/voice-project', headers=headers, json={
+        'request_key': 'bridge', 'expected_version': 0, 'connection': 'local', 'enabled': True,
+        'allow_write': crash_write, 'user_ids': [owner['user']['id']]})
+    assert response.status_code == 200, response.text
+    response = send(setup, runtime=route, work={'project_ids': ['voice-project'],
+        'authority': 'write_workspace' if crash_write else 'read_workspace'})
+    assert response.status_code == 200, response.text
+    turn_id = response.json()['turns'][0]['turn_id']
+    calls = []
+    def remote_read(*args):
+        calls.append(args)
+        # The pre-dispatch receipt is durable. A second API process must not
+        # consume its temporary unknown state while the first request is live.
+        with client.app.state.SessionLocal() as competing:
+            advance(competing, turn_id)
+            competing.commit()
+            run = competing.get(AssistantExecution, turn_id)
+            assert run.round_number == 0
+            assert competing.query(Job).filter(Job.kind == 'assistant_inference').count() == 1
+        if crash_write:
+            raise RuntimeError('simulated process loss after dispatch')
+        return {'text': '# AgentHub\n', 'returned_lines': 1}
+    monkeypatch.setattr(remote, 'call_webcodex', remote_read)
+    tool = 'apply_remote_patch' if crash_write else 'read_remote_file'
+    arguments = {'project_id': 'voice-project', 'path': 'README.md', **(
+        {'patch': '*** Begin Patch\n*** Update File: README.md\n@@\n-old\n+new\n*** End Patch\n'} if crash_write else {'start_line': 1, 'limit': 8})}
+    message = {'content': '', 'tool_calls': [{'id': 'remote-file', 'type': 'function', 'function': {
+        'name': tool, 'arguments': json.dumps(arguments)}}]}
+    if crash_write:
+        with pytest.raises(RuntimeError, match='simulated process loss'):
+            finish(setup, message)
+        with client.app.state.SessionLocal() as db:
+            # The live claim blocks recovery until expiry. After expiry the
+            # original receipt is returned; an uncertain write is never resent.
+            advance(db, turn_id)
+            db.commit()
+            run = db.get(AssistantExecution, turn_id)
+            assert run.round_number == 0
+            route_state = loads_json(run.route_json, {})
+            route_state['_remote_round']['lease_until'] = (utcnow() - timedelta(seconds=1)).isoformat()
+            run.route_json = dumps_json(route_state)
+            db.commit()
+            advance(db, turn_id)
+            db.commit()
+    else:
+        finish(setup, message)
+    with client.app.state.SessionLocal() as db:
+        run = db.get(AssistantExecution, turn_id)
+        assert run.round_number == 1 and run.tool_count == 1
+        messages = loads_json(run.messages_json, [])
+        result = json.loads(messages[-1]['content'])
+        assert result['status'] == ('unknown' if crash_write else 'succeeded')
+        receipt = db.scalar(select(WorkMutationReceipt).where(WorkMutationReceipt.operation == 'remote.' + tool))
+        saved = loads_json(receipt.response_json, {})
+        if crash_write:
+            assert 'result' not in result and saved['status'] == 'unknown'
+        else:
+            assert result['result']['text'] == saved['result']['text'] == '# AgentHub\n'
+        assert db.get(AssistantTurn, turn_id).status == 'processing'
+    assert len(calls) == 1
+    finish(setup, {'content': '首个标题是 AgentHub，已读取本地项目。'})
+    assert read(setup).json()['turns'][0]['status'] == 'completed'

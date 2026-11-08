@@ -24,6 +24,11 @@ from app.privacy_deletion import router as privacy_deletion_router
 from app.job_receipts import router as job_receipts_router
 from app.companions import router as companions_router
 from app.session_handoff import router as session_handoff_router
+from app.shared_skills import router as shared_skills_router
+from app.organization import router as organization_router
+from app.organization_runtime import router as organization_runtime_router
+from app.organization_sessions import router as organization_sessions_router
+from app.remote_projects import router as remote_projects_router
 from app.routers import (
     assistant,
     auth,
@@ -317,6 +322,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(job_receipts_router)
     app.include_router(companions_router)
     app.include_router(session_handoff_router)
+    app.include_router(shared_skills_router)
+    app.include_router(organization_router)
+    app.include_router(organization_runtime_router)
+    app.include_router(organization_sessions_router)
+    app.include_router(remote_projects_router)
     app.include_router(internal.router)
     app.include_router(worker_relay.router)
 

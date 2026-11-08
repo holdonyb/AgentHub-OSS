@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     work_graph_shadow_enabled: bool = False
     work_graph_v2_shadow_enabled: bool = False
     work_graph_v2_api_enabled: bool = False
+    organization_enabled: bool = False
+    webcodex_connections_file: str = ""
     work_graph_v2_canonical_writes_enabled: bool = False
     orchestration_v1_api_enabled: bool = False
     orchestration_v1_writes_enabled: bool = False

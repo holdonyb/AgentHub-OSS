@@ -78,6 +78,9 @@ async def work_dispatch_loop(app: Any, stop_event: asyncio.Event) -> None:
     interval = app.state.settings.orchestration_v1_scheduler_interval_seconds
     while not stop_event.is_set():
         try:
+            if app.state.settings.organization_enabled:
+                from app.organization_runtime import run_organization_tick
+                await asyncio.to_thread(run_organization_tick, app)
             await asyncio.to_thread(run_work_dispatch_tick, app)
         except Exception:
             logger.exception("Continuous Work dispatch tick failed")

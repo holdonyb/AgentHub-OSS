@@ -1694,6 +1694,10 @@ class WorkStepLeaseService:
         if type(timeout) is not int or timeout <= 0:
             raise OrchestrationServiceError("STEP_LEASE_JOB_TIMED_OUT")
         expiry = min(lease.expires_at, job.claimed_at + timedelta(seconds=timeout))
+        from app.organization_runtime import execution_deadline
+        organization_deadline = execution_deadline(self.db, space_id, lease)
+        if organization_deadline is not None:
+            expiry = min(expiry, organization_deadline)
         now = utcnow()
         if expiry <= now:
             raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
@@ -1803,6 +1807,10 @@ class WorkStepLeaseService:
                 continue
             assert job.claimed_at is not None
             deadline = job.claimed_at + timedelta(seconds=timeout)
+            from app.organization_runtime import execution_deadline
+            organization_deadline = execution_deadline(self.db, space_id, lease)
+            if organization_deadline is not None:
+                deadline = min(deadline, organization_deadline)
             expires_at = min(deadline, now + timedelta(seconds=max(300, worker.heartbeat_interval_seconds * 3)))
             if expires_at <= now or (
                 expires_at <= lease.expires_at and lease.expires_at <= deadline
@@ -2226,6 +2234,11 @@ class WorkStepLeaseService:
         )
         if run is None or run.state != "active":
             raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
+        from app.organization_runtime import work_guard
+        try:
+            work_guard(self.db, space_id, run.task_head_id, profile_id=command.profile_id)
+        except HTTPException as error:
+            raise OrchestrationServiceError(error.detail.get("code", "ORGANIZATION_AUTHORIZATION_CHANGED")) from error
         run_control = (
             self.db.query(WorkRunControl)
             .filter(
@@ -2398,6 +2411,11 @@ class WorkStepLeaseService:
         )
         self.db.add(lease)
         self.db.flush()
+        from app.organization_runtime import reserve_attempt
+        try:
+            reserve_attempt(self.db, space_id, run.task_head_id, lease, profile.profile_id)
+        except HTTPException as error:
+            raise OrchestrationServiceError(error.detail.get("code", "ORGANIZATION_ADMISSION_DENIED")) from error
         self._create_execution(
             space_id=space_id,
             actor_id=actor_id,
@@ -2582,14 +2600,25 @@ class WorkStepLeaseService:
             if reason not in rejected_reasons:
                 rejected_reasons.append(reason)
 
+        from app.organization_runtime import review_exclusions
+        excluded_profiles, excluded_runtimes = review_exclusions(self.db, space_id, run.task_head_id, run.run_id) if role == "reviewer" else (set(), set())
         for explained in explanation.candidates:
             for reason in explained.reason_codes:
                 reject(reason)
             if not explained.eligible or explained.selected_worker_id is None:
                 continue
+            if explained.profile_id in excluded_profiles:
+                reject("organization_independent_review_required")
+                continue
             profile = profiles.get(explained.profile_id)
             if profile is None:
                 reject("profile_unavailable")
+                continue
+            from app.organization_runtime import work_guard
+            try:
+                work_guard(self.db, space_id, run.task_head_id, profile_id=profile.profile_id)
+            except HTTPException as error:
+                reject(str(error.detail.get("code", "organization_unavailable")))
                 continue
             try:
                 _workspace_execution_controls(profile.provider, loads_json(step.authority_policy_json, {}))
@@ -2636,6 +2665,7 @@ class WorkStepLeaseService:
                 )
                 .filter(
                     RuntimeInstance.space_id == space_id,
+                    RuntimeInstance.runtime_id.not_in(excluded_runtimes),
                     RuntimeInstance.owner_worker_id == worker_id,
                     RuntimeInstance.lifecycle_state == "active",
                     RuntimeInstance.generation == RuntimeConversation.active_generation,
@@ -2939,6 +2969,8 @@ class WorkStepLeaseService:
             "handoff_id": lease.handoff_id,
             "handoff_sha256": lease.handoff_sha256,
         }
+        from app.organization_runtime import execution_context
+        prompt += execution_context(self.db, space_id, run.task_head_id)
         policy = loads_json(step.authority_policy_json, {})
         execution_controls = _workspace_execution_controls(profile.provider, policy)
         if execution_controls:
@@ -2948,6 +2980,7 @@ class WorkStepLeaseService:
             })
         if link_reason in _CONTINUOUS_LINK_REASONS:
             execution_envelope["require_cancellation"] = True
+        from app.organization_runtime import execution_timeout
         job = Job(
             space_id=space_id,
             kind="session_input",
@@ -2967,7 +3000,8 @@ class WorkStepLeaseService:
                     "work_execution": execution_envelope,
                     "namespace": task.namespace or "default",
                     "start_mode": "resume",
-                    "timeout_seconds": get_settings().default_session_job_timeout_seconds,
+                    "timeout_seconds": execution_timeout(self.db, space_id, run.task_head_id,
+                        get_settings().default_session_job_timeout_seconds),
                 },
                 ensure_ascii=False,
                 sort_keys=True,
