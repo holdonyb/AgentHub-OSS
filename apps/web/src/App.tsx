@@ -82,6 +82,9 @@ import {
 } from './nativeNotifications';
 import { startStreamingVoice, type StreamingVoiceController, type VoiceStreamAuthPayload } from './voiceStreaming';
 import { RuntimeCockpit } from './RuntimeCockpitView';
+import { WorkspaceNavigation } from './WorkspaceNavigation';
+import { useAppearance, type ThemePreference, type ResolvedTheme } from './appearance';
+import { useDialogFocus } from './useDialogFocus';
 import { projectRuntimeCockpit } from './runtimeCockpit';
 import {
   formatRelativeTime,
@@ -99,6 +102,7 @@ import {
   buildSandboxedSrcDoc,
   detectMessageRenderKind,
   renderMarkdownPreview,
+  renderInlineMarkdown,
   sanitizeHtmlPreview,
   sanitizeRunnableHtml,
   type MessageRenderKind,
@@ -124,7 +128,7 @@ type LaunchMode = 'none' | 'start' | 'fork';
 type AppMode = 'cockpit' | 'session' | 'workbench';
 type NativeMicrophoneState = 'granted' | 'denied' | 'unavailable';
 type ApkUpdateStatus = 'idle' | 'checking' | 'ready' | 'failed';
-type ThemeMode = 'dark' | 'light';
+type ThemeMode = ThemePreference;
 type VoiceMode = 'streaming' | 'standard';
 type VoiceInputMode = 'standard' | 'streaming';
 type VoiceInteractionMode = 'dictation' | 'assistant';
@@ -168,7 +172,6 @@ const ANDROID_DOWNLOAD_CHANNELS = {
   },
 } as const;
 type AndroidDownloadChannelKey = keyof typeof ANDROID_DOWNLOAD_CHANNELS;
-const THEME_STORAGE_KEY = 'agenthub.theme';
 const APP_MODE_STORAGE_KEY = 'agenthub.appMode';
 const LOCALE_STORAGE_KEY = 'agenthub.locale';
 const VOICE_INPUT_MODE_STORAGE_KEY = 'agenthub.voiceInputMode';
@@ -252,7 +255,7 @@ function userForSpace(payload: AuthPayload): User {
 
 interface UserPreferences {
   locale: LocaleCode;
-  theme_mode: ThemeMode;
+  theme_mode: ResolvedTheme;
   voice_mode: VoiceMode;
   voice_language: string;
   quick_replies: string[];
@@ -1729,14 +1732,6 @@ async function writeTextToClipboard(value: string) {
   }
 }
 
-function initialThemeMode(): ThemeMode {
-  try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
-  } catch {
-    return 'light';
-  }
-}
-
 function initialAppMode(): AppMode {
   try {
     const stored = localStorage.getItem(APP_MODE_STORAGE_KEY);
@@ -2624,8 +2619,9 @@ function TimelineText({
   const [viewerOpen, setViewerOpen] = useState(false);
   const { value, wasTruncated } = timelineTextState(text);
   const shouldCollapse = value.length > 640 || value.split('\n').length > 8;
-  const displayText = shouldCollapse && !expanded ? compactText(value, 640) : value;
+  const displayText = shouldCollapse && !expanded ? `${value.slice(0, 640)}…` : value;
   const hasText = Boolean(value.trim());
+  const inlineMarkdown = useMemo(() => allowRenderPreview && value.length <= 1200 && /(^|\n)\s*(#{1,6}\s|[-*] |```)/m.test(value) ? renderInlineMarkdown(value) : '', [allowRenderPreview, value]);
   const detectedKind = useMemo(
     () => (viewerOpen && allowRenderPreview ? detectMessageRenderKind(value) : 'plain'),
     [allowRenderPreview, value, viewerOpen],
@@ -2753,12 +2749,12 @@ function TimelineText({
 
   return (
     <div className="message-text">
-      <p>{displayText || '暂无输出'}</p>
+      {inlineMarkdown ? <div className="rich-preview inline-markdown" onClick={handleMarkdownPreviewClick} dangerouslySetInnerHTML={{ __html: inlineMarkdown }} /> : <p>{displayText || '暂无输出'}</p>}
       {wasTruncated && <span className="message-truncation-warning">内容已截断</span>}
       {hasText && (
         <div className="message-actions" aria-label="消息操作">
           {onReadWithAssistant ? <button className="message-action-button" type="button" onClick={onReadWithAssistant}><Bot size={13} /><span className="message-action-label">与管家一起读</span></button> : null}
-          {shouldCollapse && (
+          {shouldCollapse && !inlineMarkdown && (
             <button
               className="message-action-button"
               type="button"
@@ -3104,6 +3100,7 @@ function WorkbenchShell({
   onReviewTask: (action: TaskReviewAction, note?: string) => void;
 }) {
   const [filter, setFilter] = useState<TaskInboxFilter>('all');
+  const [taskQuery, setTaskQuery] = useState('');
   const [reviewNote, setReviewNote] = useState('');
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const selectedTask = taskDetail?.task ?? tasks.find((task) => task.task_id === selectedTaskId) ?? tasks[0] ?? null;
@@ -3111,6 +3108,7 @@ function WorkbenchShell({
   const blocked = tasks.filter((task) => task.status === 'blocked' || task.status === 'needs_approval').length;
   const working = tasks.filter((task) => task.status === 'working' || task.status === 'queued').length;
   const filteredTasks = tasks.filter((task) => {
+    if (!`${task.title} ${task.brief_markdown} ${task.workspace_root ?? ''}`.toLocaleLowerCase().includes(taskQuery.trim().toLocaleLowerCase())) return false;
     if (filter === 'ready') return task.status === 'ready_to_review';
     if (filter === 'blocked') return task.status === 'blocked' || task.status === 'needs_approval';
     if (filter === 'working') return task.status === 'working' || task.status === 'queued';
@@ -3170,6 +3168,7 @@ function WorkbenchShell({
         </div>
       </aside>
       <section className="task-list" aria-label="Tasks">
+        <label className="runtime-search task-search"><Search size={15} /><input aria-label={pickLocale(locale, '搜索任务', 'Search tasks')} value={taskQuery} onChange={event => setTaskQuery(event.target.value)} placeholder={pickLocale(locale, '搜索任务', 'Search tasks')} />{taskQuery ? <button type="button" aria-label={pickLocale(locale, '清除任务搜索', 'Clear task search')} onClick={() => setTaskQuery('')}><X size={14} /></button> : null}</label>
         <div className="task-list-head">
           <div>
             <strong>{filters.find((item) => item.key === filter)?.label}</strong>
@@ -3276,7 +3275,7 @@ function WorkbenchShell({
                   <>
                     <button type="button" className="task-action-primary" onClick={() => submitReview('accept')}>
                       <Check size={16} />
-                      Accept
+                      {pickLocale(locale, '验收通过', 'Accept')}
                     </button>
                     <button type="button" disabled={!reviewNote.trim()} onClick={() => submitReview('request_changes')}>
                       <RotateCcw size={16} />
@@ -3329,6 +3328,7 @@ function App() {
 }
 
 function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
+  useDialogFocus();
   const isIslandView = new URLSearchParams(window.location.search).get('view') === 'island';
   const [loadState, setLoadState] = useState<LoadState>('loading');
   useLayoutEffect(() => {
@@ -3428,7 +3428,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [isSavingFileEditor, setIsSavingFileEditor] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [isTranscriptScrolled, setIsTranscriptScrolled] = useState(false);
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => initialThemeMode());
+  const { theme: themeMode, preference: themePreference, setPreference: setThemePreference, adoptAccountTheme } = useAppearance();
   const [locale, setLocale] = useState<LocaleCode>(() => initialLocale());
   const [settings, setSettings] = useState<AgentHubSettings>(() => defaultSettings());
   const [voiceInputMode, setVoiceInputMode] = useState<VoiceInputMode>(() => initialVoiceInputMode());
@@ -4253,8 +4253,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     try {
       const payload = await apiGet<AgentHubSettings>('/api/settings');
       setSettings(payload);
+      adoptAccountTheme(payload.preferences.theme_mode);
       setLocale(payload.preferences.locale);
-      setThemeMode(payload.preferences.theme_mode);
       setVoiceInputMode(payload.preferences.voice_mode);
       setWorkerInstallDraft((current) => ({
         ...current,
@@ -4764,14 +4764,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
-    } catch {
-      // Ignore storage failures in embedded WebViews.
-    }
-  }, [themeMode]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(LOCALE_STORAGE_KEY, locale);
     } catch {
       // Ignore storage failures in embedded WebViews.
@@ -5128,7 +5120,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   async function handleThemeModeChange(nextTheme: ThemeMode) {
-    setThemeMode(nextTheme);
+    setThemePreference(nextTheme);
+    if (nextTheme === 'system') return;
     try {
       await patchPreferences({ theme_mode: nextTheme });
     } catch (error) {
@@ -5567,7 +5560,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     const payload = await apiPatch<{ preferences: UserPreferences }>('/api/settings/preferences', values, csrfToken);
     setSettings((current) => ({ ...current, preferences: payload.preferences }));
     setLocale(payload.preferences.locale);
-    setThemeMode(payload.preferences.theme_mode);
     setVoiceInputMode(payload.preferences.voice_mode);
     return payload.preferences;
   }
@@ -7177,9 +7169,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   if (loadState === 'loading') {
-    return <main className="center-shell text-ink bg-paper">Loading AgentHub...</main>;
+    return <main className="center-shell" role="status"><div className="loading-state"><AgentHubBrandMark size={36} /><strong>AgentHub</strong><span>{pickLocale(locale, '正在连接你的工作区…', 'Connecting to your workspace…')}</span><span className="loading-line" /></div></main>;
   }
-
   if (loadState === 'spaces') {
     return (
       <main className="login-shell text-ink bg-paper">
@@ -7197,29 +7188,31 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   if (loadState === 'login') {
     return (
-      <main className="login-shell text-ink bg-paper">
+      <main className="login-shell">
+        <section className="login-intro"><div className="login-wordmark"><AgentHubBrandMark size={32} />AgentHub</div><span className="login-eyebrow">YOUR AGENTS. YOUR WORKSPACE.</span><h1>{pickLocale(locale, '让每一份工作，\n都有清晰的进展。', 'A clear view of\nevery agent at work.')}</h1><p>{pickLocale(locale, '连接你的机器，与 Agent 协作。会话、任务和交付物，在一个工作区里井然有序。', 'Connect your machines and work with your agents. Sessions, tasks and deliverables, together in one workspace.')}</p><div className="login-providers"><span>Codex</span><span>Claude</span><span>Kimi</span><span>OpenCode</span></div></section>
         <form className="login-panel" onSubmit={handleLogin}>
           <div className="brand-row">
             <AgentHubBrandMark size={24} />
             <span>AgentHub</span>
           </div>
+          <div className="login-welcome"><h2>{pickLocale(locale, '欢迎回来', 'Welcome back')}</h2><p>{pickLocale(locale, '登录并继续你的工作', 'Sign in to continue your work')}</p></div>
           <label>
-            Email
+            {pickLocale(locale, '邮箱', 'Email')}
             <input name="email" type="email" autoComplete="email" required />
           </label>
           <label>
-            Password
+            {pickLocale(locale, '密码', 'Password')}
             <input name="password" type="password" autoComplete="current-password" required />
           </label>
-          {authError ? <p role="alert">{authError}</p> : null}
+          {authError ? <p className="login-error" role="alert">{authError}</p> : null}
           {getStoredSpaceId() ? (
             <button type="button" onClick={() => { clearActiveSpace(); window.location.reload(); }}>
               {pickLocale(locale, '返回默认空间', 'Return to default space')}
             </button>
           ) : null}
-          <button type="submit" disabled={signingIn}>
+          <button type="submit" disabled={signingIn} aria-busy={signingIn}>
             <LogIn size={17} />
-            Sign in
+            {signingIn ? pickLocale(locale, '正在登录…', 'Signing in…') : pickLocale(locale, '登录', 'Sign in')}
           </button>
         </form>
       </main>
@@ -7229,6 +7222,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   if (isIslandView) {
     return (
       <IslandConsole
+        locale={locale}
         user={user}
         activeSpace={activeSpace}
         sessions={sessions}
@@ -7310,7 +7304,15 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       }} /> : null}
       <VoiceActionPreviewDialog voice={voiceActions} locale={locale} />
       {voiceRecovery.pending && !(appMode === 'workbench' && workOsAvailable) ? <div className="voice-action-backdrop"><div className="voice-action-dialog" role="dialog" aria-modal="true" aria-label={pickLocale(locale, '确认上次操作结果', 'Confirm the previous operation')}><MutationRecoveryNotice recovery={voiceRecovery} locale={locale} /></div></div> : null}
+      <WorkspaceNavigation disabled={workOsBusy}
+        onTeam={settings.features?.organization_enabled && user?.id && activeSpace ? () => setOrganizationOpen(true) : undefined}
+        onAssistant={activeSpace && user?.id ? () => openAssistant() : undefined}
+        mode={appMode} utility={mobilePane} locale={locale} attention={runtimeCockpit.counts.attention} online={onlineWorkers} total={workers.length} preference={themePreference} brandMark={<AgentHubBrandMark size={25} />}
+        onMode={(mode) => { if (workOsBusyRef.current) return; setAppMode(mode); if (mode === 'session') navigateMobilePane('sessions'); }}
+        onUtility={(pane) => { if (workOsBusyRef.current) return; setAppMode('session'); navigateMobilePane(pane); }}
+        onAppearance={(mode) => void handleThemeModeChange(mode)} />
       <header className="topbar">
+        <div className="workspace-breadcrumb"><span>{pickLocale(locale, '工作区', 'Workspace')}</span><span aria-hidden="true">/</span><strong>{appMode === 'cockpit' ? pickLocale(locale, '运行总览', 'Runtime overview') : appMode === 'workbench' ? pickLocale(locale, '任务工作台', 'Task workbench') : mobilePane === 'files' ? pickLocale(locale, '文件', 'Files') : mobilePane === 'workers' ? pickLocale(locale, '节点', 'Workers') : mobilePane === 'me' ? pickLocale(locale, '设置', 'Settings') : pickLocale(locale, '会话', 'Sessions')}</strong></div>
         <div className="brand-row">
           <button
             className="icon-button mobile-only topbar-menu-button"
@@ -7323,6 +7325,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           </button>
           <AgentHubBrandMark size={22} />
           <span>AgentHub</span>
+
           {!window.AgentHubAndroid ? <SpaceSwitcher currentSpace={activeSpace} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
             if (workOsBusyRef.current) {
               setNotice(pickLocale(locale, '请先确认当前工作操作的结果，再切换空间。', 'Confirm the current Work action before switching spaces.', '請先確認目前工作操作的結果，再切換空間。'));
@@ -7332,6 +7335,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             selectSpaceAndReload(spaceId);
           }} /> : null}
         </div>
+
         <div className="mobile-worker-signal">
           <span className="status-dot status-good" />
           {t(locale, 'workerSignal', { online: onlineWorkers, total: workers.length })}
@@ -7425,35 +7429,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             </div>
           ) : null}
         </div>
-        <div className="app-mode-switch" role="group" aria-label="AgentHub mode">
-          <button
-            type="button"
-            className={appMode === 'cockpit' ? 'selected' : ''}
-            aria-pressed={appMode === 'cockpit'}
-            disabled={workOsBusy}
-            onClick={() => setAppMode('cockpit')}
-          >
-            {pickLocale(locale, '运行总览', 'Runtime')}
-          </button>
-          <button
-            type="button"
-            className={appMode === 'workbench' ? 'selected' : ''}
-            aria-pressed={appMode === 'workbench'}
-            disabled={workOsBusy}
-            onClick={() => setAppMode('workbench')}
-          >
-            {workOsAvailable ? pickLocale(locale, '工作', 'Work') : pickLocale(locale, '任务工作台', 'Workbench')}
-          </button>
-          <button
-            type="button"
-            className={appMode === 'session' ? 'selected' : ''}
-            aria-pressed={appMode === 'session'}
-            disabled={workOsBusy}
-            onClick={() => setAppMode('session')}
-          >
-            {pickLocale(locale, '会话', 'Sessions')}
-          </button>
-        </div>
         <div className="topbar-actions">
           {settings.features?.organization_enabled && user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy} aria-label={pickLocale(locale, '打开组织', 'Open organization')} title={pickLocale(locale, '组织', 'Organization')} onClick={() => setOrganizationOpen(true)}><UsersRound size={19} /></button> : null}
           {user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy} aria-label={pickLocale(locale, '打开管家', 'Open assistant')} title={pickLocale(locale, '管家', 'Assistant')} onClick={() => openAssistant()}><Bot size={19} /></button> : null}
@@ -7487,7 +7462,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             type="button"
             title={themeMode === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
             aria-label={themeMode === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
-            onClick={() => setThemeMode((current) => (current === 'dark' ? 'light' : 'dark'))}
+            onClick={() => void handleThemeModeChange(themeMode === 'dark' ? 'light' : 'dark')}
           >
             {themeMode === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
             <span>{themeMode === 'dark' ? t(locale, 'light') : t(locale, 'dark')}</span>
@@ -8324,6 +8299,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           </div>
           <Panel title={text.preferences} icon={<Smartphone size={16} />} defaultOpen={false}>
             <PreferencesEditor
+              themePreference={themePreference}
               locale={locale}
               preferences={settings.preferences}
               options={settings.options}
@@ -8933,7 +8909,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             preferences={settings.preferences}
             options={settings.options}
             workerRuntimeDefaults={settings.worker_runtime_defaults}
-            themeMode={themeMode}
+            themeMode={themePreference}
             canAdmin={canAdmin(user)}
             onLocaleChange={handleLocaleChange}
             onThemeModeChange={handleThemeModeChange}
@@ -10031,6 +10007,8 @@ function MobileWorkersPane({
 }
 
 function PreferencesEditor({
+  showThemeControl = true,
+  themePreference,
   locale,
   preferences,
   options,
@@ -10038,6 +10016,8 @@ function PreferencesEditor({
   onLocaleChange,
   onThemeModeChange,
 }: {
+  showThemeControl?: boolean;
+  themePreference: ThemePreference;
   locale: LocaleCode;
   preferences: UserPreferences;
   options: AgentHubSettings['options'];
@@ -10093,24 +10073,23 @@ function PreferencesEditor({
             ))}
           </select>
         </label>
-        <label>
+        {showThemeControl && <label>
           {t(locale, 'theme')}
           <select
             aria-label={t(locale, 'theme')}
-            value={draft.theme_mode}
+            value={themePreference}
             onChange={(event) => {
               const nextTheme = event.target.value as ThemeMode;
-              setDraft((current) => ({ ...current, theme_mode: nextTheme }));
               void onThemeModeChange(nextTheme);
             }}
           >
-            {options.theme_modes.map((option) => (
-              <option value={option.value} key={option.value}>
-                {themeModeLabel(locale, option.value)}
+            {(['light', 'dark', 'system'] as const).map((mode) => (
+              <option value={mode} key={mode}>
+                {themeModeLabel(locale, mode)}
               </option>
             ))}
           </select>
-        </label>
+        </label>}
         <label>
           {t(locale, 'voiceMode')}
           <select
@@ -10324,6 +10303,66 @@ function MobileMePane({
         <Smartphone size={22} />
       </div>
 
+      <div className="mobile-panel-card me-account-card">
+        <div className="me-account-head">
+          <UserCircle size={28} />
+          <div>
+            <strong>{user?.email ?? t(locale, 'notLoggedIn')}</strong>
+            <p>{t(locale, 'notificationStatus', { status: notificationLabel, count: pendingCount })}</p>
+          </div>
+        </div>
+        <div className="me-action-row">
+          <button type="button" className="message-action-button" onClick={onNotificationSetup}>
+            <Bell size={13} />
+            {t(locale, 'enableNotifications')}
+          </button>
+          <button type="button" className="message-action-button" onClick={onRestartNotificationGuard}>
+            <Activity size={13} />
+            {t(locale, 'restartGuard')}
+          </button>
+        </div>
+      </div>
+
+      <div className="mobile-panel-card me-theme-card">
+        <strong>{t(locale, 'appearance')}</strong>
+        <p>{t(locale, 'appearanceCopy')}</p>
+        <div className="theme-toggle" role="group" aria-label={t(locale, 'appearanceMode')}>
+          {(['light', 'dark', 'system'] as ThemeMode[]).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              className={themeMode === mode ? 'selected' : ''}
+              aria-pressed={themeMode === mode}
+              onClick={() => onThemeModeChange(mode)}
+            >
+              {themeModeLabel(locale, mode)}
+            </button>
+          ))}
+        </div>
+        <PreferencesEditor
+          showThemeControl={false}
+          themePreference={themeMode}
+          locale={locale}
+          preferences={preferences}
+          options={options}
+          onSave={onVoicePreferenceChange}
+          onLocaleChange={onLocaleChange}
+          onThemeModeChange={async (mode) => onThemeModeChange(mode)}
+        />
+      </div>
+
+      {canAdmin && (
+        <div className="mobile-panel-card me-theme-card">
+          <strong>{t(locale, 'workerDefaultsTitle')}</strong>
+          <p>{t(locale, 'workerDefaultsCopy')}</p>
+          <WorkerRuntimeDefaultsEditor
+            locale={locale}
+            runtime={workerRuntimeDefaults}
+            onSave={onWorkerRuntimeDefaultsChange}
+          />
+        </div>
+      )}
+
       <div className="me-download-channels">
         <div className="me-download-toolbar" role="group" aria-label={pickLocale(locale, 'Android 客户端更新', 'Android client updates')}>
           <span>{pickLocale(locale, 'Android 客户端', 'Android clients')}</span>
@@ -10374,64 +10413,6 @@ function MobileMePane({
           </div>
         </div>
       </div>
-
-      <div className="mobile-panel-card me-account-card">
-        <div className="me-account-head">
-          <UserCircle size={28} />
-          <div>
-            <strong>{user?.email ?? t(locale, 'notLoggedIn')}</strong>
-            <p>{t(locale, 'notificationStatus', { status: notificationLabel, count: pendingCount })}</p>
-          </div>
-        </div>
-        <div className="me-action-row">
-          <button type="button" className="message-action-button" onClick={onNotificationSetup}>
-            <Bell size={13} />
-            {t(locale, 'enableNotifications')}
-          </button>
-          <button type="button" className="message-action-button" onClick={onRestartNotificationGuard}>
-            <Activity size={13} />
-            {t(locale, 'restartGuard')}
-          </button>
-        </div>
-      </div>
-
-      <div className="mobile-panel-card me-theme-card">
-        <strong>{t(locale, 'appearance')}</strong>
-        <p>{t(locale, 'appearanceCopy')}</p>
-        <div className="theme-toggle" role="group" aria-label={t(locale, 'appearanceMode')}>
-          {(['dark', 'light'] as ThemeMode[]).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              className={themeMode === mode ? 'selected' : ''}
-              aria-pressed={themeMode === mode}
-              onClick={() => onThemeModeChange(mode)}
-            >
-              {themeModeLabel(locale, mode)}
-            </button>
-          ))}
-        </div>
-        <PreferencesEditor
-          locale={locale}
-          preferences={preferences}
-          options={options}
-          onSave={onVoicePreferenceChange}
-          onLocaleChange={onLocaleChange}
-          onThemeModeChange={async (mode) => onThemeModeChange(mode)}
-        />
-      </div>
-
-      {canAdmin && (
-        <div className="mobile-panel-card me-theme-card">
-          <strong>{t(locale, 'workerDefaultsTitle')}</strong>
-          <p>{t(locale, 'workerDefaultsCopy')}</p>
-          <WorkerRuntimeDefaultsEditor
-            locale={locale}
-            runtime={workerRuntimeDefaults}
-            onSave={onWorkerRuntimeDefaultsChange}
-          />
-        </div>
-      )}
 
       <div className="me-status-grid">
         <div className="mobile-panel-card me-metric-card">
@@ -10491,10 +10472,10 @@ function SessionLaunchDialog({
   const title = mode === 'fork' ? 'Fork 会话' : '新建会话';
   return (
     <div className="dialog-backdrop" role="presentation">
-      <form className="launch-dialog" aria-label={title} onSubmit={onSubmit}>
+      <form className="launch-dialog" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}>
         <div className="dialog-head">
           <div>
-            <p>{mode === 'fork' && selectedSession ? sessionTitle(selectedSession) : '选择 worker 和 backend 后启动真实 session'}</p>
+            <p>{mode === 'fork' && selectedSession ? sessionTitle(selectedSession) : '选择节点和 Agent，开始一项新工作'}</p>
             <h2>{title}</h2>
           </div>
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}>
@@ -10698,6 +10679,7 @@ function SessionLaunchDialog({
 }
 
 function IslandConsole({
+  locale,
   user,
   activeSpace,
   sessions,
@@ -10723,6 +10705,7 @@ function IslandConsole({
   onPermission,
   onOpenFullConsole,
 }: {
+  locale: LocaleCode;
   user: User | null;
   activeSpace: SpaceSummary | null;
   sessions: AgentSession[];
@@ -10768,12 +10751,12 @@ function IslandConsole({
         <div className="topbar-actions">
           {activeSpace ? <span className="role-chip island-space-name" title={activeSpace.name}>{activeSpace.name}</span> : null}
           {user && <span className="role-chip">{user.role}</span>}
-          <button className="icon-button" title="Refresh" onClick={onRefresh}>
+          <button className="icon-button" title={t(locale, 'refresh')} onClick={onRefresh}>
             <RefreshCw size={16} />
           </button>
-          <button className="icon-button" onClick={onOpenFullConsole}>
+          <button className="icon-button" aria-label={pickLocale(locale, '打开完整控制台', 'Open full console')} onClick={onOpenFullConsole}>
             <TerminalSquare size={16} />
-            <span>Open full console</span>
+            <span>{pickLocale(locale, '打开完整控制台', 'Open full console')}</span>
           </button>
         </div>
       </header>
@@ -10788,11 +10771,11 @@ function IslandConsole({
             <span className={`status-dot ${statusClass(session.status)}`} />
             <span>
               <strong>{sessionTitle(session)}</strong>
-              <small>{session.backend} · {session.status}</small>
+              <small>{backendLabel(session.backend)} · {statusLabel(session.status, locale)}</small>
             </span>
           </button>
         ))}
-        {compactSessions.length === 0 && <p className="empty">No sessions registered.</p>}
+        {compactSessions.length === 0 && <p className="empty">{pickLocale(locale, '暂无会话', 'No sessions yet')}</p>}
       </section>
 
       {selectedSession ? (
@@ -10802,7 +10785,7 @@ function IslandConsole({
               <p>{selectedSession.backend} · {selectedSession.namespace}</p>
               <h1>{sessionTitle(selectedSession)}</h1>
             </div>
-            <span className={`state-pill ${statusClass(selectedSession.status)}`}>{selectedSession.status}</span>
+            <span className={`state-pill ${statusClass(selectedSession.status)}`}>{statusLabel(selectedSession.status, locale)}</span>
           </div>
 
           <section className="island-activity" aria-label="Activity">
@@ -10811,10 +10794,10 @@ function IslandConsole({
           </section>
 
           <form className="island-reply" onSubmit={onReply}>
-            <label htmlFor="island-reply">Quick reply</label>
+            <label htmlFor="island-reply">{pickLocale(locale, '快捷回复', 'Quick reply')}</label>
             <textarea
               id="island-reply"
-              aria-label="Quick reply"
+              aria-label={pickLocale(locale, '快捷回复', 'Quick reply')}
               value={reply}
               onChange={(event) => onReplyChange(event.target.value)}
               onKeyDown={onReplyKeyDown}
@@ -10826,7 +10809,7 @@ function IslandConsole({
             <div className="reply-actions">
               <button type="submit" disabled={!canReply}>
                 <Send size={16} />
-                Send
+                {pickLocale(locale, '发送', 'Send')}
               </button>
             </div>
           </form>
@@ -10841,7 +10824,7 @@ function IslandConsole({
                 </article>
               ))
             ) : (
-              <p>{selectedSession.last_message || selectedSession.activity_summary || '暂无 transcript 摘要'}</p>
+              <p>{selectedSession.last_message || selectedSession.activity_summary || pickLocale(locale, '暂无会话摘要', 'No session summary yet')}</p>
             )}
           </section>
 
@@ -10861,7 +10844,7 @@ function IslandConsole({
 
           <form className="island-rename" onSubmit={onRename}>
             <label>
-              Session title
+              {pickLocale(locale, '会话标题', 'Session title')}
               <input
                 aria-label="Island session title"
                 name="custom_title"
@@ -10870,14 +10853,14 @@ function IslandConsole({
                 disabled={!canOperate(user)}
               />
             </label>
-            <button type="submit" disabled={!canOperate(user)}>
+            <button type="submit" aria-label={pickLocale(locale, '保存会话标题', 'Save session title')} disabled={!canOperate(user)}>
               <Save size={15} />
             </button>
           </form>
 
           <form className="island-controls" onSubmit={onControls}>
             <label>
-              Model
+              {pickLocale(locale, '模型', 'Model')}
               <input
                 aria-label="Island model"
                 value={controlsDraft.model}
@@ -10897,13 +10880,13 @@ function IslandConsole({
             </label>
             <button type="submit" disabled={!canOperate(user)}>
               <Check size={15} />
-              Save
+              {pickLocale(locale, '保存', 'Save')}
             </button>
           </form>
 
         </section>
       ) : (
-        <div className="empty-detail">Select a session.</div>
+        <div className="empty-detail">{pickLocale(locale, '选择会话开始', 'Select a session to begin')}</div>
       )}
     </main>
   );
@@ -11162,10 +11145,10 @@ function WorkerInstallDialog({
   const commands = enrollment ? workerInstallCommands(draft, enrollment) : '';
   return (
     <div className="dialog-backdrop" role="presentation">
-      <form className="launch-dialog worker-install-dialog" aria-label="添加 Worker" onSubmit={onSubmit}>
+      <form className="launch-dialog worker-install-dialog" role="dialog" aria-modal="true" aria-label="添加 Worker" onSubmit={onSubmit}>
         <div className="dialog-head">
           <div>
-            <p>生成一次性 enrollment token，并直接给出安装命令</p>
+            <p>将 Windows、macOS 或 Linux 机器连接到你的工作区</p>
             <h2>添加 Worker</h2>
           </div>
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}>

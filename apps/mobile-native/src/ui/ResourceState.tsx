@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import type { ReactNode } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
-import { colors } from './theme';
+import { createThemedStyles, useThemeColors } from './theme';
 
 interface ResourceHeaderProps {
   actions?: ReactNode;
@@ -22,6 +22,8 @@ export function ResourceHeader({
   refreshing,
   onRefresh,
 }: ResourceHeaderProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <View style={[styles.header, compact && styles.headerCompact]}>
       <View style={styles.headerCopy}>
@@ -73,6 +75,8 @@ export function ResourceState({
   retryLabel,
   onRetry,
 }: ResourceStateProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   if (loading) {
     return (
       <View style={styles.state}>
@@ -93,7 +97,7 @@ export function ResourceState({
           onPress={() => void onRetry()}
           style={({ pressed }) => [styles.retryButton, pressed && styles.buttonPressed]}
         >
-          <Ionicons color={colors.surface} name="refresh" size={17} />
+          <Ionicons color={colors.onAccent} name="refresh" size={17} />
           <Text style={styles.retryText}>重试</Text>
         </Pressable>
       </View>
@@ -119,6 +123,8 @@ export function ResourceErrorBanner({
   retryLabel: string;
   onRetry(): Promise<void>;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <View style={styles.errorBanner}>
       <Ionicons color={colors.danger} name="warning-outline" size={18} />
@@ -135,7 +141,7 @@ export function ResourceErrorBanner({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   header: {
     alignItems: 'center',
     flexDirection: 'row',
@@ -147,14 +153,14 @@ const styles = StyleSheet.create({
   headerCompact: { paddingBottom: 10, paddingTop: 10 },
   headerCopy: { flex: 1, gap: 4 },
   headerActions: { alignItems: 'center', flexDirection: 'row', gap: 7 },
-  eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
+  eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
   title: { color: colors.text, fontSize: 26, fontWeight: '700' },
   titleCompact: { fontSize: 22 },
   iconButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 42,
     justifyContent: 'center',
@@ -173,7 +179,7 @@ const styles = StyleSheet.create({
   retryButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 7,
     justifyContent: 'center',
@@ -181,12 +187,12 @@ const styles = StyleSheet.create({
     minHeight: 42,
     paddingHorizontal: 18,
   },
-  retryText: { color: colors.surface, fontSize: 14, fontWeight: '700' },
+  retryText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
   errorBanner: {
     alignItems: 'center',
-    backgroundColor: '#FEF3F2',
-    borderColor: '#FECDCA',
-    borderRadius: 7,
+    backgroundColor: colors.dangerSoft,
+    borderColor: colors.dangerSoft,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
@@ -198,4 +204,4 @@ const styles = StyleSheet.create({
   bannerRetryText: { color: colors.danger, fontSize: 13, fontWeight: '700' },
   buttonPressed: { opacity: 0.65 },
   buttonDisabled: { opacity: 0.55 },
-});
+}));

@@ -1,5 +1,5 @@
 import { StyleSheet, Text, View } from 'react-native';
-import { colors } from '../ui/theme';
+import { createThemedStyles } from '../ui/theme';
 import { parseMarkdownBlocks, type MarkdownSpan } from './richMarkdownPresentation';
 
 interface RichMarkdownProps {
@@ -8,6 +8,7 @@ interface RichMarkdownProps {
 }
 
 function InlineMarkdown({ spans, onLinkPress }: { spans: MarkdownSpan[]; onLinkPress?: (url: string) => void }) {
+  const styles = useStyles();
   return (
     <Text selectable style={styles.body}>
       {spans.map((span, index) => {
@@ -34,6 +35,7 @@ function InlineMarkdown({ spans, onLinkPress }: { spans: MarkdownSpan[]; onLinkP
 }
 
 export function RichMarkdown({ value, onLinkPress }: RichMarkdownProps) {
+  const styles = useStyles();
   const blocks = parseMarkdownBlocks(value);
   return (
     <View accessibilityLabel="Markdown 内容" style={styles.container}>
@@ -69,13 +71,13 @@ export function RichMarkdown({ value, onLinkPress }: RichMarkdownProps) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   container: { gap: 10 },
   body: { color: colors.text, fontSize: 15, lineHeight: 24 },
-  strong: { fontWeight: '800' },
+  strong: { fontWeight: '600' },
   code: { backgroundColor: colors.surfaceMuted, borderColor: colors.border, borderRadius: 4, borderWidth: 1, fontFamily: 'monospace', paddingHorizontal: 4 },
   link: { color: colors.accent, textDecorationLine: 'underline' },
-  heading: { color: colors.text, fontWeight: '800' },
+  heading: { color: colors.text, fontWeight: '600' },
   headingOne: { fontSize: 23, lineHeight: 30 },
   headingTwo: { fontSize: 19, lineHeight: 26 },
   headingThree: { fontSize: 16, lineHeight: 23 },
@@ -86,4 +88,4 @@ const styles = StyleSheet.create({
   codeBlock: { backgroundColor: colors.surfaceMuted, borderColor: colors.border, borderRadius: 8, borderWidth: 1, gap: 6, padding: 10 },
   codeLanguage: { color: colors.muted, fontFamily: 'monospace', fontSize: 11, fontWeight: '700', textTransform: 'uppercase' },
   codeBlockText: { color: colors.text, fontFamily: 'monospace', fontSize: 13, lineHeight: 20 },
-});
+}));

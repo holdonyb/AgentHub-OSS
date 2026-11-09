@@ -1,0 +1,76 @@
+/* Shared visual language: neutral surfaces, existing AgentHub blue, semantic state colors. */
+:root {
+  color-scheme: light;
+  --ah-bg: #f5f7fa;
+  --ah-bg-elevated: #ffffff;
+  --ah-surface: #ffffff;
+  --ah-surface-soft: #f0f3f7;
+  --ah-border: #dce2ea;
+  --ah-border-soft: #e9edf2;
+  --ah-text: #182230;
+  --ah-muted: #617084;
+  --ah-muted-strong: #455468;
+  --ah-accent: #1269d3;
+  --ah-accent-soft: #eaf2ff;
+  --ah-accent-hover: #0e58b5;
+  --ah-accent-contrast: #ffffff;
+  --ah-status-running: #a65c08;
+  --ah-status-running-bg: #fff4e5;
+  --ah-status-approval: #7140c3;
+  --ah-status-approval-bg: #f3edff;
+  --ah-status-idle: #617084;
+  --ah-status-idle-bg: #f0f3f7;
+  --ah-status-success: #177447;
+  --ah-status-success-bg: #eaf7ef;
+  --ah-status-warning: #a65c08;
+  --ah-status-warning-bg: #fff4e5;
+  --ah-status-failed: #c43540;
+  --ah-status-failed-bg: #fff0f1;
+  --ah-radius-control: 8px;
+  --ah-radius-card: 12px;
+  --ah-radius-panel: 16px;
+  --ah-shadow-card: 0 4px 18px rgba(24, 34, 48, .05);
+  --ah-shadow-float: 0 18px 60px rgba(24, 34, 48, .16);
+  --ah-overlay: rgba(15, 23, 42, .44);
+  --ah-focus: rgba(18, 105, 211, .28);
+  --ah-nav-width: 204px;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  color: var(--ah-text);
+  background: var(--ah-bg);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ah-bg: #10151d;
+  --ah-bg-elevated: #151c26;
+  --ah-surface: #19222e;
+  --ah-surface-soft: #212d3b;
+  --ah-border: #344254;
+  --ah-border-soft: #273343;
+  --ah-text: #e8eef6;
+  --ah-muted: #a0aec0;
+  --ah-muted-strong: #c1ccda;
+  --ah-accent: #76b5ff;
+  --ah-accent-soft: #1c3552;
+  --ah-accent-hover: #9acaFF;
+  --ah-accent-contrast: #0f2035;
+  --ah-status-running: #f1b666;
+  --ah-status-running-bg: #3b2d1f;
+  --ah-status-approval: #bea2ff;
+  --ah-status-approval-bg: #302642;
+  --ah-status-idle: #a0aec0;
+  --ah-status-idle-bg: #212d3b;
+  --ah-status-success: #79d5a1;
+  --ah-status-success-bg: #1c342b;
+  --ah-status-warning: #f1b666;
+  --ah-status-warning-bg: #3b2d1f;
+  --ah-status-failed: #ff929a;
+  --ah-status-failed-bg: #3d252c;
+  --ah-shadow-card: 0 4px 18px rgba(0, 0, 0, .12);
+  --ah-shadow-float: 0 18px 60px rgba(0, 0, 0, .4);
+  --ah-overlay: rgba(0, 0, 0, .6);
+  --ah-focus: rgba(118, 181, 255, .35);
+}

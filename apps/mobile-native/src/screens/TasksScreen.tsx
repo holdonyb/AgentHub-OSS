@@ -39,7 +39,7 @@ import type {
 } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { RichMarkdown } from './RichMarkdown';
 import { formatLastActivity, taskStatusLabel } from './resourcePresentation';
 
@@ -108,6 +108,8 @@ export function TasksScreen({
   requestedTaskId?: string | null;
   onRequestedTaskHandled?(taskId: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [filterKey, setFilterKey] = useState<TaskInboxFilter>('all');
   const [query, setQuery] = useState('');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -278,7 +280,7 @@ export function TasksScreen({
           <Ionicons color={colors.muted} name="chevron-forward" size={18} />
         </View>
         <View style={styles.metadataRow}>
-          <Text style={[styles.status, taskStatusTone(item.status)]}>{taskStatusLabel(item.status)}</Text>
+          <Text style={[styles.status, taskStatusTone(item.status, styles)]}>{taskStatusLabel(item.status)}</Text>
           <Text numberOfLines={1} style={styles.metadataText}>
             {item.target_worker_id ?? '未指定节点'} · {item.backend ?? '未指定后端'}
           </Text>
@@ -291,7 +293,7 @@ export function TasksScreen({
     );
   }
 
-  const fullState = resource.loading || (resource.error !== null && resource.data === null) || tasks.length === 0;
+  const fullState = resource.loading || (resource.error !== null && resource.data === null) || filteredTasks.length === 0;
   return (
     <View style={styles.screen}>
       <ResourceHeader
@@ -311,17 +313,23 @@ export function TasksScreen({
             }}
             style={({ pressed }) => [styles.primaryAction, pressed && styles.cardPressed]}
           >
-            <Ionicons color={colors.surface} name="add" size={19} />
+            <Ionicons color={colors.onAccent} name="add" size={19} />
             <Text style={styles.primaryActionText}>新建任务</Text>
           </Pressable>
         </View>
       ) : null}
-      <View style={styles.inboxRail}>
+      <ScrollView
+        horizontal
+        contentContainerStyle={styles.inboxRail}
+        showsHorizontalScrollIndicator={false}
+        style={styles.inboxScroll}
+      >
         {inboxFilters.map((filter) => {
           const selected = filter.key === filterKey;
           return (
             <Pressable
               accessibilityLabel={`筛选任务：${filter.label}`}
+              accessibilityHint={filter.description}
               accessibilityRole="button"
               accessibilityState={{ selected }}
               key={filter.key}
@@ -336,13 +344,10 @@ export function TasksScreen({
               <Text style={[styles.inboxCardCount, selected && styles.inboxCardCountSelected]}>
                 {counts[filter.key]}
               </Text>
-              <Text style={[styles.inboxCardDescription, selected && styles.inboxCardDescriptionSelected]}>
-                {filter.description}
-              </Text>
             </Pressable>
           );
         })}
-      </View>
+      </ScrollView>
       <View style={styles.searchWrap}>
         <Ionicons color={colors.muted} name="search-outline" size={18} />
         <TextInput
@@ -463,6 +468,8 @@ function TaskComposer({
   onSubmit(): Promise<void>;
   selectedWorker: NativeWorkerSummary | null;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const patchDraft = (patch: Partial<TaskDraft>) => {
     onChange((current) => ({ ...current, ...patch }));
   };
@@ -626,9 +633,9 @@ function TaskComposer({
               ]}
             >
               {busy ? (
-                <ActivityIndicator color={colors.surface} size="small" />
+                <ActivityIndicator color={colors.onAccent} size="small" />
               ) : (
-                <Ionicons color={colors.surface} name="paper-plane" size={18} />
+                <Ionicons color={colors.onAccent} name="paper-plane" size={18} />
               )}
               <Text style={styles.submitButtonText}>{busy ? '正在派发' : '创建并派发'}</Text>
             </Pressable>
@@ -645,6 +652,8 @@ function FormField({
   multiline = false,
   ...props
 }: ComponentProps<typeof TextInput> & { title: string; accessibilityLabel: string }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <View style={styles.formSection}>
       <Text style={styles.fieldTitle}>{title}</Text>
@@ -671,6 +680,7 @@ function ChoiceChip({
   selected: boolean;
   onPress(): void;
 }) {
+  const styles = useStyles();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -705,6 +715,8 @@ function TaskDetailScreen({
   onRequestError?(error: unknown): void;
   onOpenFile?(target: { sessionId: string; path: string }): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const loadTask = useCallback(() => api.getTask(taskId), [api, taskId]);
   const resource = useAsyncResource(loadTask, { onError: onRequestError, resetKey: taskId });
   const detail = resource.data;
@@ -799,7 +811,7 @@ function TaskDetailScreen({
             />
           ) : null}
           <View style={styles.detailLead}>
-            <Text style={[styles.status, taskStatusTone(task?.status ?? detail.task.status)]}>
+            <Text style={[styles.status, taskStatusTone(task?.status ?? detail.task.status, styles)]}>
               {taskStatusLabel(task?.status ?? detail.task.status)}
             </Text>
             <Text style={styles.detailTitle}>{task?.title ?? detail.task.title}</Text>
@@ -868,6 +880,8 @@ function TaskReviewPanel({
   onChangeNote(value: string): void;
   onSubmit(action: NativeTaskReviewAction): Promise<void>;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const canRequestChanges = ['ready_to_review', 'failed', 'blocked', 'rejected'].includes(status);
   const canArchive = ['accepted', 'rejected', 'failed', 'cancelled'].includes(status);
   if (!canRequestChanges && !canArchive && status !== 'archived') return null;
@@ -951,6 +965,7 @@ function ReviewButton({
   busy: boolean;
   onPress(): void;
 }) {
+  const styles = useStyles();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -979,6 +994,7 @@ function ReviewButton({
 }
 
 function DetailSection({ title, text, onLinkPress }: { title: string; text: string; onLinkPress?(target: string): void }) {
+  const styles = useStyles();
   return (
     <View style={styles.section}>
       <Text style={styles.sectionTitle}>{title}</Text>
@@ -1007,6 +1023,8 @@ function ArtifactRow({
   onOpenFile?: () => void;
   onLinkPress?(target: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const rowContent = (
     <>
       <Ionicons color={colors.accent} name="document-text-outline" size={19} />
@@ -1046,6 +1064,8 @@ function ArtifactRow({
 }
 
 function ExecutionRow({ execution }: { execution: NativeTaskExecution }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <View style={styles.detailRow}>
       <Ionicons color={colors.muted} name="pulse-outline" size={19} />
@@ -1059,27 +1079,28 @@ function ExecutionRow({ execution }: { execution: NativeTaskExecution }) {
   );
 }
 
-function taskStatusTone(status: NativeTaskStatus) {
+function taskStatusTone(status: NativeTaskStatus, styles: ReturnType<typeof useStyles>) {
   if (status === 'failed' || status === 'rejected' || status === 'blocked') return styles.statusDanger;
   if (status === 'accepted') return styles.statusSuccess;
   return styles.statusActive;
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: { backgroundColor: colors.canvas, flex: 1 },
   actionBar: { alignItems: 'flex-end', paddingBottom: 12, paddingHorizontal: 16 },
   primaryAction: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 7,
     justifyContent: 'center',
     minHeight: 40,
     paddingHorizontal: 15,
   },
-  primaryActionText: { color: colors.surface, fontSize: 14, fontWeight: '700' },
-  inboxRail: { gap: 10, paddingBottom: 10, paddingHorizontal: 16 },
+  primaryActionText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
+  inboxScroll: { flexGrow: 0, flexShrink: 0, height: 58 },
+  inboxRail: { alignItems: 'flex-start', gap: 8, paddingBottom: 10, paddingHorizontal: 16 },
   searchWrap: {
     alignItems: 'center',
     backgroundColor: colors.surface,
@@ -1106,27 +1127,27 @@ const styles = StyleSheet.create({
     width: 28,
   },
   inboxCard: {
+    alignItems: 'center',
+    flexDirection: 'row',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 14,
     borderWidth: 1,
-    gap: 4,
-    minHeight: 84,
+    gap: 8,
+    minHeight: 44,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 10,
   },
-  inboxCardSelected: { backgroundColor: '#E8F1FD', borderColor: colors.accent },
-  inboxCardTitle: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  inboxCardSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+  inboxCardTitle: { color: colors.text, fontSize: 15, fontWeight: '600' },
   inboxCardTitleSelected: { color: colors.accent },
-  inboxCardCount: { color: colors.muted, fontSize: 22, fontWeight: '800' },
+  inboxCardCount: { color: colors.muted, fontSize: 14, fontWeight: '600' },
   inboxCardCountSelected: { color: colors.accent },
-  inboxCardDescription: { color: colors.muted, fontSize: 12, lineHeight: 17 },
-  inboxCardDescriptionSelected: { color: colors.accent },
   list: { gap: 10, paddingBottom: 28, paddingHorizontal: 16, paddingTop: 4 },
   card: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 14,
     borderWidth: 1,
     gap: 12,
     padding: 15,
@@ -1138,9 +1159,9 @@ const styles = StyleSheet.create({
   metadataRow: { alignItems: 'center', flexDirection: 'row', gap: 9 },
   metadataText: { color: colors.muted, flex: 1, fontSize: 12 },
   status: { borderRadius: 4, fontSize: 12, fontWeight: '700', overflow: 'hidden', paddingHorizontal: 7, paddingVertical: 4 },
-  statusActive: { backgroundColor: '#E8F1FD', color: colors.accent },
-  statusDanger: { backgroundColor: '#FEF3F2', color: colors.danger },
-  statusSuccess: { backgroundColor: '#ECFDF3', color: colors.success },
+  statusActive: { backgroundColor: colors.accentSoft, color: colors.accent },
+  statusDanger: { backgroundColor: colors.dangerSoft, color: colors.danger },
+  statusSuccess: { backgroundColor: colors.successSoft, color: colors.success },
   cardFooter: { flexDirection: 'row', justifyContent: 'space-between' },
   footerText: { color: colors.muted, fontSize: 12 },
   detailHeader: {
@@ -1156,7 +1177,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 42,
     justifyContent: 'center',
@@ -1177,7 +1198,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 10,
@@ -1197,7 +1218,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   composerHeaderCopy: { flex: 1, gap: 2 },
-  composerEyebrow: { color: colors.accent, fontSize: 10, fontWeight: '800' },
+  composerEyebrow: { color: colors.accent, fontSize: 10, fontWeight: '600' },
   composerTitle: { color: colors.text, fontSize: 20, fontWeight: '700' },
   composerKeyboard: { flex: 1 },
   composerContent: { gap: 20, paddingBottom: 28, paddingHorizontal: 18, paddingTop: 20 },
@@ -1206,7 +1227,7 @@ const styles = StyleSheet.create({
   input: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 15,
@@ -1220,7 +1241,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     justifyContent: 'center',
     minHeight: 38,
@@ -1242,13 +1263,13 @@ const styles = StyleSheet.create({
   submitButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 8,
     justifyContent: 'center',
     minHeight: 50,
   },
-  submitButtonText: { color: colors.surface, fontSize: 15, fontWeight: '700' },
+  submitButtonText: { color: colors.onAccent, fontSize: 15, fontWeight: '700' },
   reviewSection: {
     borderTopColor: colors.border,
     borderTopWidth: 1,
@@ -1262,15 +1283,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     justifyContent: 'center',
     minHeight: 42,
     paddingHorizontal: 14,
   },
   reviewButtonPrimary: { backgroundColor: colors.accent, borderColor: colors.accent },
-  reviewButtonDanger: { backgroundColor: '#FEF3F2', borderColor: '#FECDCA' },
+  reviewButtonDanger: { backgroundColor: colors.dangerSoft, borderColor: colors.dangerSoft },
   reviewButtonText: { color: colors.text, fontSize: 13, fontWeight: '700' },
-  reviewButtonTextPrimary: { color: colors.surface },
+  reviewButtonTextPrimary: { color: colors.onAccent },
   reviewButtonTextDanger: { color: colors.danger },
-});
+}));

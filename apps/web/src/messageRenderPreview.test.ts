@@ -5,11 +5,18 @@ import { describe, expect, it } from 'vitest';
 import {
   buildSandboxedSrcDoc,
   detectMessageRenderKind,
+  renderInlineMarkdown,
   sanitizeHtmlPreview,
   sanitizeRunnableHtml,
 } from './messageRenderPreview';
 
 describe('messageRenderPreview helpers', () => {
+  it('keeps inline markdown readable without allowing message CSS or interactive controls into the console', () => {
+    const html = renderInlineMarkdown('# Progress\n\n- Ready\n\n<style>body{display:none}</style><button>Run</button><img src="https://example.com/track"><div id="root" class="topbar" style="position:fixed">Text</div>');
+    expect(html).toContain('<h1>Progress</h1>');
+    expect(html).toContain('<li>Ready</li>');
+    expect(html).not.toMatch(/<style|<button|<img|id=|class=|style=/);
+  });
   it('detects markdown content', () => {
     expect(detectMessageRenderKind('# Title\n\n- item')).toBe('markdown');
   });

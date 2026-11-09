@@ -820,6 +820,10 @@ describe('native resource screens', () => {
     expect(renderedText(renderer)).toContain('等待用户审批');
     expect(renderedText(renderer)).not.toContain('实现原生列表');
 
+    await act(async () => changeText(renderer.root.findByProps({ accessibilityLabel: '搜索任务' }), '不存在的任务'));
+    expect(renderedText(renderer)).toContain('没有匹配的任务');
+    expect(renderedText(renderer)).not.toContain('当前暂无任务');
+
     await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '清空任务搜索' })));
     await settle();
     await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '筛选任务：执行中' })));

@@ -2,23 +2,12 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { withDangerousMod } = require('@expo/config-plugins');
 
-const lightColors = Object.freeze({
-  agenthub_canvas: '#F4F7FA',
-  agenthub_surface: '#FFFFFF',
-  agenthub_surface_muted: '#EAF0F6',
-  agenthub_text: '#111827',
-  agenthub_muted: '#667085',
-  agenthub_border: '#D4DCE6',
-});
-
-const darkColors = Object.freeze({
-  agenthub_canvas: '#101722',
-  agenthub_surface: '#172131',
-  agenthub_surface_muted: '#243247',
-  agenthub_text: '#E7EDF5',
-  agenthub_muted: '#A7B3C4',
-  agenthub_border: '#334258',
-});
+const palette = require('../../../packages/design-tokens/palette.json');
+const resources = (colors) => Object.freeze(Object.fromEntries(Object.entries(colors).map(([name, value]) => [
+  `agenthub_${name.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)}`, value,
+])));
+const lightColors = resources(palette.light);
+const darkColors = resources(palette.dark);
 
 function renderColorsXml(colors) {
   const entries = Object.entries(colors)

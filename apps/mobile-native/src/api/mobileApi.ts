@@ -413,6 +413,7 @@ export interface NativeWorkerRuntimeDefaults {
 }
 
 export interface NativeSettings {
+  features?: { organization_enabled?: boolean };
   preferences: NativeUserPreferences;
   worker_runtime_defaults: NativeWorkerRuntimeDefaults;
   options: Record<string, unknown>;
@@ -519,7 +520,65 @@ export interface NativeListPayload<T> {
   items: T[];
 }
 
+export interface NativeTeamObjective {
+  id: string;
+  title: string;
+  description: string;
+  criteria: string[];
+  state: string;
+}
+
+export interface NativeTeamResponsibility {
+  id: string;
+  title: string;
+  description: string;
+  state: string;
+  version: number;
+  assignments: { id: string; user_id: string; state: string; checkpoint: string }[];
+}
+
+export interface NativeTeamOverview {
+  settings: { purpose: string; state: string };
+  objectives: NativeTeamObjective[];
+  responsibilities: NativeTeamResponsibility[];
+  members: { user_id: string; label: string; role: string }[];
+}
+
+export interface NativeSharedSession {
+  id: string;
+  kind: 'native' | 'assistant';
+  title: string;
+  shared: boolean;
+}
+
+export interface NativeSharedSessions {
+  enabled: boolean;
+  sessions: NativeSharedSession[];
+}
+
+export interface NativeSharedSessionItem {
+  seq: number;
+  role?: string | null;
+  item_type: string;
+  text: string;
+  answer?: string;
+  tool_name?: string | null;
+  error?: string;
+  payload?: unknown;
+  tools?: unknown;
+}
+
+export interface NativeSharedSessionPage {
+  items: NativeSharedSessionItem[];
+  next_after: number;
+  has_more: boolean;
+}
+
 export interface MobileApi {
+  getTeamOverview(signal?: AbortSignal): Promise<NativeTeamOverview>;
+  getTeamSessions(objectiveId: string, signal?: AbortSignal): Promise<NativeSharedSessions>;
+  getTeamSessionPage(objectiveId: string, session: NativeSharedSession, after?: number, signal?: AbortSignal): Promise<NativeSharedSessionPage>;
+  acceptTeamAssignment(assignmentId: string, payload: { expected_version: number; request_key: string }, csrfToken: string): Promise<unknown>;
   login(email: string, password: string): Promise<NativeAuthPayload>;
   me(): Promise<NativeAuthPayload>;
   logout(csrfToken: string, deviceId?: string): Promise<{ ok: boolean }>;
@@ -755,6 +814,13 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
   const absoluteServerUrl = (path: string) => new URL(path, `${new URL(baseUrl).origin}/`).toString();
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
+    getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),
+    getTeamSessions: (objectiveId, signal) => client.get<NativeSharedSessions>(
+      `/api/organization/objectives/${encodeURIComponent(objectiveId)}/sessions`, { signal }),
+    getTeamSessionPage: (objectiveId, session, after = -1, signal) => client.get<NativeSharedSessionPage>(
+      `/api/organization/objectives/${encodeURIComponent(objectiveId)}/sessions/${encodeURIComponent(session.kind)}/${encodeURIComponent(session.id)}?after=${after}&limit=50`, { signal }),
+    acceptTeamAssignment: (assignmentId, payload, csrfToken) => client.post<unknown>(
+      `/api/organization/assignments/${encodeURIComponent(assignmentId)}/accept`, payload, { csrfToken }),
     login: async (email, password) => {
       spaceId = undefined;
       return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));

@@ -373,7 +373,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const recoverableFailed = Boolean(pending && detail?.turns.some((turn) => turn.request_key === pending.input.request_key && turn.status === 'failed'));
 
   return <div className="assistant-backdrop" hidden={!open}>
-    <section ref={dialog} className={`assistant-panel ${reading ? 'has-reading' : ''} ${configOpen ? 'config-open' : ''}`} role="dialog" aria-modal="true" aria-label={t('AgentHub 管家', 'AgentHub assistant')} tabIndex={-1} onKeyDown={handleKey}>
+    <section ref={dialog} className={`assistant-panel ${reading ? 'has-reading' : ''} ${configOpen ? 'config-open' : ''}`} role="dialog" aria-modal="true" data-dialog-focus="local" aria-label={t('AgentHub 管家', 'AgentHub assistant')} tabIndex={-1} onKeyDown={handleKey}>
       <header className="assistant-header">
         <div><Bot size={21} /><strong>{t('管家', 'Assistant')}</strong><span>{t('找任务 · 读文章 · 跟进结果', 'Tasks · Reading · Results')}</span></div>
         <button type="button" className="icon-button" aria-label={t('关闭管家', 'Close assistant')} onClick={onClose}><X size={19} /></button>

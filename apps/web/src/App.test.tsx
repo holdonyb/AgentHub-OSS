@@ -1004,7 +1004,7 @@ describe('AgentHub console', () => {
       status === 401 ? {} : { user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-new' },
       status === 401 ? 401 : 200,
     )));
-    expect(await screen.findByRole('button', { name: status === 401 ? 'Sign in' : '退出登录' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: status === 401 ? '登录' : '退出登录' })).toBeInTheDocument();
     expect(screen.queryByText('继续修复标题')).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue('private unsent draft')).not.toBeInTheDocument();
   });
@@ -1115,7 +1115,7 @@ describe('AgentHub console', () => {
   it('does not auto-authenticate after a local sign-out with failed server revocation', async () => {
     rememberLocalSignOut('failed');
     render(<App />);
-    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('服务器会话未能确认撤销');
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -1125,12 +1125,12 @@ describe('AgentHub console', () => {
     vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/api/auth/logout') ? jsonResponse({}, 503) : originalFetch(input, init));
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: '退出登录' }));
-    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('服务器会话未能确认撤销');
     cleanup();
     const calls = vi.mocked(fetch).mock.calls.length;
     render(<App />);
-    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
     expect(vi.mocked(fetch).mock.calls.length).toBe(calls);
   });
 
@@ -1161,9 +1161,9 @@ describe('AgentHub console', () => {
 
     render(<App />);
 
-    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'owner@example.com' } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret' } });
-    fireEvent.click(screen.getByRole('button', { name: /Sign in/ }));
+    fireEvent.change(await screen.findByLabelText('邮箱'), { target: { value: 'owner@example.com' } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
 
     await waitFor(() => expect(flushCookies).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('会话收件箱')).toBeInTheDocument();
@@ -1497,7 +1497,7 @@ describe('AgentHub console', () => {
     fireEvent.click(within(composer).getByRole('button', { name: /提交任务/ }));
 
     expect(await screen.findByRole('button', { name: /修复登录页移动端布局/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Accept/ }));
+    fireEvent.click(screen.getByRole('button', { name: '验收通过' }));
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/tasks/task-1/review', expect.any(Object)));
   });
 
@@ -2913,7 +2913,7 @@ describe('AgentHub console', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/auth/logout', expect.any(Object)));
-    expect(await screen.findByText('Sign in')).toBeInTheDocument();
+    expect(await screen.findByText('登录')).toBeInTheDocument();
   }, 10000);
 
   it('sends Claude launch requests with the selected interaction bridge', async () => {
@@ -4825,13 +4825,13 @@ describe('AgentHub console', () => {
 
     fireEvent.click(within(mobileNav).getByRole('button', { name: '节点' }));
     expect(await screen.findByRole('heading', { name: '节点诊断' })).toBeInTheDocument();
-    const workersPane = screen.getByLabelText('节点');
+    const workersPane = screen.getByRole('region', { name: '节点', hidden: true });
     expect(within(workersPane).getByText('win-main')).toBeInTheDocument();
     expect(within(workersPane).getByText(/527e7b0/)).toBeInTheDocument();
     expect(within(workersPane).getByText(/排队 1/)).toBeInTheDocument();
 
     fireEvent.click(within(mobileNav).getByRole('button', { name: '我的' }));
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     expect(screen.getByText('owner@example.com')).toBeInTheDocument();
     expect(screen.getByText(/节点：1\/1 在线/)).toBeInTheDocument();
   });
@@ -4896,7 +4896,7 @@ describe('AgentHub console', () => {
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     expect(screen.getByText(/当前 APK：1\.4 \(5\)/)).toBeInTheDocument();
     expect(screen.getByText('当前 WebView 客户端')).toBeInTheDocument();
     expect(screen.getByText('原生 Workbench 客户端')).toBeInTheDocument();
@@ -4988,7 +4988,7 @@ describe('AgentHub console', () => {
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '更新当前版' }));
 
@@ -5005,14 +5005,14 @@ describe('AgentHub console', () => {
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
 
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     expect(document.querySelector('.app-shell')?.className).toContain('theme-light');
 
-    fireEvent.click(screen.getByRole('button', { name: '深色' }));
+    fireEvent.click(within(document.querySelector('.theme-toggle') as HTMLElement).getByRole('button', { name: '深色' }));
     expect(document.querySelector('.app-shell')?.className).toContain('theme-dark');
     expect(localStorage.getItem('agenthub.theme')).toBe('dark');
 
-    fireEvent.click(screen.getByRole('button', { name: '浅色' }));
+    fireEvent.click(within(document.querySelector('.theme-toggle') as HTMLElement).getByRole('button', { name: '浅色' }));
     expect(document.querySelector('.app-shell')?.className).toContain('theme-light');
     expect(localStorage.getItem('agenthub.theme')).toBe('light');
   });
@@ -5024,7 +5024,7 @@ describe('AgentHub console', () => {
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
 
     const mePane = await screen.findByLabelText('我的');
-    expect(within(mePane).getByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(within(mePane).getByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     fireEvent.change(within(mePane).getAllByRole('combobox', { name: '界面语言' })[0], { target: { value: 'en-US' } });
 
     await waitFor(() => {
@@ -5032,9 +5032,9 @@ describe('AgentHub console', () => {
       expect(within(mobileNavigation).getByRole('button', { name: 'Sessions' })).toBeInTheDocument();
       expect(within(mobileNavigation).getByRole('button', { name: 'Me' })).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: 'Workers' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Files' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Device & Updates' })).toBeInTheDocument();
+    expect(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Workers' })).toBeInTheDocument();
+    expect(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Files' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Preferences & Devices' })).toBeInTheDocument();
     await waitFor(() => expect(localStorage.getItem('agenthub.locale')).toBe('en-US'));
 
     const mobileNavigation = screen.getByRole('navigation', { name: 'Mobile navigation' });
@@ -5045,10 +5045,10 @@ describe('AgentHub console', () => {
     expect(screen.getByText('Sort: recent activity')).toBeInTheDocument();
     expect(screen.queryByText('收件箱')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Workers' }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Workers' }));
     expect(await screen.findByRole('heading', { name: 'Worker Diagnostics' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Files' }));
     expect(await screen.findByRole('heading', { name: 'File Browser' })).toBeInTheDocument();
     expect(screen.getByText('Workspace root')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy path' })).toBeInTheDocument();
@@ -5062,7 +5062,7 @@ describe('AgentHub console', () => {
       expect(within(localizedNavigation).getByRole('button', { name: '會話' })).toBeInTheDocument();
       expect(within(localizedNavigation).getByRole('button', { name: '我的' })).toBeInTheDocument();
     });
-    expect(await screen.findByRole('heading', { name: '設備與更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好與設備' })).toBeInTheDocument();
     expect(within(await screen.findByLabelText('我的')).getAllByRole('combobox', { name: '界面語言' })[0]).toHaveValue(
       'zh-TW',
     );
@@ -5169,7 +5169,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /文件/ }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: /文件/ }));
 
     expect(await screen.findByRole('heading', { name: '文件浏览器' })).toBeInTheDocument();
     expect(screen.getAllByText('README.md').length).toBeGreaterThan(0);
@@ -5725,7 +5725,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /文件/ }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: /文件/ }));
     expect(await screen.findByRole('heading', { name: '文件浏览器' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '编辑文本' }));
@@ -5905,7 +5905,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /文件/ }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: /文件/ }));
     expect(await screen.findByRole('heading', { name: '文件浏览器' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '新建文件夹' }));
@@ -8843,8 +8843,8 @@ describe('AgentHub console', () => {
     expect(screen.queryByText('sess-1')).toBeNull();
     expect(screen.getByText('等你回复：确认标题和摘要')).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('Quick reply'), { target: { value: '继续执行' } });
-    fireEvent.click(screen.getByRole('button', { name: /Send/ }));
+    fireEvent.change(screen.getByLabelText('快捷回复'), { target: { value: '继续执行' } });
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith(
@@ -8853,7 +8853,7 @@ describe('AgentHub console', () => {
       );
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Open full console/ }));
+    fireEvent.click(screen.getByRole('button', { name: /打开完整控制台/ }));
     expect(showMain).toHaveBeenCalledTimes(1);
   });
 

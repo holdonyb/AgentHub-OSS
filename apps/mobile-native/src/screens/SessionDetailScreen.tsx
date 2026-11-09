@@ -34,7 +34,7 @@ import type {
 } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { formatLastActivity, parseApiDate, sessionActivityAt, sessionStatusLabel } from './resourcePresentation';
 import {
   buildQuestionResponse,
@@ -289,6 +289,8 @@ function PermissionCard({
   focused?: boolean;
   onRespond(action: NativePermissionAction, response?: Record<string, unknown>): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const questions = useMemo(() => permissionQuestions(permission), [permission]);
   const choices = useMemo(() => permissionChoices(permission), [permission]);
   const [selected, setSelected] = useState<Record<string, NativePermissionChoice>>({});
@@ -422,7 +424,7 @@ function PermissionCard({
               pressed && styles.pressed,
             ]}
           >
-            {busy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+            {busy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
             <Text style={styles.primaryActionText}>{busy ? '提交中' : '提交选择'}</Text>
           </Pressable>
         </View>
@@ -469,7 +471,7 @@ function PermissionCard({
             onPress={() => onRespond('allow')}
             style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed]}
           >
-            {busy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+            {busy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
             <Text style={styles.primaryActionText}>{busy ? '提交中' : '批准'}</Text>
           </Pressable>
         </View>
@@ -515,6 +517,8 @@ export function SessionDetailScreen({
   focusedPermissionId?: string | null;
   onFocusedPermissionHandled?(permissionId: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [reply, setReply] = useState('');
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<Array<NativePendingImage | NativePendingFile>>([]);
@@ -1381,7 +1385,7 @@ export function SessionDetailScreen({
                   onPress={() => void terminateSession()}
                   style={({ pressed }) => [styles.dangerAction, pressed && styles.pressed]}
                 >
-                  {terminating ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                  {terminating ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                   <Text style={styles.dangerActionText}>{terminating ? '终止中' : '确认终止'}</Text>
                 </Pressable>
               </View>
@@ -1494,7 +1498,7 @@ export function SessionDetailScreen({
   ) : null;
 
   return (
-    <SafeAreaView accessibilityLabel="会话详情安全区域" edges={['top', 'bottom']} style={styles.safeArea}>
+    <SafeAreaView accessibilityLabel="会话详情安全区域" edges={['top']} style={styles.safeArea}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 0}
@@ -1592,7 +1596,7 @@ export function SessionDetailScreen({
             onPress={() => scrollToBottom(true)}
             style={({ pressed }) => [styles.scrollToBottomButton, pressed && styles.pressed]}
           >
-            <Ionicons color={colors.surface} name="arrow-down" size={18} />
+            <Ionicons color={colors.onAccent} name="arrow-down" size={18} />
           </Pressable>
         ) : null}
 
@@ -1744,7 +1748,7 @@ export function SessionDetailScreen({
                 <ActivityIndicator color={colors.accent} size="small" />
               ) : (
                 <Ionicons
-                  color={voiceRecorder.isRecording ? colors.surface : colors.accent}
+                  color={voiceRecorder.isRecording ? colors.onAccent : colors.accent}
                   name={voiceRecorder.isRecording ? 'stop' : 'mic-outline'}
                   size={21}
                 />
@@ -1776,9 +1780,9 @@ export function SessionDetailScreen({
               ]}
             >
               {sending ? (
-                <ActivityIndicator color={colors.surface} size="small" />
+                <ActivityIndicator color={colors.onAccent} size="small" />
               ) : (
-                <Ionicons color={colors.surface} name="send" size={20} />
+                <Ionicons color={colors.onAccent} name="send" size={20} />
               )}
             </Pressable>
           </View>
@@ -1969,7 +1973,7 @@ export function SessionDetailScreen({
                         onPress={() => void saveControls()}
                         style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed, controlsBusy && styles.disabled]}
                       >
-                        {controlsBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                        {controlsBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                         <Text style={styles.primaryActionText}>{controlsBusy ? '保存中' : '保存运行控制'}</Text>
                       </Pressable>
                     </View>
@@ -2034,7 +2038,7 @@ export function SessionDetailScreen({
                       onPress={() => void submitSessionAction()}
                       style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed, sessionActionBusy && styles.disabled]}
                     >
-                      {sessionActionBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                      {sessionActionBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                       <Text style={styles.primaryActionText}>{sessionActionBusy ? '提交中' : submitActionText(sessionAction)}</Text>
                     </Pressable>
                   </View>
@@ -2126,6 +2130,8 @@ function SessionActionButton({
   label: string;
   onPress(): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -2151,6 +2157,7 @@ function ControlChoiceGroup({
   selectedValue: string;
   onSelect(value: string): void;
 }) {
+  const styles = useStyles();
   return (
     <View style={styles.controlGroup}>
       <Text style={styles.controlLabel}>{title}</Text>
@@ -2186,6 +2193,7 @@ function ControlChoiceChip({
   onPress(): void;
   selected: boolean;
 }) {
+  const styles = useStyles();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -2223,7 +2231,7 @@ function submitActionLabel(action: Exclude<SessionActionKind, null>): string {
   return '确认恢复会话';
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   safeArea: { backgroundColor: colors.canvas, flex: 1 },
   keyboardView: { flex: 1 },
   header: {
@@ -2237,13 +2245,13 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
   },
   headerCopy: { flex: 1, gap: 2 },
-  eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
+  eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
   headerTitle: { color: colors.text, fontSize: 17, fontWeight: '700' },
   iconButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 44,
     justifyContent: 'center',
@@ -2254,14 +2262,14 @@ const styles = StyleSheet.create({
   sessionMeta: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     gap: 8,
     padding: 14,
   },
   metaRow: { alignItems: 'center', flexDirection: 'row', gap: 7 },
   backendBadge: { backgroundColor: colors.surfaceMuted, borderRadius: 4, paddingHorizontal: 8, paddingVertical: 4 },
-  backendText: { color: colors.text, fontSize: 12, fontWeight: '800', textTransform: 'uppercase' },
+  backendText: { color: colors.text, fontSize: 12, fontWeight: '600', textTransform: 'uppercase' },
   metaText: { color: colors.muted, flexShrink: 1, fontSize: 12 },
   metaDivider: { color: colors.border, fontSize: 13 },
   statusText: { color: colors.accent, fontSize: 12, fontWeight: '700' },
@@ -2273,9 +2281,9 @@ const styles = StyleSheet.create({
   sessionActionNotice: { alignItems: 'center', flexDirection: 'row', gap: 7, paddingHorizontal: 4, paddingTop: 10 },
   sessionActionNoticeText: { color: colors.success, fontSize: 13, fontWeight: '700' },
   confirmCard: {
-    backgroundColor: '#FEF3F2',
-    borderColor: '#FECDCA',
-    borderRadius: 7,
+    backgroundColor: colors.dangerSoft,
+    borderColor: colors.dangerSoft,
+    borderRadius: 14,
     borderWidth: 1,
     gap: 7,
     padding: 13,
@@ -2285,18 +2293,18 @@ const styles = StyleSheet.create({
   confirmText: { color: colors.danger, fontSize: 13 },
   confirmActions: { flexDirection: 'row', gap: 9, justifyContent: 'flex-end' },
   sessionActionBackdrop: { backgroundColor: 'rgba(15, 23, 42, 0.48)', flex: 1, justifyContent: 'flex-end' },
-  sessionActionSheet: { backgroundColor: colors.canvas, borderTopLeftRadius: 14, borderTopRightRadius: 14, maxHeight: '80%' },
+  sessionActionSheet: { backgroundColor: colors.canvas, borderTopLeftRadius: 22, borderTopRightRadius: 22, maxHeight: '80%' },
   sessionActionHeader: { alignItems: 'center', borderBottomColor: colors.border, borderBottomWidth: 1, flexDirection: 'row', gap: 12, padding: 16 },
   sessionActionHeaderCopy: { flex: 1, gap: 3 },
-  sessionActionTitle: { color: colors.text, fontSize: 20, fontWeight: '800' },
-  sessionActionError: { backgroundColor: '#FEF3F2', color: colors.danger, fontSize: 13, lineHeight: 19, marginHorizontal: 16, marginTop: 14, padding: 10 },
+  sessionActionTitle: { color: colors.text, fontSize: 20, fontWeight: '600' },
+  sessionActionError: { backgroundColor: colors.dangerSoft, color: colors.danger, fontSize: 13, lineHeight: 19, marginHorizontal: 16, marginTop: 14, padding: 10 },
   sessionActionList: { padding: 16 },
   sessionActionButton: { alignItems: 'center', borderBottomColor: colors.border, borderBottomWidth: 1, flexDirection: 'row', gap: 12, minHeight: 58, paddingHorizontal: 4 },
   sessionActionButtonText: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '700' },
   sessionActionOverview: { gap: 14, paddingBottom: 20 },
   sessionActionForm: { gap: 12, padding: 16 },
   sessionActionHint: { color: colors.muted, fontSize: 13, lineHeight: 19 },
-  sessionActionInput: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 7, borderWidth: 1, color: colors.text, fontSize: 14, minHeight: 44, paddingHorizontal: 12 },
+  sessionActionInput: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 10, borderWidth: 1, color: colors.text, fontSize: 14, minHeight: 44, paddingHorizontal: 12 },
   sessionActionPrompt: { minHeight: 118, paddingTop: 11 },
   sessionActionFooter: { flexDirection: 'row', gap: 10, justifyContent: 'flex-end', paddingTop: 6 },
   controlsSection: { gap: 12, paddingHorizontal: 16 },
@@ -2314,7 +2322,7 @@ const styles = StyleSheet.create({
     minHeight: 34,
     paddingHorizontal: 12,
   },
-  controlChipSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  controlChipSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   controlChipText: { color: colors.text, fontSize: 12, fontWeight: '600' },
   controlChipTextSelected: { color: colors.accent },
   toggleRow: {
@@ -2344,10 +2352,10 @@ const styles = StyleSheet.create({
   },
   toggleBadgeSelected: { backgroundColor: colors.accent, borderColor: colors.accent },
   toggleBadgeText: { color: colors.muted, fontSize: 12, fontWeight: '700' },
-  toggleBadgeTextSelected: { color: colors.surface },
+  toggleBadgeTextSelected: { color: colors.onAccent },
   permissionSection: { gap: 10, paddingTop: 18 },
   sectionHeading: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'space-between', paddingBottom: 9, paddingTop: 18 },
-  sectionTitle: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  sectionTitle: { color: colors.text, fontSize: 15, fontWeight: '600' },
   orderText: { color: colors.muted, fontSize: 11 },
   messageHeadingActions: { alignItems: 'center', flexDirection: 'row', gap: 8 },
   messageSearchButton: {
@@ -2383,11 +2391,11 @@ const styles = StyleSheet.create({
   },
   loadOlderText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
   countBadge: { backgroundColor: colors.surfaceMuted, borderRadius: 10, minWidth: 22, paddingHorizontal: 7, paddingVertical: 3 },
-  countText: { color: colors.accent, fontSize: 11, fontWeight: '800', textAlign: 'center' },
+  countText: { color: colors.accent, fontSize: 11, fontWeight: '600', textAlign: 'center' },
   permissionCard: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     gap: 12,
     padding: 14,
@@ -2395,7 +2403,7 @@ const styles = StyleSheet.create({
   permissionHeading: { alignItems: 'flex-start', flexDirection: 'row', gap: 10 },
   permissionIcon: { alignItems: 'center', backgroundColor: colors.surfaceMuted, borderRadius: 6, height: 34, justifyContent: 'center', width: 34 },
   permissionCopy: { flex: 1, gap: 4 },
-  permissionTitle: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  permissionTitle: { color: colors.text, fontSize: 15, fontWeight: '600' },
   permissionDescription: { color: colors.muted, fontSize: 13, lineHeight: 18 },
   question: { gap: 8 },
   questionTitle: { color: colors.text, fontSize: 14, fontWeight: '700' },
@@ -2404,14 +2412,14 @@ const styles = StyleSheet.create({
   choice: {
     alignItems: 'flex-start',
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 10,
     minHeight: 48,
     padding: 11,
   },
-  choiceSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  choiceSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   radio: { alignItems: 'center', borderColor: colors.border, borderRadius: 9, borderWidth: 1, height: 18, justifyContent: 'center', marginTop: 1, width: 18 },
   radioSelected: { borderColor: colors.accent },
   radioDot: { backgroundColor: colors.accent, borderRadius: 4, height: 8, width: 8 },
@@ -2422,7 +2430,7 @@ const styles = StyleSheet.create({
   noteInput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 13,
@@ -2431,30 +2439,30 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   permissionActions: { flexDirection: 'row', gap: 9, justifyContent: 'flex-end' },
-  primaryAction: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 7, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
-  primaryActionText: { color: colors.surface, fontSize: 13, fontWeight: '800' },
-  secondaryAction: { alignItems: 'center', borderColor: colors.border, borderRadius: 7, borderWidth: 1, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
+  primaryAction: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 10, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
+  primaryActionText: { color: colors.onAccent, fontSize: 13, fontWeight: '600' },
+  secondaryAction: { alignItems: 'center', borderColor: colors.border, borderRadius: 10, borderWidth: 1, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
   secondaryActionText: { color: colors.text, fontSize: 13, fontWeight: '700' },
-  dangerAction: { alignItems: 'center', backgroundColor: colors.danger, borderRadius: 7, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
-  dangerActionText: { color: colors.surface, fontSize: 13, fontWeight: '800' },
+  dangerAction: { alignItems: 'center', backgroundColor: colors.danger, borderRadius: 10, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
+  dangerActionText: { color: colors.onAccent, fontSize: 13, fontWeight: '600' },
   choiceActionList: { gap: 8 },
-  choiceAction: { borderColor: colors.accent, borderRadius: 7, borderWidth: 1, gap: 3, justifyContent: 'center', minHeight: 48, paddingHorizontal: 12, paddingVertical: 9 },
-  choiceActionText: { color: colors.accent, fontSize: 13, fontWeight: '800' },
+  choiceAction: { borderColor: colors.accent, borderRadius: 10, borderWidth: 1, gap: 3, justifyContent: 'center', minHeight: 48, paddingHorizontal: 12, paddingVertical: 9 },
+  choiceActionText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   choiceActionDescription: { color: colors.muted, fontSize: 12 },
   inlineError: { color: colors.danger, fontSize: 12, lineHeight: 18 },
   timelineItem: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     gap: 7,
     marginBottom: 9,
     padding: 13,
   },
-  timelineItemUser: { backgroundColor: colors.surfaceMuted, borderColor: colors.accent },
-  timelineItemError: { backgroundColor: colors.surfaceMuted, borderColor: colors.danger },
+  timelineItemUser: { backgroundColor: colors.accentSoft, borderColor: colors.border },
+  timelineItemError: { backgroundColor: colors.dangerSoft, borderColor: colors.dangerSoft },
   timelineMeta: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
-  timelineRole: { color: colors.text, fontSize: 12, fontWeight: '800' },
+  timelineRole: { color: colors.text, fontSize: 12, fontWeight: '600' },
   timelineTime: { color: colors.muted, fontSize: 11 },
   timelineText: { color: colors.text, fontSize: 14, lineHeight: 21 },
   timelineStatus: { color: colors.muted, fontSize: 11 },
@@ -2477,11 +2485,11 @@ const styles = StyleSheet.create({
     width: 44,
   },
   toolCard: { gap: 6 },
-  toolName: { color: colors.accent, fontSize: 12, fontWeight: '800' },
+  toolName: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   toolOutput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.muted,
     fontFamily: 'monospace',
@@ -2509,7 +2517,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 7,
@@ -2554,7 +2562,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 7,
@@ -2578,7 +2586,7 @@ const styles = StyleSheet.create({
     minHeight: 28,
     paddingHorizontal: 2,
   },
-  composerOptionsText: { color: colors.accent, fontSize: 12, fontWeight: '800' },
+  composerOptionsText: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   composerOptionsMeta: { color: colors.muted, fontSize: 11 },
   modeRow: { flexDirection: 'row', gap: 7, paddingRight: 12 },
   modeButton: {
@@ -2591,7 +2599,7 @@ const styles = StyleSheet.create({
     minHeight: 32,
     paddingHorizontal: 12,
   },
-  modeButtonSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  modeButtonSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   modeButtonText: { color: colors.text, fontSize: 12, fontWeight: '700' },
   modeButtonTextSelected: { color: colors.accent },
   quickReplyButton: {
@@ -2609,7 +2617,7 @@ const styles = StyleSheet.create({
   attachButton: {
     alignItems: 'center',
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 44,
     justifyContent: 'center',
@@ -2619,7 +2627,7 @@ const styles = StyleSheet.create({
   replyInput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     flex: 1,
@@ -2630,7 +2638,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
-  sendButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 7, height: 44, justifyContent: 'center', width: 44 },
+  sendButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 10, height: 44, justifyContent: 'center', width: 44 },
   sendState: { color: colors.accent, fontSize: 12, fontWeight: '700' },
   sendStateError: { color: colors.danger },
   sendStateSuccess: { color: colors.success },
@@ -2651,12 +2659,12 @@ const styles = StyleSheet.create({
     padding: 16,
     width: '100%',
   },
-  attachmentPickerTitle: { color: colors.text, fontSize: 18, fontWeight: '800' },
+  attachmentPickerTitle: { color: colors.text, fontSize: 18, fontWeight: '600' },
   attachmentPickerHint: { color: colors.muted, fontSize: 12, lineHeight: 18, marginBottom: 3 },
   attachmentPickerAction: {
     alignItems: 'center',
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 11,
@@ -2665,7 +2673,7 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
   },
   attachmentPickerCopy: { flex: 1, gap: 2 },
-  attachmentPickerActionTitle: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  attachmentPickerActionTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
   attachmentPickerActionHint: { color: colors.muted, fontSize: 12, lineHeight: 17 },
   readerBackdrop: {
     backgroundColor: 'rgba(11, 18, 32, 0.42)',
@@ -2683,7 +2691,7 @@ const styles = StyleSheet.create({
   },
   readerHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
   readerHeaderActions: { alignItems: 'center', flexDirection: 'row', gap: 6 },
-  readerTitle: { color: colors.text, fontSize: 20, fontWeight: '800' },
+  readerTitle: { color: colors.text, fontSize: 20, fontWeight: '600' },
   readerTabs: { flexDirection: 'row', gap: 8, paddingBottom: 12, paddingTop: 14 },
   readerTab: {
     alignItems: 'center',
@@ -2694,11 +2702,11 @@ const styles = StyleSheet.create({
     minHeight: 38,
     paddingHorizontal: 16,
   },
-  readerTabSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  readerTabSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   readerTabText: { color: colors.text, fontSize: 13, fontWeight: '700' },
   readerTabTextSelected: { color: colors.accent },
   readerScroll: { paddingBottom: 28 },
   readerBody: { color: colors.text, fontSize: 15, lineHeight: 24 },
   pressed: { opacity: 0.68 },
   disabled: { opacity: 0.45 },
-});
+}));

@@ -77,6 +77,14 @@ export function renderMarkdownPreview(text: string) {
   return sanitizeHtmlPreview(marked.parse(text) as string);
 }
 
+export function renderInlineMarkdown(text: string) {
+  return DOMPurify.sanitize(marked.parse(text) as string, {
+    FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input', 'button', 'img', 'video', 'audio'],
+    FORBID_ATTR: ['style', 'class', 'id', 'srcset'],
+    ALLOW_UNKNOWN_PROTOCOLS: false,
+  });
+}
+
 export function buildSandboxedSrcDoc(html: string, options?: { allowScripts?: boolean }) {
   const allowScripts = options?.allowScripts ?? false;
   return [

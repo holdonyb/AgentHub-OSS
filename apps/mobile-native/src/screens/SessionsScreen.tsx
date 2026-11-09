@@ -16,7 +16,7 @@ import { RuntimeOverview } from '../features/cockpit/RuntimeOverviewView';
 import { projectRuntimeOverview } from '../features/cockpit/runtimeOverview';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { formatLastActivity, sessionActivityAt, sessionStatusLabel, sortSessionsByRecentActivity } from './resourcePresentation';
 import { SessionDetailScreen } from './SessionDetailScreen';
 
@@ -115,6 +115,8 @@ export function SessionsScreen({
   onOpenFile?(target: RequestedFileTarget): void;
   onOpenTask?(taskId: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [selectedSession, setSelectedSession] = useState<NativeSessionSummary | null>(null);
   const [viewMode, setViewMode] = useState<'overview' | 'inbox'>('inbox');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -509,7 +511,7 @@ export function SessionsScreen({
                 }}
                 style={({ pressed }) => [styles.headerIconAction, searchOpen && styles.headerIconActionSelected, pressed && styles.cardPressed]}
               >
-                <Ionicons color={searchOpen ? colors.surface : colors.accent} name={searchOpen ? 'close' : 'search-outline'} size={20} />
+                <Ionicons color={searchOpen ? colors.onAccent : colors.accent} name={searchOpen ? 'close' : 'search-outline'} size={20} />
               </Pressable>
             ) : null}
             {canOperate ? (
@@ -519,7 +521,7 @@ export function SessionsScreen({
                 onPress={() => void openLaunch()}
                 style={({ pressed }) => [styles.headerIconAction, styles.headerPrimaryAction, pressed && styles.cardPressed]}
               >
-                <Ionicons color={colors.surface} name="add" size={21} />
+                <Ionicons color={colors.onAccent} name="add" size={21} />
               </Pressable>
             ) : null}
           </>
@@ -543,7 +545,7 @@ export function SessionsScreen({
           }}
           style={[styles.viewModeButton, viewMode === 'overview' && styles.viewModeButtonSelected]}
         >
-          <Ionicons color={viewMode === 'overview' ? colors.surface : colors.muted} name="pulse-outline" size={17} />
+          <Ionicons color={viewMode === 'overview' ? colors.onAccent : colors.muted} name="pulse-outline" size={17} />
           <Text style={[styles.viewModeText, viewMode === 'overview' && styles.viewModeTextSelected]}>总览</Text>
         </Pressable>
         <Pressable
@@ -553,7 +555,7 @@ export function SessionsScreen({
           onPress={() => setViewMode('inbox')}
           style={[styles.viewModeButton, viewMode === 'inbox' && styles.viewModeButtonSelected]}
         >
-          <Ionicons color={viewMode === 'inbox' ? colors.surface : colors.muted} name="chatbubbles-outline" size={17} />
+          <Ionicons color={viewMode === 'inbox' ? colors.onAccent : colors.muted} name="chatbubbles-outline" size={17} />
           <Text style={[styles.viewModeText, viewMode === 'inbox' && styles.viewModeTextSelected]}>会话</Text>
         </Pressable>
       </View>
@@ -609,7 +611,7 @@ export function SessionsScreen({
           onPress={() => setFilterOpen(true)}
           style={({ pressed }) => [styles.filterButton, activeFilterCount > 0 && styles.filterButtonActive, pressed && styles.cardPressed]}
         >
-          <Ionicons color={activeFilterCount > 0 ? colors.surface : colors.accent} name="options-outline" size={17} />
+          <Ionicons color={activeFilterCount > 0 ? colors.onAccent : colors.accent} name="options-outline" size={17} />
           <Text style={[styles.filterButtonText, activeFilterCount > 0 && styles.filterButtonTextActive]}>
             {activeFilterCount > 0 ? `已筛选 ${activeFilterCount} 项` : '筛选'}
           </Text>
@@ -811,7 +813,7 @@ export function SessionsScreen({
                 onPress={() => void submitBatchArchive()}
                 style={({ pressed }) => [styles.primaryButton, batchBusy && styles.disabled, pressed && styles.cardPressed]}
               >
-                {batchBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                {batchBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                 <Text style={styles.primaryButtonText}>{archiveView === 'archived' ? '确认恢复' : '确认归档'}</Text>
               </Pressable>
             </View>
@@ -995,7 +997,7 @@ export function SessionsScreen({
                       onPress={() => void submitLaunch()}
                       style={({ pressed }) => [styles.submitLaunch, pressed && styles.cardPressed, launchBusy && styles.disabled]}
                     >
-                      {launchBusy ? <ActivityIndicator color={colors.surface} size="small" /> : <Ionicons color={colors.surface} name="play" size={16} />}
+                      {launchBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : <Ionicons color={colors.onAccent} name="play" size={16} />}
                       <Text style={styles.submitLaunchText}>{launchBusy ? '正在提交' : '创建会话'}</Text>
                     </Pressable>
                   </>
@@ -1010,6 +1012,7 @@ export function SessionsScreen({
 }
 
 function LaunchChoiceSection({ label, children }: { label: string; children: ReactNode }) {
+  const styles = useStyles();
   return (
     <View style={styles.choiceSection}>
       <Text style={styles.fieldLabel}>{label}</Text>
@@ -1029,6 +1032,7 @@ function ChoiceChip({
   onPress(): void;
   selected: boolean;
 }) {
+  const styles = useStyles();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -1077,13 +1081,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '请求失败，请重试';
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: { backgroundColor: colors.canvas, flex: 1 },
   headerIconAction: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
@@ -1103,15 +1107,15 @@ const styles = StyleSheet.create({
   },
   batchBar: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'flex-end', paddingBottom: 7, paddingHorizontal: 16 },
   batchCount: { color: colors.muted, flex: 1, fontSize: 13, fontWeight: '700' },
-  batchPrimary: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 7, minHeight: 36, justifyContent: 'center', paddingHorizontal: 16 },
-  batchPrimaryText: { color: colors.surface, fontSize: 14, fontWeight: '800' },
-  batchSecondary: { alignItems: 'center', borderColor: colors.border, borderRadius: 7, borderWidth: 1, flexDirection: 'row', gap: 6, justifyContent: 'center', minHeight: 36, paddingHorizontal: 12 },
-  batchSecondaryText: { color: colors.accent, fontSize: 14, fontWeight: '800' },
+  batchPrimary: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 10, minHeight: 36, justifyContent: 'center', paddingHorizontal: 16 },
+  batchPrimaryText: { color: colors.onAccent, fontSize: 14, fontWeight: '600' },
+  batchSecondary: { alignItems: 'center', borderColor: colors.border, borderRadius: 10, borderWidth: 1, flexDirection: 'row', gap: 6, justifyContent: 'center', minHeight: 36, paddingHorizontal: 12 },
+  batchSecondaryText: { color: colors.accent, fontSize: 14, fontWeight: '600' },
   cardSelected: { borderColor: colors.accent, borderWidth: 2 },
   confirmActions: { flexDirection: 'row', gap: 10, justifyContent: 'flex-end', marginTop: 18 },
-  confirmCard: { alignSelf: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 8, borderWidth: 1, maxWidth: 420, padding: 20, width: '88%' },
+  confirmCard: { alignSelf: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 14, borderWidth: 1, maxWidth: 420, padding: 20, width: '88%' },
   confirmDescription: { color: colors.muted, fontSize: 14, lineHeight: 21, marginTop: 8 },
-  confirmTitle: { color: colors.text, fontSize: 19, fontWeight: '900' },
+  confirmTitle: { color: colors.text, fontSize: 19, fontWeight: '600' },
   viewModeSwitch: {
     alignSelf: 'center',
     backgroundColor: colors.surface,
@@ -1133,8 +1137,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   viewModeButtonSelected: { backgroundColor: colors.accent },
-  viewModeText: { color: colors.muted, fontSize: 14, fontWeight: '800' },
-  viewModeTextSelected: { color: colors.surface },
+  viewModeText: { color: colors.muted, fontSize: 14, fontWeight: '600' },
+  viewModeTextSelected: { color: colors.onAccent },
   list: { gap: 8, paddingBottom: 24, paddingHorizontal: 16 },
   archiveSwitch: { alignItems: 'center', flexDirection: 'row', gap: 6, marginBottom: 8, paddingHorizontal: 16 },
   archiveChip: {
@@ -1150,7 +1154,7 @@ const styles = StyleSheet.create({
   },
   archiveChipSelected: { backgroundColor: colors.accent, borderColor: colors.accent },
   archiveChipText: { color: colors.text, fontSize: 14, fontWeight: '700' },
-  archiveChipTextSelected: { color: colors.surface },
+  archiveChipTextSelected: { color: colors.onAccent },
   filterButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
@@ -1165,12 +1169,12 @@ const styles = StyleSheet.create({
   },
   filterButtonActive: { backgroundColor: colors.accent, borderColor: colors.accent },
   filterButtonText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
-  filterButtonTextActive: { color: colors.surface },
+  filterButtonTextActive: { color: colors.onAccent },
   searchWrap: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
@@ -1193,16 +1197,16 @@ const styles = StyleSheet.create({
   card: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 14,
     borderWidth: 1,
     gap: 7,
     padding: 12,
   },
   cardPressed: { opacity: 0.72 },
   cardTitleRow: { alignItems: 'flex-start', flexDirection: 'row', gap: 10 },
-  cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '700', lineHeight: 20 },
+  cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '700', lineHeight: 23 },
   metadataRow: { alignItems: 'center', flexDirection: 'row', gap: 7 },
-  summaryText: { color: colors.muted, fontSize: 12, lineHeight: 17 },
+  summaryText: { color: colors.muted, fontSize: 13, lineHeight: 20 },
   badge: { backgroundColor: colors.surfaceMuted, borderRadius: 4, paddingHorizontal: 7, paddingVertical: 3 },
   badgeText: { color: colors.text, fontSize: 12, fontWeight: '700' },
   workerText: { color: colors.muted, flex: 1, fontSize: 12 },
@@ -1213,9 +1217,9 @@ const styles = StyleSheet.create({
   emptyMatchText: { color: colors.muted, fontSize: 13 },
   noticeBanner: {
     alignItems: 'center',
-    backgroundColor: '#ECFDF3',
-    borderColor: '#ABEFC6',
-    borderRadius: 7,
+    backgroundColor: colors.successSoft,
+    borderColor: colors.successSoft,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
@@ -1228,53 +1232,53 @@ const styles = StyleSheet.create({
   modalBackdrop: { backgroundColor: 'rgba(15, 23, 42, 0.48)', flex: 1, justifyContent: 'flex-end' },
   filterSheet: {
     backgroundColor: colors.canvas,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     gap: 13,
     maxHeight: '78%',
     padding: 18,
   },
   sheetHeader: { alignItems: 'flex-start', flexDirection: 'row', gap: 12 },
-  sheetEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
-  sheetTitle: { color: colors.text, fontSize: 21, fontWeight: '800', marginTop: 3 },
+  sheetEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
+  sheetTitle: { color: colors.text, fontSize: 21, fontWeight: '600', marginTop: 3 },
   sheetClose: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
     marginLeft: 'auto',
     width: 40,
   },
-  filterSectionTitle: { color: colors.text, fontSize: 13, fontWeight: '800', marginTop: 2 },
+  filterSectionTitle: { color: colors.text, fontSize: 13, fontWeight: '600', marginTop: 2 },
   filterChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   filterFooter: { flexDirection: 'row', gap: 10, marginTop: 8 },
   secondaryButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flex: 1,
     justifyContent: 'center',
     minHeight: 46,
   },
-  secondaryButtonText: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  secondaryButtonText: { color: colors.text, fontSize: 14, fontWeight: '600' },
   primaryButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flex: 2,
     justifyContent: 'center',
     minHeight: 46,
   },
-  primaryButtonText: { color: colors.surface, fontSize: 14, fontWeight: '800' },
+  primaryButtonText: { color: colors.onAccent, fontSize: 14, fontWeight: '600' },
   launchSheet: {
     backgroundColor: colors.canvas,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     maxHeight: '92%',
     minHeight: '56%',
   },
@@ -1287,14 +1291,14 @@ const styles = StyleSheet.create({
     padding: 18,
   },
   launchHeaderCopy: { flex: 1, gap: 4 },
-  launchEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
-  launchTitle: { color: colors.text, fontSize: 22, fontWeight: '800' },
+  launchEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
+  launchTitle: { color: colors.text, fontSize: 22, fontWeight: '600' },
   launchDescription: { color: colors.muted, fontSize: 13, lineHeight: 19 },
   closeButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
@@ -1303,15 +1307,15 @@ const styles = StyleSheet.create({
   launchLoading: { alignItems: 'center', flex: 1, gap: 10, justifyContent: 'center', padding: 32 },
   launchLoadingText: { color: colors.muted, fontSize: 14 },
   launchContent: { gap: 14, padding: 18, paddingBottom: 32 },
-  launchError: { backgroundColor: '#FEF3F2', color: colors.danger, fontSize: 13, lineHeight: 19, padding: 10 },
+  launchError: { backgroundColor: colors.dangerSoft, color: colors.danger, fontSize: 13, lineHeight: 19, padding: 10 },
   launchEmpty: { color: colors.muted, fontSize: 14, lineHeight: 21, paddingVertical: 18, textAlign: 'center' },
   choiceSection: { gap: 8 },
-  fieldLabel: { color: colors.text, fontSize: 13, fontWeight: '800' },
+  fieldLabel: { color: colors.text, fontSize: 13, fontWeight: '600' },
   choiceWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   choiceChip: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     maxWidth: '100%',
     minHeight: 38,
@@ -1324,7 +1328,7 @@ const styles = StyleSheet.create({
   launchInput: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 15,
@@ -1335,13 +1339,13 @@ const styles = StyleSheet.create({
   submitLaunch: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 8,
     justifyContent: 'center',
     marginTop: 4,
     minHeight: 48,
   },
-  submitLaunchText: { color: colors.surface, fontSize: 15, fontWeight: '800' },
+  submitLaunchText: { color: colors.onAccent, fontSize: 15, fontWeight: '600' },
   disabled: { opacity: 0.52 },
-});
+}));

@@ -37,7 +37,7 @@
 }
 
 .app-shell.work-os-enabled.mode-workbench > .work-os-shell {
-  height: calc(100dvh - 60px);
+  height: calc(100dvh - 64px);
 }
 
 .work-os-nav {
@@ -1461,5 +1461,12 @@
     max-height: none;
     border-top: 1px solid var(--ah-border-soft);
     border-left: 0;
+  }
+}
+
+/* The shell owns its internal navigation row; only subtract the outer header. */
+@media (max-width: 760px) {
+  .app-shell.work-os-enabled.mode-workbench > .work-os-shell {
+    height: calc(100dvh - var(--mobile-topbar-height) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   }
 }

@@ -103,7 +103,7 @@ export function OrganizationPanel({ userId, spaceId, csrfToken, locale, canManag
     not_started: t('尚未开始', 'Not started'), rejected: t('需要返工', 'Needs rework'), archived: t('已归档', 'Archived') } as Record<string, string>)[value] ?? t('等待更新', 'Awaiting update');
   const member = (id: string) => data?.members.find((item) => item.user_id === id)?.label ?? t('成员已离开', 'Former member');
 
-  return <div className="organization-backdrop"><div ref={dialog} tabIndex={-1} className="organization-panel" role="dialog" aria-modal="true" aria-label={t('组织协作', 'Organization')}>
+  return <div className="organization-backdrop"><div ref={dialog} tabIndex={-1} className="organization-panel" role="dialog" aria-modal="true" data-dialog-focus="local" aria-label={t('组织协作', 'Organization')}>
     <header><div><small>AgentHub</small><h2>{t('组织协作', 'Organization')}</h2></div><div className="organization-actions"><button disabled={busy} onClick={() => { setError(''); setRefresh((v) => v + 1); }}>{t('刷新', 'Refresh')}</button><button disabled={busy} onClick={onClose}>{t('关闭', 'Close')}</button></div></header>
     {error ? <p role="alert" className="organization-error">{error}</p> : null}
     {!data ? <p role="status">{error ? t('请检查当前组织权限后重试。', 'Check organization access and retry.') : t('正在读取组织…', 'Loading organization…')}</p> : <>

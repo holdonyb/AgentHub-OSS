@@ -1,4 +1,4 @@
-.assistant-backdrop { position: fixed; inset: 0; z-index: 130; background: #0f172a70; display: grid; place-items: center; padding: 24px; }
+.assistant-backdrop { position: fixed; inset: 0; z-index: 130; background: var(--ah-overlay); display: grid; place-items: center; padding: 24px; }
 .assistant-backdrop[hidden] { display: none; }
 .assistant-panel { width: min(100%, 860px); height: min(880px, calc(100dvh - 48px)); display: flex; flex-direction: column; min-height: 0; background: var(--ah-surface); color: var(--ah-text); border: 1px solid var(--ah-border); border-radius: 16px; box-shadow: var(--ah-shadow-card); overflow: hidden; }
 .assistant-panel.has-reading { width: min(1320px, 100%); }
@@ -45,7 +45,7 @@
 .assistant-target input { accent-color: var(--ah-accent); }
 .assistant-input-row { display: flex; align-items: end; gap: 10px; }
 .assistant-input-row textarea { flex: 1; width: 100%; resize: vertical; max-height: 160px; line-height: 1.6; }
-.assistant-input-row button { background: var(--ah-accent); color: white; border-color: var(--ah-accent); min-height: 42px; white-space: nowrap; }
+.assistant-input-row button { background: var(--ah-accent); color: var(--ah-accent-contrast); border-color: var(--ah-accent); min-height: 42px; white-space: nowrap; }
 .assistant-input-row button:hover:not(:disabled) { background: var(--ah-accent); filter: brightness(1.08); }
 .assistant-quote { display: flex; align-items: center; gap: 7px; background: var(--ah-accent-soft); border-left: 3px solid var(--ah-accent); border-radius: 6px; padding: 5px 8px; }
 .assistant-quote > button { border: 0; background: transparent; }

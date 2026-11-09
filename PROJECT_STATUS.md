@@ -1,3 +1,13 @@
+# Frontend/team integration — 2026-11-09
+
+Active integrated branch: `integration/team-design-20261109`, worktree `.worktrees/team-design-20261109`. Latest frontend design is merged onto the deployed team/cloud source; original canonical design files remain unchanged. Web 531 tests and production build passed; native 257 tests + 5 script tests and typecheck passed. Real Huawei phone + desktop with independent test accounts passed full-session reading, pagination, receiver-confirmed handoff and unpublication clearing. Standalone Android preview installed and verified; production Android package was preserved.
+
+Read [integration evidence](docs/testing/TEAM_DESIGN_MERGE_2026-11-09.md). Web-only publication and independent preview publication are the next step. Do not claim production-signed Android delivery. Private operational evidence: `E:/Work/AgentHub-overlay/deploy/team-design-20261109/`.
+
+The previous GCP authentication follow-up below is historical: real cloud Codex → WebCodex → local README read succeeded after the `1836da5` fix, with complete shared tool records verified; temporary operator token was revoked. Live API stays at that snapshot for this frontend-only release.
+
+---
+
 # Live deployment and cloud pilot — 2026-11-08
 
 Authentication follow-up: GCP device login succeeded. Real native inference ran, but its first file-tool attempt exposed a closed-savepoint error: the native scheduler wrapped a remote tool's durable pre-dispatch commit in a transaction context. The unknown turn is retained. The correction separates remote consumption from local atomic savepoints, persists a bounded round claim and rotates the turn token to fence competing schedulers. Uncertain writes remain non-replayable after a crash. Native/remote/API async regressions **24 passed**; read/concurrent-scheduler and uncertain-write/expired-claim checks **2 passed**; organization-manager/session checks **10 passed**. Batches overlap. Deploy and rerun the real cloud read before claiming acceptance; pending-login statements below are historical.

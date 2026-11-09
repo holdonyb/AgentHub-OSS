@@ -1,20 +1,20 @@
-import { DynamicColorIOS, Platform, PlatformColor, type ColorValue } from 'react-native';
+import { useColorScheme } from 'react-native';
+import palette from '../../../../packages/design-tokens/palette.json';
 
-function semanticColor(light: string, dark: string, androidResource: string): ColorValue {
-  if (Platform.OS === 'ios') return DynamicColorIOS({ light, dark });
-  if (Platform.OS === 'android') return PlatformColor(`@color/${androidResource}`);
-  return light;
+export { palette };
+export type ThemeColors = typeof palette.light;
+
+export function useThemeColors(): ThemeColors {
+  return useColorScheme() === 'dark' ? palette.dark : palette.light;
 }
 
-export const colors = {
-  canvas: semanticColor('#F4F7FA', '#101722', 'agenthub_canvas'),
-  surface: semanticColor('#FFFFFF', '#172131', 'agenthub_surface'),
-  surfaceMuted: semanticColor('#EAF0F6', '#243247', 'agenthub_surface_muted'),
-  text: semanticColor('#111827', '#E7EDF5', 'agenthub_text'),
-  muted: semanticColor('#667085', '#A7B3C4', 'agenthub_muted'),
-  border: semanticColor('#D4DCE6', '#334258', 'agenthub_border'),
-  accent: '#1473E6',
-  accentPressed: '#0F5EBE',
-  danger: '#B42318',
-  success: '#15803D',
-} as const;
+// Explicit color values invalidate cached native text and view styles on an
+// appearance change. PlatformColor alone can leave mounted Android views stale.
+export function createThemedStyles<T>(create: (colors: ThemeColors) => T) {
+  const light = create(palette.light);
+  const dark = create(palette.dark);
+  return function useThemedStyles(): T {
+    return useColorScheme() === 'dark' ? dark : light;
+  };
+}
+export const radii = { control: 10, card: 14, sheet: 22 } as const;

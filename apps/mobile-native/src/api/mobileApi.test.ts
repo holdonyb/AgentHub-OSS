@@ -10,6 +10,33 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('mobile API', () => {
+  it('scopes team reads and versioned handoff acceptance to the authenticated Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>().mockResolvedValue(jsonResponse({}));
+    const api = createMobileApi('https://agenthub.example.com', fetcher, 'team-space');
+    const controller = new AbortController();
+    await api.getTeamOverview(controller.signal);
+    await api.getTeamSessions('goal/one', controller.signal);
+    await api.getTeamSessionPage('goal/one', { id: 'session/one', kind: 'assistant', title: '', shared: true }, 49, controller.signal);
+    await api.acceptTeamAssignment('assignment/one', { expected_version: 7, request_key: 'accept-1' }, 'csrf');
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://agenthub.example.com/api/organization',
+      'https://agenthub.example.com/api/organization/objectives/goal%2Fone/sessions',
+      'https://agenthub.example.com/api/organization/objectives/goal%2Fone/sessions/assistant/session%2Fone?after=49&limit=50',
+      'https://agenthub.example.com/api/organization/assignments/assignment%2Fone/accept',
+    ]);
+    for (const [, options] of fetcher.mock.calls) expect(new Headers(options?.headers).get('X-AgentHub-Space')).toBe('team-space');
+    expect(fetcher.mock.calls[2]?.[1]?.signal).toBe(controller.signal);
+    expect(new Headers(fetcher.mock.calls[3]?.[1]?.headers).get('X-CSRF-Token')).toBe('csrf');
+    expect(JSON.parse(String(fetcher.mock.calls[3]?.[1]?.body))).toEqual({ expected_version: 7, request_key: 'accept-1' });
+  });
+
+  it('rejects team access when there is no accessible Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>();
+    const api = createMobileApi('https://agenthub.example.com', fetcher, null);
+    await expect(api.getTeamOverview()).rejects.toMatchObject({ code: 'SPACE_REQUIRED' });
+    await expect(api.acceptTeamAssignment('assignment', { expected_version: 1, request_key: 'key' }, 'csrf')).rejects.toMatchObject({ code: 'SPACE_REQUIRED' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
   it('shows a connection hint without exposing native transport diagnostics', async () => {
     const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
       .mockRejectedValue(new TypeError('fetch failed: java.net.ConnectException: /127.0.0.1:61675'));

@@ -4,7 +4,7 @@ import { FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View
 import type { MobileApi, NativeProviderSnapshot, NativeWorkerSummary } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 import {
   formatLastActivity,
   workerCapabilityLabels,
@@ -25,6 +25,8 @@ export function WorkersScreen({
   csrfToken?: string;
   onRequestError?(error: unknown): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const loadWorkers = useCallback(async () => (await api.listWorkers()).items, [api]);
   const resource = useAsyncResource(loadWorkers, { onError: onRequestError });
   const workers = resource.data ?? [];
@@ -57,9 +59,9 @@ export function WorkersScreen({
             <Text numberOfLines={1} style={styles.cardTitle}>{item.machine_name || item.worker_id}</Text>
             <Text numberOfLines={1} style={styles.workerId}>{item.worker_id} · {item.os}</Text>
           </View>
-          <View style={[styles.statusBadge, workerStatusTone(item.status)]}>
-            <View style={[styles.statusDot, workerStatusDot(item.status)]} />
-            <Text style={[styles.statusText, workerStatusTextTone(item.status)]}>
+          <View style={[styles.statusBadge, workerStatusTone(item.status, styles)]}>
+            <View style={[styles.statusDot, workerStatusDot(item.status, styles)]} />
+            <Text style={[styles.statusText, workerStatusTextTone(item.status, styles)]}>
               {workerStatusLabel(item.status)}
             </Text>
           </View>
@@ -151,6 +153,8 @@ function WorkerDetailScreen({
   onBack(): void;
   onRequestError?(error: unknown): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const loadProviders = useCallback(async () => {
     const payload = await api.listProviderSnapshots();
     return payload.items.filter((provider) => provider.worker_id === worker.worker_id);
@@ -197,9 +201,9 @@ function WorkerDetailScreen({
         refreshControl={<RefreshControl colors={[colors.accent]} onRefresh={() => void resource.reload()} refreshing={resource.refreshing} tintColor={colors.accent} />}
       >
         <View style={styles.detailLead}>
-          <View style={[styles.statusBadge, workerStatusTone(worker.status)]}>
-            <View style={[styles.statusDot, workerStatusDot(worker.status)]} />
-            <Text style={[styles.statusText, workerStatusTextTone(worker.status)]}>{workerStatusLabel(worker.status)}</Text>
+          <View style={[styles.statusBadge, workerStatusTone(worker.status, styles)]}>
+            <View style={[styles.statusDot, workerStatusDot(worker.status, styles)]} />
+            <Text style={[styles.statusText, workerStatusTextTone(worker.status, styles)]}>{workerStatusLabel(worker.status)}</Text>
           </View>
           <Text selectable style={styles.detailIdentifier}>{worker.worker_id}</Text>
           <Text style={styles.detailMetadata}>{worker.os}{worker.worker_version ? ` · ${worker.worker_version}` : ''}</Text>
@@ -245,6 +249,7 @@ function WorkerDetailScreen({
 }
 
 function DetailSection({ title, children }: { title: string; children: ReactNode }) {
+  const styles = useStyles();
   return <View style={styles.detailSection}><Text style={styles.detailSectionTitle}>{title}</Text>{children}</View>;
 }
 
@@ -259,6 +264,7 @@ function ProviderCard({
   onAction(action: 'login' | 'logout'): void;
   provider: NativeProviderSnapshot;
 }) {
+  const styles = useStyles();
   const models = provider.models
     .map((model) => [model.label, model.name, model.id].find((value) => typeof value === 'string' && value.trim()))
     .filter((value): value is string => Boolean(value));
@@ -286,31 +292,31 @@ function ProviderCard({
   );
 }
 
-function workerStatusTone(status: NativeWorkerSummary['status']) {
+function workerStatusTone(status: NativeWorkerSummary['status'], styles: ReturnType<typeof useStyles>) {
   if (status === 'online') return styles.statusOnline;
   if (status === 'degraded') return styles.statusDegraded;
   return styles.statusOffline;
 }
 
-function workerStatusDot(status: NativeWorkerSummary['status']) {
+function workerStatusDot(status: NativeWorkerSummary['status'], styles: ReturnType<typeof useStyles>) {
   if (status === 'online') return styles.dotOnline;
   if (status === 'degraded') return styles.dotDegraded;
   return styles.dotOffline;
 }
 
-function workerStatusTextTone(status: NativeWorkerSummary['status']) {
+function workerStatusTextTone(status: NativeWorkerSummary['status'], styles: ReturnType<typeof useStyles>) {
   if (status === 'online') return styles.textOnline;
   if (status === 'degraded') return styles.textDegraded;
   return styles.textOffline;
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: { backgroundColor: colors.canvas, flex: 1 },
   list: { gap: 10, paddingBottom: 28, paddingHorizontal: 16 },
   card: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 14,
     borderWidth: 1,
     gap: 12,
     padding: 15,
@@ -328,16 +334,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 5,
   },
-  statusOnline: { backgroundColor: '#ECFDF3' },
-  statusDegraded: { backgroundColor: '#FFFAEB' },
+  statusOnline: { backgroundColor: colors.successSoft },
+  statusDegraded: { backgroundColor: colors.warningSoft },
   statusOffline: { backgroundColor: colors.surfaceMuted },
   statusDot: { borderRadius: 4, height: 7, width: 7 },
   dotOnline: { backgroundColor: colors.success },
-  dotDegraded: { backgroundColor: '#DC6803' },
+  dotDegraded: { backgroundColor: colors.warning },
   dotOffline: { backgroundColor: colors.muted },
   statusText: { fontSize: 12, fontWeight: '700' },
   textOnline: { color: colors.success },
-  textDegraded: { color: '#B54708' },
+  textDegraded: { color: colors.warning },
   textOffline: { color: colors.muted },
   divider: { backgroundColor: colors.border, height: 1 },
   capabilityHeader: { alignItems: 'center', flexDirection: 'row', gap: 6 },
@@ -349,28 +355,28 @@ const styles = StyleSheet.create({
   heartbeat: { color: colors.muted, fontSize: 12 },
   detailHeader: { alignItems: 'center', borderBottomColor: colors.border, borderBottomWidth: 1, flexDirection: 'row', gap: 10, paddingHorizontal: 14, paddingVertical: 10 },
   detailHeaderCopy: { flex: 1, gap: 2 },
-  detailEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
-  detailHeaderTitle: { color: colors.text, fontSize: 17, fontWeight: '800' },
-  iconButton: { alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 7, borderWidth: 1, height: 42, justifyContent: 'center', width: 42 },
+  detailEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
+  detailHeaderTitle: { color: colors.text, fontSize: 17, fontWeight: '600' },
+  iconButton: { alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 10, borderWidth: 1, height: 42, justifyContent: 'center', width: 42 },
   detailContent: { gap: 12, padding: 16, paddingBottom: 28 },
-  detailLead: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 7, borderWidth: 1, gap: 7, padding: 14 },
-  detailIdentifier: { color: colors.text, fontSize: 16, fontWeight: '800' },
+  detailLead: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 10, borderWidth: 1, gap: 7, padding: 14 },
+  detailIdentifier: { color: colors.text, fontSize: 16, fontWeight: '600' },
   detailMetadata: { color: colors.muted, fontSize: 12, lineHeight: 18 },
-  detailSection: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 7, borderWidth: 1, gap: 10, padding: 14 },
-  detailSectionTitle: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  detailSection: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 10, borderWidth: 1, gap: 10, padding: 14 },
+  detailSectionTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
   workspaceRoot: { color: colors.muted, fontFamily: 'monospace', fontSize: 12, lineHeight: 19 },
   runtimeSettings: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   runtimeSetting: { backgroundColor: colors.surfaceMuted, borderRadius: 5, color: colors.text, fontSize: 12, fontWeight: '700', paddingHorizontal: 9, paddingVertical: 7 },
   providerCard: { backgroundColor: colors.surfaceMuted, borderRadius: 6, gap: 5, padding: 11 },
   providerHeading: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
-  providerTitle: { color: colors.text, fontSize: 13, fontWeight: '800', textTransform: 'uppercase' },
+  providerTitle: { color: colors.text, fontSize: 13, fontWeight: '600', textTransform: 'uppercase' },
   providerStatus: { color: colors.muted, fontSize: 12, fontWeight: '700' },
   providerStatusReady: { color: colors.success },
   providerMeta: { color: colors.muted, fontSize: 12, lineHeight: 18 },
   providerDiagnostic: { color: colors.danger, fontSize: 12, lineHeight: 18 },
   providerNotice: { color: colors.success, fontSize: 12, lineHeight: 18 },
   providerAction: { alignItems: 'center', alignSelf: 'flex-start', borderColor: colors.accent, borderRadius: 6, borderWidth: 1, justifyContent: 'center', marginTop: 4, minHeight: 36, paddingHorizontal: 12 },
-  providerActionText: { color: colors.accent, fontSize: 12, fontWeight: '800' },
+  providerActionText: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   disabled: { opacity: 0.45 },
   pressed: { opacity: 0.65 },
-});
+}));

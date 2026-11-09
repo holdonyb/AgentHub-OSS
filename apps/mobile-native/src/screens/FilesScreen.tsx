@@ -31,7 +31,7 @@ import { MediaFilePreview } from '../features/files/MediaFilePreview';
 import { downloadWorkspaceFile } from '../features/files/downloadWorkspaceFile';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { pickSessionImage } from './nativeImagePicker';
 import { pickSessionFile } from './nativeSessionFilePicker';
 import { RichMarkdown } from './RichMarkdown';
@@ -95,6 +95,8 @@ export function FilesScreen({
   onRequestedTargetHandled?(target: { sessionId: string; path: string }): void;
   onRequestError?(error: unknown): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const loadSessions = useCallback(async () => {
     const [payload, workersPayload] = await Promise.all([
       api.listSessions(),
@@ -565,6 +567,7 @@ export function FilesScreen({
         <>
           <ScrollView
             contentContainerStyle={styles.sessionRow}
+            style={styles.sessionPicker}
             horizontal
             showsHorizontalScrollIndicator={false}
           >
@@ -707,7 +710,7 @@ export function FilesScreen({
                       onPress={() => void submitFileAction()}
                       style={({ pressed }) => [styles.confirmAction, (actionBusy || !actionPath.trim() || (actionKind === 'rename' && !actionText.trim())) && styles.disabled, pressed && styles.pressed]}
                     >
-                      {actionBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                      {actionBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                       <Text style={styles.confirmActionText}>{actionBusy ? '处理中' : '确认'}</Text>
                     </Pressable>
                   </View>
@@ -863,6 +866,8 @@ function FileRow({
   onRename(): void;
   showPath?: boolean;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const directory = entry.kind === 'directory';
   return (
     <Pressable
@@ -928,6 +933,8 @@ function FilePreview({
   onPreviewModeChange(value: 'markdown' | 'text'): void;
   onSave(): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const textFile = (file.preview_kind ?? 'text') === 'text';
   const markdownFile = textFile && isMarkdownFile(file);
   const imageUri = file.preview_kind === 'image' && file.data_base64
@@ -1055,7 +1062,7 @@ function FilePreview({
             onPress={onSave}
             style={({ pressed }) => [styles.saveButton, pressed && styles.pressed, saving && styles.disabled]}
           >
-            {saving ? <ActivityIndicator color={colors.surface} size="small" /> : <Ionicons color={colors.surface} name="save-outline" size={18} />}
+            {saving ? <ActivityIndicator color={colors.onAccent} size="small" /> : <Ionicons color={colors.onAccent} name="save-outline" size={18} />}
             <Text style={styles.saveButtonText}>{saving ? '正在保存' : '保存文件'}</Text>
           </Pressable>
         </View>
@@ -1221,17 +1228,18 @@ function fileIcon(entry: NativeWorkspaceFileEntry) {
   return 'document-outline';
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: { backgroundColor: colors.canvas, flex: 1 },
   sessionRow: { gap: 8, paddingBottom: 12, paddingHorizontal: 16 },
+  sessionPicker: { flexGrow: 0, flexShrink: 0, height: 56 },
   sessionChip: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     justifyContent: 'center',
     maxWidth: 200,
-    minHeight: 38,
+    minHeight: 44,
     paddingHorizontal: 12,
   },
   sessionChipSelected: { backgroundColor: colors.surfaceMuted, borderColor: colors.accent },
@@ -1252,7 +1260,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
@@ -1262,7 +1270,7 @@ const styles = StyleSheet.create({
   breadcrumbRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap' },
   breadcrumbButton: { alignItems: 'center', flexDirection: 'row', maxWidth: 130 },
   breadcrumbText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
-  breadcrumbTextCurrent: { color: colors.text, fontWeight: '800' },
+  breadcrumbTextCurrent: { color: colors.text, fontWeight: '600' },
   breadcrumbDivider: { color: colors.muted, fontSize: 12, marginHorizontal: 3 },
   workspaceRoot: { color: colors.muted, fontSize: 11 },
   actionPanel: {
@@ -1278,7 +1286,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surfaceMuted,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flex: 1,
     gap: 5,
@@ -1288,11 +1296,11 @@ const styles = StyleSheet.create({
   },
   actionChoiceText: { color: colors.text, fontSize: 12, fontWeight: '700' },
   actionForm: { gap: 9 },
-  actionTitle: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  actionTitle: { color: colors.text, fontSize: 15, fontWeight: '600' },
   actionInput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 14,
@@ -1307,7 +1315,7 @@ const styles = StyleSheet.create({
   confirmAction: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 6,
     justifyContent: 'center',
@@ -1315,7 +1323,7 @@ const styles = StyleSheet.create({
     minWidth: 82,
     paddingHorizontal: 14,
   },
-  confirmActionText: { color: colors.surface, fontSize: 13, fontWeight: '800' },
+  confirmActionText: { color: colors.onAccent, fontSize: 13, fontWeight: '600' },
   recentSection: {
     backgroundColor: colors.surface,
     borderBottomColor: colors.border,
@@ -1325,13 +1333,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 9,
   },
-  recentTitle: { color: colors.muted, fontSize: 11, fontWeight: '800' },
+  recentTitle: { color: colors.muted, fontSize: 11, fontWeight: '600' },
   recentRow: { flexDirection: 'row', gap: 8 },
   recentChip: {
     alignItems: 'center',
     backgroundColor: colors.surfaceMuted,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 6,
@@ -1361,7 +1369,7 @@ const styles = StyleSheet.create({
     minHeight: 34,
     paddingHorizontal: 9,
   },
-  workspaceSearchButtonText: { color: colors.accent, fontSize: 12, fontWeight: '800' },
+  workspaceSearchButtonText: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   hiddenToggle: { backgroundColor: colors.surfaceMuted, borderRadius: 5, paddingHorizontal: 8, paddingVertical: 6 },
   hiddenToggleText: { color: colors.muted, fontSize: 11, fontWeight: '700' },
   searchResultBar: {
@@ -1391,19 +1399,19 @@ const styles = StyleSheet.create({
   fileIcon: {
     alignItems: 'center',
     backgroundColor: colors.surfaceMuted,
-    borderRadius: 7,
+    borderRadius: 10,
     height: 40,
     justifyContent: 'center',
     width: 40,
   },
-  directoryIcon: { backgroundColor: '#E8F1FD' },
+  directoryIcon: { backgroundColor: colors.accentSoft },
   fileCopy: { flex: 1, gap: 4 },
   fileMoreButton: { alignItems: 'center', height: 40, justifyContent: 'center', width: 40 },
   fileName: { color: colors.text, fontSize: 15, fontWeight: '600' },
   fileMetadata: { color: colors.muted, fontSize: 12, lineHeight: 17 },
   previewBusy: { alignItems: 'center', flexDirection: 'row', gap: 8, paddingHorizontal: 18, paddingVertical: 9 },
   mutedText: { color: colors.muted, fontSize: 13, lineHeight: 19, textAlign: 'center' },
-  inlineError: { backgroundColor: '#FEF3F2', paddingHorizontal: 18, paddingVertical: 9 },
+  inlineError: { backgroundColor: colors.dangerSoft, paddingHorizontal: 18, paddingVertical: 9 },
   inlineErrorText: { color: colors.danger, fontSize: 13 },
   emptyText: { color: colors.muted, fontSize: 14, paddingTop: 48, textAlign: 'center' },
   previewHeader: {
@@ -1422,7 +1430,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 5,
@@ -1430,7 +1438,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
   },
   editButtonText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
-  previewError: { backgroundColor: '#FEF3F2', color: colors.danger, fontSize: 13, padding: 12 },
+  previewError: { backgroundColor: colors.dangerSoft, color: colors.danger, fontSize: 13, padding: 12 },
   previewTabs: { flexDirection: 'row', gap: 8, paddingHorizontal: 18, paddingTop: 14 },
   previewTab: {
     alignItems: 'center',
@@ -1461,16 +1469,16 @@ const styles = StyleSheet.create({
   saveButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 8,
     justifyContent: 'center',
     minHeight: 48,
   },
-  saveButtonText: { color: colors.surface, fontSize: 14, fontWeight: '700' },
+  saveButtonText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
   imageStage: { alignItems: 'center', flex: 1, justifyContent: 'center', padding: 14 },
   imagePreview: { height: '100%', width: '100%' },
   unsupportedPreview: { alignItems: 'center', flex: 1, gap: 10, justifyContent: 'center', padding: 32 },
   pressed: { opacity: 0.65 },
   disabled: { opacity: 0.42 },
-});
+}));
