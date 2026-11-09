@@ -21,3 +21,9 @@ Native reads reauthorize on refresh/10-second polling, clear on denial/unpublica
 This local preview is separately installed and debug signed; it is not a production-signed Android upgrade. Production signing is configured in CI but unavailable in this local process. Web-only deployment can retain existing API/DB/Workers and official downloads. Publication outcome is tracked in PROJECT_STATUS.md and private operations record `E:/Work/AgentHub-overlay/deploy/team-design-20261109/`.
 
 This validates two independent test identities on a real phone and desktop, not a two-human usability study. Production cloud inference/read round-trip was verified on 2026-11-08 and its backend is unchanged. Full multi-project orchestration recovery, PostgreSQL concurrency, real additional-member/machine file grants, write authorization, iOS and signed production Android remain outside this pass. Sessions still require explicit publication; unrecorded model internal reasoning is not session content.
+
+## Publication result
+
+Web source `fdc3e6b` is live at https://agenthub.ifix.xin/. Independent debug-signed preview: https://agenthub.ifix.xin/previews/team-design-20261109/. Official https://agenthub.ifix.xin/updates/ and APK/Worker downloads are unchanged. All 17 public files match expected SHA256; health is 200 and the production page loaded without console errors. API/Worker PIDs and start times are unchanged. An initial SSH disconnect occurred before cutover; the unchanged old index was inspected before retrying successfully. Web-only rollback: `/opt/agenthub-team-design-20261109/apply-20261109-085206-e9d652`.
+
+The phone test account was signed out, the original keyboard restored, and the preview now points to the production HTTPS login screen. The production Android application and its login were preserved.
