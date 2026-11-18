@@ -96,6 +96,8 @@ async def turn(thread_id: str, payload: TurnIn, request: Request, response: Resp
     values = payload.model_dump()
     if not payload.work:
         values.pop("work")
+    elif not payload.work.file_read_only:
+        values["work"].pop("file_read_only")  # Preserve older request digests.
     if not payload.runtime:
         values.pop("runtime")  # Preserve idempotency hashes of pre-runtime requests.
     claimed = service.begin_turn(db, actor, thread_id, values)

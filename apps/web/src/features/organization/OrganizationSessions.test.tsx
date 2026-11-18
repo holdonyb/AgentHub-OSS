@@ -30,8 +30,26 @@ it('clears displayed and in-flight content when sharing is revoked', async () =>
   get.mockResolvedValue({ enabled: false, version: 2, sessions: [] });
   view.rerender(<OrganizationSessions {...props} refresh={1} />);
   expect(await screen.findByText('全透明模式已关闭')).toBeInTheDocument();
+  expect(screen.getByText('此会话已不可访问。')).toBeInTheDocument();
   resolve({ items: [{ seq: 1, text: '撤销后到达的内容' }], next_after: 1, has_more: false });
   await waitFor(() => expect(screen.queryByText('撤销后到达的内容')).not.toBeInTheDocument());
+});
+
+it('reports revoked access if the conversation loses access after the list refresh', async () => {
+  get.mockImplementation(async (path) => path.endsWith('/sessions')
+    ? { enabled: true, version: 1, sessions: [session] }
+    : { items: [{ seq: 1, text: '已打开的记录', item_type: 'assistant_message' }], next_after: 1, has_more: false });
+  const view = render(<OrganizationSessions {...props} />);
+  fireEvent.click(await screen.findByRole('button', { name: '查看完整会话' }));
+  expect(await screen.findByText('已打开的记录')).toBeInTheDocument();
+  const original = get.getMockImplementation()!;
+  get.mockImplementation(async (path, options) => {
+    if (path.includes('?after=')) throw new Error('Revoked');
+    return original(path, options);
+  });
+  view.rerender(<OrganizationSessions {...props} refresh={1} />);
+  expect(await screen.findByText('此会话已不可访问。')).toBeInTheDocument();
+  expect(screen.queryByText('已打开的记录')).not.toBeInTheDocument();
 });
 
 it('records explicit full sharing using the observed publication version', async () => {
@@ -40,4 +58,14 @@ it('records explicit full sharing using the observed publication version', async
   fireEvent.click(await screen.findByRole('button', { name: '共享完整会话及后续内容' }));
   await waitFor(() => expect(put).toHaveBeenCalledWith('/api/organization/objectives/goal/sessions/native/session/sharing',
     expect.objectContaining({ expected_version: 1, shared: true, request_key: expect.any(String) }), 'csrf', expect.anything()));
+});
+
+it('records consent for new objective conversations without publishing any existing conversation', async () => {
+  get.mockResolvedValue({ enabled: true, version: 3, sessions: [{ ...session, shared: false }],
+    auto_share: { enabled: false, version: 2, can_configure: true, needs_confirmation: false } });
+  put.mockResolvedValue({ version: 3, enabled: true });
+  render(<OrganizationSessions {...props} canManage={false} />);
+  fireEvent.click(await screen.findByRole('button', { name: '开启自动共享' }));
+  await waitFor(() => expect(put).toHaveBeenCalledExactlyOnceWith('/api/organization/objectives/goal/sessions/auto-share',
+    expect.objectContaining({ expected_version: 2, enabled: true, request_key: expect.any(String) }), 'csrf', expect.anything()));
 });

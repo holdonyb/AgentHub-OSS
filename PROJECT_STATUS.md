@@ -1,3 +1,25 @@
+# Session sharing and cloud read-only access — 2026-11-19
+
+The team integration worktree retains the captured November frontend refresh and the objective handoff batch. Web members can opt into automatic publication of their own new, objective-bound, read-only assistant conversations. The start time and source grant version are recorded per member. Explicit publication remains available, and Android identifies automatically shared conversations in its reader.
+
+The browser test exposed a race between an independently refreshed list and conversation tail. Web now checks the authorized list and refreshes the tail in order. Every denied read clears displayed content and in-flight pages through the same path, with a visible reason. The API repeats authorization after collecting page content. This covers a source that changes while a reply is being built.
+
+The cloud project card shows effective file access and offers a one-project read-only conversation with its own history. File-only turns use the member's current read grant and model consent, and cannot delegate work, read other sessions, modify files, or switch to another project. The selected inference runtime remains governed by its own permissions. Also fixed a WorkGraph recovery issue. A confirmed plan save releases its navigation lock as part of the same transition that closes the dialog.
+
+Tested 37 API cases, all 258 Android component tests, and all 537 Web tests across two runs. Forty Web files passed in the full run. Two App cases hit the default five-second timeout, then the complete App file passed all 184 tests with a 15-second limit. Web and native type checks and production Web bundling passed. Real local browser flow with two independent test accounts verified a complete 10,000-character conversation, no visibility of the older private session, removal and notice after withdrawal, and the narrow-screen project read-only entry. The browser fixture uses a simulated bridge and lacks a live model. The inbox preview iframe emitted a MutationObserver error. Desktop logs were clean. Android hardware was absent. Live cross-member GCP and Windows file access is the next field check. [State and authorization rules](docs/TEAM_SESSIONS_AND_CLOUD.md#跨层状态与验收)
+
+---
+
+# Objective handoff — 2026-11-19
+
+First implementation batch is in the integrated `integration/team-design-20261109` worktree. Organization goal details show the latest formal decision for the current objective version, linked responsibilities, the current and incoming owners, and handoff notes. Web jumps to the original decision and opens linked WorkGraph evidence. Android's Team screen renders the same goal projection and opens original evidence with the existing WorkGraph read endpoint. The intended recipient can accept inside the goal. Existing assignment version checks protect against concurrent acceptance. Handoff evidence references only the linked current run and task revision. Reads use existing objective, responsibility, and project permissions.
+
+Local checks passed for the production Web build, Web and native TypeScript, 39 API tests, 10 Web tests, and 11 native tests. The type checks mapped the workspace protocol source explicitly because this checkout reuses another worktree's installed dependencies. Two isolated logins on the local production build verified desktop and 390px Web: recipient opened the decision, accepted, opened the retained report, and the sender saw the new owner on refresh. API coverage includes out-of-scope reads, removed grants, current-versus-prior evidence, concurrent acceptance and objective-version changes. The narrow iframe emitted a MutationObserver console error while all scoped interactions passed. Desktop tab reported no errors or warnings in the checked flow.
+
+Next checkpoint: physical Android and first-time human handoff. No phone was connected or advertised through ADB during the run. Development remains local pending that checkpoint. The next planned work is task-session automatic sharing and cross-member cloud read access to a specified project.
+
+---
+
 # Team patterns audit and local safety fixes — 2026-11-14
 
 Continued in the integrated `integration/team-design-20261109` worktree from `f3345d7`; the canonical dirty checkout remains preserved. The supplied security lecture was read and live code audited. AgentHub has durable shared organizational facts, scoped manager dispatch, independent-review scheduling and bounded deterministic repair. It does **not** yet have completion-triggered manager replanning or an objective-wide manager tool for other members' results. A single selected profile can also leave independent review waiting. Full two-project native recovery/acceptance, PostgreSQL concurrency and real-person usability remain open.

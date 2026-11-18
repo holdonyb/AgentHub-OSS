@@ -123,10 +123,29 @@ def overview(project_id: str, response: Response, db: DbSession, actor: Actor = 
         can_manage = True
     except HTTPException:
         pass
-    return {"version": config["version"], "enabled": config["enabled"], "allow_write": config["allow_write"],
-        "authorized": actor.actor_id in config["user_ids"], "can_manage": can_manage,
-        **({"connection": config["connection"], "user_ids": config["user_ids"], "connections": [name for name, item in connections().items()
-            if item["space_id"] == str(actor.space_id) and item["project_id"] == project_id]} if can_manage else {})}
+    authorized = actor.actor_id in config["user_ids"]
+    read_status = "disabled" if not config["enabled"] else "no_access"
+    if config["enabled"] and authorized:
+        try:
+            authorization(db, actor, project_id, model=True)
+            read_status = "ready"
+        except HTTPException as error:
+            code = error.detail.get("code") if isinstance(error.detail, dict) else None
+            read_status = {
+                "REMOTE_MODEL_CONSENT_REQUIRED": "model_consent_required",
+                "REMOTE_CONFIGURATION_INVALID": "connection_unavailable",
+                "REMOTE_ACCESS_DENIED": "connection_unavailable",
+            }.get(code, "no_project_file_access")
+    result = {"version": config["version"], "enabled": config["enabled"], "allow_write": config["allow_write"],
+        "authorized": authorized, "can_manage": can_manage, "read_status": read_status}
+    if can_manage:
+        try:
+            choices = [name for name, item in connections().items()
+                if item["space_id"] == str(actor.space_id) and item["project_id"] == project_id]
+        except HTTPException:
+            choices = []
+        result.update(connection=config["connection"], user_ids=config["user_ids"], connections=choices)
+    return result
 
 
 @router.put("/{project_id}")

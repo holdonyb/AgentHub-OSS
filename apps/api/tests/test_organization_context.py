@@ -1,6 +1,7 @@
 """Shared execution context must not present historical runs as current evidence."""
 
 from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 
@@ -10,6 +11,7 @@ from sqlalchemy import select
 from app.core.json import dumps_json
 from app.models import (
     AgentArtifact,
+    ProjectGrant,
     WorkArtifactEvidence,
     WorkRun,
     WorkStep,
@@ -20,6 +22,7 @@ from app.organization_models import OrganizationWorkLink, OrganizationWorkDepend
 from app.organization_runtime import execution_context, read_authorization
 from app.core.resource_access import load_delegated_actor
 from test_organization_runtime import runtime, dispatched, team  # noqa: F401
+from test_organization import call, objective
 
 
 def old_run(db, head, suffix):
@@ -97,6 +100,68 @@ def test_old_runs_cannot_displace_current_evidence(runtime):
         assert [e["content"] for e in result["evidence"]] == ["current source"]
         assert result["evidence"][0]["source"] == "current"
         assert result["evidence"][0]["history"] is False
+
+
+def test_handoff_projects_current_decision_owner_and_authorized_run_evidence(runtime):
+    people, goal, role, _ = runtime
+    work = dispatched(runtime)
+    path = f'/objectives/{goal["id"]}'
+    head_id = work["task_head_id"]
+    with people[0][0].app.state.SessionLocal() as db:
+        head = db.get(WorkTaskHead, head_id)
+        evidence(db, head, db.get(WorkRun, head.current_run_id), "支付回归有一项失败")
+        evidence(db, head, old_run(db, head, "handoff"), "历史运行全部通过", 10)
+        db.commit()
+
+    for key, note in (("old", "争取周五发布"), ("current", "支付回归通过后再定发布日期")):
+        version = call(people[0], "GET", path).json()["version"]
+        recorded = call(people[0], "POST", path + "/decisions", {"request_key": key, "expected_version": version,
+            "kind": "principle", "note": note, "task_head_ids": [head_id]})
+        assert recorded.status_code == 200, recorded.text
+    current_decision = recorded.json()
+    version = call(people[0], "GET").json()["responsibilities"][0]["version"]
+    proposal = call(people[0], "POST", f'/responsibilities/{role["id"]}/assignments', {"request_key": "pass-payment",
+        "expected_version": version, "user_id": people[1][2]["user"]["id"], "checkpoint": "复验支付失败项"})
+    assert proposal.status_code == 200, proposal.text
+    assignment = proposal.json()
+
+    detail = call(people[1], "GET", path).json()
+    assert detail["handoff"]["decision"]["id"] == current_decision["id"]
+    assert detail["handoff"]["decision"]["note"] == "支付回归通过后再定发布日期"
+    responsible = detail["handoff"]["responsibilities"][0]
+    assert {item["state"]: item["user_id"] for item in responsible["assignments"]} == {
+        "active": people[0][2]["user"]["id"], "pending": people[1][2]["user"]["id"]}
+    assert any(item["checkpoint"] == "复验支付失败项" for item in responsible["assignments"])
+    sources = detail["work"][0]["evidence"]
+    assert len(sources) == 1
+    reader, headers, _ = people[1]
+    evidence_path = f'/api/work-graph/v2/tasks/{head_id}/evidence/{sources[0]["id"]}/content'
+    assert reader.get(evidence_path, headers=headers).json()["content_markdown"] == "支付回归有一项失败"
+
+    accept_path = f'/assignments/{assignment["id"]}/accept'
+    def accept(key):
+        return call(people[1], "POST", accept_path, {"request_key": key, "expected_version": assignment["version"]})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(accept, ["accept-in-one-tab", "accept-in-other-tab"]))
+    assert sorted(response.status_code for response in replies) == [200, 409]
+    observed = call(people[0], "GET", path).json()["handoff"]["responsibilities"][0]["assignments"]
+    assert [(item["id"], item["state"]) for item in observed] == [(assignment["id"], "active")]
+
+    with people[0][0].app.state.SessionLocal() as db:
+        grants = db.scalars(select(ProjectGrant).where(ProjectGrant.user_id == people[1][2]["user"]["id"]))
+        for grant in grants:
+            grant.state = "revoked"
+        db.commit()
+    assert call(people[1], "GET", path).status_code == 404
+    assert reader.get(evidence_path, headers=headers).status_code == 404
+
+    changed = call(people[0], "PUT", path, objective("change-criteria", expected_version=current_decision["version"],
+        criteria=["以新验收条件为准"]))
+    assert changed.status_code == 200, changed.text
+    result = call(people[0], "GET", path).json()
+    assert result["handoff"] == {"decision": None, "responsibilities": []}
+    assert len(result["decisions"]) == 2
+    assert not result["work"][0].get("evidence")
 
 
 def test_dependencies_use_bound_run_and_historical_repairs_are_labelled(runtime):

@@ -26,6 +26,8 @@
 .organization-card { border: 1px solid var(--ah-border-soft); border-radius: 8px; padding: 14px; margin: 8px 0; }
 .organization-panel summary { cursor: pointer; margin-top: 12px; }
 .organization-detail, .organization-form { margin-top: 24px; border-top: 1px solid var(--ah-border); padding-top: 12px; }
+.organization-handoff { border: 1px solid var(--ah-border-soft); border-radius: 12px; padding: 0 16px 12px; }
+.organization-detail article[tabindex="-1"]:focus { outline: 2px solid var(--ah-accent); outline-offset: 4px; }
 .organization-work { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; }
 .organization-work small { width: 100%; color: var(--ah-status-warning); }
 .organization-project { display: flex !important; align-items: center; gap: 8px !important; }

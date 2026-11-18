@@ -29,6 +29,26 @@ beforeEach(() => {
 });
 
 describe('organization collaboration', () => {
+  it('opens the current source and accepts from the handoff card', async () => {
+    const decision = { id: 'latest', note: '支付回归通过后再定发布日期', created_by: 'member-b',
+      created_at: '2026-11-19T03:00:00', kind: 'principle' };
+    const load = get.getMockImplementation()!;
+    get.mockImplementation(async (path, options) => path.endsWith('/objectives/goal') ? {
+      ...goal, work: [], available_work: [], decisions: [decision, { ...decision, id: 'old', note: '争取周五上线' }],
+      handoff: { decision, responsibilities: overview.responsibilities },
+    } : load(path, options));
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    const panel = await screen.findByRole('region', { name: '任务接手' });
+    expect(panel).toHaveTextContent('支付回归通过后再定发布日期');
+    expect(panel).not.toHaveTextContent('争取周五上线');
+    fireEvent.click(within(panel).getByRole('button', { name: '查看决定原文' }));
+    expect(document.activeElement).toHaveTextContent(decision.note);
+    fireEvent.click(within(panel).getByRole('button', { name: /确认接手 · 工程交付/ }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/organization/assignments/assignment/accept',
+      expect.objectContaining({ expected_version: 2 }), 'csrf', expect.anything()));
+  });
+
   it('lets the intended member accept a handoff with the observed responsibility version', async () => {
     render(<OrganizationPanel {...props} />);
     fireEvent.click(await screen.findByRole('button', { name: '确认接手' }));
@@ -46,6 +66,34 @@ describe('organization collaboration', () => {
     await waitFor(() => expect(post).toHaveBeenCalled());
     expect(post.mock.calls[0][1]).toMatchObject({ expected_version: 3, kind: 'accept', task_head_ids: ['work'],
       observed_work: [{ task_head_id: 'work', version: 7, projection_revision: 4, run_id: 'run' }] });
+  });
+
+  it('allows an administrator to disable a broken remote connection', async () => {
+    const load = get.getMockImplementation()!;
+    get.mockImplementation(async (path, options) => path === '/api/remote-projects/backend' ? {
+      version: 7, enabled: true, allow_write: false, authorized: true, can_manage: true,
+      read_status: 'connection_unavailable', connection: 'unavailable', connections: [], user_ids: ['member-b'],
+    } : load(path, options));
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    expect(await screen.findByText('远程连接配置不可用，请联系项目管理员。')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('管理远程授权'));
+    fireEvent.click(screen.getByText('关闭远程访问'));
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/api/remote-projects/backend', expect.objectContaining({
+      expected_version: 7, connection: 'unavailable', enabled: false, allow_write: false, user_ids: [],
+    }), 'csrf', expect.anything()));
+  });
+
+  it('opens a project-specific read-only conversation from effective access', async () => {
+    const load = get.getMockImplementation()!;
+    get.mockImplementation(async (path, options) => path === '/api/remote-projects/backend' ? {
+      version: 7, enabled: true, allow_write: false, authorized: true, can_manage: false, read_status: 'ready',
+    } : load(path, options));
+    const onDiscuss = vi.fn();
+    render(<OrganizationPanel {...props} onDiscuss={onDiscuss} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    fireEvent.click(await screen.findByRole('button', { name: '打开只读对话' }));
+    expect(onDiscuss).toHaveBeenCalledWith({ project_ids: ['backend'], authority: 'read_workspace', file_read_only: true });
   });
 
   it('keeps a failed request identity for retry and reports a conflict', async () => {

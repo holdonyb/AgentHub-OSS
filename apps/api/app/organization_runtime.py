@@ -4,7 +4,7 @@ from hashlib import sha256
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field
+from pydantic import Field, model_serializer
 from sqlalchemy import func, select, update
 from app.core.config import get_settings
 
@@ -23,8 +23,10 @@ router = APIRouter(prefix="/api/organization", tags=["organization-runtime"], de
 
 @router.get("/objectives/{identifier}/runtime")
 def runtime_options(identifier: str, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
+    from app.organization_followup import result_for
     objective = entity(db, actor, "objective", identifier)
-    profiles = [{"profile_id": p.profile_id, "name": p.display_name, "provider": p.provider, "status": p.status}
+    profiles = [{"profile_id": p.profile_id, "name": p.display_name, "provider": p.provider, "status": p.status,
+                 "roles": loads_json(p.allowed_roles_json, [])}
         for p in db.scalars(select(AgentProfile).where(AgentProfile.space_id == actor.space_id).limit(200))
         if p.owner_type == "space" or p.owner_user_id == actor.actor_id]
     mandates = []
@@ -34,21 +36,31 @@ def runtime_options(identifier: str, db: DbSession, actor: Actor = Depends(requi
         item = output(row)
         item["profile_ids"] = loads_json(item.pop("profile_ids_json"), [])
         item["attempts_used"] = attempt_count(db, actor.space_id, mandate_id=row.id)
+        item["review_profile_ids"] = loads_json(row.authorization_json, {}).get("review_profile_ids", [])
+        item["followup"] = result_for(db, actor, row.id)
         mandates.append(item)
     return {"profiles": profiles, "mandates": mandates, "signals": [output(s) for s in db.scalars(select(OrganizationSignal).where(
         OrganizationSignal.space_id == actor.space_id, OrganizationSignal.objective_id == identifier,
-        OrganizationSignal.state.not_in(["manager_active", "inference"])).order_by(OrganizationSignal.created_at.desc()).limit(50))]}
+        OrganizationSignal.state.not_in(["manager_active", "inference", "followup"])).order_by(OrganizationSignal.created_at.desc()).limit(50))]}
 
 
 class MandateIn(Mutation):
     responsibility_id: str = Field(min_length=1, max_length=64)
     project_ids: list[str] = Field(min_length=1, max_length=10)
     profile_ids: list[str] = Field(min_length=1, max_length=10)
+    review_profile_ids: list[str] = Field(default_factory=list, max_length=10)
     authority: Literal["read_workspace", "write_workspace"] = "read_workspace"
     valid_seconds: int = Field(default=3600, ge=60, le=604800)
     max_attempts: int = Field(default=6, ge=1, le=100)
     max_concurrency: int = Field(default=2, ge=1, le=10)
     timeout_seconds: int = Field(default=900, ge=60, le=3600)
+
+    @model_serializer(mode="wrap")
+    def serialize(self, base):
+        value = base(self)
+        if not self.review_profile_ids:
+            value.pop("review_profile_ids", None)
+        return value
 
 
 class DispatchIn(Mutation):
@@ -133,7 +145,9 @@ def mandate(db, actor, identifier, *, expected=None):
         fail("ORGANIZATION_PAUSED", "组织、目标或职责已暂停。", 403)
     if row.state != "active" or row.expires_at <= utcnow() or (expected is not None and row.version != expected):
         fail("ORGANIZATION_MANDATE_REVOKED", "运行授权已改变或过期，请重新授权。", 403)
-    if mandate_authorization(db, actor, objective, responsibility, loads_json(row.project_ids_json, []), loads_json(row.profile_ids_json, [])) != loads_json(row.authorization_json, {}):
+    saved = loads_json(row.authorization_json, {})
+    saved.pop("review_profile_ids", None)
+    if mandate_authorization(db, actor, objective, responsibility, loads_json(row.project_ids_json, []), loads_json(row.profile_ids_json, [])) != saved:
         fail("ORGANIZATION_SOURCE_CHANGED", "原始资源授权已改变，请重新创建运行授权。", 403)
     return row
 
@@ -210,6 +224,13 @@ def create_mandate(identifier: str, payload: MandateIn, db: DbSession, actor: Ac
         if not set(payload.project_ids) <= allowed:
             fail("ORGANIZATION_MANDATE_SCOPE", "运行范围超出目标或职责。", 403)
         authorization = mandate_authorization(db, actor, objective, responsibility, sorted(set(payload.project_ids)), sorted(set(payload.profile_ids)))
+        reviewers = set(payload.review_profile_ids)
+        if reviewers:
+            profiles = set(payload.profile_ids)
+            if not reviewers < profiles or any("reviewer" not in loads_json(db.get(AgentProfile, profile).allowed_roles_json, [])
+                    for profile in reviewers):
+                fail("ORGANIZATION_PROFILE_ROLES", "请分别选择执行者及具备独立审查能力的配置。", 422)
+            authorization["review_profile_ids"] = sorted(reviewers)
         row = OrganizationMandate(space_id=actor.space_id, created_by=actor.actor_id, objective_id=identifier,
             responsibility_id=responsibility.id, project_ids_json=dumps_json(sorted(set(payload.project_ids))),
             profile_ids_json=dumps_json(sorted(set(payload.profile_ids))), authorization_json=dumps_json(authorization),
@@ -314,7 +335,7 @@ def dispatch(identifier: str, payload: DispatchIn, request: Request, db: DbSessi
         lambda: create_work(db, actor, payload, request.app.state.settings))
 
 
-def work_guard(db, space_id, task_head_id, *, profile_id=None):
+def work_guard(db, space_id, task_head_id, *, profile_id=None, role=None):
     """Rechecked by scheduler and worker claims; old grants cannot revive work."""
     link = db.scalar(select(OrganizationWorkLink).where(OrganizationWorkLink.space_id == space_id,
         OrganizationWorkLink.task_head_id == task_head_id))
@@ -331,6 +352,10 @@ def work_guard(db, space_id, task_head_id, *, profile_id=None):
         fail("ORGANIZATION_OBJECTIVE_CHANGED", "目标已更新，原工作需要重新确认。", 403)
     if authorization and profile_id and profile_id not in loads_json(authorization.profile_ids_json, []):
         fail("ORGANIZATION_PROFILE_NOT_SELECTED", "本次运行授权未选择这个执行配置。", 403)
+    if authorization and profile_id and role is not None:
+        reviewers = loads_json(authorization.authorization_json, {}).get("review_profile_ids", [])
+        if reviewers and (profile_id in reviewers) != (role == "reviewer"):
+            fail("ORGANIZATION_PROFILE_ROLES", "这个配置没有被选入当前角色。", 403)
     for dependency in db.scalars(select(OrganizationWorkDependency).where(OrganizationWorkDependency.space_id == space_id,
             OrganizationWorkDependency.downstream_id == task_head_id, OrganizationWorkDependency.state == "active")):
         head = db.scalar(select(WorkTaskHead).where(WorkTaskHead.space_id == space_id,
@@ -363,7 +388,7 @@ def reserve_attempt(db, space_id, task_head_id, lease, profile_id):
     if link is None:
         return
     db.execute(update(Space).where(Space.space_id == space_id).values(name=Space.name))
-    authorization = work_guard(db, space_id, task_head_id, profile_id=profile_id)
+    authorization = work_guard(db, space_id, task_head_id, profile_id=profile_id, role=lease.role)
     if authorization is None:
         return
     if lease.role == "reviewer":

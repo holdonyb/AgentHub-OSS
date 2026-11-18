@@ -27,6 +27,7 @@ from app.session_handoff import router as session_handoff_router
 from app.shared_skills import router as shared_skills_router
 from app.organization import router as organization_router
 from app.organization_runtime import router as organization_runtime_router
+from app import organization_followup as _organization_followup  # noqa: F401
 from app.organization_sessions import router as organization_sessions_router
 from app.remote_projects import router as remote_projects_router
 from app.routers import (

@@ -11,7 +11,8 @@ from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, ROLE_RANK, require_min_role
 from app.core.json import dumps_json, loads_json
 from app.core.resource_access import _epoch, load_delegated_actor, require_project_access
-from app.models import AgentProfile, Space, SpaceMembership, User, WorkMutationReceipt, WorkProject, WorkTaskHead, WorkTaskRevision
+from app.models import (AgentProfile, Space, SpaceMembership, User, WorkArtifactEvidence, WorkMutationReceipt,
+    WorkProject, WorkRun, WorkTaskHead, WorkTaskRevision)
 from app.organization_models import (OrganizationAssignment, OrganizationDecision, OrganizationObjective,
     OrganizationResponsibility, OrganizationRevision, OrganizationSettings, OrganizationWorkLink)
 from app.organization_models import OrganizationSignal
@@ -145,6 +146,18 @@ def assignment_authorization(db, actor, responsibility):
             for pid in sorted(loads_json(responsibility.project_ids_json, []))]}
 
 
+def responsibility_output(db, row):
+    result = output(row)
+    assignments = db.scalars(select(OrganizationAssignment).where(
+        OrganizationAssignment.space_id == row.space_id,
+        OrganizationAssignment.responsibility_id == row.id,
+        OrganizationAssignment.state.in_(["active", "pending"]),
+    ).order_by(OrganizationAssignment.created_at.desc(), OrganizationAssignment.id.desc()))
+    result["assignments"] = [output(item) for item in assignments
+        if item.state == "active" or (row.state == "active" and item.responsibility_version == row.version)]
+    return result
+
+
 def objective_output(db, row):
     result = output(row)
     if row.state != "achieved":
@@ -243,11 +256,7 @@ def overview(db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
                 .order_by(ENTITIES[kind].created_at.desc(), ENTITIES[kind].id).limit(200)):
             try:
                 entity(db, actor, kind, row.id)
-                value = objective_output(db, row) if kind == "objective" else output(row)
-                if kind == "responsibility":
-                    value["assignments"] = [output(a) for a in db.scalars(select(OrganizationAssignment).where(
-                        OrganizationAssignment.space_id == actor.space_id, OrganizationAssignment.responsibility_id == row.id,
-                        OrganizationAssignment.state.in_(["active", "pending"])).order_by(OrganizationAssignment.created_at.desc()))]
+                value = objective_output(db, row) if kind == "objective" else responsibility_output(db, row)
                 result[key].append(value)
             except HTTPException:
                 continue
@@ -391,9 +400,13 @@ def accept_assignment(identifier: str, payload: AcceptAssignmentIn, db: DbSessio
 def detail(identifier: str, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
     row = entity(db, actor, "objective", identifier)
     links = []
+    responsibilities = {}
+    project_ids = loads_json(row.project_ids_json, [])
     for link in db.scalars(select(OrganizationWorkLink).where(OrganizationWorkLink.space_id == actor.space_id,
-            OrganizationWorkLink.objective_id == identifier).order_by(OrganizationWorkLink.created_at).limit(200)):
+            OrganizationWorkLink.objective_id == identifier).order_by(OrganizationWorkLink.created_at, OrganizationWorkLink.id).limit(200)):
         head = db.scalar(select(WorkTaskHead).where(WorkTaskHead.space_id == actor.space_id, WorkTaskHead.task_head_id == link.task_head_id))
+        if head is None or head.project_id not in project_ids:
+            continue
         try:
             require_project_access(db, actor, head.project_id, "project.read")
             from app.organization_runtime import work_guard
@@ -402,23 +415,50 @@ def detail(identifier: str, db: DbSession, actor: Actor = Depends(require_min_ro
                 work_guard(db, actor.space_id, head.task_head_id)
             except HTTPException as error:
                 blocked_reason = error.detail.get("code", "ORGANIZATION_UNAVAILABLE") if isinstance(error.detail, dict) else "ORGANIZATION_UNAVAILABLE"
-            links.append({**output(link), "execution_state": head.execution_state, "review_state": head.review_state,
+            revision = db.get(WorkTaskRevision, head.current_task_revision_id)
+            links.append({**output(link), "title": revision.canonical_title if revision else None,
+                "execution_state": head.execution_state, "review_state": head.review_state,
                 "project_id": head.project_id, "current_run_id": head.current_run_id, "task_version": head.version,
                 "projection_revision": head.projection_revision, "blocked_reason": blocked_reason})
         except HTTPException:
             continue
+        if link.superseded_by is not None or link.objective_version != row.content_version:
+            continue
+        if link.responsibility_id not in responsibilities:
+            try:
+                responsibility = entity(db, actor, "responsibility", link.responsibility_id)
+                responsibilities[link.responsibility_id] = responsibility_output(db, responsibility)
+            except HTTPException:
+                responsibilities[link.responsibility_id] = None
+        run = db.get(WorkRun, head.current_run_id) if head.current_run_id else None
+        if run and (run.space_id, run.task_head_id, run.task_revision_id) == (
+                actor.space_id, head.task_head_id, head.current_task_revision_id):
+            evidence = db.scalars(select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.task_head_id == head.task_head_id,
+                WorkArtifactEvidence.run_id == run.run_id,
+            ).order_by(WorkArtifactEvidence.created_at.desc(), WorkArtifactEvidence.artifact_evidence_id.desc()).limit(6))
+            links[-1]["evidence"] = [{"id": item.artifact_evidence_id, "kind": item.content_kind,
+                "captured_at": item.captured_at} for item in evidence]
     candidates = []
     for head, revision in db.execute(select(WorkTaskHead, WorkTaskRevision).join(WorkTaskRevision,
             WorkTaskRevision.task_revision_id == WorkTaskHead.current_task_revision_id).where(
-            WorkTaskHead.space_id == actor.space_id, WorkTaskHead.project_id.in_(loads_json(row.project_ids_json, [])),
+            WorkTaskHead.space_id == actor.space_id, WorkTaskHead.project_id.in_(project_ids),
             WorkTaskHead.lifecycle_state == "active").order_by(WorkTaskHead.updated_at.desc()).limit(100)):
         require_project_access(db, actor, head.project_id, "project.read")
         candidates.append({"task_head_id": head.task_head_id, "title": revision.canonical_title, "project_id": head.project_id})
     attention = [{"task_head_id": signal.task_head_id, "reason": signal.note} for signal in db.scalars(select(OrganizationSignal).where(
-        OrganizationSignal.space_id == actor.space_id, OrganizationSignal.objective_id == identifier, OrganizationSignal.state == "attention").limit(100))]
-    return {**objective_output(db, row), "work": links, "available_work": candidates, "attention": attention, "decisions": [output(d) for d in db.scalars(select(OrganizationDecision).where(
-        OrganizationDecision.space_id == actor.space_id, OrganizationDecision.objective_id == identifier)
-        .order_by(OrganizationDecision.created_at.desc()).limit(100))]}
+        OrganizationSignal.space_id == actor.space_id, OrganizationSignal.objective_id == identifier,
+        OrganizationSignal.state == "attention", OrganizationSignal.task_head_id.in_([link["task_head_id"] for link in links])).limit(100))]
+    decision_query = select(OrganizationDecision).where(OrganizationDecision.space_id == actor.space_id,
+        OrganizationDecision.objective_id == identifier).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc())
+    # Query the current formal decision independently from the recent activity window.
+    decision = db.scalar(decision_query.where(OrganizationDecision.objective_version == row.content_version,
+        OrganizationDecision.kind == "principle").limit(1))
+    return {**objective_output(db, row), "work": links, "available_work": candidates, "attention": attention,
+        "decisions": [output(item) for item in db.scalars(decision_query.limit(100))],
+        "handoff": {"decision": output(decision) if decision else None,
+            "responsibilities": [item for item in responsibilities.values() if item is not None]}}
 
 
 @router.post("/objectives/{identifier}/work", dependencies=[Depends(enabled)])

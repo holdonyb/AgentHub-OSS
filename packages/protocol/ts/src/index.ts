@@ -879,3 +879,26 @@ export interface WorkRunDispatchV1 {
   dispatched_count: number;
   decisions: WorkRunDispatchDecisionV1[];
 }
+export interface ObjectiveHandoff {
+  decision: { id: string; note: string; created_by: string; created_at: string } | null;
+  responsibilities: {
+    id: string;
+    title: string;
+    state: string;
+    version: number;
+    assignments: { id: string; user_id: string; state: string; checkpoint: string }[];
+  }[];
+}
+
+export interface ObjectiveHandoffWork {
+  task_head_id: string;
+  responsibility_id: string;
+  title?: string | null;
+  execution_state: string;
+  review_state: string;
+  objective_version: number;
+  current_run_id: string | null;
+  superseded_by: string | null;
+  blocked_reason?: string | null;
+  evidence?: { id: string; kind: string; captured_at: string }[];
+}

@@ -1,4 +1,5 @@
 import { AgentHubApiError, createAgentHubClient, type FetchLike } from '@agenthub/client-core';
+import type { ObjectiveHandoff, ObjectiveHandoffWork } from '@agenthub/protocol';
 
 export interface NativeUser {
   id: string;
@@ -528,6 +529,12 @@ export interface NativeTeamObjective {
   state: string;
 }
 
+export interface NativeTeamObjectiveDetail extends NativeTeamObjective {
+  content_version: number;
+  handoff?: ObjectiveHandoff;
+  work: ObjectiveHandoffWork[];
+}
+
 export interface NativeTeamResponsibility {
   id: string;
   title: string;
@@ -549,6 +556,7 @@ export interface NativeSharedSession {
   kind: 'native' | 'assistant';
   title: string;
   shared: boolean;
+  automatic?: boolean;
 }
 
 export interface NativeSharedSessions {
@@ -576,6 +584,8 @@ export interface NativeSharedSessionPage {
 
 export interface MobileApi {
   getTeamOverview(signal?: AbortSignal): Promise<NativeTeamOverview>;
+  getTeamObjective(objectiveId: string, signal?: AbortSignal): Promise<NativeTeamObjectiveDetail>;
+  getTeamEvidence(taskId: string, evidenceId: string, signal?: AbortSignal): Promise<{ content_markdown: string }>;
   getTeamSessions(objectiveId: string, signal?: AbortSignal): Promise<NativeSharedSessions>;
   getTeamSessionPage(objectiveId: string, session: NativeSharedSession, after?: number, signal?: AbortSignal): Promise<NativeSharedSessionPage>;
   acceptTeamAssignment(assignmentId: string, payload: { expected_version: number; request_key: string }, csrfToken: string): Promise<unknown>;
@@ -815,6 +825,10 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
     getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),
+    getTeamObjective: (objectiveId, signal) => client.get<NativeTeamObjectiveDetail>(
+      `/api/organization/objectives/${encodeURIComponent(objectiveId)}`, { signal }),
+    getTeamEvidence: (taskId, evidenceId, signal) => client.get<{ content_markdown: string }>(
+      `/api/work-graph/v2/tasks/${encodeURIComponent(taskId)}/evidence/${encodeURIComponent(evidenceId)}/content`, { signal }),
     getTeamSessions: (objectiveId, signal) => client.get<NativeSharedSessions>(
       `/api/organization/objectives/${encodeURIComponent(objectiveId)}/sessions`, { signal }),
     getTeamSessionPage: (objectiveId, session, after = -1, signal) => client.get<NativeSharedSessionPage>(

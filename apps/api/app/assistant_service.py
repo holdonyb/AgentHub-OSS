@@ -274,7 +274,7 @@ def _lock_turn(db, actor, thread_id, turn_id, token):
     return turn
 
 
-def begin_turn(db, actor, thread_id, payload):
+def begin_turn(db, actor, thread_id, payload, *, commit=True):
     thread_for(db, actor, thread_id)
     # Serialize claims across processes as well as concurrent requests (SQLite and PostgreSQL).
     db.execute(update(AssistantThread).where(AssistantThread.thread_id == thread_id).values(updated_at=utcnow()))
@@ -284,7 +284,8 @@ def begin_turn(db, actor, thread_id, payload):
     if old and old.request_sha256 != digest:
         fail("ASSISTANT_REQUEST_CONFLICT", "同一请求编号不能用于不同内容。")
     if old and (old.status in {"completed", "cancelled"} or (old.status == "processing" and old.lease_until > utcnow())):
-        db.commit()
+        if commit:
+            db.commit()
         return None
     active = db.scalar(select(AssistantTurn.turn_id).where(AssistantTurn.thread_id == thread_id,
         AssistantTurn.status == "processing", AssistantTurn.lease_until > utcnow()).limit(1))
@@ -325,7 +326,8 @@ def begin_turn(db, actor, thread_id, payload):
         from app.assistant_work import pin_scope
         pin_scope(db, actor, turn, payload.get("work"))
     turn_id = turn.turn_id
-    db.commit()
+    if commit:
+        db.commit()
     return turn_id, token
 
 
@@ -333,6 +335,10 @@ def _tool(db, actor, thread_id, turn_id, token, name, args):
     turn = _lock_turn(db, actor, thread_id, turn_id, token)
     from app.assistant_work import scope
     selected = scope(db, actor, turn_id)
+    if selected and selected.get("followup"):
+        return {"status": "not_sent", "reason": "验收后的自动回顾仅生成建议。"}
+    if selected and selected.get("file_read_only") and name != "read_remote_file":
+        return {"status": "not_sent", "reason": "本轮仅授权读取所选云端项目的文件。"}
     if selected and selected.get("organization") and name not in {"create_project_work", "read_project_work", "list_projects", "read_remote_file", "apply_remote_patch"}:
         return {"status": "not_sent", "reason": "组织对话只处理目标范围内的项目工作；需要共享的资料请先保存到目标或职责。"}
     if name in {"read_remote_file", "apply_remote_patch"}:
@@ -419,7 +425,7 @@ def _tool(db, actor, thread_id, turn_id, token, name, args):
     fail("ASSISTANT_TOOL_UNKNOWN", "不支持这项操作。", 422)
 
 
-def _messages(db, actor, thread_id, turn_id, token):
+def _messages(db, actor, thread_id, turn_id, token, *, commit=True):
     turn = _lock_turn(db, actor, thread_id, turn_id, token)
     messages = [{"role": "system", "content": assistant_provider.SYSTEM}]
     from app.companions import context_for_turn
@@ -451,16 +457,23 @@ def _messages(db, actor, thread_id, turn_id, token):
     from app.assistant_work import scope, outputs as work_outputs
     work_scope = scope(db, actor, turn_id)
     current["work_scope"] = {"project_ids": list(work_scope["projects"]), "authority": work_scope["authority"]} if work_scope else None
+    if work_scope and work_scope.get("file_read_only"):
+        current["work_scope"]["file_read_only"] = True
     if work_scope and work_scope.get("organization"):
         from fastapi.encoders import jsonable_encoder
         from app.organization import detail as organization_detail
         organization = work_scope["organization"]
         current["work_scope"]["organization"] = jsonable_encoder(organization_detail(organization["objective_id"], db, actor))
+        if work_scope.get("followup"):
+            from app.organization_runtime import execution_context
+            current["work_scope"]["accepted_work_evidence"] = execution_context(
+                db, actor.space_id, work_scope["followup"]["task_head_id"])
     current["existing_project_work"] = work_outputs(db, actor, turn_id)
     messages.append({"role": "user", "content": dumps_json(current)})
     if turn.job_id:
         messages.append({"role": "user", "content": "This request already dispatched once. Do not resend: " + dumps_json(_dispatch_out(db, actor, turn, for_model=True))})
-    db.commit()
+    if commit:
+        db.commit()
     return messages
 
 

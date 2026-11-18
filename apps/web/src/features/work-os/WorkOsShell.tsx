@@ -952,7 +952,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
         writable={workGraphWritable && !accessUnavailable && !deliveryBusy && !poolBusy && !runBusy && !data.detailLoading && !data.detailError}
         accessUnavailable={accessUnavailable}
         onBusyChange={setPlanBusy} onClose={() => setPlanningTaskId(null)} onReload={handleRunChanged}
-        onSaved={() => { setPlanningTaskId(null); setView('overview'); handleRunChanged(); }}
+        onSaved={() => { setPlanBusy(false); setPlanningTaskId(null); setView('overview'); handleRunChanged(); }}
       /> : null}
       {workGraphWritable && creatingSpaceId === spaceId ? <CreateWorkDialog
         key={spaceId} spaceId={spaceId} locale={locale} csrfToken={csrfToken}

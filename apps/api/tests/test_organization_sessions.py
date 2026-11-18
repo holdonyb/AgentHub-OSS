@@ -2,7 +2,8 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from app.assistant_models import AssistantThread, AssistantTurn
+from app import organization_sessions
+from app.assistant_models import AssistantReference, AssistantThread, AssistantTurn
 from app.assistant_work_models import AssistantWorkScope
 from app.core.json import dumps_json
 from app.models import ProjectGrant, utcnow
@@ -11,8 +12,8 @@ from test_organization import call, objective, team  # noqa: F401
 from test_organization_runtime import runtime, dispatched  # noqa: F401
 
 
-def conversation(team, goal, count=1, identifier="shared-thread", private=False):
-    browser, _, owner = team[0]
+def conversation(team, goal, count=1, identifier="shared-thread", private=False, *, person=0, authority="read_workspace"):
+    browser, _, owner = team[person]
     with browser.app.state.SessionLocal() as db:
         db.add(AssistantThread(thread_id=identifier, space_id=owner["space"]["space_id"], actor_id=owner["user"]["id"], title="任务讨论"))
         db.flush()
@@ -26,7 +27,7 @@ def conversation(team, goal, count=1, identifier="shared-thread", private=False)
             db.add(turn); db.flush()
             if not private:
                 db.add(AssistantWorkScope(turn_id=turn.turn_id, context_json=dumps_json({"projects": {"org-backend": []},
-                    "organization": {"objective_id": goal["id"]}, "authority": "read_workspace"})))
+                    "organization": {"objective_id": goal["id"]}, "authority": authority})))
         db.commit()
     return identifier
 
@@ -75,6 +76,59 @@ def test_regrant_cannot_resurrect_old_publication_and_scope_change_hides_goal(te
         grant = db.scalar(select(ProjectGrant).where(ProjectGrant.project_id == "org-backend", ProjectGrant.user_id == team[1][2]["user"]["id"]))
         grant.state = "revoked"; db.commit()
     assert call(team[1], "GET", base).status_code == 404
+
+
+def test_auto_share_only_includes_own_new_read_only_goal_sessions(team):
+    goal = call(team[0], "POST", "/objectives", objective()).json()
+    base = enable(team, goal)
+    old = conversation(team, goal, identifier="before-consent")
+    def set_auto(version, enabled):
+        return call(team[0], "PUT", base + "/auto-share", {"request_key": f"auto-{version}",
+            "expected_version": version, "enabled": enabled})
+    assert set_auto(0, True).status_code == 200
+    new = conversation(team, goal, identifier="after-consent")
+    keep = conversation(team, goal, identifier="individual-exception")
+    conversation(team, goal, identifier="private", private=True)
+    conversation(team, goal, identifier="not-my-consent", person=2)
+    conversation(team, goal, identifier="write-scope", authority="write_workspace")
+    assert {item["id"]: item["automatic"] for item in call(team[1], "GET", base).json()["sessions"]} == {
+        new: True, keep: True}
+    assert call(team[1], "GET", base + f"/assistant/{new}").json()["items"][0]["text"] == "完整内容" * 2500
+    assert call(team[0], "PUT", base + f"/assistant/{keep}/sharing",
+        {"request_key": "stop-one", "expected_version": 0, "shared": False}).status_code == 200
+    assert call(team[0], "PUT", base + f"/assistant/{old}/sharing",
+        {"request_key": "publish-history", "expected_version": 0, "shared": True}).status_code == 200
+    assert set_auto(1, False).status_code == 200
+    assert call(team[1], "GET", base + f"/assistant/{new}").status_code == 404
+    assert set_auto(2, True).status_code == 200
+    fresh = conversation(team, goal, identifier="new-after-reenable")
+    listed = {item["id"]: item["automatic"] for item in call(team[1], "GET", base).json()["sessions"]}
+    assert listed == {old: False, fresh: True}
+    with team[0][0].app.state.SessionLocal() as db:
+        grant = db.scalar(select(ProjectGrant).where(ProjectGrant.project_id == "org-backend",
+            ProjectGrant.user_id == team[0][2]["user"]["id"]))
+        grant.version += 1
+        db.commit()
+    assert call(team[1], "GET", base + f"/assistant/{fresh}").status_code == 403
+    assert call(team[0], "GET", base).json()["auto_share"]["needs_confirmation"] is True
+
+
+def test_auto_share_rechecks_sources_after_reading_the_page(team, monkeypatch):
+    goal = call(team[0], "POST", "/objectives", objective()).json()
+    base = enable(team, goal)
+    assert call(team[0], "PUT", base + "/auto-share", {"request_key": "auto", "expected_version": 0, "enabled": True}).status_code == 200
+    session = conversation(team, goal)
+
+    def restricted_source(db, actor, source, turn):
+        db.add(AssistantReference(turn_id=turn.turn_id, resource_type="remote_project",
+            resource_id="org-backend", authorization_json="{}"))
+        db.flush()
+        return [{"result": "PRIVATE REMOTE CONTENT"}]
+
+    monkeypatch.setattr(organization_sessions, "tool_records", restricted_source)
+    result = call(team[1], "GET", base + f"/assistant/{session}")
+    assert result.status_code == 403
+    assert "PRIVATE REMOTE CONTENT" not in result.text
 
 
 def test_metadata_preserves_execution_content_version_but_acceptance_changes_it(team):

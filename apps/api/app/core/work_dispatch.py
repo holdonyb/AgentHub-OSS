@@ -80,7 +80,9 @@ async def work_dispatch_loop(app: Any, stop_event: asyncio.Event) -> None:
         try:
             if app.state.settings.organization_enabled:
                 from app.organization_runtime import run_organization_tick
+                from app.organization_followup import tick as run_organization_followup
                 await asyncio.to_thread(run_organization_tick, app)
+                await asyncio.to_thread(run_organization_followup, app)
             await asyncio.to_thread(run_work_dispatch_tick, app)
         except Exception:
             logger.exception("Continuous Work dispatch tick failed")

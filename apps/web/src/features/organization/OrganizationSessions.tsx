@@ -1,10 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiGet, apiPut } from '../../api';
 import { pickLocale, type LocaleCode } from '../../i18n';
 import { organizationRequest } from './organizationRecovery';
 
-interface Session { id: string; kind: string; title: string; shared: boolean; can_share: boolean; publication_version: number; publisher?: string }
-interface Overview { enabled: boolean; version: number; sessions: Session[] }
+interface Session { id: string; kind: string; title: string; shared: boolean; can_share: boolean; publication_version: number; publisher?: string; automatic?: boolean }
+interface Overview {
+  enabled: boolean;
+  version: number;
+  sessions: Session[];
+  auto_share?: { enabled: boolean; version: number; can_configure: boolean; needs_confirmation: boolean };
+}
 interface Item { seq: number; role?: string; item_type: string; text: string; answer?: string; tools?: unknown; payload?: unknown; tool_name?: string; error?: string; created_at?: string }
 interface Page { items: Item[]; next_after: number; has_more: boolean }
 interface Props { objectiveId: string; userId: string; spaceId: string; csrfToken: string; locale: LocaleCode; canManage: boolean; refresh: number; members?: { user_id: string; label: string }[] }
@@ -21,49 +26,84 @@ export function OrganizationSessions({ objectiveId, userId, spaceId, csrfToken, 
   const [revision, setRevision] = useState(0);
   const active = useRef(0);
   const request = useRef<AbortController | null>(null);
+  const refreshRequest = useRef<AbortController | null>(null);
+  const lastRefresh = useRef(refresh);
   const live = useRef({ selected, page });
   live.current = { selected, page };
   useEffect(() => () => { active.current++; request.current?.abort(); }, []);
-  useEffect(() => {
+
+  const closeReader = useCallback((message?: string) => {
+    active.current++;
+    request.current?.abort();
+    setPage(null);
+    setSelected(null);
+    if (message) setError(message);
+  }, []);
+
+  const refreshOverview = useCallback(async (replace = false) => {
+    if (refreshRequest.current && !replace) return;
+    refreshRequest.current?.abort();
     const controller = new AbortController();
-    void apiGet<Overview>(base, { ...options, signal: controller.signal }).then((value) => {
+    refreshRequest.current = controller;
+    const unavailable = pickLocale(locale, '此会话已不可访问。', 'This conversation is no longer available.');
+    try {
+      const value = await apiGet<Overview>(base, { ...options, signal: controller.signal });
       if (controller.signal.aborted) return;
       setOverview(value);
-      setSelected((previous) => {
-        if (previous && (!value.enabled || !value.sessions.some((item) => item.id === previous.id && item.kind === previous.kind && item.shared))) {
-          active.current++; request.current?.abort(); setPage(null); return null;
+      const { selected: current, page: currentPage } = live.current;
+      if (!current) return;
+      const visible = value.enabled && value.sessions.find((item) => item.kind === current.kind && item.id === current.id && item.shared);
+      if (!visible) {
+        closeReader(unavailable);
+        return;
+      }
+      setSelected(visible);
+      if (!currentPage || currentPage.has_more || request.current) return;
+      const generation = active.current;
+      const after = currentPage.items.length > 40 ? currentPage.items[currentPage.items.length - 41].seq : -1;
+      try {
+        const next = await apiGet<Page>(`${base}/${current.kind}/${encodeURIComponent(current.id)}?after=${after}`, { ...options, signal: controller.signal });
+        if (!controller.signal.aborted && generation === active.current) {
+          setPage((previous) => previous ? { ...next, items: [...previous.items.filter((item) => item.seq <= after), ...next.items] } : null);
         }
-        return previous;
-      });
-    }).catch((cause: unknown) => {
-      if (!controller.signal.aborted) { active.current++; request.current?.abort(); setOverview(null); setSelected(null); setPage(null); setError(cause instanceof Error ? cause.message : t('会话不可访问。', 'Sessions are unavailable.')); }
-    });
-    return () => controller.abort();
-  }, [base, options, refresh, revision]);
+      } catch {
+        if (!controller.signal.aborted && generation === active.current) closeReader(unavailable);
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        setOverview(null);
+        closeReader(cause instanceof Error ? cause.message : unavailable);
+      }
+    } finally {
+      if (refreshRequest.current === controller) refreshRequest.current = null;
+    }
+  }, [base, options, locale, closeReader]);
 
   useEffect(() => {
-    const { selected: current, page: currentPage } = live.current;
-    if (!current || !currentPage || currentPage.has_more) return;
-    const controller = new AbortController();
-    const generation = active.current;
-    // Re-read the visible tail as streamed records can change in place.
-    const after = currentPage.items.length > 40 ? currentPage.items[currentPage.items.length - 41].seq : -1;
-    void apiGet<Page>(`${base}/${current.kind}/${encodeURIComponent(current.id)}?after=${after}`, { ...options, signal: controller.signal }).then((next) => {
-      if (controller.signal.aborted || generation !== active.current) return;
-      setPage((previous) => previous ? { ...next, items: [...new Map([...previous.items, ...next.items].map((item) => [item.seq, item])).values()].sort((a, b) => a.seq - b.seq) } : null);
-    }).catch(() => { if (!controller.signal.aborted && generation === active.current) { setPage(null); setSelected(null); } });
-    return () => controller.abort();
-  }, [refresh, base, options]);
+    void refreshOverview(true);
+    return () => refreshRequest.current?.abort();
+  }, [refreshOverview, revision]);
+  useEffect(() => {
+    if (refresh === lastRefresh.current) return;
+    lastRefresh.current = refresh;
+    void refreshOverview();
+  }, [refresh, refreshOverview]);
 
   const role = (item: Item) => item.tool_name || ({ user_assistant: t('成员', 'Member'), user: t('成员', 'Member'), assistant: 'Agent',
     tool_call: t('工具调用', 'Tool call'), tool_result: t('工具结果', 'Tool result'), system: t('系统事件', 'System event') } as Record<string, string>)[item.role || item.item_type] || t('会话记录', 'Session record');
 
-  async function update(path: string, value: object) {
+  async function update(path: string, value: { expected_version: number; enabled?: boolean; shared?: boolean }) {
     if (busy) return;
     setBusy(true); setError('');
     try {
       const recovery = await organizationRequest(userId, spaceId, base + path + JSON.stringify(value), value);
       await apiPut(base + path, { ...value, request_key: recovery.requestKey }, csrfToken, options);
+      const current = live.current.selected;
+      if (current && ((path === '/mode' && value.enabled === false)
+        || (path === '/auto-share' && current.automatic && current.publisher === userId)
+        || (path === `/${current.kind}/${encodeURIComponent(current.id)}/sharing` && value.shared === false))) {
+        closeReader();
+      }
       recovery.complete(); setRevision((v) => v + 1);
     } catch (cause) { setError(cause instanceof Error ? cause.message : t('共享设置未保存，请刷新后重试。', 'Could not save sharing settings. Refresh and retry.')); }
     finally { setBusy(false); }
@@ -79,7 +119,11 @@ export function OrganizationSessions({ objectiveId, userId, spaceId, csrfToken, 
       const next = await apiGet<Page>(`${base}/${session.kind}/${encodeURIComponent(session.id)}?after=${more ? page?.next_after ?? -1 : -1}`, { ...options, signal: controller.signal });
       if (generation === active.current && !controller.signal.aborted) setPage((old) => ({ ...next, items: more && old ? [...old.items, ...next.items] : next.items }));
     } catch (cause) {
-      if (generation === active.current && !controller.signal.aborted) { setPage(null); setError(cause instanceof Error ? cause.message : t('会话内容已不可访问。', 'Session content is no longer accessible.')); }
+      if (generation === active.current && !controller.signal.aborted) {
+        closeReader(cause instanceof Error ? cause.message : t('会话内容已不可访问。', 'Session content is no longer accessible.'));
+      }
+    } finally {
+      if (request.current === controller) request.current = null;
     }
   }
 
@@ -89,9 +133,13 @@ export function OrganizationSessions({ objectiveId, userId, spaceId, csrfToken, 
     {error ? <p role="alert">{error}</p> : null}
     {!overview ? <p role="status">{error ? t('会话不可用。', 'Sessions unavailable.') : t('正在读取会话…', 'Loading sessions…')}</p> : <>
       <p>{overview.enabled ? t('全透明模式已开启', 'Full transparency is enabled') : t('全透明模式已关闭', 'Full transparency is disabled')}</p>
+      {overview.auto_share?.can_configure ? <AutoShare
+        option={overview.auto_share} enabled={overview.enabled} busy={busy} locale={locale}
+        onChange={(enabled, expected_version) => void update('/auto-share', { enabled, expected_version })}
+      /> : null}
       {!overview.sessions.length ? <p>{t('尚无可查看的任务会话。任务开始后，成员可以在这里共享关联的完整 session。', 'No task sessions are available yet. Members can share linked sessions here once work starts.')}</p> : overview.sessions.map((session) => <article className="organization-card" key={session.kind + session.id}>
         <strong>{session.title || t('任务会话', 'Task session')}</strong><div className="organization-actions">
-          <span>{session.shared ? t('已共享', 'Shared') : t('尚未共享', 'Not shared')}</span>
+          <span>{session.shared ? (session.automatic ? t('自动共享', 'Shared automatically') : t('已共享', 'Shared')) : t('尚未共享', 'Not shared')}</span>
           {session.shared && session.publisher ? <small>{t('共享人：', 'Shared by: ')}{members.find((person) => person.user_id === session.publisher)?.label ?? t('团队成员', 'Team member')}</small> : null}
           {session.shared ? <button onClick={() => void read(session)}>{t('查看完整会话', 'Read full session')}</button> : null}
           {session.can_share ? <button disabled={busy || !overview.enabled} onClick={() => void update(`/${session.kind}/${encodeURIComponent(session.id)}/sharing`, { shared: !session.shared, expected_version: session.publication_version })}>{session.shared ? t('停止共享', 'Stop sharing') : t('共享完整会话及后续内容', 'Share full session and future content')}</button> : null}
@@ -111,4 +159,28 @@ export function OrganizationSessions({ objectiveId, userId, spaceId, csrfToken, 
       </>}
     </section> : null}
   </section>;
+}
+
+function AutoShare({ option, enabled, busy, locale, onChange }: {
+  option: NonNullable<Overview['auto_share']>;
+  enabled: boolean;
+  busy: boolean;
+  locale: LocaleCode;
+  onChange(enabled: boolean, version: number): void;
+}) {
+  const t = (zh: string, en: string) => pickLocale(locale, zh, en);
+  return <div className="organization-card">
+    <strong>{t('自动共享我的新目标会话', 'Auto-share my new objective conversations')}</strong>
+    <p>{t('开启后，你在此目标新建的只读管家对话会共享完整记录和工具结果。已有会话、原生执行会话及含远程文件记录的对话仍由你逐个确认。', 'New read-only assistant conversations for this objective share full records and tool results. Existing conversations, runtime sessions and conversations with remote files require individual sharing.')}</p>
+    {option.needs_confirmation ? <p role="status">{t('目标的项目权限已变化，自动共享已暂停。', 'Project permissions changed. Automatic sharing is paused.')}</p> : null}
+    <div className="organization-actions">
+      {!option.enabled || option.needs_confirmation ? <button disabled={!enabled || busy}
+        onClick={() => onChange(true, option.version)}>
+        {option.needs_confirmation ? t('重新确认自动共享', 'Confirm auto-sharing again') : t('开启自动共享', 'Enable auto-sharing')}
+      </button> : null}
+      {option.enabled ? <button disabled={busy} onClick={() => onChange(false, option.version)}>
+        {t('关闭自动共享', 'Disable auto-sharing')}
+      </button> : null}
+    </div>
+  </div>;
 }

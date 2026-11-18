@@ -9,7 +9,7 @@ from app import remote_projects as remote
 from app.assistant_models import AssistantThread, AssistantTurn
 from app.core.json import dumps_json
 from app.core.resource_access import load_delegated_actor
-from app.models import WorkMutationReceipt, utcnow
+from app.models import ProjectGrant, WorkMutationReceipt, utcnow
 from test_organization import team  # noqa: F401
 
 
@@ -123,9 +123,65 @@ def test_revocation_still_works_when_private_bridge_configuration_is_missing(bri
     team, _, payload = bridge
     from pathlib import Path
     Path(team[0][0].app.state.settings.webcodex_connections_file).unlink()
+    broken = team[0][0].get('/api/remote-projects/org-backend', headers=team[0][1]).json()
+    assert broken["read_status"] == "connection_unavailable" and broken["connections"] == []
     response = team[0][0].put('/api/remote-projects/org-backend', headers=team[0][1], json={**payload,
         "request_key": "disable", "expected_version": 1, "enabled": False})
     assert response.status_code == 200, response.text
+
+
+def test_member_reads_under_their_own_read_only_grant(bridge, monkeypatch):
+    from app.assistant_service import _tool
+    from app.assistant_work import pin_scope
+
+    team, _, payload = bridge
+    caller, headers, member = team[1]
+    owner, owner_headers, _ = team[0]
+    path = "/api/remote-projects/org-backend"
+    with owner.app.state.SessionLocal() as db:
+        project_grant = db.scalar(select(ProjectGrant).where(ProjectGrant.project_id == "org-backend",
+            ProjectGrant.user_id == member["user"]["id"]))
+        project_grant.capabilities_json = dumps_json(["project.read", "file.read"])
+        db.commit()
+    assert caller.get(path, headers=headers).json()["read_status"] == "no_access"
+    grant = owner.put(path, headers=owner_headers, json={**payload, "request_key": "member-read",
+        "expected_version": 1, "allow_write": False, "user_ids": [member["user"]["id"]]})
+    assert grant.status_code == 200, grant.text
+    assert caller.get(path, headers=headers).json()["read_status"] == "model_consent_required"
+    assert caller.put("/api/privacy/v1/model-context/user", headers=headers,
+        json={"expected_version": 0, "allow_model_send": True}).status_code == 200
+    read_status = caller.get(path, headers=headers).json()
+    assert read_status["read_status"] == "ready" and not read_status["allow_write"]
+    assert "connection" not in read_status and "user_ids" not in read_status
+
+    remote_calls = []
+    monkeypatch.setattr(remote, "call_webcodex", lambda *args: remote_calls.append(args) or {"text": "member project README"})
+    with owner.app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, member["space"]["space_id"], member["user"]["id"])
+        thread = AssistantThread(space_id=actor.space_id, actor_id=actor.actor_id)
+        db.add(thread)
+        db.flush()
+        turn = AssistantTurn(thread_id=thread.thread_id, request_key="member", request_sha256="b" * 64,
+            text="Read project README", lease_token="member-lease", lease_until=utcnow() + timedelta(minutes=10))
+        db.add(turn)
+        db.flush()
+        pin_scope(db, actor, turn, {"project_ids": ["org-backend"], "authority": "read_workspace", "file_read_only": True})
+        db.commit()
+        thread_id, turn_id = thread.thread_id, turn.turn_id
+        arguments = {"project_id": "org-backend", "path": "README.md"}
+        result = _tool(db, actor, thread_id, turn_id, "member-lease", "read_remote_file", arguments)
+        assert result["result"]["text"] == "member project README" and len(remote_calls) == 1
+        for name in ("apply_remote_patch", "create_project_work", "find_sessions"):
+            assert _tool(db, actor, thread_id, turn_id, "member-lease", name, arguments)["status"] == "not_sent"
+        with pytest.raises(HTTPException):
+            _tool(db, actor, thread_id, turn_id, "member-lease", "read_remote_file", {**arguments, "project_id": "org-frontend"})
+        db.rollback()
+        assert owner.put(path, headers=owner_headers, json={**payload, "request_key": "member-revoke",
+            "expected_version": 2, "enabled": False, "allow_write": False, "user_ids": []}).status_code == 200
+        db.expire_all()
+        with pytest.raises(HTTPException):
+            _tool(db, actor, thread_id, turn_id, "member-lease", "read_remote_file", arguments)
+    assert len(remote_calls) == 1
 
 
 @pytest.mark.parametrize("sse", [False, True])

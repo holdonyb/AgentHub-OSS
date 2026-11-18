@@ -229,7 +229,7 @@ def test_native_remote_result_is_durable_and_fences_competing_scheduler(setup, m
         'allow_write': crash_write, 'user_ids': [owner['user']['id']]})
     assert response.status_code == 200, response.text
     response = send(setup, runtime=route, work={'project_ids': ['voice-project'],
-        'authority': 'write_workspace' if crash_write else 'read_workspace'})
+        'authority': 'write_workspace' if crash_write else 'read_workspace', **({} if crash_write else {'file_read_only': True})})
     assert response.status_code == 200, response.text
     turn_id = response.json()['turns'][0]['turn_id']
     calls = []

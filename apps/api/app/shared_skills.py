@@ -11,7 +11,9 @@ from app.core.deps import require_min_role
 from app.core.json import dumps_json, loads_json
 from app.core.privacy_controls import policy
 from app.core.resource_access import _epoch, load_delegated_actor, require_project_access
-from app.models import Space, WorkMutationReceipt, utcnow
+from app.models import Space, WorkMutationReceipt, WorkTaskHead, utcnow
+from app.organization import WorkObservation, entity
+from app.organization_models import OrganizationWorkLink
 from app.shared_skill_models import SharedSkill, SharedSkillRevision
 
 router = APIRouter(prefix="/api/team/skills", tags=["shared-skills"])
@@ -27,6 +29,7 @@ class SkillContentIn(BaseModel):
 class SkillCreateIn(SkillContentIn):
     project_id: str | None = Field(default=None, max_length=64)
     request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    accepted_work: WorkObservation | None = None
 
 
 class ActivateIn(BaseModel):
@@ -113,7 +116,10 @@ def create(payload: SkillCreateIn, response: Response, db: DbSession, actor: Act
         require_project_access(db, actor, payload.project_id, "work.create")
     db.execute(update(Space).where(Space.space_id == actor.space_id).values(name=Space.name))
     key = "skill-create:" + sha256((actor.actor_id + ":" + payload.request_key).encode()).hexdigest()
-    digest = sha256(dumps_json(payload.model_dump()).encode()).hexdigest()
+    data = payload.model_dump()
+    if payload.accepted_work is None:
+        data.pop("accepted_work")
+    digest = sha256(dumps_json(data).encode()).hexdigest()
     previous = db.scalar(select(WorkMutationReceipt).where(WorkMutationReceipt.space_id == actor.space_id, WorkMutationReceipt.mutation_id == key))
     if previous:
         if previous.actor_id != actor.actor_id or previous.operation != "skill.create" or previous.request_sha256 != digest:
@@ -121,10 +127,24 @@ def create(payload: SkillCreateIn, response: Response, db: DbSession, actor: Act
         return output(readable(db, actor, loads_json(previous.response_json, {})["skill_id"], allow_archived=True))
     if db.scalar(select(func.count()).select_from(SharedSkill).where(SharedSkill.space_id == actor.space_id)) >= 500:
         service.fail("SHARED_SKILL_LIMIT", "当前空间已达到技能数量上限。")
+    content = payload.content
+    if payload.accepted_work:
+        source = payload.accepted_work
+        head = db.get(WorkTaskHead, source.task_head_id, populate_existing=True)
+        link = db.scalar(select(OrganizationWorkLink).where(OrganizationWorkLink.space_id == actor.space_id,
+            OrganizationWorkLink.task_head_id == source.task_head_id, OrganizationWorkLink.superseded_by.is_(None)))
+        if (not head or not link or head.space_id != actor.space_id or head.project_id != payload.project_id
+                or head.review_state != "accepted" or (head.version, head.projection_revision, head.current_run_id) != (
+                    source.version, source.projection_revision, source.run_id)):
+            service.fail("SHARED_SKILL_SOURCE_CHANGED", "请刷新并选择当前已验收的工作。")
+        objective = entity(db, actor, "objective", link.objective_id)
+        if objective.content_version != link.objective_version:
+            service.fail("SHARED_SKILL_SOURCE_CHANGED", "目标已更新，请先复验成果。")
+        content += f"\n\n---\n验收来源 {head.task_head_id} · 运行 {head.current_run_id or '—'} · 版本 {head.version}"
     row = SharedSkill(space_id=actor.space_id, project_id=payload.project_id, name=payload.name.strip(), created_by=actor.actor_id)
     db.add(row); db.flush()
-    db.add(SharedSkillRevision(skill_id=row.skill_id, revision=1, content=payload.content,
-        sha256=sha256(payload.content.encode()).hexdigest(), created_by=actor.actor_id))
+    db.add(SharedSkillRevision(skill_id=row.skill_id, revision=1, content=content,
+        sha256=sha256(content.encode()).hexdigest(), created_by=actor.actor_id))
     body = dumps_json({"skill_id": row.skill_id})
     db.add(WorkMutationReceipt(space_id=actor.space_id, mutation_id=key, actor_class="user", actor_id=actor.actor_id,
         operation="skill.create", request_sha256=digest, response_json=body, response_bytes=len(body.encode()), http_status=200,

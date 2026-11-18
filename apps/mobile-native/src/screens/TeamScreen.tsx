@@ -2,13 +2,19 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { MobileApi, NativeSharedSession, NativeSharedSessionItem, NativeSharedSessionPage, NativeSharedSessions, NativeTeamObjective, NativeTeamOverview, NativeUser } from '../api/mobileApi';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
+import { parseApiDate } from './resourcePresentation';
 
-type TeamApi = Pick<MobileApi, 'getSettings' | 'getTeamOverview' | 'getTeamSessions' | 'getTeamSessionPage' | 'acceptTeamAssignment'>;
+type TeamApi = Pick<MobileApi, 'getSettings' | 'getTeamOverview' | 'getTeamObjective' | 'getTeamEvidence' | 'getTeamSessions' | 'getTeamSessionPage' | 'acceptTeamAssignment'>;
 type ErrorHandler = (error: unknown) => void;
+const workLabels: Record<string, string> = {
+  not_started: '尚未开始', queued: '排队中', running: '执行中', succeeded: '执行完成',
+  failed: '执行失败', blocked: '受阻', cancelled: '已取消', accepted: '已验收',
+  pending: '待验收', rejected: '需要返工', not_requested: '尚未验收',
+};
 
-function Action({ title, onPress, disabled = false }: { title: string; onPress(): void; disabled?: boolean }) {
+function Action({ title, label = title, onPress, disabled = false }: { title: string; label?: string; onPress(): void; disabled?: boolean }) {
   const styles = useStyles();
-  return <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={disabled} onPress={onPress} style={({ pressed }) => [styles.button, (disabled || pressed) && styles.dim]}><Text style={styles.buttonText}>{title}</Text></Pressable>;
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress} style={({ pressed }) => [styles.button, (disabled || pressed) && styles.dim]}><Text style={styles.buttonText}>{title}</Text></Pressable>;
 }
 
 // Abort both navigation races and stale background requests. Every read is reauthorized by the API.
@@ -98,7 +104,9 @@ export function TeamScreen({ api, user, csrfToken, onRequestError }: { api: Team
     }
   }
 
-  if (selected) return <ObjectiveSessions key={selected.id} api={api} objective={selected} onBack={() => setObjective(null)} onRequestError={onRequestError} />;
+  if (selected && data) return <ObjectiveSessions key={selected.id} api={api} objective={selected} members={data.members}
+    user={user} accepting={accepting} mutationError={mutationError} onAccept={accept}
+    onBack={() => { setMutationError(''); setObjective(null); }} onRequestError={onRequestError} />;
   return <ScrollView contentContainerStyle={styles.content}>
     <View style={styles.heading}><Text style={styles.title}>团队</Text><Action title="刷新团队" disabled={resource.busy || accepting} onPress={() => void resource.refresh()} /></View>
     {resource.busy && !data ? <ActivityIndicator color={colors.accent} /> : null}
@@ -127,7 +135,11 @@ export function TeamScreen({ api, user, csrfToken, onRequestError }: { api: Team
   </ScrollView>;
 }
 
-function ObjectiveSessions({ api, objective, onBack, onRequestError }: { api: TeamApi; objective: NativeTeamObjective; onBack(): void; onRequestError?: ErrorHandler }) {
+function ObjectiveSessions({ api, objective, members, user, accepting, mutationError, onAccept, onBack, onRequestError }: {
+  api: TeamApi; objective: NativeTeamObjective; members: NativeTeamOverview['members']; user: NativeUser;
+  accepting: boolean; mutationError: string; onAccept(id: string, version: number): Promise<void>;
+  onBack(): void; onRequestError?: ErrorHandler;
+}) {
   const styles = useStyles();
   const [selected, setSelected] = useState<NativeSharedSession | null>(null);
   const [cursors, setCursors] = useState([-1]);
@@ -145,7 +157,10 @@ function ObjectiveSessions({ api, objective, onBack, onRequestError }: { api: Te
   const page = resource.data?.page;
   const header = <View style={styles.content}>
     <Action title="返回共同目标" onPress={onBack} />
-    <Text style={styles.title}>{objective.title}</Text><Text selectable style={styles.body}>{objective.description}</Text>
+    <Text style={styles.title}>{objective.title}</Text>
+    <ObjectiveHandoff api={api} objectiveId={objective.id} members={members} user={user} accepting={accepting}
+      mutationError={mutationError} onAccept={onAccept} onRequestError={onRequestError} />
+    <Text selectable style={styles.body}>{objective.description}</Text>
     {objective.criteria.map((criterion, index) => <Text selectable key={index} style={styles.body}>· {criterion}</Text>)}
     <View style={styles.heading}><Text style={styles.section}>任务会话</Text><Action title="刷新共享会话" disabled={resource.busy} onPress={() => void resource.refresh()} /></View>
     <Text style={styles.hint}>查看成员已共享的完整记录，包括工具输入输出。内容按页加载，刷新可查看新进展。</Text>
@@ -154,7 +169,11 @@ function ObjectiveSessions({ api, objective, onBack, onRequestError }: { api: Te
     {overview && !overview.enabled ? <Text style={styles.hint}>此目标的全透明模式已关闭。</Text> : null}
     {overview?.enabled ? <>
       {!overview.sessions.some((item) => item.shared) ? <Text style={styles.hint}>暂无已共享的任务会话。</Text> : null}
-      {overview.sessions.filter((item) => item.shared).map((item) => <Action key={`${item.kind}:${item.id}`} title={`查看完整会话 ${item.title || '任务会话'}`} onPress={() => { setSelected(item); setCursors([-1]); }} />)}
+      {overview.sessions.filter((item) => item.shared).map((item) => <View key={`${item.kind}:${item.id}`} style={styles.assignment}>
+        <Text style={styles.subtitle}>{item.title || '任务会话'}</Text>
+        <Text style={styles.hint}>{item.automatic ? '自动共享' : '已共享'}</Text>
+        <Action title="查看完整会话" label={`查看完整会话 ${item.title || '任务会话'}`} onPress={() => { setSelected(item); setCursors([-1]); }} />
+      </View>)}
     </> : null}
     {page && selected ? <Text style={styles.subtitle}>{selected.title} · 第 {cursors.length} 页</Text> : null}
   </View>;
@@ -163,6 +182,77 @@ function ObjectiveSessions({ api, objective, onBack, onRequestError }: { api: Te
     {cursors.length > 1 ? <Action title="上一页记录" disabled={resource.busy} onPress={() => setCursors((old) => old.slice(0, -1))} /> : null}
     {page.has_more ? <Action title="下一页记录" disabled={resource.busy} onPress={() => setCursors((old) => [...old, page.next_after])} /> : <Text style={styles.hint}>已到当前记录末尾。</Text>}
   </View> : null} />;
+}
+
+function ObjectiveHandoff({ api, objectiveId, members, user, accepting, mutationError, onAccept, onRequestError }: {
+  api: TeamApi; objectiveId: string; members: NativeTeamOverview['members']; user: NativeUser;
+  accepting: boolean; mutationError: string; onAccept(id: string, version: number): Promise<void>;
+  onRequestError?: ErrorHandler;
+}) {
+  const styles = useStyles();
+  const load = useCallback((signal: AbortSignal) => api.getTeamObjective(objectiveId, signal), [api, objectiveId]);
+  const resource = useTeamRead(load, onRequestError);
+  const [openDecision, setOpenDecision] = useState<string | null>(null);
+  const [openEvidence, setOpenEvidence] = useState<string | null>(null);
+  const detail = resource.data;
+  const handoff = detail?.handoff;
+  const member = (id: string) => members.find((item) => item.user_id === id)?.label ?? '成员已离开';
+  if (!handoff || !detail) {
+    return resource.error ? <View style={styles.card}>
+      <Text accessibilityRole="alert" style={styles.error}>{resource.error}</Text>
+      <Action title="重新读取任务接手" onPress={() => void resource.refresh()} />
+    </View> : resource.busy ? <Text style={styles.hint}>正在读取任务接手…</Text> : null;
+  }
+  const decision = handoff.decision;
+  const work = detail.work.filter((item) => !item.superseded_by && item.objective_version === detail.content_version);
+  return <View style={styles.card}>
+    <Text style={styles.subtitle}>任务接手</Text>
+    <Text style={styles.hint}>最近正式决定</Text>
+    {decision ? <>
+      <Text selectable numberOfLines={openDecision === decision.id ? undefined : 3} style={styles.body}>{decision.note}</Text>
+      {openDecision === decision.id ? <Text style={styles.hint}>{member(decision.created_by)} · {parseApiDate(decision.created_at)?.toLocaleString() ?? ''}</Text> : null}
+      <Action title={openDecision === decision.id ? '收起决定原文' : '查看决定原文'}
+        onPress={() => setOpenDecision(openDecision === decision.id ? null : decision.id)} />
+    </> : <Text style={styles.hint}>当前目标版本尚无正式决定。</Text>}
+    {mutationError ? <Text accessibilityRole="alert" style={styles.error}>{mutationError}</Text> : null}
+    {!handoff.responsibilities.length ? <Text style={styles.hint}>关联工作后，此处显示相应负责人和交接。</Text> : null}
+    {handoff.responsibilities.map((item) => {
+      const owner = item.assignments.find((assignment) => assignment.state === 'active');
+      const incoming = item.assignments.find((assignment) => assignment.state === 'pending');
+      const checkpoint = (incoming ?? owner)?.checkpoint;
+      return <View key={item.id} style={styles.assignment}>
+        <Text style={styles.subtitle}>{item.title}</Text>
+        <Text style={styles.body}>当前负责人 · {owner ? member(owner.user_id) : '待确认'}</Text>
+        {incoming ? <Text style={styles.body}>等待接手 · {member(incoming.user_id)}</Text> : null}
+        {checkpoint?.trim() ? <Text selectable style={styles.body}>交接说明 · {checkpoint}</Text> : null}
+        {incoming?.user_id === user.id && user.role !== 'viewer' ? <Action title={`确认接手 ${item.title}`}
+          disabled={accepting || resource.busy} onPress={() => {
+            void onAccept(incoming.id, item.version).then(() => resource.refresh());
+          }} /> : null}
+      </View>;
+    })}
+    {work.map((item) => <View key={item.task_head_id} style={styles.assignment}>
+      <Text style={styles.subtitle}>{item.title || '关联工作'}</Text>
+      <Text style={styles.hint}>{[workLabels[item.execution_state], workLabels[item.review_state]].filter(Boolean).join(' · ') || '等待进展'}</Text>
+      {item.blocked_reason ? <Text style={styles.hint}>{item.blocked_reason === 'ORGANIZATION_DEPENDENCY_WAIT'
+        ? '等待依赖工作完成验收。' : '请检查目标、职责和运行授权。'}</Text> : null}
+      {item.evidence?.length ? <Text style={styles.hint}>本轮证据</Text> : null}
+      {item.evidence?.map((evidence, index) => <View key={evidence.id} style={styles.assignment}>
+        <Action title={openEvidence === evidence.id ? '收起证据' : `查看证据 ${index + 1}`}
+          onPress={() => setOpenEvidence(openEvidence === evidence.id ? null : evidence.id)} />
+        {openEvidence === evidence.id ? <HandoffEvidence api={api} taskId={item.task_head_id} evidenceId={evidence.id} /> : null}
+      </View>)}
+    </View>)}
+  </View>;
+}
+
+function HandoffEvidence({ api, taskId, evidenceId }: { api: TeamApi; taskId: string; evidenceId: string }) {
+  const styles = useStyles();
+  const load = useCallback((signal: AbortSignal) => api.getTeamEvidence(taskId, evidenceId, signal), [api, taskId, evidenceId]);
+  const resource = useTeamRead(load);
+  if (resource.error) return <Text accessibilityRole="alert" style={styles.error}>{resource.error}</Text>;
+  return resource.data ? <Text selectable style={styles.body}>{resource.data.content_markdown}</Text>
+    : <Text style={styles.hint}>正在读取证据…</Text>;
 }
 
 const SessionRecord = memo(function SessionRecord({ item }: { item: NativeSharedSessionItem }) {

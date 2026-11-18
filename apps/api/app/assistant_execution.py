@@ -42,6 +42,8 @@ def validate_job(db, job):
     actor = load_delegated_actor(db, thread.space_id, thread.actor_id)
     if turn.status != "processing" or run.deadline <= utcnow() or not service.references_accessible(db, actor, turn.turn_id):
         service.fail("ASSISTANT_INFERENCE_STALE", "本轮已停止或来源权限已改变。")
+    from app.assistant_work import scope
+    scope(db, actor, turn.turn_id)
     return actor
 
 
@@ -54,7 +56,7 @@ def queue_round(db, actor, turn, run):
         backend=route["backend"], created_by=actor.actor_id, namespace=turn.turn_id, payload_json=dumps_json({
             "schema": "assistant-inference.v1", "turn_id": turn.turn_id, "round": run.round_number,
             "messages": loads_json(run.messages_json, []), "model": route.get("model", ""),
-            "tools": assistant_provider.TOOLS if run.round_number < 4 and run.tool_count < 8 else [],
+            "tools": assistant_provider.TOOLS if not route.get("followup_only") and run.round_number < 4 and run.tool_count < 8 else [],
             "timeout_seconds": 180, "billing_source": "existing_subscription"}))
     db.add(job)
     db.flush()
@@ -65,9 +67,9 @@ def queue_round(db, actor, turn, run):
     run.updated_at = utcnow()
 
 
-def start(db, actor, thread_id, turn_id, token, route):
+def start(db, actor, thread_id, turn_id, token, route, *, commit=True):
     # _messages checks the source epochs and builds authorized context only.
-    messages = service._messages(db, actor, thread_id, turn_id, token)
+    messages = service._messages(db, actor, thread_id, turn_id, token, commit=commit)
     turn = service._lock_turn(db, actor, thread_id, turn_id, token)
     run = db.get(AssistantExecution, turn_id)
     if run:
@@ -76,7 +78,8 @@ def start(db, actor, thread_id, turn_id, token, route):
         run.deadline = utcnow() + timedelta(minutes=15)
         job = db.scalar(select(Job).where(Job.job_id == run.job_id, Job.space_id == actor.space_id))
         if job and job.status in {"queued", "running", "succeeded"}:
-            db.commit()
+            if commit:
+                db.commit()
             return
         run.deadline = utcnow() + timedelta(minutes=15)
     else:
@@ -84,7 +87,8 @@ def start(db, actor, thread_id, turn_id, token, route):
             round_number=0, tool_count=0, deadline=utcnow() + timedelta(minutes=15))
         db.add(run)
     queue_round(db, actor, turn, run)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def advance(db, turn_id):
@@ -176,7 +180,7 @@ def consume_result(db, turn, run):
         turn.answer, turn.status, turn.error = message["content"], "completed", None
         turn.updated_at = run.updated_at = utcnow()
         return
-    if run.round_number >= 4 or run.tool_count + len(calls) > 8:
+    if loads_json(run.route_json, {}).get("followup_only") or run.round_number >= 4 or run.tool_count + len(calls) > 8:
         service.fail("ASSISTANT_TOOL_LIMIT", "本轮步骤较多，请根据已返回的结果继续提问。")
     messages = loads_json(run.messages_json, [])
     messages.append(message)

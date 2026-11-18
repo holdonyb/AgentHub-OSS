@@ -45,12 +45,17 @@ function stored(key: string): { threadId: string; pending?: Pending } | null {
 }
 
 export function AssistantPanel(props: Props) {
-  return <AssistantConversation key={`${props.userId}:${props.spaceId}:${props.workRequest?.objective_id ?? 'personal'}`} {...props} />;
+  return <AssistantConversation key={`${props.userId}:${props.spaceId}:${assistantScopeKey(props.workRequest)}`} {...props} />;
+}
+
+function assistantScopeKey(work?: AssistantWorkScope | null) {
+  if (work?.file_read_only) return `remote:${work.project_ids[0]}`;
+  return work?.objective_id ? `organization:${work.objective_id}` : 'personal';
 }
 
 function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readingRequest, workRequest, sessions, canDispatch = true, onClose, onOpenSession, onOpenWork, onPrivacy }: Props) {
   const t = (zh: string, en: string) => pickLocale(locale, zh, en);
-  const storageKey = assistantStorageKey(userId, spaceId) + (workRequest?.objective_id ? `:organization:${workRequest.objective_id}` : '');
+  const storageKey = assistantStorageKey(userId, spaceId) + (workRequest?.objective_id || workRequest?.file_read_only ? `:${assistantScopeKey(workRequest)}` : '');
   const saved = useRef(stored(storageKey));
   const [threads, setThreads] = useState<AssistantThread[]>([]);
   const [threadId, setThreadId] = useState(saved.current?.threadId ?? '');
@@ -140,7 +145,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     const turn = request && next.turns.find((item) => item.request_key === request.input.request_key);
     if (turn?.status === 'completed' || turn?.status === 'cancelled') {
       pendingRef.current = null; setPending(null); remember(next.thread_id, null);
-      setDraft((current) => ({ ...current, text: '', allow: false, work: current.work?.objective_id ? current.work : undefined }));
+      setDraft((current) => ({ ...current, text: '', allow: false, work: current.work?.objective_id || current.work?.file_read_only ? current.work : undefined }));
       setError('');
     } else if (turn?.status === 'failed') {
       setError(turn.error || (locale === 'en-US' ? 'The assistant could not finish. You can retry this request.' : '这次回答未完成，可以重试原请求。'));
@@ -191,7 +196,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     const controller = new AbortController();
     void apiGet<{ threads: AssistantThread[]; provider_ready: boolean }>(base, { ...options, signal: controller.signal }).then((result) => {
       if (controller.signal.aborted) return;
-      const availableThreads = workRequest?.objective_id ? result.threads.filter((item) => item.thread_id === activeId.current) : result.threads;
+      const availableThreads = (workRequest?.objective_id || workRequest?.file_read_only) ? result.threads.filter((item) => item.thread_id === activeId.current) : result.threads;
       setThreads(availableThreads); setProviderReady(result.provider_ready);
       const selected = availableThreads.some((item) => item.thread_id === activeId.current) ? activeId.current : availableThreads[0]?.thread_id ?? '';
       if (saved.current?.pending && saved.current.pending.threadId !== selected) { setPending(null); pendingRef.current = null; }
@@ -371,11 +376,13 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
 
   const jobLabel = (status: string) => ({ queued: t('已排队', 'Queued'), pending: t('等待执行', 'Pending'), leased: t('已领取', 'Claimed'), delivered: t('已送达，等待结果', 'Delivered, awaiting result'), running: t('执行中', 'Running'), succeeded: t('执行完成', 'Completed'), completed: t('执行完成', 'Completed'), failed: t('执行失败', 'Failed'), canceled: t('已取消', 'Canceled'), cancelled: t('已取消', 'Canceled') }[status] ?? t('状态待确认', 'Status unavailable'));
   const recoverableFailed = Boolean(pending && detail?.turns.some((turn) => turn.request_key === pending.input.request_key && turn.status === 'failed'));
+  const fileReading = workRequest?.file_read_only === true;
 
   return <div className="assistant-backdrop" hidden={!open}>
     <section ref={dialog} className={`assistant-panel ${reading ? 'has-reading' : ''} ${configOpen ? 'config-open' : ''}`} role="dialog" aria-modal="true" data-dialog-focus="local" aria-label={t('AgentHub 管家', 'AgentHub assistant')} tabIndex={-1} onKeyDown={handleKey}>
       <header className="assistant-header">
-        <div><Bot size={21} /><strong>{t('管家', 'Assistant')}</strong><span>{t('找任务 · 读文章 · 跟进结果', 'Tasks · Reading · Results')}</span></div>
+        <div><Bot size={21} /><strong>{fileReading ? t('项目文件 · 只读', 'Project files · Read-only') : t('管家', 'Assistant')}</strong>
+          {!fileReading ? <span>{t('找任务 · 读文章 · 跟进结果', 'Tasks · Reading · Results')}</span> : null}</div>
         <button type="button" className="icon-button" aria-label={t('关闭管家', 'Close assistant')} onClick={onClose}><X size={19} /></button>
       </header>
       <div className="assistant-toolbar">
@@ -385,12 +392,12 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
           {threads.map((thread) => <option key={thread.thread_id} value={thread.thread_id}>{thread.title || t('新对话', 'New conversation')}</option>)}
         </select>
         <button type="button" onClick={() => void createThread()} disabled={locked || loading || denied}><Plus size={15} />{t('新对话', 'New')}</button>
-        <button type="button" onClick={() => setImporting((value) => !value)} disabled={locked || denied || Boolean(workRequest?.objective_id)}><BookOpen size={15} />{t('粘贴文章', 'Paste article')}</button>
+        {!fileReading ? <button type="button" onClick={() => setImporting((value) => !value)} disabled={locked || denied || Boolean(workRequest?.objective_id)}><BookOpen size={15} />{t('粘贴文章', 'Paste article')}</button> : null}
         <button type="button" onClick={onPrivacy}>{t('隐私设置', 'Privacy')}</button>
-        <button type="button" disabled={locked || loading || denied || Boolean(workRequest?.objective_id)} onClick={() => { void (async () => { if (threadId || await createThread()) setConfigOpen(true); })(); }}>{detail?.companion?.name || t('管家设置', 'Companion settings')}</button>
+        {!fileReading ? <button type="button" disabled={locked || loading || denied || Boolean(workRequest?.objective_id)} onClick={() => { void (async () => { if (threadId || await createThread()) setConfigOpen(true); })(); }}>{detail?.companion?.name || t('管家设置', 'Companion settings')}</button> : null}
       </div>
       {configOpen && threadId && !denied ? <CompanionSettings key={threadId} threadId={threadId} spaceId={spaceId} csrfToken={csrfToken} locale={locale} companion={detail?.companion} runtime={runtime} onClose={() => setConfigOpen(false)} onSaved={(profile) => { setConfigOpen(false); setRuntime(profile?.runtime ?? null); void refresh(); }} /> : null}
-      <div className="assistant-toolbar"><label>{t('管家模型来源', 'Assistant model source')}<select aria-label={t('管家模型来源', 'Assistant model source')} disabled={locked || denied} value={runtime ? `${runtime.worker_id}:${runtime.backend}` : 'api'} onChange={(event) => {
+      <div className={fileReading ? 'assistant-toolbar assistant-file-source' : 'assistant-toolbar'}><label>{t('管家模型来源', 'Assistant model source')}<select aria-label={t('管家模型来源', 'Assistant model source')} disabled={locked || denied} value={runtime ? `${runtime.worker_id}:${runtime.backend}` : 'api'} onChange={(event) => {
         const selected = runtimes.find((item) => `${item.worker_id}:${item.backend}` === event.target.value);
         setRuntime(selected ? { worker_id: selected.worker_id, backend: selected.backend } : null);
       }}><option value="api">{t('服务器 API / 网关', 'Server API / gateway')}{!providerReady ? t(' · 未配置', ' · Not configured') : ''}</option>{runtimes.map((item) => <option key={`${item.worker_id}:${item.backend}`} value={`${item.worker_id}:${item.backend}`} disabled={!item.supported}>{item.worker_name} · {item.backend} · {t('已有订阅', 'Existing subscription')}{!item.supported ? t(' · 需要更新', ' · Update required') : item.status !== 'online' ? t(' · 离线', ' · Offline') : ''}</option>)}</select></label><small>{runtime ? t('使用此电脑原生登录的订阅；费用未知。', 'Uses the native subscription on this computer; cost unknown.') : t('使用服务器配置的模型服务；费用未知。', 'Uses the server model service; cost unknown.')}</small></div>
@@ -418,7 +425,16 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         <section className="assistant-chat" aria-label={t('管家问答', 'Assistant conversation')}>
           <div className="assistant-messages" ref={conversation} onScroll={() => { const node = conversation.current; if (node) stickToEnd.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80; }} aria-busy={loading || sending || processing}>
             {loading ? <p className="empty">{t('正在恢复对话…', 'Restoring conversation…')}</p> : null}
-            {!loading && !detail?.turns.length && !denied ? <div className="assistant-empty"><Bot size={30} /><h2>{t('今天想推进什么？', 'What would you like to move forward?')}</h2><p>{t('可以问任务进展，也可以打开文章，边读边聊。', 'Ask about a task, or open an article and discuss it as you read.')}</p><button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, text: t('帮我看看当前有哪些任务在进行。', 'Which tasks are in progress?') }))}>{t('看看任务进展', 'Check task progress')}</button></div> : null}
+            {!loading && !detail?.turns.length && !denied ? <div className="assistant-empty"><Bot size={30} />
+              {fileReading ? <>
+                <h2>{t('读取项目文件', 'Read a project file')}</h2>
+                <p>{t('输入项目内的相对路径，例如 README.md。', 'Enter a path relative to the project, such as README.md.')}</p>
+              </> : <>
+                <h2>{t('今天想推进什么？', 'What would you like to move forward?')}</h2>
+                <p>{t('可以问任务进展，也可以打开文章，边读边聊。', 'Ask about a task, or open an article and discuss it as you read.')}</p>
+                <button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, text: t('帮我看看当前有哪些任务在进行。', 'Which tasks are in progress?') }))}>{t('看看任务进展', 'Check task progress')}</button>
+              </>}
+            </div> : null}
             {detail?.turns.map((turn) => <article className="assistant-turn" key={turn.turn_id}>
               <div className="assistant-user-message"><strong>{t('你', 'You')}</strong><p>{turn.text}</p>{turn.reading ? <button type="button" className="assistant-source" disabled={locked} onClick={() => showSource(turn.reading!)}><BookOpen size={13} />{turn.reading.title}{turn.reading.selection ? ` · ${turn.reading.selection.slice(0, 60)}` : ''}</button> : null}</div>
               <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : turn.answer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderAssistantMarkdown(turn.answer) }} /> : turn.status !== 'processing' ? <p>{t('这次回答未完成。', 'This response did not complete.')}</p> : !turn.inference ? <p role="status">{turn.api_progress?.stage === 'calling' ? t('模型正在回答…', 'The model is responding…') : t('已收到，等待开始推理。', 'Received. Waiting to start inference.')}</p> : null}
@@ -438,11 +454,11 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         </section>
       </div>
       <form className="assistant-composer" onSubmit={(event) => void send(event)}>
-        {workAvailable || draft.work ? <ProjectDispatch spaceId={spaceId} locale={locale} disabled={locked || denied || !canDispatch} value={draft.work} authorityCeiling={workRequest?.authority} onChange={(work) => setDraft((current) => ({ ...current, work }))} /> : null}
+        {draft.work?.file_read_only ? <p role="status">{t('本轮只读云端项目文件', 'This request can only read files from the selected cloud project')}</p> : workAvailable || draft.work ? <ProjectDispatch spaceId={spaceId} locale={locale} disabled={locked || denied || !canDispatch} value={draft.work} authorityCeiling={workRequest?.authority} onChange={(work) => setDraft((current) => ({ ...current, work }))} /> : null}
         {error ? <div className="assistant-error" role="alert"><span>{error}</span>{pending && !processing && !denied ? <button type="button" disabled={sending} onClick={() => void refresh()}>{t('核对结果', 'Check result')}</button> : null}{recoverableFailed ? <button type="button" disabled={sending} onClick={abandonFailed}>{t('修改后重发', 'Edit request')}</button> : null}</div> : null}
         {reading ? <div className="assistant-quote"><button type="button" onClick={() => showSource(reading)}><BookOpen size={14} /><span><strong>{reading.title}</strong><small>{reading.selection || t('引用当前文章', 'Using this article')}</small></span></button><button type="button" disabled={locked} aria-label={t('移除引用', 'Remove reference')} onClick={() => setDraft((current) => ({ ...current, reading: null }))}><X size={15} /></button>{reading.selection ? <button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, reading: current.reading ? { ...current.reading, selection: undefined, anchor: undefined } : null }))}>{t('改用全文', 'Whole article')}</button> : null}</div> : null}
-        {!workRequest?.objective_id ? <div className="assistant-target"><label>{t('目标任务', 'Target task')}<select value={draft.target} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, target: event.target.value, allow: false }))}><option value="">{t('由管家查找', 'Let the assistant find it')}</option>{sessions.map((session) => <option key={session.session_id} value={session.session_id}>{session.display_title || session.title} · {session.worker_id}</option>)}</select></label><label><input type="checkbox" checked={draft.allow} disabled={!canDispatch || !draft.target || locked || denied} onChange={(event) => setDraft((current) => ({ ...current, allow: event.target.checked }))} />{t('允许本次向此任务发送指令', 'Allow this request to send instructions to this task')}</label></div> : null}
-        <div className="assistant-input-row"><textarea aria-label={t('给管家的消息', 'Message to assistant')} placeholder={reading ? t('问问这篇文章，或把建议交给任务…', 'Ask about this article, or send an idea to a task…') : t('找任务、问进展，或交代下一步…', 'Find a task, ask for progress, or plan the next step…')} rows={2} maxLength={8000} value={draft.text} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, text: event.target.value }))} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><button type="submit" disabled={loading || sending || processing || denied || !inferenceReady || (!pending && !draft.text.trim())}><Send size={17} />{sending || processing ? t('处理中', 'Working') : pending ? t('重试原请求', 'Retry request') : t('发送', 'Send')}</button></div>
+        {!workRequest?.objective_id && !workRequest?.file_read_only ? <div className="assistant-target"><label>{t('目标任务', 'Target task')}<select value={draft.target} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, target: event.target.value, allow: false }))}><option value="">{t('由管家查找', 'Let the assistant find it')}</option>{sessions.map((session) => <option key={session.session_id} value={session.session_id}>{session.display_title || session.title} · {session.worker_id}</option>)}</select></label><label><input type="checkbox" checked={draft.allow} disabled={!canDispatch || !draft.target || locked || denied} onChange={(event) => setDraft((current) => ({ ...current, allow: event.target.checked }))} />{t('允许本次向此任务发送指令', 'Allow this request to send instructions to this task')}</label></div> : null}
+        <div className="assistant-input-row"><textarea aria-label={t('给管家的消息', 'Message to assistant')} placeholder={fileReading ? t('例如，读取 README.md…', 'For example, read README.md…') : reading ? t('问问这篇文章，或把建议交给任务…', 'Ask about this article, or send an idea to a task…') : t('找任务、问进展，或交代下一步…', 'Find a task, ask for progress, or plan the next step…')} rows={2} maxLength={8000} value={draft.text} disabled={locked || denied} onChange={(event) => setDraft((current) => ({ ...current, text: event.target.value }))} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void send(); } }} /><button type="submit" disabled={loading || sending || processing || denied || !inferenceReady || (!pending && !draft.text.trim())}><Send size={17} />{sending || processing ? t('处理中', 'Working') : pending ? t('重试原请求', 'Retry request') : t('发送', 'Send')}</button></div>
         {mobileView === 'reading' && reading && detail?.turns.length ? <button className="assistant-show-answer" type="button" onClick={() => setMobileView('conversation')}><ChevronLeft size={13} />{t('查看管家回答', 'View assistant response')}</button> : null}
       </form>
     </section>

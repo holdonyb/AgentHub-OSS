@@ -38,6 +38,16 @@ function makeApi() {
   return {
     getSettings: jest.fn(async () => ({ features: { organization_enabled: true } })),
     getTeamOverview: jest.fn(async () => overview),
+    getTeamObjective: jest.fn(async () => ({
+      ...overview.objectives[0]!,
+      content_version: 1,
+      handoff: { decision: { id: 'decision', note: '支付回归通过后再定发布日期', created_by: 'owner', created_at: '2026-11-19T03:00:00' },
+        responsibilities: overview.responsibilities },
+      work: [{ task_head_id: 'work', responsibility_id: 'responsibility', title: '复验支付失败项', execution_state: 'failed',
+        review_state: 'not_requested', objective_version: 1, current_run_id: 'run', superseded_by: null,
+        evidence: [{ id: 'report', kind: 'report', captured_at: '2026-11-19T04:00:00' }] }],
+    })),
+    getTeamEvidence: jest.fn(async () => ({ content_markdown: '支付回归报告原文' })),
     getTeamSessions: jest.fn(async () => ({ enabled: true, sessions: [session] })),
     getTeamSessionPage: jest.fn(async () => ({ items: [{ seq: 0, item_type: 'tool_call', text: '原文'.repeat(6000), payload: { input: '完整输入', output: '完整输出' } }], has_more: true, next_after: 0 })),
     acceptTeamAssignment: jest.fn(async () => ({})),
@@ -81,6 +91,33 @@ it('clears displayed content when publication is revoked', async () => {
   await press(renderer, '刷新共享会话');
   expect(renderedText(renderer)).not.toContain('完整输出');
   expect(renderedText(renderer)).toContain('全透明模式已关闭');
+});
+
+it('lets the recipient read originals and accept from the objective, then clears evidence on revocation', async () => {
+  jest.useFakeTimers();
+  const api = makeApi();
+  const renderer = await render(api);
+  await press(renderer, '查看目标 共同发布');
+  expect(renderedText(renderer)).toContain('支付回归通过后再定发布日期');
+  expect(renderedText(renderer)).toContain('复验支付失败项');
+  await press(renderer, '查看决定原文');
+  expect(renderedText(renderer)).toContain('成员已离开');
+  await press(renderer, '查看证据 1');
+  expect(api.getTeamEvidence).toHaveBeenCalledWith('work', 'report', expect.anything());
+  expect(renderedText(renderer)).toContain('支付回归报告原文');
+  const detail = await api.getTeamObjective();
+  api.getTeamObjective.mockResolvedValue({ ...detail, handoff: { ...detail.handoff,
+    responsibilities: [{ ...overview.responsibilities[0]!, version: 5, assignments: [
+      { id: 'assignment', user_id: 'recipient', state: 'active', checkpoint: '继续复验' },
+    ] }],
+  } });
+  await press(renderer, '确认接手 发布验证');
+  expect(api.acceptTeamAssignment).toHaveBeenCalledWith('assignment', expect.objectContaining({ expected_version: 4 }), 'csrf');
+  expect(renderedText(renderer)).toMatch(/当前负责人 ·\s+接手人/);
+  api.getTeamObjective.mockRejectedValue(new Error('目标授权已撤销'));
+  await act(async () => { jest.advanceTimersByTime(10000); });
+  expect(renderedText(renderer)).toContain('目标授权已撤销');
+  expect(renderedText(renderer)).not.toContain('支付回归报告原文');
 });
 
 it('clears all session content on denied reads', async () => {

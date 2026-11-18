@@ -2236,7 +2236,7 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
         from app.organization_runtime import work_guard
         try:
-            work_guard(self.db, space_id, run.task_head_id, profile_id=command.profile_id)
+            work_guard(self.db, space_id, run.task_head_id, profile_id=command.profile_id, role=command.role)
         except HTTPException as error:
             raise OrchestrationServiceError(error.detail.get("code", "ORGANIZATION_AUTHORIZATION_CHANGED")) from error
         run_control = (
@@ -2616,7 +2616,7 @@ class WorkStepLeaseService:
                 continue
             from app.organization_runtime import work_guard
             try:
-                work_guard(self.db, space_id, run.task_head_id, profile_id=profile.profile_id)
+                work_guard(self.db, space_id, run.task_head_id, profile_id=profile.profile_id, role=role)
             except HTTPException as error:
                 reject(str(error.detail.get("code", "organization_unavailable")))
                 continue

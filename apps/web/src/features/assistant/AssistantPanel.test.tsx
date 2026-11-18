@@ -23,6 +23,14 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('assistant conversation', () => {
+  it('keeps the file-only conversation controls and copy within the file scope', async () => {
+    render(<AssistantPanel {...props} workRequest={{ project_ids: ['project-a'], authority: 'read_workspace', file_read_only: true }} />);
+    expect(await screen.findByRole('heading', { name: '读取项目文件' })).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText('例如，读取 README.md…')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '看看任务进展' })).toBeNull();
+    expect(screen.queryByLabelText('目标任务')).toBeNull();
+    expect(screen.getByText('本轮只读云端项目文件')).toBeInTheDocument();
+  });
   it('starts a separate organization conversation and retains its mandate across turns', async () => {
     const scope = { project_ids: ['project-a'], authority: 'read_workspace' as const, objective_id: 'objective-a', mandate_id: 'mandate-a' };
     api.apiGet.mockImplementation(async (url: string) => url.endsWith('/runtimes') ? { api_available: true, items: [], work_available: true }

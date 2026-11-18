@@ -23,6 +23,7 @@ class WorkScopeIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     project_ids: list[str] = Field(min_length=1, max_length=5)
     authority: Literal["read_workspace", "write_workspace"] = "read_workspace"
+    file_read_only: bool = False
     objective_id: str | None = Field(default=None, max_length=64)
     mandate_id: str | None = Field(default=None, max_length=64)
 
@@ -49,6 +50,12 @@ def grant(db, actor, project_id):
     return [_epoch(require_project_access(db, actor, project_id, action), action) for action in ("project.read", "work.create", "work.dispatch")]
 
 
+def file_grant(db, actor, project_id):
+    from app.remote_projects import authorization
+    require_project_access(db, actor, project_id, "project.read")
+    return authorization(db, actor, project_id, model=True)
+
+
 def pin_scope(db, actor, turn, value):
     from app.organization_models import OrganizationRevision
     binding = db.scalar(select(OrganizationRevision).where(OrganizationRevision.space_id == actor.space_id,
@@ -57,9 +64,20 @@ def pin_scope(db, actor, turn, value):
         service.fail("ASSISTANT_ORGANIZATION_SCOPE", "这段对话需要继续使用原组织目标的运行授权。", 403)
     if value is None:
         return
+    parsed = WorkScopeIn.model_validate(value)
+    if parsed.file_read_only:
+        if (parsed.authority != "read_workspace" or len(parsed.project_ids) != 1
+                or parsed.objective_id or parsed.mandate_id or loads_json(turn.target_json, {}) or turn.reading_json != "null"):
+            service.fail("ASSISTANT_FILE_SCOPE_INVALID", "只读会话只能选择一个云端项目。", 422)
+        project_id = parsed.project_ids[0]
+        service.add_reference(db, actor, turn.turn_id, "remote_project", project_id)
+        db.add(AssistantWorkScope(turn_id=turn.turn_id, context_json=dumps_json({
+            "projects": {project_id: file_grant(db, actor, project_id)},
+            "authority": "read_workspace", "file_read_only": True,
+        })))
+        return
     if not available(get_settings()):
         service.fail("ASSISTANT_WORK_UNAVAILABLE", "项目自动执行尚未启用，请先配置工作台和执行者。")
-    parsed = WorkScopeIn.model_validate(value)
     projects = {pid: grant(db, actor, pid) for pid in sorted(set(parsed.project_ids))}
     organization = None
     if parsed.objective_id or parsed.mandate_id:
@@ -105,8 +123,9 @@ def scope(db, actor, turn_id):
     if row is None:
         return None
     context = loads_json(row.context_json, {})
+    authorize = file_grant if context.get("file_read_only") else grant
     for project_id, previous in context.get("projects", {}).items():
-        if grant(db, actor, project_id) != previous:
+        if authorize(db, actor, project_id) != previous:
             service.fail("ASSISTANT_SOURCE_CHANGED", "项目执行权限已改变，请重新选择项目。")
     if context.get("organization"):
         from app.organization_runtime import mandate
@@ -116,6 +135,9 @@ def scope(db, actor, turn_id):
         objective = entity(db, actor, "objective", selected["objective_id"])
         if objective.content_version != selected["objective_content_version"]:
             service.fail("ASSISTANT_SOURCE_CHANGED", "组织目标已改变，请重新确认工作范围。", 403)
+        if context.get("followup"):
+            from app.organization_followup import validate_source
+            validate_source(db, actor, context["followup"])
     return context
 
 
@@ -165,7 +187,7 @@ def outputs(db, actor, turn_id):
 def create(db, actor, turn, args):
     context = scope(db, actor, turn.turn_id)
     value = WorkCreateIn.model_validate(args)
-    if not context or value.project_id not in context["projects"]:
+    if not context or context.get("file_read_only") or value.project_id not in context["projects"]:
         return {"status": "not_sent", "reason": "本次未授权向这个项目派发工作。"}
     if not available(get_settings()):
         service.fail("ASSISTANT_WORK_UNAVAILABLE", "项目自动执行暂不可用。")
