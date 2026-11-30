@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+pysqlite:///./agenthub.db"
     bootstrap_token: str | None = None
     worker_registration_token: str | None = None
+    inference_only_worker_ids: Annotated[frozenset[str], NoDecode] = frozenset()
     cookie_secure: bool = True
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:43073"])
     trusted_proxy_ips: Annotated[list[str], NoDecode] = Field(
@@ -157,6 +158,22 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_trusted_proxy_ips(cls, value: object) -> list[str] | object:
         return cls._normalize_string_list(value)
+
+    @field_validator("inference_only_worker_ids", mode="before")
+    @classmethod
+    def normalize_inference_only_worker_ids(cls, value: object) -> frozenset[str] | object:
+        if isinstance(value, (set, frozenset, tuple)):
+            return frozenset(str(item).strip() for item in value if str(item).strip())
+        normalized = cls._normalize_string_list(value)
+        if isinstance(normalized, list):
+            items: list[str] = []
+            for entry in normalized:
+                for part in str(entry).split(","):
+                    cleaned = part.strip().strip("'\"")
+                    if cleaned:
+                        items.append(cleaned)
+            return frozenset(items)
+        return normalized
 
     @staticmethod
     def _normalize_string_list(value: object) -> list[str] | object:

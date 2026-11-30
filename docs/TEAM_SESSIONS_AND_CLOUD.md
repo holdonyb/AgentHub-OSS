@@ -58,6 +58,30 @@ flowchart LR
 
 ## 运行行为修正
 
+### 团队专用推理节点
+
+每个获授权的执行身份使用一个独立的 Compose 项目和唯一 Worker ID。服务器用 `AGENTHUB_INFERENCE_ONLY_WORKER_IDS` 固定这些 ID（支持 JSON 数组或逗号分隔），例如 `["team-codex-a", "team-claude-b"]`。专用推理节点首次注册时仅向创建者默认授予查看与管理权限（不自动授予「调用模型」或执行/文件权限），由管理员在机器授权面板为对应成员显式授予「调用模型」。项目的文件授权、模型可读许可和 WebCodex 成员名单仍按实际项目设置。
+
+使用 `deploy/docker-compose.inference.yml`。每个实例的环境配置填写 `AGENTHUB_API_URL`、`AGENTHUB_WORKER_ID`、`AGENTHUB_INFERENCE_ONLY_BACKEND` 与 `AGENTHUB_INFERENCE_CLI_VERSION`。从仓库根目录执行以下命令，两个实例分别使用不同的项目名和环境文件。
+
+```sh
+docker compose --env-file ./team-codex-a.env -f deploy/docker-compose.inference.yml -p team-codex-a build
+```
+
+首次运行前，为该 Worker 建立单独的注册授权。以一次性注册令牌文件执行 `docker compose run --rm`，把文件只读挂载到 `/run/secrets/worker-enrollment`，设置 `AGENTHUB_ENROLLMENT_TOKEN_FILE=/run/secrets/worker-enrollment`，并传 `--once` 完成注册。文件须能被容器 UID 10001 读取。成功后移除临时令牌文件，Worker 身份保存在该 Compose 项目的 `worker-state` 卷中。执行身份的所有人通过同一 Compose 项目内的官方 CLI 登录流程完成认证。恢复常驻用同一组参数运行 `up -d worker`。
+
+容器只暴露所选后端，使用独立的身份卷、本地任务临时目录和 Worker 状态卷。进程以非 root 用户运行，根文件系统只读，CPU、内存和进程数由 Compose 设定。并发上限由该实例的 `AGENTHUB_WORKER_MAX_CONCURRENT_JOBS` 配置。推理过程的工具由 AgentHub 在服务端校验和执行。选择「专用推理」的节点只能领取确切指派给它的推理任务，Worker 会独立重复校验任务种类、后端、Worker ID、会话和工作目录。
+
+Codex 节点在注册和心跳之前，用临时目录探测 CLI 的只读沙箱。探测失败时启动终止。现有 GCP 的默认 Docker 安全配置拒绝 Codex 0.167.0 所需的 bubblewrap 命名空间，容器只读沙箱兼容性须先验收。现有 GCP 可使用 [专用 systemd 服务模板](../deploy/systemd/agenthub-inference-worker.service.template)。临时验证中，两个非特权系统身份都通过了 Codex 沙箱探测和写入拒绝测试，也无法读取彼此的状态。
+
+使用 systemd 时，为每个 Worker 创建独立的非特权系统用户和服务文件，替换模板中的 Worker ID、用户、后端、项目路径、Python 路径、CLI 目录和环境文件。代码、虚拟环境和 CLI 由管理员安装到服务可读的只读路径（例如 `/opt`）。管理员可在启动前为该用户建立权限为 `0700` 的 `/var/lib/agenthub-inference-<Worker ID>`。登录时使用该服务用户，并设置 `HOME` 为此目录。服务的环境文件设置 `AGENTHUB_API_URL` 和连接模式。首次注册如需一次性令牌，可通过 `AGENTHUB_ENROLLMENT_TOKEN_FILE` 指定目录内的私有文件，注册成功后移除文件。每个节点有独立的登录和 Worker 状态，宿主管理员负责主机账户、网络和更新。
+
+内部可控的部分包括成员和项目授权、运行身份和文件隔离、并发、操作回执以及撤权。队列和执行租约检查原授权版本，撤权后重新授予权限也需要重新提交。已经发给厂商的输入和已消耗的厂商额度不受撤权追溯影响。厂商决定某个订阅或凭据可以由谁使用，也负责登录有效期、套餐可用模型、配额、限流和风控。团队用获准的独立席位或组织凭据登记对应执行身份。已有订阅推理的登录或额度错误报告给发起人，保留该轮回执。支付与外部计费由团队单独管理。
+
+停止一个节点可使用同样的 Compose 项目名执行 `stop worker`。临时测试完成后可对测试项目使用 `down -v` 回收卷。生产卷包含登录与 Worker 身份。需要移除时，先在服务端撤权并按厂商流程注销，确认此身份不再使用后再回收卷。
+
+### 目标与执行状态
+
 目标标题、优先级和执行预算修改仍递增编辑版本，但不改变任务内容版本。说明、验收条件或项目范围改变才要求重新确认已有工作。暂停和取消仍即时生效。
 
 执行失败本身进入“结果待核实”，保留原任务，不自动重新执行。明确审查不通过或成员返工决定才进入有次数上限的修复流程。这样网络／登录／租约错误不会被误当成内容缺陷。

@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, load_only
 
+from app.core.config import get_settings
 from app.core.deps import Actor, ROLE_RANK
 from app.core.json import dumps_json, loads_json
 from app.models import (
@@ -25,9 +26,11 @@ PROJECT_CAPABILITIES = frozenset({
     "session.read", "session.input", "session.control", "file.read", "file.write", "file.download",
 })
 WORKER_CAPABILITIES = frozenset({
-    "worker.read", "worker.execute", "worker.manage", "session.read", "session.input",
+    "worker.read", "worker.execute", "worker.infer", "worker.manage", "session.read", "session.input",
     "session.control", "file.read", "file.write", "file.download",
 })
+INFERENCE_ONLY_CAPABILITIES = frozenset({"worker.read", "worker.infer", "worker.manage"})
+INFERENCE_ONLY_CREATOR_CAPABILITIES = frozenset({"worker.read", "worker.manage"})
 READ_ACTIONS = frozenset({"project.read", "worker.read", "session.read", "file.read", "file.download"})
 SNAPSHOT_JOB_KINDS = frozenset({"workspace_snapshot_prepare", "workspace_snapshot_apply"})
 RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare", "assistant_inference"}) | SNAPSHOT_JOB_KINDS
@@ -108,8 +111,9 @@ def grant_worker_creator(db: Session, worker: Worker, user_id: str | None) -> Wo
     if existing is not None:
         return existing
     db.flush()
+    initial_capabilities = INFERENCE_ONLY_CREATOR_CAPABILITIES if inference_only_worker(worker) else WORKER_CAPABILITIES
     grant = WorkerGrant(space_id=worker.space_id, worker_id=worker.worker_id, user_id=user_id,
-                        capabilities_json=dumps_json(sorted(WORKER_CAPABILITIES)), created_by=user_id)
+                        capabilities_json=dumps_json(sorted(initial_capabilities)), created_by=user_id)
     db.add(grant)
     db.flush()
     return grant
@@ -132,7 +136,7 @@ def grant_project_creator(db: Session, project: WorkProject, user_id: str) -> Pr
     return grant
 
 
-def _capable(grant, action: str) -> bool:
+def _capable(grant, action: str, *, inference_only: bool = False) -> bool:
     if grant is None or grant.state != "active":
         return False
     if getattr(grant, "expires_at", None) is not None and grant.expires_at <= utcnow():
@@ -143,7 +147,10 @@ def _capable(grant, action: str) -> bool:
     if action == "project.read":
         return bool(set(capabilities) & PROJECT_CAPABILITIES)
     if action == "worker.read":
-        return bool(set(capabilities) & WORKER_CAPABILITIES)
+        allowed = INFERENCE_ONLY_CAPABILITIES if inference_only else WORKER_CAPABILITIES
+        return bool(set(capabilities) & allowed)
+    if inference_only and action not in INFERENCE_ONLY_CAPABILITIES:
+        return False
     return action in capabilities
 
 
@@ -189,6 +196,11 @@ def _bound_projects(db: Session, space_id: str, worker_id: str, root: str) -> li
     )) if _contains_root(row.workspace_root, root) or _contains_root(root, row.workspace_root)})
 
 
+def inference_only_worker(worker: Worker) -> bool:
+    return (worker.worker_id in get_settings().inference_only_worker_ids
+            or loads_json(worker.capabilities_json, {}).get("assistant_inference_only_v1") is True)
+
+
 def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str,
                           workspace_root: str | None = None) -> WorkerGrant:
     if action not in WORKER_CAPABILITIES:
@@ -197,10 +209,13 @@ def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str
     worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == worker_id))
     if worker is None:
         _deny(status=404)
+    is_inference_only = inference_only_worker(worker)
+    if is_inference_only and action not in INFERENCE_ONLY_CAPABILITIES:
+        _deny("This worker only runs model inference", status=404 if action in READ_ACTIONS else 403)
     grant = db.scalar(select(WorkerGrant).where(WorkerGrant.space_id == actor.space_id,
         WorkerGrant.worker_id == worker_id, WorkerGrant.user_id == actor.actor_id)
         .execution_options(populate_existing=True))
-    if not _capable(grant, action):
+    if not _capable(grant, action, inference_only=is_inference_only):
         _deny(status=404 if action in READ_ACTIONS else 403)
     if workspace_root:
         _path_parts(workspace_root)
@@ -209,6 +224,17 @@ def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str
             for project_id in _bound_projects(db, str(actor.space_id), worker_id, workspace_root):
                 require_project_access(db, actor, project_id, project_action)
     return grant
+
+
+def require_worker_inference(db: Session, actor: Actor, worker_id: str) -> tuple[WorkerGrant, str]:
+    try:
+        return require_worker_access(db, actor, worker_id, "worker.infer"), "worker.infer"
+    except HTTPException as error:
+        if error.status_code != 403:
+            raise
+        # Older installations granted execution on full Workers for native inference.
+        # The execution permission is unavailable on inference-only Workers.
+        return require_worker_access(db, actor, worker_id, "worker.execute"), "worker.execute"
 
 
 def require_session_access(db: Session, actor: Actor, session_id: str,
@@ -225,8 +251,18 @@ def require_session_access(db: Session, actor: Actor, session_id: str,
 
 def visible_worker_ids(db: Session, actor: Actor, action: str = "worker.read") -> list[str]:
     _member(db, actor, action)
-    return [g.worker_id for g in db.scalars(select(WorkerGrant).where(
-        WorkerGrant.space_id == actor.space_id, WorkerGrant.user_id == actor.actor_id)) if _capable(g, action)]
+    visible: list[str] = []
+    for grant, worker in db.execute(
+        select(WorkerGrant, Worker)
+        .join(Worker, and_(Worker.space_id == WorkerGrant.space_id, Worker.worker_id == WorkerGrant.worker_id))
+        .where(WorkerGrant.space_id == actor.space_id, WorkerGrant.user_id == actor.actor_id)
+    ):
+        is_inference_only = inference_only_worker(worker)
+        if is_inference_only and action not in INFERENCE_ONLY_CAPABILITIES:
+            continue
+        if _capable(grant, action, inference_only=is_inference_only):
+            visible.append(grant.worker_id)
+    return visible
 
 
 def visible_project_ids(db: Session, actor: Actor, action: str = "project.read") -> list[str]:
@@ -308,8 +344,11 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
 
     if job.space_id != actor.space_id or not job.worker_id:
         _deny(status=404)
-    if job.kind == "assistant_inference" and job.created_by != actor.actor_id:
-        _deny(status=404)
+    if job.kind == "assistant_inference":
+        if job.created_by != actor.actor_id:
+            _deny(status=404)
+        check(require_worker_inference, job.worker_id)
+        return
     if job.kind == "session_fork" and loads_json(job.payload_json, {}).get("handoff_authorization"):
         # Explicit handoffs can contain the sender's private model context.
         if job.created_by != actor.actor_id:
@@ -429,6 +468,15 @@ def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | Non
     payload = loads_json(job.payload_json, {})
     if not isinstance(payload, dict) or not job.worker_id:
         _deny("Job has no authorized target")
+    if job.kind == "assistant_inference" and not job.target_session_id and not job.workspace_root:
+        grant, action = require_worker_inference(db, actor, job.worker_id)
+        return [_epoch(grant, action)]
+    if job.kind == "assistant_inference":
+        _deny("Model inference cannot bind a machine session or workspace")
+    if job.kind.startswith("provider_"):
+        worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == job.worker_id))
+        if worker is not None and inference_only_worker(worker):
+            _deny("This worker only runs model inference")
     if job.kind in SNAPSHOT_JOB_KINDS:
         _snapshot_source_job(db, job, payload)
         project_id = payload.get("project_id")

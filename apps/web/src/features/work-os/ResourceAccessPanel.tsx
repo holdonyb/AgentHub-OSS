@@ -7,7 +7,7 @@ import './agent-pool.css';
 
 type ResourceKind = 'worker' | 'project';
 export interface ResourceCatalog {
-  workers: { worker_id: string; name: string }[];
+  workers: { worker_id: string; name: string; inference_only?: boolean }[];
   projects: { project_id: string; name: string }[];
   members: { user_id: string; email: string; role: string }[];
 }
@@ -34,6 +34,7 @@ interface Props {
 interface Envelope { path: string; body: { mutation_id: string; expected_version: number; user_id: string; state: 'active' | 'revoked'; capabilities: string[]; expires_at: string | null }; kind: ResourceKind; resourceId: string }
 const capabilityNames: Record<string, [string, string, string]> = {
   'worker.read': ['查看机器', 'View machine', '檢視機器'], 'worker.execute': ['在机器上执行任务', 'Execute on machine', '在機器上執行任務'],
+  'worker.infer': ['调用模型', 'Run model inference', '呼叫模型'],
   'worker.manage': ['管理机器', 'Manage machine', '管理機器'], 'project.read': ['查看项目', 'View project', '檢視項目'],
   'project.manage': ['管理项目', 'Manage project', '管理項目'], 'work.create': ['创建工作', 'Create Work', '建立工作'],
   'work.dispatch': ['调度工作', 'Dispatch Work', '排程工作'], 'work.review': ['验收工作', 'Review Work', '驗收工作'],
@@ -43,9 +44,10 @@ const capabilityNames: Record<string, [string, string, string]> = {
   'file.download': ['下载文件', 'Download files', '下載檔案'],
 };
 const capabilitiesByKind: Record<ResourceKind, string[]> = {
-  worker: ['worker.read', 'worker.execute', 'worker.manage', 'session.read', 'session.input', 'session.control', 'file.read', 'file.write', 'file.download'],
+  worker: ['worker.read', 'worker.infer', 'worker.execute', 'worker.manage', 'session.read', 'session.input', 'session.control', 'file.read', 'file.write', 'file.download'],
   project: ['project.read', 'project.manage', 'work.create', 'work.dispatch', 'work.review', 'agent.use', 'session.read', 'session.input', 'session.control', 'file.read', 'file.write', 'file.download'],
 };
+const inferenceCapabilities = ['worker.read', 'worker.infer', 'worker.manage'];
 const requestOptions = (spaceId: string, signal?: AbortSignal) => ({ headers: { 'X-AgentHub-Space': spaceId }, signal });
 const randomId = () => `web-resource-${crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, '0')).join('')}`;
 
@@ -73,7 +75,19 @@ function AccessContent({ spaceId, locale, csrfToken, canManage, onBack, onBusyCh
   const busyCallback = useRef(onBusyChange);
   const locked = saving || uncertain;
   const unavailable = !canManage || catalogLoading || loading || catalogError || loadError || !catalog || !grants;
-  const resources = kind === 'worker' ? catalog?.workers.map((item) => ({ id: item.worker_id, name: item.name })) : catalog?.projects.map((item) => ({ id: item.project_id, name: item.name }));
+  const workerNameCounts = new Map<string, number>();
+  catalog?.workers.forEach((item) => workerNameCounts.set(item.name, (workerNameCounts.get(item.name) ?? 0) + 1));
+  const resources = kind === 'worker'
+    ? catalog?.workers.map((item) => ({
+      id: item.worker_id,
+      name: (item.inference_only && item.name !== item.worker_id) || (workerNameCounts.get(item.name) ?? 0) > 1
+        ? `${item.name} (${item.worker_id})`
+        : item.name,
+    }))
+    : catalog?.projects.map((item) => ({ id: item.project_id, name: item.name }));
+  const inferenceOnly = kind === 'worker' && catalog?.workers.find((item) => item.worker_id === resourceId)?.inference_only;
+  const capabilities = inferenceOnly ? inferenceCapabilities : capabilitiesByKind[kind];
+  const effectiveCapabilities = (selection: string[]) => inferenceOnly ? selection.filter((item) => inferenceCapabilities.includes(item)) : selection;
   const candidates = catalog?.members.filter((member) => !grants?.some((grant) => grant.user_id === member.user_id)) ?? [];
   const label = (capability: string) => capabilityNames[capability] ? t(...capabilityNames[capability]) : t('其他权限', 'Other permission', '其他權限');
   const expired = (grant: ResourceGrant) => Boolean(grant.expires_at && new Date(/[zZ]|[+-]\d\d:\d\d$/.test(grant.expires_at) ? grant.expires_at : `${grant.expires_at}Z`).getTime() <= Date.now());
@@ -160,7 +174,7 @@ function AccessContent({ spaceId, locale, csrfToken, canManage, onBack, onBusyCh
       const date = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(grant.expires_at) ? grant.expires_at : `${grant.expires_at}Z`);
       if (date.getTime() > Date.now()) expires = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
     }
-    setForm({ grant, userId: grant?.user_id ?? candidates[0]?.user_id ?? '', capabilities: grant?.state === 'active' ? grant.capabilities : [`${kind}.read`], expires, confirmed: false });
+    setForm({ grant, userId: grant?.user_id ?? candidates[0]?.user_id ?? '', capabilities: grant?.state === 'active' ? effectiveCapabilities(grant.capabilities) : [`${kind}.read`], expires, confirmed: false });
   };
   const refresh = () => { if (!locked) { setForm(null); setRevoking(null); } setReload((value) => value + 1); };
 
@@ -189,7 +203,7 @@ function AccessContent({ spaceId, locale, csrfToken, canManage, onBack, onBusyCh
             {(form.grant ? catalog.members.filter((member) => member.user_id === form.userId) : candidates).map((member) => <option key={member.user_id} value={member.user_id}>{member.email} · {roleLabel(member.role)}</option>)}
           </select></label>
           {kind === 'worker' ? <label>{t('到期时间（可选）', 'Expires at (optional)', '到期時間（選填）')}<input type="datetime-local" value={form.expires} onChange={(event) => setForm({ ...form, expires: event.target.value, confirmed: false })} /></label> : null}
-          <fieldset className="agent-pool-roles"><legend>{t('允许的操作', 'Allowed actions', '允許的操作')}</legend>{capabilitiesByKind[kind].map((capability) => <label key={capability}><input type="checkbox" checked={form.capabilities.includes(capability)} onChange={(event) => setForm({ ...form, confirmed: false, capabilities: event.target.checked ? [...form.capabilities, capability] : form.capabilities.filter((item) => item !== capability) })} />{label(capability)}</label>)}</fieldset>
+          <fieldset className="agent-pool-roles"><legend>{inferenceOnly ? t('专用推理节点权限', 'Inference worker permissions', '專用推理節點權限') : t('允许的操作', 'Allowed actions', '允許的操作')}</legend>{capabilities.map((capability) => <label key={capability}><input type="checkbox" checked={form.capabilities.includes(capability)} onChange={(event) => setForm({ ...form, confirmed: false, capabilities: event.target.checked ? [...form.capabilities, capability] : form.capabilities.filter((item) => item !== capability) })} />{label(capability)}</label>)}</fieldset>
           <label className="agent-pool-confirm"><input type="checkbox" checked={form.confirmed} onChange={(event) => setForm({ ...form, confirmed: event.target.checked })} />{t('确认将这些权限授予所选成员和资源。', 'Grant these permissions to the selected member for this resource.', '確認將這些權限授予所選成員和資源。')}</label>
         </fieldset>
         {validation ? <p role="alert" className="agent-pool-error">{validation}</p> : null}
@@ -198,7 +212,7 @@ function AccessContent({ spaceId, locale, csrfToken, canManage, onBack, onBusyCh
       <div className="agent-pool-grid">{grants?.map((grant) => <article className="agent-pool-card" key={grant.grant_id} aria-label={catalog.members.find((member) => member.user_id === grant.user_id)?.email ?? t('已离开空间的成员', 'Former member', '已離開空間的成員')}>
         <h3>{catalog.members.find((member) => member.user_id === grant.user_id)?.email ?? t('已离开空间的成员', 'Former member', '已離開空間的成員')}</h3>
         <p>{grant.state === 'revoked' ? t('已撤销', 'Revoked', '已撤銷') : expired(grant) ? t('已到期', 'Expired', '已到期') : t('已授权', 'Access granted', '已授權')}</p>
-        <p>{grant.capabilities.map(label).join(' · ')}</p>
+        <p>{(() => { const shown = effectiveCapabilities(grant.capabilities); return shown.length ? shown.map(label).join(' · ') : t('无可用推理权限', 'No inference permissions', '無可用推理權限'); })()}</p>
         {grant.expires_at ? <p>{t('到期时间', 'Expires', '到期時間')}: {new Date(/[zZ]|[+-]\d\d:\d\d$/.test(grant.expires_at) ? grant.expires_at : `${grant.expires_at}Z`).toLocaleString(locale)}</p> : null}
         {catalog.members.some((member) => member.user_id === grant.user_id) ? <div className="agent-pool-actions"><button type="button" disabled={locked || unavailable} onClick={() => openForm(grant)}>{grant.state === 'revoked' ? t('重新授权', 'Restore access', '重新授權') : t('修改权限', 'Edit access', '修改權限')}</button>
           {grant.state === 'active' ? <button type="button" disabled={locked || unavailable} onClick={() => { setForm(null); setRevoking(grant); }}>{t('撤销权限', 'Revoke access', '撤銷權限')}</button> : null}</div> : null}

@@ -170,6 +170,68 @@ def test_native_lease_is_bound_to_claim_and_cancel(setup):
     assert client.get(path, headers=worker_headers, params={"attempt": attempt}).status_code == 404
 
 
+def test_inference_worker_requires_dedicated_grant_and_fences_revocation(setup, monkeypatch):
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+    from app.core.resource_access import load_delegated_actor, require_worker_access
+    from app.job_receipts import timestamp
+
+    route = native(setup)
+    owner, owner_headers, auth, _ = setup
+    settings = owner.app.state.settings
+    monkeypatch.setattr("app.core.resource_access.get_settings", lambda: settings)
+    space = auth["space"]["space_id"]
+    invite = owner.post("/api/invites", headers=owner_headers,
+        json={"email": "inference-member@example.com", "role": "operator"}).json()
+    member = TestClient(owner.app)
+    accepted = member.post("/api/invites/accept", json={"invite_token": invite["invite_token"],
+        "email": "inference-member@example.com", "password": "IsolatedInferenceTesting123!"})
+    assert accepted.status_code == 200, accepted.text
+    member_auth = accepted.json()
+    member_id = member_auth["user"]["id"]
+    headers = {"X-CSRF-Token": member_auth["csrf_token"], "X-AgentHub-Space": space}
+    grant_path = "/api/resource-access/v1/workers/win-main/grants"
+
+    def grant(version, capabilities, state="active"):
+        response = owner.post(grant_path, headers=owner_headers, json={"mutation_id": f"member-{version}",
+            "expected_version": version, "user_id": member_id, "state": state, "capabilities": capabilities})
+        assert response.status_code == 200, response.text
+
+    grant(0, ["worker.execute"])
+    settings.inference_only_worker_ids = frozenset({"win-main"})
+    assert member.get("/api/assistant/runtimes", headers=headers).json()["items"] == []
+    assert owner.post(grant_path, headers=owner_headers, json={"mutation_id": "too-broad",
+        "expected_version": 1, "user_id": member_id, "state": "active",
+        "capabilities": ["worker.infer", "worker.execute"]}).status_code == 422
+    grant(1, ["worker.infer"])
+    assert member.get("/api/assistant/runtimes", headers=headers).json()["items"][0]["supported"] is False
+    with owner.app.state.SessionLocal() as db:
+        worker = db.scalar(select(Worker).where(Worker.worker_id == "win-main"))
+        worker.capabilities_json = dumps_json({"assistant_inference_v1": True, "assistant_inference_only_v1": True})
+        actor = load_delegated_actor(db, space, member_id)
+        with pytest.raises(HTTPException):
+            require_worker_access(db, actor, worker.worker_id, "worker.execute")
+        db.commit()
+    assert member.get("/api/assistant/runtimes", headers=headers).json()["items"][0]["supported"] is True
+    thread = member.post("/api/assistant/threads", headers=headers, json={}).json()["thread_id"]
+    turn = send((member, headers, member_auth, thread), runtime=route)
+    assert turn.status_code == 200, turn.text
+    worker_headers = {"Authorization": "Bearer inference-worker"}
+    claim = member.post("/api/internal/jobs/claim", headers=worker_headers, json={"worker_id": "win-main"})
+    assert claim.status_code == 200, claim.text
+    with owner.app.state.SessionLocal() as db:
+        job = db.scalar(select(Job))
+        job_id, attempt = job.job_id, timestamp(job.claimed_at)
+    lease = f"/api/internal/jobs/{job_id}/assistant-lease"
+    assert member.get(lease, headers=worker_headers, params={"attempt": attempt}).json() == {"active": True}
+    grant(2, ["worker.infer"], state="revoked")
+    grant(3, ["worker.infer"])
+    assert member.get(lease, headers=worker_headers, params={"attempt": attempt}).status_code in {403, 404, 409}
+    assert owner.get(f"/api/assistant/threads/{thread}", headers=owner_headers).status_code == 404
+    finish(setup, {"content": "A late result from the old grant"})
+    assert read((member, headers, member_auth, thread)).json()["turns"][0]["status"] == "failed"
+
+
 def test_native_failed_tool_rolls_back_round_side_effects(setup):
     route = native(setup)
     send(setup, runtime=route, target_session_id="voice-session", allow_dispatch=True)
@@ -286,3 +348,74 @@ def test_native_remote_result_is_durable_and_fences_competing_scheduler(setup, m
     assert len(calls) == 1
     finish(setup, {'content': '首个标题是 AgentHub，已读取本地项目。'})
     assert read(setup).json()['turns'][0]['status'] == 'completed'
+
+
+def test_inference_only_creator_grant_and_legacy_read_isolation(setup, monkeypatch):
+    from fastapi import HTTPException
+    from app.core.config import Settings
+    from app.core.resource_access import (
+        grant_worker_creator,
+        load_delegated_actor,
+        require_worker_access,
+        visible_worker_ids,
+    )
+    from app.models import WorkerGrant
+
+    assert Settings(inference_only_worker_ids="").inference_only_worker_ids == frozenset()
+    assert Settings(inference_only_worker_ids="team-a, team-b").inference_only_worker_ids == frozenset({"team-a", "team-b"})
+    assert Settings(inference_only_worker_ids='["team-a", "team-c"]').inference_only_worker_ids == frozenset({"team-a", "team-c"})
+
+    owner, owner_headers, auth, _ = setup
+    settings = owner.app.state.settings
+    monkeypatch.setattr("app.core.resource_access.get_settings", lambda: settings)
+    space = auth["space"]["space_id"]
+    owner_id = auth["user"]["id"]
+
+    # 1. Enrolling an inference-only worker must NOT grant worker.infer or disallowed capabilities to creator.
+    with owner.app.state.SessionLocal() as db:
+        dedicated = Worker(
+            space_id=space,
+            worker_id="team-codex-b",
+            machine_name="team-codex-b",
+            os="linux",
+            token_hash="hash-b",
+            connection_mode="public_relay",
+            transport_state="polling",
+            reachable_backends_json=dumps_json(["codex"]),
+            workspace_roots_json="[]",
+            capabilities_json=dumps_json({"codex": True, "assistant_inference_v1": True, "assistant_inference_only_v1": True}),
+            status="online",
+            last_heartbeat_at=utcnow(),
+        )
+        db.add(dedicated)
+        db.flush()
+        created = grant_worker_creator(db, dedicated, owner_id)
+        assert created is not None
+        assert loads_json(created.capabilities_json, []) == ["worker.manage", "worker.read"]
+        db.commit()
+    runtimes = owner.get("/api/assistant/runtimes", headers=owner_headers).json()["items"]
+    assert all(item["worker_id"] != "team-codex-b" for item in runtimes)
+
+    # 2. A legacy worker.execute-only grant must NOT confer worker.read or execute visibility once pinned inference-only.
+    invite = owner.post("/api/invites", headers=owner_headers,
+        json={"email": "legacy-exec@example.com", "role": "operator"}).json()
+    from fastapi.testclient import TestClient
+    member = TestClient(owner.app)
+    member_auth = member.post("/api/invites/accept", json={"invite_token": invite["invite_token"],
+        "email": "legacy-exec@example.com", "password": "LegacyExecTesting123!"}).json()
+    member_id = member_auth["user"]["id"]
+    assert owner.post("/api/resource-access/v1/workers/win-main/grants", headers=owner_headers, json={
+        "mutation_id": "legacy-exec-only", "expected_version": 0, "user_id": member_id,
+        "state": "active", "capabilities": ["worker.execute"],
+    }).status_code == 200
+    settings.inference_only_worker_ids = frozenset({"win-main"})
+    with owner.app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, space, member_id)
+        assert "win-main" not in visible_worker_ids(db, actor, "worker.read")
+        assert "win-main" not in visible_worker_ids(db, actor, "worker.execute")
+        with pytest.raises(HTTPException) as exc:
+            require_worker_access(db, actor, "win-main", "worker.read")
+        assert exc.value.status_code == 404
+        # Ensure grant row still exists and is active, confirming isolation is enforced at evaluation time.
+        row = db.scalar(select(WorkerGrant).where(WorkerGrant.worker_id == "win-main", WorkerGrant.user_id == member_id))
+        assert row is not None and row.state == "active"

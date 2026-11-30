@@ -1,0 +1,32 @@
+services:
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.inference
+      args:
+        INFERENCE_BACKEND: ${AGENTHUB_INFERENCE_ONLY_BACKEND:?choose codex or claude}
+        CLI_VERSION: ${AGENTHUB_INFERENCE_CLI_VERSION:?pin the CLI version}
+    environment:
+      AGENTHUB_API_URL: ${AGENTHUB_API_URL:?set the AgentHub URL}
+      AGENTHUB_CONNECTION_MODE: ${AGENTHUB_CONNECTION_MODE:-public_relay}
+      AGENTHUB_WORKER_ID: ${AGENTHUB_WORKER_ID:?choose a unique Worker ID}
+      AGENTHUB_INFERENCE_ONLY_BACKEND: ${AGENTHUB_INFERENCE_ONLY_BACKEND:?choose codex or claude}
+      AGENTHUB_WORKER_MAX_CONCURRENT_JOBS: ${AGENTHUB_WORKER_MAX_CONCURRENT_JOBS:-1}
+    hostname: ${AGENTHUB_WORKER_ID:?choose a unique Worker ID}
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+    volumes:
+      - identity:/var/lib/agenthub/identity
+      - worker-state:/var/lib/agenthub/worker
+    cpus: ${AGENTHUB_WORKER_CPUS:-2}
+    mem_limit: ${AGENTHUB_WORKER_MEMORY:-2g}
+    pids_limit: 128
+    restart: unless-stopped
+
+volumes:
+  identity:
+  worker-state:

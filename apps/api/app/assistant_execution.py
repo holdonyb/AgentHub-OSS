@@ -12,19 +12,36 @@ from app import assistant_provider, assistant_service as service
 from app.assistant_execution_models import AssistantExecution
 from app.assistant_models import AssistantThread, AssistantTurn
 from app.core.json import dumps_json, loads_json
-from app.core.resource_access import capture_job_authorization, load_delegated_actor, require_worker_access
+from app.core.resource_access import (
+    capture_job_authorization,
+    inference_only_worker,
+    load_delegated_actor,
+    require_worker_inference,
+    revalidate_job_authorization,
+)
 from app.models import Job, Worker, utcnow
 
 logger = logging.getLogger("agenthub.assistant")
 
 
+def inference_supported(worker):
+    capabilities = loads_json(worker.capabilities_json, {})
+    return bool(capabilities.get("assistant_inference_v1")) and (
+        not inference_only_worker(worker) or capabilities.get("assistant_inference_only_v1") is True
+    )
+
+
 def validate_route(db, actor, route):
-    worker_id, backend = route["worker_id"], route["backend"]
-    require_worker_access(db, actor, worker_id, "worker.execute")
+    if not isinstance(route, dict):
+        service.fail("ASSISTANT_INFERENCE_STALE", "推理请求已失效。")
+    worker_id, backend = route.get("worker_id"), route.get("backend")
+    if not isinstance(worker_id, str) or not worker_id or not isinstance(backend, str) or not backend:
+        service.fail("ASSISTANT_INFERENCE_STALE", "推理请求已失效。")
+    require_worker_inference(db, actor, worker_id)
     worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == worker_id))
     if backend not in {"claude", "codex"} or backend not in loads_json(worker.reachable_backends_json, []):
         service.fail("ASSISTANT_RUNTIME_UNAVAILABLE", "这台电脑暂不能运行所选执行端。")
-    if not loads_json(worker.capabilities_json, {}).get("assistant_inference_v1"):
+    if not inference_supported(worker):
         service.fail("ASSISTANT_WORKER_UPGRADE_REQUIRED", "请更新这台电脑上的 AgentHub，再使用已有订阅作为管家。")
     return worker
 
@@ -40,6 +57,10 @@ def validate_job(db, job):
     if thread is None:
         service.fail("ASSISTANT_INFERENCE_STALE", "推理请求已失效。")
     actor = load_delegated_actor(db, thread.space_id, thread.actor_id)
+    route = loads_json(run.route_json, {})
+    validate_route(db, actor, route)
+    if (job.worker_id and route.get("worker_id") != job.worker_id) or (job.backend and route.get("backend") != job.backend):
+        service.fail("ASSISTANT_INFERENCE_STALE", "推理请求已失效。")
     if turn.status != "processing" or run.deadline <= utcnow() or not service.references_accessible(db, actor, turn.turn_id):
         service.fail("ASSISTANT_INFERENCE_STALE", "本轮已停止或来源权限已改变。")
     from app.assistant_work import scope
@@ -160,7 +181,7 @@ def consume_result(db, turn, run):
     job = db.scalar(select(Job).where(Job.job_id == run.job_id))
     if job is None:
         service.fail("ASSISTANT_INFERENCE_MISSING", "推理回执不可用，请重新提问。")
-    actor = validate_job(db, job)
+    actor = revalidate_job_authorization(db, job)
     if job.status in {"queued", "running"}:
         return
     if job.status != "succeeded":
@@ -192,6 +213,7 @@ def consume_result(db, turn, run):
         messages.append({"role": "tool", "tool_call_id": call["id"], "content": dumps_json(output)})
     db.flush()  # Preserve local tool links before _lock_turn refreshes the row.
     service._lock_turn(db, actor, turn.thread_id, turn_id, token)
+    revalidate_job_authorization(db, job)
     run.round_number += 1
     run.tool_count += len(calls)
     run.messages_json = dumps_json(messages)

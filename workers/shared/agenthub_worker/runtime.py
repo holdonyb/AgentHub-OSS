@@ -165,6 +165,7 @@ class WorkerRuntime:
     heartbeat_interval_seconds: float = 30.0
     runtime_event_state_dir: Path | None = None
     runtime_outbox_bounds: dict[str, int] | None = None
+    inference_only_backend: str | None = None
 
     def __post_init__(self) -> None:
         self.max_concurrent_jobs = self._normalize_max_concurrent_jobs(self.max_concurrent_jobs)
@@ -224,7 +225,7 @@ class WorkerRuntime:
         next_heartbeat = self._normalize_interval_seconds(
             settings.get("heartbeat_interval_seconds", self.heartbeat_interval_seconds)
         )
-        if next_max != self.max_concurrent_jobs:
+        if self.inference_only_backend is None and next_max != self.max_concurrent_jobs:
             self._set_max_concurrent_jobs(next_max)
         self.job_poll_interval_seconds = next_job_poll
         self.heartbeat_interval_seconds = next_heartbeat
@@ -352,6 +353,14 @@ class WorkerRuntime:
             )
 
     def _execute_scoped_job(self, job: dict[str, Any]) -> str:
+        if self.inference_only_backend and (
+            job.get("kind") != "assistant_inference"
+            or job.get("backend") != self.inference_only_backend
+            or job.get("worker_id") != self.worker_id
+            or job.get("target_session_id")
+            or job.get("workspace_root")
+        ):
+            raise ValueError("This worker only runs inference for its configured backend")
         if str(job.get("kind", "")).startswith("file_"):
             # The local worker is an independent boundary, including for queued
             # jobs received from an older server or through schedules.
@@ -473,16 +482,21 @@ class WorkerRuntime:
 
     def heartbeat_once(self) -> dict[str, bool]:
         capabilities = self.discover_capabilities()
+        if self.inference_only_backend:
+            capabilities = {self.inference_only_backend: bool(capabilities.get(self.inference_only_backend))}
         workspace_roots = [normalize_workspace_root(str(root)) for root in self.workspace_roots]
         reachable_backends = [name for name, available in capabilities.items() if available]
         advertised_capabilities = dict(capabilities)
         advertised_capabilities["assistant_inference_v1"] = True
-        containment = strict_process_supported()
-        advertised_capabilities["work_execution_workspace_controls_v1"] = containment
-        advertised_capabilities["work_execution_cancellation_v1"] = containment
-        advertised_capabilities["work_execution_lease_watchdog_v1"] = containment
-        advertised_capabilities["work_execution_preparation_v1"] = containment
-        advertised_capabilities["work_execution_process_containment_v1"] = containment
+        if self.inference_only_backend:
+            advertised_capabilities["assistant_inference_only_v1"] = True
+        else:
+            containment = strict_process_supported()
+            advertised_capabilities["work_execution_workspace_controls_v1"] = containment
+            advertised_capabilities["work_execution_cancellation_v1"] = containment
+            advertised_capabilities["work_execution_lease_watchdog_v1"] = containment
+            advertised_capabilities["work_execution_preparation_v1"] = containment
+            advertised_capabilities["work_execution_process_containment_v1"] = containment
         if self.runtime_event_outbox is not None:
             advertised_capabilities["runtime_events_v1"] = True
         outbox_degraded = (
@@ -590,6 +604,9 @@ class WorkerRuntime:
 
     def run_once(self) -> None:
         capabilities = self.heartbeat_once()
+        if self.inference_only_backend:
+            self._drain_jobs()
+            return
         self.flush_pending_runtime_events()
         self._drain_jobs()
 

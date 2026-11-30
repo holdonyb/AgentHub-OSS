@@ -49,6 +49,41 @@ describe('ResourceAccessPanel', () => {
     }, 'csrf', expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }));
   });
 
+  it('limits dedicated worker grants to model inference and machine access', async () => {
+    get.mockImplementation(async (url) => url === '/api/resource-access/v1/catalog'
+      ? {
+        ...catalog,
+        workers: [
+          { worker_id: 'worker-1', name: 'gcp-host', inference_only: true },
+          { worker_id: 'worker-2', name: 'gcp-host', inference_only: true },
+        ],
+      }
+      : { items: records });
+    render(<ResourceAccessPanel {...props} />);
+    expect(await screen.findByRole('option', { name: 'gcp-host (worker-1)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'gcp-host (worker-2)' })).toBeInTheDocument();
+    const form = await openCreate();
+    expect(within(form).queryByRole('checkbox', { name: 'Execute on machine' })).not.toBeInTheDocument();
+    expect(within(form).queryByRole('checkbox', { name: 'Read files' })).not.toBeInTheDocument();
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'Run model inference' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: /Grant these permissions/ }));
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm access' }));
+    await waitFor(() => expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/api/resource-access/v1/workers/worker-1/grants',
+      expect.objectContaining({ capabilities: ['worker.infer', 'worker.read'] }), 'csrf', expect.anything(),
+    ));
+  });
+
+  it('shows an explicit empty-permission state for legacy non-inference grants on an inference-only worker', async () => {
+    records = [{ ...grant, capabilities: ['worker.execute'] }];
+    get.mockImplementation(async (url) => url === '/api/resource-access/v1/catalog'
+      ? { ...catalog, workers: [{ ...catalog.workers[0], inference_only: true }] }
+      : { items: records });
+    render(<ResourceAccessPanel {...props} />);
+    const card = await screen.findByRole('article', { name: 'member@example.com' });
+    expect(within(card).getByText('No inference permissions')).toBeInTheDocument();
+  });
+
   it('revokes with a second confirmation and restores the same user with a new version and read-only default', async () => {
     records = [{ ...grant, capabilities: ['worker.read', 'worker.execute'] }];
     render(<ResourceAccessPanel {...props} />);

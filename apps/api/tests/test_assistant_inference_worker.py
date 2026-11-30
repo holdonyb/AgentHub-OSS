@@ -93,3 +93,23 @@ def test_worker_round_executes_without_a_model_and_terminates_when_lease_is_revo
     with pytest.raises(RuntimeError, match="ASSISTANT_CANCELLED"):
         inference.execute(job, SimpleNamespace(assistant_lease=lambda *args: next(allowed)))
     assert all(process.poll() is not None for process in spawned)
+
+
+def test_linux_worker_inference_only_backend_fails_closed_on_empty_or_invalid_env():
+    from pathlib import Path
+    import sys
+
+    linux_worker_root = Path(__file__).resolve().parents[3] / "workers" / "local-linux"
+    if str(linux_worker_root) not in sys.path:
+        sys.path.insert(0, str(linux_worker_root))
+    from agenthub_linux_worker.main import _resolve_inference_only_backend
+
+    assert _resolve_inference_only_backend(None, {}) is None
+    assert _resolve_inference_only_backend("codex", {}) == "codex"
+    assert _resolve_inference_only_backend(None, {"AGENTHUB_INFERENCE_ONLY_BACKEND": "claude"}) == "claude"
+    with pytest.raises(SystemExit):
+        _resolve_inference_only_backend(None, {"AGENTHUB_INFERENCE_ONLY_BACKEND": ""})
+    with pytest.raises(SystemExit):
+        _resolve_inference_only_backend(None, {"AGENTHUB_INFERENCE_ONLY_BACKEND": "kimi"})
+    with pytest.raises(SystemExit):
+        _resolve_inference_only_backend("", {})

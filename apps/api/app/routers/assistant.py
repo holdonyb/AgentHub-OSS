@@ -120,7 +120,8 @@ async def turn(thread_id: str, payload: TurnIn, request: Request, response: Resp
 def runtimes(request: Request, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
     from datetime import timedelta
     from app.core.json import loads_json
-    from app.core.resource_access import visible_worker_ids, require_worker_access
+    from app.assistant_execution import inference_supported
+    from app.core.resource_access import visible_worker_ids, require_worker_inference
     from app.models import Worker, utcnow
     from fastapi import HTTPException
     response.headers["Cache-Control"] = "no-store"
@@ -128,14 +129,14 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
     for worker in db.scalars(select(Worker).where(Worker.space_id == actor.space_id,
             Worker.worker_id.in_(visible_worker_ids(db, actor)))):
         try:
-            require_worker_access(db, actor, worker.worker_id, "worker.execute")
+            require_worker_inference(db, actor, worker.worker_id)
         except HTTPException:
             continue
         for backend in loads_json(worker.reachable_backends_json, []):
             if backend in {"claude", "codex"}:
                 result.append({"worker_id": worker.worker_id, "worker_name": worker.machine_name,
                     "backend": backend, "status": worker.status if worker.last_heartbeat_at and worker.last_heartbeat_at >= utcnow() - timedelta(seconds=request.app.state.settings.heartbeat_offline_seconds) else "offline",
-                    "supported": bool(loads_json(worker.capabilities_json, {}).get("assistant_inference_v1")),
+                    "supported": inference_supported(worker),
                     "billing_source": "existing_subscription", "cost": None})
     from app.assistant_work import available
     return {"items": result, "api_available": provider_ready(request.app.state.settings),

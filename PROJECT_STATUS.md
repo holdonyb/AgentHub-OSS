@@ -1,3 +1,69 @@
+# Dedicated team inference workers hardened and committed — 2026-12-01
+
+Audited, hardened, and committed the 2026-11-20 `worker.infer` dedicated inference worker work on `integration/team-design-20261109`. An independent read-only security audit and broader regression run caught and closed three issues before commit:
+
+- `grant_worker_creator()` now grants only `worker.read` and `worker.manage` (excluding `worker.infer`, `worker.execute`, `file.*`, and `session.*`) when enrolling/registering an inference-only worker, preventing silent cross-identity inference access for enrolling admins.
+- `_capable()`, `require_worker_access()`, and `visible_worker_ids()` now enforce `INFERENCE_ONLY_CAPABILITIES` for inference-only workers so legacy `worker.execute`-only grants cannot leak `worker.read` or `worker.execute` visibility.
+- `assistant_execution.validate_route()` / `validate_job()` fail closed on missing/mismatched `worker_id`/`backend` (fixing `test_revocation_stops_native_claim_api_poll_and_persisted_answers`), `Settings.inference_only_worker_ids` accepts empty/comma-separated/JSON formats without crashing startup, Linux Worker `_resolve_inference_only_backend()` fails closed on empty/invalid env values and supports `--machine-name`, `ResourceAccessPanel` disambiguates multi-worker hostnames and legacy empty-permission grants, and the systemd template defaults `AGENTHUB_WORKER_MAX_CONCURRENT_JOBS=1` before `EnvironmentFile=` with kernel/privilege hardening.
+
+Verified: affected API & Worker pytest **76 passed** (`test_assistant_execution`, `test_assistant_inference_worker`, `test_resource_access_edges`, `test_remote_projects`, `test_organization_manager`, `test_organization_runtime`, `test_organization_followup`), Web `ResourceAccessPanel` **8 passed**, Web TypeScript mapped to worktree `@agenthub/protocol` passed (`exit 0`), `release:version:check` passed (`1.1.0`), independent security re-audit passed (`0` blocking defects). `audit-public-export.py` reports only 2 private-domain strings in historical status/test docs (`PROJECT_STATUS.md:91`, `docs/testing/TEAM_DESIGN_MERGE_2026-11-09.md:27`). No production deployment, public push, or file deletion performed yet.
+
+---
+
+# Dedicated team inference workers — 2026-11-20
+
+The integration worktree adds `worker.infer`, a dedicated Worker mode limited to one backend and exact inference assignments, independent per-identity Compose volumes, and a native systemd service template. Setup and grants are documented in [Team sessions and cloud](docs/TEAM_SESSIONS_AND_CLOUD.md#团队专用推理节点). The server rechecks the initiating member's original grant version at claim, on the lease, and before consuming an inference result. Project-file scope and model consent remain separate. Ordinary Workers retain their existing inference authorization.
+
+Focused tests passed for API and grant enforcement, Linux Worker behavior, the Web permissions panel and Web TypeScript. GCP test containers ran non-root with a read-only root, separate identity and Worker volumes, and no Docker socket. Current GCP Docker rejects Codex 0.167.0's read-only sandbox namespace setup. The Worker refused startup before registration. Two native transient systemd services on the same GCP host used distinct unprivileged users and private state. Both passed the Codex sandbox check and denied a sandboxed file write. Each was prevented from reading the other's synthetic state. The existing GCP service remained active. Disposable services, state, Docker resources and staging were reclaimed without creating a VM.
+
+The integrated changes have no production deployment or second real provider identity yet. Next acceptance is two provider-authorized execution identities, each linked to its intended member, and a scoped read-only WebCodex call using each identity. Provider authorization, quotas and enforcement remain external. The native systemd path has the verified sandbox prerequisites on the current GCP host.
+
+---
+
+# Internal team runtime isolation audit — 2026-11-20
+
+The current native model route selects a Worker, a Codex or Claude backend, and a model. Each Worker uses its installed CLI's current authenticated identity. Live GCP has the existing Codex systemd user service and a Docker binary. The repository Compose file packages the API and Web, and the GCP pilot does not provision per-identity containers. There is no team workflow yet for onboarding multiple authorized runtime identities, assigning them to members, and isolating their credentials and workspaces.
+
+The verified WebCodex bridge pins the remote project and checks the current member, project-file grants and model consent before and after reading. The existing file-only conversation is private and limited to one project. Goal-linked session sharing is separately authorized. Native inference registration and job authorization currently rely on `worker.execute`, which is also used by native session entry points. The proposed first internal pilot needs a dedicated inference permission for member-granted runtimes alongside the existing file permissions, and per-identity execution isolation on GCP. Provider authorization should come from approved team accounts or an organizational API arrangement. Payment is outside this phase.
+
+Remote projects, team session sharing, and native inference regression suites passed 28 tests. The audit queried the live Worker read-only and did not change deployments or member grants.
+
+---
+
+# Windows desktop and WebCodex acceptance — 2026-11-20
+
+The existing WebCodex connector read AgentHub-OSS through the online Work Windows Runner. Separately, the production AgentHub API at `3dc8640` ran a one-project file-only thread through the existing GCP Codex Worker and the dedicated read-only Windows bridge. Turn `atu_f952fc1249a54c9d8fbab80c15f315d8` completed with two successful subscription-backed inference jobs and exactly one file read. It returned `README.md` lines 1–4, headed `# AgentHub`, with SHA-256 `331f9b95d8dbeb73334a798e7a73799e9c05399e8f33d636fac7e04769fa6378`, matching the direct connector. The first acceptance poll classified `processing` prematurely, so verification resumed against the same persisted turn. Both short-lived API credentials were revoked and rejected with HTTP 401. Production grants were untouched, transient staging was removed, and no GCP infrastructure was allocated.
+
+Windows desktop TypeScript and 34 desktop tests passed. The packaged Electron runtime loaded first-run setup, saved the loopback address through the native bridge, signed in as an isolated member, and opened the shared goal in Organization at 1306×823 with no captured renderer exceptions. The test used the exact Web payload from `3dc8640`. Electron's application window was verified through local debugging because the Browser plugin cannot attach to a native executable. The first NSIS package attempt exhausted the system drive cache. The next attempt put packaging caches on E: and reused the same unpacked candidate.
+
+The final Windows x64 portable EXE repeated the full desktop smoke after self-extraction. No renderer errors were captured, and no framework overlay appeared. Local package: `E:/Work/AgentHub-OSS/artifacts/team-2026-11-20/AgentHub-1.1.0-3dc8640-windows-x64.exe`. SHA-256: `22f455829fd6e9b4ba0cf020c51436a3bcc9f82f825b41d0b6e5ae609310d5c3`. Authenticode status is NotSigned. Screenshot: `E:/temp/agenthub-desktop-cloud-20261120/desktop-portable.png`. Verified the test tray process and both local listeners stopped, then removed the disposable database, fixture credentials and duplicate runtime binaries.
+
+---
+
+# Android handset acceptance — 2026-11-19
+
+Built and installed a standalone preview of `3dc8640` on a Huawei NOH-AN01 running Android 12. The low-space local build reused the verified November 9 native preview shell, regenerated the current Expo/Hermes application bundle, and verified that its 1,598 other non-signature APK entries were unchanged. The debug signature, alignment, and Hermes libraries passed inspection. The installed APK hash matched the local artifact. The separate official Android application stayed at its existing version.
+
+The phone and PC used independent accounts against an isolated API built from `3dc8640`. On the phone, the receiving member opened the current formal decision and accepted the handoff. The PC owner's API query verified the recipient as the sole active owner. The phone displayed the automatic sharing label and answer, loaded a 10,514-character original message, and displayed its tool arguments and result. When the owner withdrew sharing, the phone cleared the loaded content during polling and stayed in the team view. No fatal crash signal was recorded for the running preview.
+
+APK: `E:/Work/AgentHub-OSS/artifacts/team-2026-11-19/agenthub-team-3dc8640-preview.apk`. SHA-256: `6a3ae57951e2bfafb2453e9241ab997aa5a661a893bac0fc6d8d67e6f866b059`. This is a local Android acceptance package. Production signing and distribution are pending.
+
+Signed out of the test account and restored the preview's production login URL and the original phone keyboard. Verified the test listener stopped and removed the disposable database, redundant APKs, USB reverse route, and device scratch files. The host blocked recursive removal of the staging directory, so build caches and test scripts remain at `D:/agenthub-native-acceptance-14e1a1ca`.
+
+---
+
+# Team collaboration Web and API release — 2026-11-19
+
+Production Web and API run `3dc8640541c731d501af74df702c57ef95996d55` from `integration/team-design-20261109`. The new goal flow includes member-controlled session sharing, accepted handoff with source evidence, project-scoped cloud file reads, a configurable independent review profile, opt-in review after acceptance, and explicit skill publication from accepted work. The review can recommend next steps and has no tool permissions. WorkGraph continues to advance authorized dependencies. The database schema is `0029_job_progress_index`.
+
+Final affected suites passed 71 API tests and 53 Web tests, including concurrent scheduling, restart, and revocation. Web types and the production build passed. All 15 published Web files matched the release manifest. Production health returned 200, the API exposes both new routes, and the existing Worker remained active. The latest release changed no Android source after the prior 258 native tests. The completed phone-sized browser test used a separate login.
+
+The release rehearsal ran with a disposable synthetic database on the API host. The second account read a real Windows project through the existing bridge. The check covered write denial and access withdrawal. A separate inference on the existing GCP Codex subscription returned the expected result. These checks did not compose a single live cross-member GCP inference and Windows read. Production accounts and grants were untouched. No GCP infrastructure or credentials were created. The GCP test directories and production release staging were independently verified absent.
+
+The cutover wrote a successful receipt before a final shell check mistook its proof file for a scratch directory and returned status 1. Verified the live commit, public assets, and service status independently before removing staging. The private release script now checks for scratch directories explicitly. The rollback receipt and previous Web entry are retained at `/opt/agenthub-backups/agenthub-team-20261118-180910-3dc86405`.
+
+---
+
 # Session sharing and cloud read-only access — 2026-11-19
 
 The team integration worktree retains the captured November frontend refresh and the objective handoff batch. Web members can opt into automatic publication of their own new, objective-bound, read-only assistant conversations. The start time and source grant version are recorded per member. Explicit publication remains available, and Android identifies automatically shared conversations in its reader.

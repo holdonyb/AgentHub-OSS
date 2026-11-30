@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from app.core.resource_access import capture_job_authorization, revalidate_job_authorization, revalidate_schedule_authorization
+from app.core.resource_access import (
+    capture_job_authorization,
+    inference_only_worker,
+    revalidate_job_authorization,
+    revalidate_schedule_authorization,
+)
 
 import re
 from datetime import datetime, timedelta, timezone
@@ -587,7 +592,9 @@ def claim_job(
     if worker.status == "offline":
         response.status_code = 204
         return None
-    _enqueue_due_schedules(db, worker)
+    inference_only = inference_only_worker(worker)
+    if not inference_only:
+        _enqueue_due_schedules(db, worker)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
     candidates = (
         db.query(Job)
@@ -595,10 +602,11 @@ def claim_job(
         .filter(Job.status == "queued")
         .filter((Job.worker_id == payload.worker_id) | (Job.worker_id.is_(None)))
         .order_by(Job.priority.asc(), Job.created_at.asc())
-        .all()
     )
+    if inference_only:
+        candidates = candidates.filter(Job.kind == "assistant_inference", Job.worker_id == worker.worker_id)
     job = None
-    for candidate in candidates:
+    for candidate in candidates.all():
         try:
             revalidate_job_authorization(db, candidate)
         except HTTPException:

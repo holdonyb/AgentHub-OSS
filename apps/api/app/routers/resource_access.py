@@ -14,7 +14,7 @@ from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.json import dumps_json, loads_json
 from app.core.resource_access import (
-    PROJECT_CAPABILITIES, WORKER_CAPABILITIES, _member, load_delegated_actor,
+    INFERENCE_ONLY_CAPABILITIES, PROJECT_CAPABILITIES, WORKER_CAPABILITIES, _member, inference_only_worker, load_delegated_actor,
     require_project_access, require_worker_access,
 )
 from app.models import ProjectGrant, WorkMutationReceipt, Space, SpaceMembership, User, Worker, WorkerGrant, WorkProject, utcnow
@@ -26,7 +26,7 @@ router = APIRouter(prefix="/api/resource-access/v1", tags=["resource-access"])
 def access_catalog(db: DbSession, actor: Actor = Depends(require_min_role("admin"))):
     _member(db, actor, "worker.manage")
     return {
-        "workers": [{"worker_id": row.worker_id, "name": row.machine_name} for row in
+        "workers": [{"worker_id": row.worker_id, "name": row.machine_name, "inference_only": inference_only_worker(row)} for row in
                     db.scalars(select(Worker).where(Worker.space_id == actor.space_id).order_by(Worker.worker_id))],
         "projects": [{"project_id": row.project_id, "name": row.name} for row in
                      db.scalars(select(WorkProject).where(WorkProject.space_id == actor.space_id).order_by(WorkProject.name))],
@@ -92,7 +92,7 @@ def _mutate(db, actor, kind, resource_id, payload):
     # Lock the tenant before replay/CAS so concurrent identical creates result
     # in one grant and one immutable receipt on SQLite as well as PostgreSQL.
     db.execute(update(Space).where(Space.space_id == actor.space_id, Space.archived_at.is_(None)).values(name=Space.name))
-    _manage(db, actor, kind, resource_id)
+    resource = _manage(db, actor, kind, resource_id)
     receipt = db.scalar(select(WorkMutationReceipt).where(
         WorkMutationReceipt.space_id == actor.space_id, WorkMutationReceipt.mutation_id == payload.mutation_id))
     if receipt:
@@ -102,6 +102,9 @@ def _mutate(db, actor, kind, resource_id, payload):
             receipt.operation != "resource_access.change" or receipt.request_sha256 != digest):
             raise HTTPException(409, detail={"code": "RESOURCE_MUTATION_REUSED", "message": "Mutation ID was already used"})
         return loads_json(receipt.response_json, {})
+    if (kind == "worker" and payload.state == "active" and inference_only_worker(resource)
+            and not set(payload.capabilities) <= INFERENCE_ONLY_CAPABILITIES):
+        raise HTTPException(422, detail={"code": "RESOURCE_GRANT_INVALID", "message": "This worker only runs model inference"})
     load_delegated_actor(db, str(actor.space_id), payload.user_id)
     if expires and expires <= utcnow():
         raise HTTPException(422, detail={"code": "RESOURCE_GRANT_INVALID", "message": "Grant expiry must be in the future"})
