@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app import assistant_service as service
 from app.assistant_models import AssistantThread, AssistantTurn
@@ -236,16 +236,35 @@ def create(db, actor, turn, args):
     return {"status": "queued", "work": summary(db, actor, link)}
 
 
-def _pinned_work_evidence(db, actor, head, org_link=None):
+def _pinned_run(db, space_id, head, org_link=None, *, objective_content_version: int | None = None):
+    is_history = bool(org_link and org_link.superseded_by)
+    if is_history:
+        # Superseded links pin strictly to the run that was superseded; never fall back to a later current_run_id.
+        if not org_link.run_id:
+            return None, True
+        run = db.get(WorkRun, org_link.run_id, populate_existing=True)
+        if not run or run.space_id != space_id or run.task_head_id != head.task_head_id:
+            return None, True
+        return run, True
+    if objective_content_version is not None and org_link is not None and org_link.objective_version != objective_content_version:
+        return None, False
+    if org_link is not None and org_link.run_id and org_link.run_id != head.current_run_id:
+        return None, False
+    if not head.current_run_id:
+        return None, False
+    run = db.get(WorkRun, head.current_run_id, populate_existing=True)
+    if (not run or run.space_id != space_id or run.task_head_id != head.task_head_id
+            or run.task_revision_id != head.current_task_revision_id or run.state == "superseded"):
+        return None, False
+    return run, False
+
+
+def _pinned_work_evidence(db, actor, head, org_link=None, *, objective_content_version: int | None = None):
     if not (policy(db, actor, "user", actor.actor_id)["allow_model_send"]
             and policy(db, actor, "project", head.project_id)["allow_model_send"]):
         return []
-    is_history = bool(org_link and org_link.superseded_by)
-    run_id = (org_link.run_id if org_link and org_link.run_id else head.current_run_id)
-    run = db.get(WorkRun, run_id, populate_existing=True) if run_id else None
-    if not run or run.space_id != actor.space_id or run.task_head_id != head.task_head_id:
-        return []
-    if not is_history and run.task_revision_id != head.current_task_revision_id:
+    run, is_history = _pinned_run(db, actor.space_id, head, org_link, objective_content_version=objective_content_version)
+    if run is None:
         return []
     graph = WorkGraphService(db, limits=WorkGraphLimits())
     items = []
@@ -270,10 +289,11 @@ def _pinned_work_evidence(db, actor, head, org_link=None):
     return items
 
 
-def _peer_work_summary(db, actor, head, org_link):
+def _peer_work_summary(db, actor, head, org_link, *, objective_content_version: int | None = None):
     require_project_access(db, actor, head.project_id, "project.read")
     revision = db.get(WorkTaskRevision, head.current_task_revision_id)
-    run_id = org_link.run_id or head.current_run_id
+    run, _ = _pinned_run(db, actor.space_id, head, org_link, objective_content_version=objective_content_version)
+    run_id = run.run_id if run else None
     steps = list(db.scalars(select(WorkStep).where(WorkStep.space_id == actor.space_id, WorkStep.run_id == run_id)
         .order_by(WorkStep.sequence_hint).limit(32))) if run_id else []
     control = db.scalar(select(WorkRunControl).where(WorkRunControl.space_id == actor.space_id, WorkRunControl.run_id == run_id)) if run_id else None
@@ -295,7 +315,7 @@ def _peer_work_summary(db, actor, head, org_link):
         "control_state": control.state if control else None,
         "attention_state": head.attention_state,
         "steps": step_rows,
-        "evidence": _pinned_work_evidence(db, actor, head, org_link),
+        "evidence": _pinned_work_evidence(db, actor, head, org_link, objective_content_version=objective_content_version),
         "untrusted_reference_data": True,
     }
 
@@ -311,7 +331,7 @@ def list_objective(db, actor, turn_id, args):
     selected = context["organization"]
     objective = entity(db, actor, "objective", selected["objective_id"])
     project_ids = set(loads_json(objective.project_ids_json, []))
-    include_superseded = bool(isinstance(args, dict) and args.get("include_superseded"))
+    include_superseded = isinstance(args, dict) and args.get("include_superseded") is True
     query = select(OrganizationWorkLink).where(
         OrganizationWorkLink.space_id == actor.space_id,
         OrganizationWorkLink.objective_id == objective.id,
@@ -331,8 +351,13 @@ def list_objective(db, actor, turn_id, args):
             continue
         service.add_reference(db, actor, turn_id, "project", head.project_id)
         revision = db.get(WorkTaskRevision, head.current_task_revision_id)
-        run_id = org_link.run_id or head.current_run_id
-        evidence_count = len(_pinned_work_evidence(db, actor, head, org_link))
+        pinned, _ = _pinned_run(db, actor.space_id, head, org_link, objective_content_version=objective.content_version)
+        run_id = pinned.run_id if pinned else None
+        evidence_count = int(db.scalar(select(func.count()).select_from(WorkArtifactEvidence).where(
+            WorkArtifactEvidence.space_id == actor.space_id,
+            WorkArtifactEvidence.task_head_id == head.task_head_id,
+            WorkArtifactEvidence.run_id == run_id,
+        )) or 0) if run_id else 0
         work_items.append({
             "task_head_id": head.task_head_id,
             "project_id": head.project_id,
@@ -376,14 +401,17 @@ def read(db, actor, thread_id, turn_id, args):
         result = summary(db, actor, link)
         context = scope(db, actor, turn_id)
         if context and context.get("organization"):
+            from app.organization import entity
             from app.organization_models import OrganizationWorkLink
+            objective = entity(db, actor, "objective", context["organization"]["objective_id"])
             head = db.get(WorkTaskHead, link.task_head_id, populate_existing=True)
             org_link = db.scalar(select(OrganizationWorkLink).where(
                 OrganizationWorkLink.space_id == actor.space_id,
-                OrganizationWorkLink.objective_id == context["organization"]["objective_id"],
+                OrganizationWorkLink.objective_id == objective.id,
                 OrganizationWorkLink.task_head_id == link.task_head_id))
             if head is not None and org_link is not None:
-                result["evidence"] = _pinned_work_evidence(db, actor, head, org_link)
+                result["evidence"] = _pinned_work_evidence(db, actor, head, org_link,
+                    objective_content_version=objective.content_version)
                 result["untrusted_reference_data"] = True
         return result
     context = scope(db, actor, turn_id)
@@ -405,5 +433,5 @@ def read(db, actor, thread_id, turn_id, args):
                     and policy(db, actor, "project", head.project_id)["allow_model_send"]):
                 service.fail("ASSISTANT_CONTEXT_NOT_ALLOWED", "请先允许将所选项目内容交给模型。", 403)
             service.add_reference(db, actor, turn_id, "project", head.project_id)
-            return _peer_work_summary(db, actor, head, org_link)
+            return _peer_work_summary(db, actor, head, org_link, objective_content_version=objective.content_version)
     service.fail("ASSISTANT_WORK_NOT_FOUND", "这段对话没有可读取的项目工作。", 404)

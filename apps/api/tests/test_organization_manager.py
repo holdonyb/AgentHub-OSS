@@ -350,3 +350,67 @@ def test_organization_manager_cannot_read_other_objective_or_disallowed_model_co
                  "objective_id": goal["id"], "mandate_id": runtime[3]["id"]}})
     assert resp.status_code == 200, resp.text
     assert seen and "error" in seen[0] and "其他目标任务" not in json.dumps(seen[0])
+
+    # Run supersession pinning: stale R1 on an active link must not be returned as current; manual superseded link with run_id=None must not return current run as history.
+    from app.models import WorkRun, WorkTaskHead
+    from test_organization_context import evidence as add_evidence, old_run
+    active_work = dispatched(runtime, key="supersede-pin-check", project="org-backend")
+    with owner_client.app.state.SessionLocal() as db:
+        head = db.get(WorkTaskHead, active_work["task_head_id"])
+        r1 = db.get(WorkRun, head.current_run_id)
+        add_evidence(db, head, r1, "OLD_SUPERSEDED_RUN_R1")
+        r2 = old_run(db, head, "r2-current")
+        r1.state = "superseded"
+        db.flush()
+        r2.state = "active"
+        head.current_run_id = r2.run_id
+        add_evidence(db, head, r2, "NEW_CURRENT_RUN_R2", offset=5)
+        # org_link.run_id still points to R1 while head.current_run_id moved to R2 -> must NOT serve R1 as current.
+        db.commit()
+    seen_pin = []
+    async def pin_complete(settings, messages, **kwargs):
+        if messages[-1]["role"] != "tool":
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "pin1", "type": "function", "function": {
+                "name": "read_project_work", "arguments": json.dumps({"task_head_id": active_work["task_head_id"]})}}]}
+        seen_pin.append(json.loads(messages[-1]["content"]))
+        return {"role": "assistant", "content": "已核对运行版本。"}
+    monkeypatch.setattr("app.assistant_provider.complete", pin_complete)
+    resp_pin = owner_client.post(f"/api/assistant/threads/{thread}/turns", headers=owner_headers, json={
+        "request_key": "pin-check", "text": "读取已切换运行的任务",
+        "work": {"project_ids": ["org-backend"], "authority": "read_workspace",
+                 "objective_id": goal["id"], "mandate_id": runtime[3]["id"]}})
+    assert resp_pin.status_code == 200, resp_pin.text
+    assert seen_pin and seen_pin[0]["evidence"] == [] and "OLD_SUPERSEDED_RUN_R1" not in json.dumps(seen_pin[0])
+
+    # Manual superseded link with run_id=None must NOT fall back to head.current_run_id as history.
+    with owner_client.app.state.SessionLocal() as db:
+        link = db.scalar(select(OrganizationWorkLink).where(OrganizationWorkLink.task_head_id == active_work["task_head_id"]))
+        link.run_id = None
+        link.superseded_by = "org_later_replacement"
+        db.commit()
+    seen_hist = []
+    async def hist_complete(settings, messages, **kwargs):
+        if messages[-1]["role"] != "tool":
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "hist1", "type": "function", "function": {
+                "name": "read_project_work", "arguments": json.dumps({"task_head_id": active_work["task_head_id"]})}}]}
+        seen_hist.append(json.loads(messages[-1]["content"]))
+        return {"role": "assistant", "content": "无绑定历史运行。"}
+    monkeypatch.setattr("app.assistant_provider.complete", hist_complete)
+    resp_hist = owner_client.post(f"/api/assistant/threads/{thread}/turns", headers=owner_headers, json={
+        "request_key": "hist-check", "text": "读取无运行绑定的历史链接",
+        "work": {"project_ids": ["org-backend"], "authority": "read_workspace",
+                 "objective_id": goal["id"], "mandate_id": runtime[3]["id"]}})
+    assert resp_hist.status_code == 200, resp_hist.text
+    assert seen_hist and seen_hist[0]["evidence"] == [] and "NEW_CURRENT_RUN_R2" not in json.dumps(seen_hist[0])
+
+    # Project with allow_model_send=False must be denied by list_objective_work and read_project_work.
+    from app.assistant_work import list_objective as work_list_objective, read as work_read
+    assert owner_client.put("/api/privacy/v1/model-context/projects/org-backend", headers=owner_headers,
+        json={"expected_version": 1, "allow_model_send": False}).status_code == 200
+    with owner_client.app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, goal["space_id"], people[0][2]["user"]["id"])
+        last_turn = db.scalar(select(AssistantTurn).where(AssistantTurn.thread_id == thread).order_by(AssistantTurn.created_at.desc()).limit(1))
+        with pytest.raises(HTTPException):
+            work_read(db, actor, thread, last_turn.turn_id, {"task_head_id": active_work["task_head_id"]})
+        with pytest.raises(HTTPException):
+            work_list_objective(db, actor, last_turn.turn_id, {})

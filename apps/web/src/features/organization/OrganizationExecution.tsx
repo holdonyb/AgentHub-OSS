@@ -28,21 +28,30 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
   const options = useMemo(() => ({ headers: { 'X-AgentHub-Space': spaceId } }), [spaceId]);
   const selectedMandate = runtime?.mandates.find((item) => item.id === mandateId);
   const selectedProfiles = runtime?.profiles.filter((item) => profiles.includes(item.profile_id)) ?? [];
-  const execRoles = authority === 'write_workspace' ? ['implementer'] : ['planner', 'researcher', 'implementer'];
+  const readySelected = selectedProfiles.filter((item) => item.status === 'ready');
+  const execRoles = authority === 'write_workspace' ? ['implementer'] : ['planner'];
   const activeReviewer = profiles.includes(reviewer) ? reviewer : '';
   const canSatisfyReview = (() => {
-    if (selectedProfiles.length < 2) return false;
-    const hasRoleData = selectedProfiles.every((item) => Array.isArray(item.roles) && item.roles.length > 0);
+    if (readySelected.length < 2) return false;
+    const hasRoleData = readySelected.every((item) => Array.isArray(item.roles));
     if (!hasRoleData) return true;
     const canExec = (item: Runtime['profiles'][number]) => (item.roles ?? []).some((r) => execRoles.includes(r));
     const canRev = (item: Runtime['profiles'][number]) => (item.roles ?? []).includes('reviewer');
+    const canVerify = (item: Runtime['profiles'][number]) => (item.roles ?? []).includes('verifier');
     if (activeReviewer) {
-      const dedicated = selectedProfiles.find((item) => item.profile_id === activeReviewer);
-      return Boolean(dedicated && canRev(dedicated) && selectedProfiles.some((item) => item.profile_id !== activeReviewer && canExec(item)));
+      const dedicated = readySelected.find((item) => item.profile_id === activeReviewer);
+      const nonReviewers = readySelected.filter((item) => item.profile_id !== activeReviewer);
+      return Boolean(
+        dedicated
+        && canRev(dedicated)
+        && nonReviewers.some(canExec)
+        && (authority !== 'write_workspace' || nonReviewers.some(canVerify)),
+      );
     }
-    const reviewerIds = selectedProfiles.filter(canRev).map((item) => item.profile_id);
-    const executorIds = selectedProfiles.filter(canExec).map((item) => item.profile_id);
-    return executorIds.some((executorId) => reviewerIds.some((reviewerId) => reviewerId !== executorId));
+    const reviewerIds = readySelected.filter(canRev).map((item) => item.profile_id);
+    const executorIds = readySelected.filter(canExec).map((item) => item.profile_id);
+    const hasPair = executorIds.some((executorId) => reviewerIds.some((reviewerId) => reviewerId !== executorId));
+    return hasPair && (authority !== 'write_workspace' || readySelected.some(canVerify));
   })();
   useEffect(() => {
     const controller = new AbortController();
@@ -73,7 +82,7 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
       <fieldset><legend>{t('允许使用的执行者', 'Allowed executors')}</legend>{runtime.profiles.length ? runtime.profiles.map((p) => <label className="organization-project" key={p.profile_id}><input type="checkbox" checked={profiles.includes(p.profile_id)} onChange={(e) => setProfiles(e.target.checked ? [...profiles, p.profile_id] : profiles.filter((id) => id !== p.profile_id))} />{p.name} · {p.provider}</label>) : <p>{t('请先在 Agent Pool 中配置并授权执行者。', 'Configure and authorize executors in Agent Pool first.')}</p>}<small>{t('请选择至少两个执行者，让结果由另一位执行者审查。', 'Choose at least two executors so a different executor can review the result.')}</small></fieldset>
       <label>{t('专用审查者', 'Dedicated reviewer')}<select value={profiles.includes(reviewer) ? reviewer : ''} onChange={(e) => setReviewer(e.target.value)}>
         <option value="">{t('在已选配置中自动匹配', 'Match from selected profiles')}</option>
-        {runtime.profiles.filter((p) => profiles.includes(p.profile_id) && p.roles?.includes('reviewer')).map((p) =>
+        {runtime.profiles.filter((p) => profiles.includes(p.profile_id) && p.status === 'ready' && p.roles?.includes('reviewer')).map((p) =>
           <option key={p.profile_id} value={p.profile_id}>{p.name} · {p.provider}</option>)}
       </select></label>
       <label>{t('总尝试次数上限', 'Maximum attempts')}<input type="number" min={1} max={100} value={attempts} onChange={(e) => setAttempts(Number(e.target.value))} /></label>

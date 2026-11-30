@@ -130,6 +130,7 @@ describe('organization collaboration', () => {
       profiles: [
         { profile_id: 'impl-a', name: '实现者 A', provider: 'codex', status: 'ready', roles: ['implementer', 'planner'] },
         { profile_id: 'impl-b', name: '实现者 B', provider: 'claude', status: 'ready', roles: ['implementer', 'planner'] },
+        { profile_id: 'rev-off', name: '离线审查者', provider: 'claude', status: 'offline', roles: ['reviewer'] },
         { profile_id: 'rev-c', name: '审查者 C', provider: 'claude', status: 'ready', roles: ['reviewer'] },
       ],
       mandates: [],
@@ -142,6 +143,8 @@ describe('organization collaboration', () => {
     fireEvent.click(screen.getByLabelText(/实现者 A/));
     fireEvent.click(screen.getByLabelText(/实现者 B/));
     expect(screen.getByRole('alert')).toHaveTextContent('无法同时满足执行与独立审查');
+    expect(screen.getByRole('button', { name: '保存运行授权' })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/离线审查者/));
     expect(screen.getByRole('button', { name: '保存运行授权' })).toBeDisabled();
     fireEvent.click(screen.getByLabelText(/审查者 C/));
     expect(screen.getByRole('button', { name: '保存运行授权' })).toBeEnabled();

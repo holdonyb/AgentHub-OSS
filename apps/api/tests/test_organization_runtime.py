@@ -352,16 +352,19 @@ def test_mandate_and_dispatch_require_independent_reviewer_availability(runtime)
     space_id = owner["space"]["space_id"]
     with browser.app.state.SessionLocal() as db:
         specs = [
-            ("impl-only-a", '["implementer","planner","researcher"]', '["implementer","planner","researcher"]', "write_workspace"),
-            ("impl-only-b", '["implementer","planner","researcher"]', '["implementer","planner","researcher"]', "write_workspace"),
-            ("rev-only-a", '["reviewer"]', '["reviewer"]', "read_workspace"),
-            ("rev-only-b", '["reviewer"]', '["reviewer"]', "read_workspace"),
-            ("rev-narrow-grant", '["implementer","reviewer"]', '["implementer"]', "write_workspace"),
+            ("impl-only-a", '["implementer","planner","verifier"]', '["implementer","planner","verifier"]', "write_workspace", "ready"),
+            ("impl-only-b", '["implementer","planner","verifier"]', '["implementer","planner","verifier"]', "write_workspace", "ready"),
+            ("impl-no-planner", '["implementer","verifier"]', '["implementer","verifier"]', "write_workspace", "ready"),
+            ("impl-no-verifier", '["implementer","planner"]', '["implementer","planner"]', "write_workspace", "ready"),
+            ("rev-only-a", '["reviewer"]', '["reviewer"]', "read_workspace", "ready"),
+            ("rev-only-b", '["reviewer"]', '["reviewer"]', "read_workspace", "ready"),
+            ("rev-offline", '["reviewer"]', '["reviewer"]', "read_workspace", "offline"),
+            ("rev-narrow-grant", '["implementer","reviewer","verifier"]', '["implementer","verifier"]', "write_workspace", "ready"),
         ]
-        for pid_name, profile_roles, grant_roles, ceiling in specs:
+        for pid_name, profile_roles, grant_roles, ceiling, status in specs:
             db.add(AgentProfile(profile_id=pid_name, space_id=space_id, display_name=pid_name, owner_type="space",
                 provider="claude", worker_selector_json='{"worker_ids":[]}', capabilities_json='[]',
-                allowed_roles_json=profile_roles, max_concurrency=1, status="ready", created_by=owner["user"]["id"]))
+                allowed_roles_json=profile_roles, max_concurrency=1, status=status, created_by=owner["user"]["id"]))
             db.flush()
             db.add(AgentGrant(space_id=space_id, profile_id=pid_name, scope_type="project",
                 scope_key="project:org-backend", project_id="org-backend", allowed_roles_json=grant_roles,
@@ -389,13 +392,21 @@ def test_mandate_and_dispatch_require_independent_reviewer_availability(runtime)
     r4 = make_mandate("grant-narrowed", ["impl-only-a", "rev-narrow-grant"])
     assert r4.status_code == 422 and r4.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r4.text
 
-    # 5. Valid executor + independent reviewer pair succeeds, and sole reviewer is reserved for review.
-    ok = make_mandate("valid-pair", ["org-team-agent", "impl-only-a"])
+    # 4b. read_workspace requires planner (not implementer-only); write_workspace requires verifier; offline reviewer is unschedulable.
+    r4b = make_mandate("read-no-planner", ["impl-no-planner", "rev-only-a"], authority="read_workspace")
+    assert r4b.status_code == 422 and r4b.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r4b.text
+    r4c = make_mandate("write-no-verifier", ["impl-no-verifier", "rev-only-a"], authority="write_workspace")
+    assert r4c.status_code == 422 and r4c.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r4c.text
+    r4d = make_mandate("offline-reviewer", ["impl-only-a", "rev-offline"], authority="write_workspace")
+    assert r4d.status_code == 422 and r4d.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r4d.text
+
+    # 5. Valid executor + independent reviewer pair succeeds, and sole READY reviewer is reserved even if an offline reviewer exists.
+    ok = make_mandate("valid-pair", ["org-team-agent", "impl-only-a", "rev-offline"])
     assert ok.status_code == 200, ok.text
     work = dispatched((team, goal, role, ok.json()), key="sole-reviewer-pair")
     with browser.app.state.SessionLocal() as db:
         head = db.get(WorkTaskHead, work["task_head_id"])
-        # impl-only-a can execute; org-team-agent (the sole reviewer in this pair) is reserved for reviewer.
+        # impl-only-a can execute; org-team-agent (the sole ready reviewer) is reserved for reviewer.
         assert work_guard(db, space_id, head.task_head_id, profile_id="impl-only-a", role="implementer") is not None
         assert work_guard(db, space_id, head.task_head_id, profile_id="org-team-agent", role="reviewer") is not None
         with pytest.raises(HTTPException) as exc:
