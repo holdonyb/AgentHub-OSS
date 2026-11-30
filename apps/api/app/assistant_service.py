@@ -339,7 +339,7 @@ def _tool(db, actor, thread_id, turn_id, token, name, args):
         return {"status": "not_sent", "reason": "验收后的自动回顾仅生成建议。"}
     if selected and selected.get("file_read_only") and name != "read_remote_file":
         return {"status": "not_sent", "reason": "本轮仅授权读取所选云端项目的文件。"}
-    if selected and selected.get("organization") and name not in {"create_project_work", "read_project_work", "list_projects", "read_remote_file", "apply_remote_patch"}:
+    if selected and selected.get("organization") and name not in {"create_project_work", "list_objective_work", "read_project_work", "list_projects", "read_remote_file", "apply_remote_patch"}:
         return {"status": "not_sent", "reason": "组织对话只处理目标范围内的项目工作；需要共享的资料请先保存到目标或职责。"}
     if name in {"read_remote_file", "apply_remote_patch"}:
         from app.remote_projects import assistant_tool
@@ -347,6 +347,9 @@ def _tool(db, actor, thread_id, turn_id, token, name, args):
     if name == "create_project_work":
         from app.assistant_work import create
         return create(db, actor, turn, args)
+    if name == "list_objective_work":
+        from app.assistant_work import list_objective
+        return list_objective(db, actor, turn_id, args)
     if name == "read_project_work":
         from app.assistant_work import read
         return read(db, actor, thread_id, turn_id, args)

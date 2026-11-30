@@ -29,8 +29,9 @@ def test_provider_sends_standard_tool_protocol_and_reuses_config(monkeypatch):
         assert payload["model"] == "configured-model"
         assert "response_format" not in payload
         assert {tool['function']['name'] for tool in payload['tools']} == {
+            'read_remote_file', 'apply_remote_patch',
             'find_sessions', 'list_projects', 'list_workers', 'read_session', 'send_session_input',
-            'read_dispatch', 'create_project_work', 'read_project_work'}
+            'read_dispatch', 'create_project_work', 'list_objective_work', 'read_project_work'}
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": None,
             "tool_calls": [{"id": "query-1", "type": "function", "function": {"name": "find_sessions", "arguments": '{"query":"Website"}'}}]}}]})
     transport(monkeypatch, respond)

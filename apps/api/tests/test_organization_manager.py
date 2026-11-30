@@ -221,3 +221,132 @@ def test_three_accounts_delegate_two_projects_concurrently_and_accept_common_goa
         "expected_version": 1, "kind": "accept", "note": "确认两个项目共同结果", "task_head_ids": [item["task_head_id"] for item in evidence],
         "observed_work": evidence})
     assert accepted.status_code == 200 and accepted.json()["state"] == "achieved", accepted.text
+
+
+def test_organization_manager_reads_peer_authorized_work_and_enforces_revocation(runtime, monkeypatch):
+    from app.models import ProjectGrant, WorkRun, WorkTaskHead
+
+    people, goal, role, authorization = runtime
+    owner_client, owner_headers, owner = people[0]
+    peer_client, peer_headers, peer = people[1]
+    settings = owner_client.app.state.settings
+    settings.voice_agent_api_key = "synthetic-test-only"
+    monkeypatch.setattr("app.assistant_work.get_settings", lambda: settings)
+    monkeypatch.setattr("app.assistant_work.available", lambda _: True)
+
+    from test_organization_runtime import dispatched
+    from test_organization_context import evidence as add_evidence, old_run
+
+    owner_work = dispatched(runtime, key="peer-visible-backend", project="org-backend")
+    with owner_client.app.state.SessionLocal() as db:
+        head = db.get(WorkTaskHead, owner_work["task_head_id"])
+        add_evidence(db, head, db.get(WorkRun, head.current_run_id), "CURRENT_BACKEND_REPORT_MARKER")
+        add_evidence(db, head, old_run(db, head, "stale-peer"), "STALE_OLD_RUN_MARKER", offset=10)
+        db.commit()
+
+    assert peer_client.put("/api/privacy/v1/model-context/user", headers=peer_headers,
+        json={"expected_version": 0, "allow_model_send": True}).status_code == 200
+    peer_role = call(people[0], "POST", "/responsibilities", {"request_key": "peer-role",
+        "expected_version": 0, "title": "前端推进", "description": "协同前端", "project_ids": ["org-frontend"]}).json()
+    assigned = call(people[0], "POST", f'/responsibilities/{peer_role["id"]}/assignments', {
+        "request_key": "assign-peer", "expected_version": 1, "user_id": peer["user"]["id"]}).json()
+    assert call(people[1], "POST", f'/assignments/{assigned["id"]}/accept', {
+        "request_key": "accept-peer", "expected_version": 2}).status_code == 200
+    peer_mandate = call(people[1], "POST", f'/objectives/{goal["id"]}/mandates', {
+        "request_key": "peer-mandate", "expected_version": 1, "responsibility_id": peer_role["id"],
+        "project_ids": ["org-frontend"], "profile_ids": ["org-team-agent", "org-team-reviewer"],
+        "authority": "read_workspace"}).json()
+
+    seen_tools = []
+    async def complete(settings, messages, **kwargs):
+        if messages[-1]["role"] != "tool":
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "list_objective_work", "arguments": "{}"}}]}
+        payload = json.loads(messages[-1]["content"])
+        seen_tools.append(payload)
+        if len(seen_tools) == 1:
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {
+                "name": "read_project_work", "arguments": json.dumps({"task_head_id": owner_work["task_head_id"]})}}]}
+        return {"role": "assistant", "content": "已读取同目标后端进展与当前证据。"}
+
+    monkeypatch.setattr("app.assistant_provider.complete", complete)
+    thread = peer_client.post("/api/assistant/threads", headers=peer_headers, json={}).json()["thread_id"]
+    peer_scope = {"project_ids": ["org-frontend"], "authority": "read_workspace",
+        "objective_id": goal["id"], "mandate_id": peer_mandate["id"]}
+    resp = peer_client.post(f"/api/assistant/threads/{thread}/turns", headers=peer_headers,
+        json={"request_key": "read-peer", "text": "汇总同目标下其他成员的结果", "work": peer_scope})
+    assert resp.status_code == 200, resp.text
+    turn = resp.json()["turns"][0]
+    assert turn["status"] == "completed" and turn["context_available"] is True
+    assert len(seen_tools) == 2
+    assert any(item["task_head_id"] == owner_work["task_head_id"] for item in seen_tools[0]["work"])
+    assert seen_tools[0]["untrusted_reference_data"] is True
+    read_result = seen_tools[1]
+    assert read_result["task_head_id"] == owner_work["task_head_id"]
+    assert read_result["untrusted_reference_data"] is True
+    assert [e["content"] for e in read_result["evidence"]] == ["CURRENT_BACKEND_REPORT_MARKER"]
+    assert "STALE_OLD_RUN_MARKER" not in json.dumps(read_result)
+    assert all(step.get("session_id") is None and step.get("receipt") is None for step in read_result["steps"])
+
+    # Outside an organization turn, list_objective_work is denied and peer's task cannot be read.
+    private_thread = peer_client.post("/api/assistant/threads", headers=peer_headers, json={}).json()["thread_id"]
+    private_results = []
+    async def private_complete(settings, messages, **kwargs):
+        if messages[-1]["role"] != "tool":
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "p1", "type": "function", "function": {
+                "name": "list_objective_work", "arguments": "{}"}}]}
+        private_results.append(json.loads(messages[-1]["content"]))
+        return {"role": "assistant", "content": "个人对话无法读取。"}
+    monkeypatch.setattr("app.assistant_provider.complete", private_complete)
+    priv_resp = peer_client.post(f"/api/assistant/threads/{private_thread}/turns", headers=peer_headers,
+        json={"request_key": "private-try", "text": "查组织工作"})
+    assert priv_resp.status_code == 200
+    assert private_results[0]["status"] == "not_sent"
+
+    # Revoking peer's project.read on org-backend hides the derived answer that referenced it.
+    with owner_client.app.state.SessionLocal() as db:
+        grant = db.scalar(select(ProjectGrant).where(ProjectGrant.project_id == "org-backend",
+            ProjectGrant.user_id == peer["user"]["id"]))
+        grant.state = "revoked"
+        db.commit()
+    after_revoke = peer_client.get(f"/api/assistant/threads/{thread}", headers=peer_headers).json()["turns"][0]
+    assert after_revoke["context_available"] is False and not after_revoke["answer"]
+
+
+def test_organization_manager_cannot_read_other_objective_or_disallowed_model_context(runtime, monkeypatch):
+    from test_organization import objective as make_objective
+    from test_organization_runtime import dispatched
+
+    people, goal, role, _ = runtime
+    owner_client, owner_headers, _ = people[0]
+    settings = owner_client.app.state.settings
+    settings.voice_agent_api_key = "synthetic-test-only"
+    monkeypatch.setattr("app.assistant_work.get_settings", lambda: settings)
+    monkeypatch.setattr("app.assistant_work.available", lambda _: True)
+
+    other_goal = call(people[0], "POST", "/objectives", make_objective("other-goal", title="另一个目标")).json()
+    other_mandate = call(people[0], "POST", f'/objectives/{other_goal["id"]}/mandates', {
+        "request_key": "other-mandate", "expected_version": 1, "responsibility_id": role["id"],
+        "project_ids": ["org-backend"], "profile_ids": ["org-team-agent", "org-team-reviewer"],
+        "authority": "read_workspace"}).json()
+    other_work = call(people[0], "POST", f'/objectives/{other_goal["id"]}/dispatch', {
+        "request_key": "other-work", "expected_version": 1, "mandate_id": other_mandate["id"],
+        "project_id": "org-backend", "title": "其他目标任务", "brief": "不应泄漏到目标一",
+        "acceptance": ["隔离"], "source_key": "other-work"}).json()
+
+    # Goal 1 manager tries to read other_goal's task_head_id -> must be denied.
+    seen = []
+    async def complete(settings, messages, **kwargs):
+        if messages[-1]["role"] != "tool":
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "x1", "type": "function", "function": {
+                "name": "read_project_work", "arguments": json.dumps({"task_head_id": other_work["task_head_id"]})}}]}
+        seen.append(json.loads(messages[-1]["content"]))
+        return {"role": "assistant", "content": "跨目标读取已拒绝。"}
+    monkeypatch.setattr("app.assistant_provider.complete", complete)
+    thread = owner_client.post("/api/assistant/threads", headers=owner_headers, json={}).json()["thread_id"]
+    resp = owner_client.post(f"/api/assistant/threads/{thread}/turns", headers=owner_headers, json={
+        "request_key": "cross-obj", "text": "查另一个目标的工作",
+        "work": {"project_ids": ["org-backend"], "authority": "read_workspace",
+                 "objective_id": goal["id"], "mandate_id": runtime[3]["id"]}})
+    assert resp.status_code == 200, resp.text
+    assert seen and "error" in seen[0] and "其他目标任务" not in json.dumps(seen[0])

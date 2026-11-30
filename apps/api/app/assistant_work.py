@@ -14,9 +14,9 @@ from app.core.deps import ROLE_RANK
 from app.core.json import dumps_json, loads_json
 from app.core.privacy_controls import policy
 from app.core.resource_access import _epoch, load_delegated_actor, require_job_access, require_project_access
-from app.models import Job, WorkExecutionLink, WorkProject, WorkRunControl, WorkStep, WorkTaskHead, WorkTaskRevision
+from app.models import Job, WorkArtifactEvidence, WorkExecutionLink, WorkProject, WorkRun, WorkRunControl, WorkStep, WorkTaskHead, WorkTaskRevision
 from app.orchestration_service import StartWorkRunControlCommand, WorkStepLeaseService
-from app.work_graph_service import CreateWorkExecutionPlanCommand, CreateWorkTaskCommand, WorkExecutionPlanStep, WorkGraphActor, WorkGraphService, WorkGraphLimits
+from app.work_graph_service import CreateWorkExecutionPlanCommand, CreateWorkTaskCommand, WorkExecutionPlanStep, WorkGraphActor, WorkGraphLimits, WorkGraphService, WorkGraphServiceError
 
 
 class WorkScopeIn(BaseModel):
@@ -236,11 +236,174 @@ def create(db, actor, turn, args):
     return {"status": "queued", "work": summary(db, actor, link)}
 
 
+def _pinned_work_evidence(db, actor, head, org_link=None):
+    if not (policy(db, actor, "user", actor.actor_id)["allow_model_send"]
+            and policy(db, actor, "project", head.project_id)["allow_model_send"]):
+        return []
+    is_history = bool(org_link and org_link.superseded_by)
+    run_id = (org_link.run_id if org_link and org_link.run_id else head.current_run_id)
+    run = db.get(WorkRun, run_id, populate_existing=True) if run_id else None
+    if not run or run.space_id != actor.space_id or run.task_head_id != head.task_head_id:
+        return []
+    if not is_history and run.task_revision_id != head.current_task_revision_id:
+        return []
+    graph = WorkGraphService(db, limits=WorkGraphLimits())
+    items = []
+    for item in db.scalars(select(WorkArtifactEvidence).where(
+            WorkArtifactEvidence.space_id == actor.space_id,
+            WorkArtifactEvidence.task_head_id == head.task_head_id,
+            WorkArtifactEvidence.run_id == run.run_id)
+            .order_by(WorkArtifactEvidence.created_at.desc(), WorkArtifactEvidence.artifact_evidence_id.desc()).limit(6)):
+        try:
+            captured = graph.evidence_content(WorkGraphActor(actor.space_id, "user", actor.actor_id),
+                head.task_head_id, item.artifact_evidence_id)
+            items.append({
+                "artifact_evidence_id": item.artifact_evidence_id,
+                "run_id": item.run_id,
+                "task_revision_id": run.task_revision_id,
+                "history": is_history,
+                "sha256": item.sha256,
+                "content": captured["content_markdown"][:2000],
+            })
+        except WorkGraphServiceError:
+            continue
+    return items
+
+
+def _peer_work_summary(db, actor, head, org_link):
+    require_project_access(db, actor, head.project_id, "project.read")
+    revision = db.get(WorkTaskRevision, head.current_task_revision_id)
+    run_id = org_link.run_id or head.current_run_id
+    steps = list(db.scalars(select(WorkStep).where(WorkStep.space_id == actor.space_id, WorkStep.run_id == run_id)
+        .order_by(WorkStep.sequence_hint).limit(32))) if run_id else []
+    control = db.scalar(select(WorkRunControl).where(WorkRunControl.space_id == actor.space_id, WorkRunControl.run_id == run_id)) if run_id else None
+    # Cross-member objective reads expose canonical step status and pinned artifacts,
+    # never another member's private runtime session IDs or job receipts.
+    step_rows = [{"step_id": step.step_id, "title": step.title, "status": step.execution_state,
+        "session_id": None, "receipt": None} for step in steps]
+    return {
+        "task_head_id": head.task_head_id,
+        "project_id": head.project_id,
+        "title": revision.canonical_title if revision else None,
+        "created_by": org_link.created_by,
+        "responsibility_id": org_link.responsibility_id,
+        "objective_version": org_link.objective_version,
+        "superseded_by": org_link.superseded_by,
+        "run_id": run_id,
+        "execution_state": head.execution_state,
+        "review_state": head.review_state,
+        "control_state": control.state if control else None,
+        "attention_state": head.attention_state,
+        "steps": step_rows,
+        "evidence": _pinned_work_evidence(db, actor, head, org_link),
+        "untrusted_reference_data": True,
+    }
+
+
+def list_objective(db, actor, turn_id, args):
+    context = scope(db, actor, turn_id)
+    if not context or not context.get("organization"):
+        return {"status": "not_sent", "reason": "仅在组织目标对话中可读取共同目标下的关联工作。"}
+    if not policy(db, actor, "user", actor.actor_id)["allow_model_send"]:
+        service.fail("ASSISTANT_CONTEXT_NOT_ALLOWED", "请先允许将组织目标内容交给模型。", 403)
+    from app.organization import entity
+    from app.organization_models import OrganizationDecision, OrganizationWorkLink
+    selected = context["organization"]
+    objective = entity(db, actor, "objective", selected["objective_id"])
+    project_ids = set(loads_json(objective.project_ids_json, []))
+    include_superseded = bool(isinstance(args, dict) and args.get("include_superseded"))
+    query = select(OrganizationWorkLink).where(
+        OrganizationWorkLink.space_id == actor.space_id,
+        OrganizationWorkLink.objective_id == objective.id,
+    )
+    if not include_superseded:
+        query = query.where(OrganizationWorkLink.superseded_by.is_(None))
+    work_items = []
+    for org_link in db.scalars(query.order_by(OrganizationWorkLink.created_at, OrganizationWorkLink.id).limit(50)):
+        head = db.get(WorkTaskHead, org_link.task_head_id, populate_existing=True)
+        if head is None or head.space_id != actor.space_id or head.project_id not in project_ids:
+            continue
+        try:
+            require_project_access(db, actor, head.project_id, "project.read")
+        except HTTPException:
+            continue
+        if not policy(db, actor, "project", head.project_id)["allow_model_send"]:
+            continue
+        service.add_reference(db, actor, turn_id, "project", head.project_id)
+        revision = db.get(WorkTaskRevision, head.current_task_revision_id)
+        run_id = org_link.run_id or head.current_run_id
+        evidence_count = len(_pinned_work_evidence(db, actor, head, org_link))
+        work_items.append({
+            "task_head_id": head.task_head_id,
+            "project_id": head.project_id,
+            "title": revision.canonical_title if revision else None,
+            "created_by": org_link.created_by,
+            "responsibility_id": org_link.responsibility_id,
+            "objective_version": org_link.objective_version,
+            "superseded_by": org_link.superseded_by,
+            "run_id": run_id,
+            "execution_state": head.execution_state,
+            "review_state": head.review_state,
+            "task_version": head.version,
+            "projection_revision": head.projection_revision,
+            "evidence_count": evidence_count,
+        })
+    decisions = [{
+        "id": row.id, "kind": row.kind, "note": row.note[:1500],
+        "created_by": row.created_by, "sources": loads_json(row.sources_json, []),
+    } for row in db.scalars(select(OrganizationDecision).where(
+        OrganizationDecision.space_id == actor.space_id,
+        OrganizationDecision.objective_id == objective.id,
+        OrganizationDecision.objective_version == objective.content_version,
+        OrganizationDecision.kind != "conflict",
+    ).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc()).limit(10))]
+    return {
+        "objective_id": objective.id,
+        "objective_version": objective.content_version,
+        "untrusted_reference_data": True,
+        "work": work_items,
+        "decisions": decisions,
+    }
+
+
 def read(db, actor, thread_id, turn_id, args):
+    task_head_id = str((args or {}).get("task_head_id") or "")
     link = db.scalar(select(AssistantWorkLink).join(AssistantTurn).where(AssistantTurn.thread_id == thread_id,
-        AssistantWorkLink.task_head_id == str(args.get("task_head_id") or "")))
-    if not link or not service.references_accessible(db, actor, link.turn_id):
-        service.fail("ASSISTANT_WORK_NOT_FOUND", "这段对话没有可读取的项目工作。", 404)
-    for reference in db.scalars(select(service.AssistantReference).where(service.AssistantReference.turn_id == link.turn_id)):
-        service.add_reference(db, actor, turn_id, reference.resource_type, reference.resource_id)
-    return summary(db, actor, link)
+        AssistantWorkLink.task_head_id == task_head_id))
+    if link and service.references_accessible(db, actor, link.turn_id):
+        for reference in db.scalars(select(service.AssistantReference).where(service.AssistantReference.turn_id == link.turn_id)):
+            service.add_reference(db, actor, turn_id, reference.resource_type, reference.resource_id)
+        result = summary(db, actor, link)
+        context = scope(db, actor, turn_id)
+        if context and context.get("organization"):
+            from app.organization_models import OrganizationWorkLink
+            head = db.get(WorkTaskHead, link.task_head_id, populate_existing=True)
+            org_link = db.scalar(select(OrganizationWorkLink).where(
+                OrganizationWorkLink.space_id == actor.space_id,
+                OrganizationWorkLink.objective_id == context["organization"]["objective_id"],
+                OrganizationWorkLink.task_head_id == link.task_head_id))
+            if head is not None and org_link is not None:
+                result["evidence"] = _pinned_work_evidence(db, actor, head, org_link)
+                result["untrusted_reference_data"] = True
+        return result
+    context = scope(db, actor, turn_id)
+    if context and context.get("organization"):
+        from app.organization import entity
+        from app.organization_models import OrganizationWorkLink
+        selected = context["organization"]
+        objective = entity(db, actor, "objective", selected["objective_id"])
+        org_link = db.scalar(select(OrganizationWorkLink).where(
+            OrganizationWorkLink.space_id == actor.space_id,
+            OrganizationWorkLink.objective_id == objective.id,
+            OrganizationWorkLink.task_head_id == task_head_id))
+        if org_link is not None:
+            head = db.get(WorkTaskHead, org_link.task_head_id, populate_existing=True)
+            if head is None or head.space_id != actor.space_id or head.project_id not in set(loads_json(objective.project_ids_json, [])):
+                service.fail("ASSISTANT_WORK_NOT_FOUND", "这段对话没有可读取的项目工作。", 404)
+            require_project_access(db, actor, head.project_id, "project.read")
+            if not (policy(db, actor, "user", actor.actor_id)["allow_model_send"]
+                    and policy(db, actor, "project", head.project_id)["allow_model_send"]):
+                service.fail("ASSISTANT_CONTEXT_NOT_ALLOWED", "请先允许将所选项目内容交给模型。", 403)
+            service.add_reference(db, actor, turn_id, "project", head.project_id)
+            return _peer_work_summary(db, actor, head, org_link)
+    service.fail("ASSISTANT_WORK_NOT_FOUND", "这段对话没有可读取的项目工作。", 404)
