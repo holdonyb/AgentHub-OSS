@@ -20,6 +20,71 @@ from app.organization_models import (OrganizationAssignment, OrganizationAttempt
 
 router = APIRouter(prefix="/api/organization", tags=["organization-runtime"], dependencies=[Depends(enabled)])
 
+_AUTHORITY_RANK = {
+    "read_workspace": 10,
+    "write_workspace": 20,
+    "elevated": 30,
+    "external_publish": 40,
+}
+_EXECUTOR_ROLES = {
+    "write_workspace": frozenset({"implementer"}),
+    "read_workspace": frozenset({"planner", "researcher", "implementer"}),
+}
+
+
+def _effective_project_roles(db, space_id: str, profile_id: str, project_id: str, required_authority: str) -> set[str]:
+    profile = db.scalar(select(AgentProfile).where(
+        AgentProfile.space_id == space_id,
+        AgentProfile.profile_id == profile_id,
+    ).execution_options(populate_existing=True))
+    if profile is None or profile.status in {"disabled", "paused"}:
+        return set()
+    profile_roles = set(loads_json(profile.allowed_roles_json, []))
+    if not profile_roles:
+        return set()
+    now = utcnow()
+    needed_rank = _AUTHORITY_RANK.get(required_authority, 10)
+    effective: set[str] = set()
+    for grant in db.scalars(select(AgentGrant).where(
+        AgentGrant.space_id == space_id,
+        AgentGrant.profile_id == profile_id,
+        AgentGrant.project_id == project_id,
+        AgentGrant.state == "active",
+        AgentGrant.scope_type == "project",
+    ).execution_options(populate_existing=True)):
+        if grant.expires_at is not None and grant.expires_at <= now:
+            continue
+        if _AUTHORITY_RANK.get(grant.authority_ceiling, -1) < needed_rank:
+            continue
+        effective |= profile_roles & set(loads_json(grant.allowed_roles_json, []))
+    return effective
+
+
+def validate_independent_review(db, space_id: str, project_ids, profile_ids, authority: str, review_profile_ids=None) -> None:
+    selected = set(profile_ids)
+    explicit_reviewers = set(review_profile_ids or ())
+    exec_roles = _EXECUTOR_ROLES.get(authority, _EXECUTOR_ROLES["read_workspace"])
+    if explicit_reviewers:
+        if not explicit_reviewers < selected:
+            fail("ORGANIZATION_PROFILE_ROLES", "请分别选择执行者及具备独立审查能力的配置。", 422)
+        for pid in sorted(set(project_ids)):
+            if any("reviewer" not in _effective_project_roles(db, space_id, r, pid, "read_workspace") for r in explicit_reviewers):
+                fail("ORGANIZATION_PROFILE_ROLES", "请分别选择执行者及具备独立审查能力的配置。", 422)
+            executor_pool = {
+                p for p in (selected - explicit_reviewers)
+                if _effective_project_roles(db, space_id, p, pid, authority) & exec_roles
+            }
+            if not executor_pool:
+                fail("ORGANIZATION_REVIEWER_UNAVAILABLE", "请至少选择两个已授权配置，确保执行者与独立审查者可分别运行。", 422)
+        return
+    if len(selected) < 2:
+        fail("ORGANIZATION_REVIEWER_UNAVAILABLE", "请至少选择两个已授权配置，确保执行者与独立审查者可分别运行。", 422)
+    for pid in sorted(set(project_ids)):
+        reviewer_pool = {p for p in selected if "reviewer" in _effective_project_roles(db, space_id, p, pid, "read_workspace")}
+        executor_pool = {p for p in selected if _effective_project_roles(db, space_id, p, pid, authority) & exec_roles}
+        if not any(executor != reviewer for executor in executor_pool for reviewer in reviewer_pool):
+            fail("ORGANIZATION_REVIEWER_UNAVAILABLE", "请至少选择两个已授权配置，确保执行者与独立审查者可分别运行。", 422)
+
 
 @router.get("/objectives/{identifier}/runtime")
 def runtime_options(identifier: str, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
@@ -225,11 +290,8 @@ def create_mandate(identifier: str, payload: MandateIn, db: DbSession, actor: Ac
             fail("ORGANIZATION_MANDATE_SCOPE", "运行范围超出目标或职责。", 403)
         authorization = mandate_authorization(db, actor, objective, responsibility, sorted(set(payload.project_ids)), sorted(set(payload.profile_ids)))
         reviewers = set(payload.review_profile_ids)
+        validate_independent_review(db, actor.space_id, payload.project_ids, payload.profile_ids, payload.authority, reviewers)
         if reviewers:
-            profiles = set(payload.profile_ids)
-            if not reviewers < profiles or any("reviewer" not in loads_json(db.get(AgentProfile, profile).allowed_roles_json, [])
-                    for profile in reviewers):
-                fail("ORGANIZATION_PROFILE_ROLES", "请分别选择执行者及具备独立审查能力的配置。", 422)
             authorization["review_profile_ids"] = sorted(reviewers)
         row = OrganizationMandate(space_id=actor.space_id, created_by=actor.actor_id, objective_id=identifier,
             responsibility_id=responsibility.id, project_ids_json=dumps_json(sorted(set(payload.project_ids))),
@@ -270,6 +332,14 @@ def create_work(db, actor, payload, settings, *, authority_override=None):
     responsibility = entity(db, actor, "responsibility", authorization.responsibility_id)
     if objective.version != payload.expected_version or payload.project_id not in loads_json(authorization.project_ids_json, []):
         fail("ORGANIZATION_WORK_SCOPE", "目标版本或所选项目不符合本次运行授权。")
+    validate_independent_review(
+        db,
+        actor.space_id,
+        [payload.project_id],
+        loads_json(authorization.profile_ids_json, []),
+        execution_authority,
+        loads_json(authorization.authorization_json, {}).get("review_profile_ids", []),
+    )
     source_key = sha256((actor.actor_id + ":" + objective.id + ":" + payload.source_key).encode()).hexdigest()
     source_digest = sha256(dumps_json({"objective_version": objective.content_version, "mandate_id": authorization.id,
         "mandate_version": authorization.version, "project_id": payload.project_id, "title": payload.title,
@@ -356,6 +426,16 @@ def work_guard(db, space_id, task_head_id, *, profile_id=None, role=None):
         reviewers = loads_json(authorization.authorization_json, {}).get("review_profile_ids", [])
         if reviewers and (profile_id in reviewers) != (role == "reviewer"):
             fail("ORGANIZATION_PROFILE_ROLES", "这个配置没有被选入当前角色。", 403)
+        if not reviewers and role in {"implementer", "planner", "researcher"}:
+            head = db.get(WorkTaskHead, task_head_id)
+            if head is not None:
+                selected_profiles = loads_json(authorization.profile_ids_json, [])
+                reviewer_pool = {
+                    p for p in selected_profiles
+                    if "reviewer" in _effective_project_roles(db, space_id, p, head.project_id, "read_workspace")
+                }
+                if len(reviewer_pool) == 1 and profile_id in reviewer_pool:
+                    fail("ORGANIZATION_PROFILE_ROLES", "这个配置需保留给独立审查步骤。", 403)
     for dependency in db.scalars(select(OrganizationWorkDependency).where(OrganizationWorkDependency.space_id == space_id,
             OrganizationWorkDependency.downstream_id == task_head_id, OrganizationWorkDependency.state == "active")):
         head = db.scalar(select(WorkTaskHead).where(WorkTaskHead.space_id == space_id,

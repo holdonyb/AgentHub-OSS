@@ -27,6 +27,23 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
   const keys = useRef(new Map<string, string>());
   const options = useMemo(() => ({ headers: { 'X-AgentHub-Space': spaceId } }), [spaceId]);
   const selectedMandate = runtime?.mandates.find((item) => item.id === mandateId);
+  const selectedProfiles = runtime?.profiles.filter((item) => profiles.includes(item.profile_id)) ?? [];
+  const execRoles = authority === 'write_workspace' ? ['implementer'] : ['planner', 'researcher', 'implementer'];
+  const activeReviewer = profiles.includes(reviewer) ? reviewer : '';
+  const canSatisfyReview = (() => {
+    if (selectedProfiles.length < 2) return false;
+    const hasRoleData = selectedProfiles.every((item) => Array.isArray(item.roles) && item.roles.length > 0);
+    if (!hasRoleData) return true;
+    const canExec = (item: Runtime['profiles'][number]) => (item.roles ?? []).some((r) => execRoles.includes(r));
+    const canRev = (item: Runtime['profiles'][number]) => (item.roles ?? []).includes('reviewer');
+    if (activeReviewer) {
+      const dedicated = selectedProfiles.find((item) => item.profile_id === activeReviewer);
+      return Boolean(dedicated && canRev(dedicated) && selectedProfiles.some((item) => item.profile_id !== activeReviewer && canExec(item)));
+    }
+    const reviewerIds = selectedProfiles.filter(canRev).map((item) => item.profile_id);
+    const executorIds = selectedProfiles.filter(canExec).map((item) => item.profile_id);
+    return executorIds.some((executorId) => reviewerIds.some((reviewerId) => reviewerId !== executorId));
+  })();
   useEffect(() => {
     const controller = new AbortController();
     void apiGet<Runtime>(`/api/organization/objectives/${objective.id}/runtime`, { ...options, signal: controller.signal }).then((value) => {
@@ -61,8 +78,9 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
       </select></label>
       <label>{t('总尝试次数上限', 'Maximum attempts')}<input type="number" min={1} max={100} value={attempts} onChange={(e) => setAttempts(Number(e.target.value))} /></label>
       <p>{t('授权有效期为一小时，单次执行最多十五分钟。模型来源继续遵循各执行者配置。', 'Authorization lasts one hour, with up to fifteen minutes per attempt. Each executor retains its configured model source.')}</p>
-      <button disabled={!role || profiles.length < 2 || !Number.isInteger(attempts) || attempts < 1 || attempts > 100} onClick={() => void send(`/objectives/${objective.id}/mandates`, { expected_version: objective.version, responsibility_id: role, project_ids: [project], profile_ids: profiles, authority, max_attempts: attempts,
-        ...(reviewer && profiles.includes(reviewer) ? { review_profile_ids: [reviewer] } : {}) }, (result) => setMandateId(result.id))}>{t('保存运行授权', 'Save authorization')}</button></fieldset>
+      {profiles.length >= 2 && !canSatisfyReview ? <p role="alert">{t('当前所选配置无法同时满足执行与独立审查，请补充具备审查或执行能力的配置。', 'The selected profiles cannot satisfy both execution and independent review. Add a reviewer or executor profile.')}</p> : null}
+      <button disabled={!role || !canSatisfyReview || !Number.isInteger(attempts) || attempts < 1 || attempts > 100} onClick={() => void send(`/objectives/${objective.id}/mandates`, { expected_version: objective.version, responsibility_id: role, project_ids: [project], profile_ids: profiles, authority, max_attempts: attempts,
+        ...(activeReviewer ? { review_profile_ids: [activeReviewer] } : {}) }, (result) => setMandateId(result.id))}>{t('保存运行授权', 'Save authorization')}</button></fieldset>
     </details>
     <label>{t('使用哪份运行授权', 'Operating authorization')}<select value={mandateId} onChange={(e) => setMandateId(e.target.value)}><option value="">{t('请选择授权', 'Choose authorization')}</option>{runtime.mandates.filter((m) => m.state === 'active').map((m) => <option key={m.id} value={m.id}>{projects.find((p) => p.project_id === m.project_ids[0])?.name ?? t('项目', 'Project')} · {m.attempts_used}/{m.max_attempts} · {m.authority === 'write_workspace' ? t('可修改', 'Write') : t('只读', 'Read-only')}</option>)}</select></label>
     <label>{t('先完成哪项工作', 'Prerequisite work')}<select value={dependency} onChange={(e) => setDependency(e.target.value)}><option value="">{t('可独立开始', 'Can start independently')}</option>{work.filter((w) => !w.superseded_by).map((w) => <option key={w.task_head_id} value={w.task_head_id}>{w.title ?? t('关联工作', 'Linked work')}</option>)}</select></label><label>{t('本次工作说明', 'Work instructions')}<textarea maxLength={8000} value={brief} onChange={(e) => setBrief(e.target.value)} /></label>

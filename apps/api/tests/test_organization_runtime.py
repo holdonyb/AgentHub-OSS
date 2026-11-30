@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.core.deps import Actor
-from app.core.json import dumps_json
+from app.core.json import dumps_json, loads_json
 from app.core.resource_access import load_delegated_actor
 from app.models import AgentGrant, AgentProfile, ProjectGrant, WorkProject, WorkRunControl, WorkTaskHead, WorkStepLease, utcnow
 from app.organization_models import OrganizationObjective, OrganizationWorkLink
@@ -106,20 +106,24 @@ def runtime(team, monkeypatch):
     accepted = call(team[0], "POST", f'/assignments/{assigned["id"]}/accept', {"request_key": "accept-own-role", "expected_version": 2})
     assert accepted.status_code == 200, accepted.text
     with browser.app.state.SessionLocal() as db:
-        profile = AgentProfile(profile_id="org-team-agent", space_id=space_id, display_name="Team agent", owner_type="space",
-            provider="codex", worker_selector_json='{"worker_ids":[]}', capabilities_json='[]',
-            allowed_roles_json='["implementer","reviewer","researcher"]', max_concurrency=2, status="ready", created_by=owner["user"]["id"])
-        db.add(profile); db.flush()
-        for pid in ("org-backend", "org-frontend"):
-            db.add(AgentGrant(space_id=space_id, profile_id=profile.profile_id, scope_type="project", scope_key="project:" + pid,
-                project_id=pid, allowed_roles_json='["implementer","reviewer","researcher"]', authority_ceiling="write_workspace",
-                created_by=owner["user"]["id"]))
+        for pid_name, display_name, provider, roles, ceiling in (
+            ("org-team-agent", "Team agent", "codex", '["implementer","reviewer","researcher","planner","verifier"]', "write_workspace"),
+            ("org-team-reviewer", "Team reviewer", "claude", '["reviewer"]', "read_workspace"),
+        ):
+            profile = AgentProfile(profile_id=pid_name, space_id=space_id, display_name=display_name, owner_type="space",
+                provider=provider, worker_selector_json='{"worker_ids":[]}', capabilities_json='[]',
+                allowed_roles_json=roles, max_concurrency=2, status="ready", created_by=owner["user"]["id"])
+            db.add(profile); db.flush()
+            for pid in ("org-backend", "org-frontend"):
+                db.add(AgentGrant(space_id=space_id, profile_id=profile.profile_id, scope_type="project", scope_key="project:" + pid,
+                    project_id=pid, allowed_roles_json=roles, authority_ceiling=ceiling,
+                    created_by=owner["user"]["id"]))
         db.commit()
     configured = call(team[0], "PUT", "", {"request_key": "enable", "expected_version": 0, "state": "running"})
     assert configured.status_code == 200, configured.text
     result = call(team[0], "POST", f'/objectives/{goal["id"]}/mandates', {"request_key": "mandate", "expected_version": 1,
-        "responsibility_id": role["id"], "project_ids": ["org-backend", "org-frontend"], "profile_ids": ["org-team-agent"],
-        "authority": "write_workspace"})
+        "responsibility_id": role["id"], "project_ids": ["org-backend", "org-frontend"],
+        "profile_ids": ["org-team-agent", "org-team-reviewer"], "authority": "write_workspace"})
     assert result.status_code == 200, result.text
     return team, goal, role, result.json()
 
@@ -340,3 +344,85 @@ def test_conflicted_adoption_does_not_commit_link_mutations(runtime, monkeypatch
     with team[0][0].app.state.SessionLocal() as db:
         assert db.query(OrganizationWorkLink).one().objective_version == 1
         assert db.get(OrganizationObjective, goal["id"]).content_version == 2
+
+
+def test_mandate_and_dispatch_require_independent_reviewer_availability(runtime):
+    team, goal, role, _ = runtime
+    browser, _, owner = team[0]
+    space_id = owner["space"]["space_id"]
+    with browser.app.state.SessionLocal() as db:
+        specs = [
+            ("impl-only-a", '["implementer","planner","researcher"]', '["implementer","planner","researcher"]', "write_workspace"),
+            ("impl-only-b", '["implementer","planner","researcher"]', '["implementer","planner","researcher"]', "write_workspace"),
+            ("rev-only-a", '["reviewer"]', '["reviewer"]', "read_workspace"),
+            ("rev-only-b", '["reviewer"]', '["reviewer"]', "read_workspace"),
+            ("rev-narrow-grant", '["implementer","reviewer"]', '["implementer"]', "write_workspace"),
+        ]
+        for pid_name, profile_roles, grant_roles, ceiling in specs:
+            db.add(AgentProfile(profile_id=pid_name, space_id=space_id, display_name=pid_name, owner_type="space",
+                provider="claude", worker_selector_json='{"worker_ids":[]}', capabilities_json='[]',
+                allowed_roles_json=profile_roles, max_concurrency=1, status="ready", created_by=owner["user"]["id"]))
+            db.flush()
+            db.add(AgentGrant(space_id=space_id, profile_id=pid_name, scope_type="project",
+                scope_key="project:org-backend", project_id="org-backend", allowed_roles_json=grant_roles,
+                authority_ceiling=ceiling, created_by=owner["user"]["id"]))
+        db.commit()
+
+    def make_mandate(key, profile_ids, authority="write_workspace", extra=None):
+        body = {"request_key": key, "expected_version": 1, "responsibility_id": role["id"],
+            "project_ids": ["org-backend"], "profile_ids": profile_ids, "authority": authority, **(extra or {})}
+        return call(team[0], "POST", f'/objectives/{goal["id"]}/mandates', body)
+
+    # 1. Single profile cannot satisfy independent review.
+    r1 = make_mandate("single-profile", ["org-team-agent"])
+    assert r1.status_code == 422 and r1.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r1.text
+
+    # 2. Two implementer-only profiles have no reviewer.
+    r2 = make_mandate("no-reviewer", ["impl-only-a", "impl-only-b"])
+    assert r2.status_code == 422 and r2.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r2.text
+
+    # 3. Two reviewer-only profiles have no executor.
+    r3 = make_mandate("no-executor", ["rev-only-a", "rev-only-b"], authority="read_workspace")
+    assert r3.status_code == 422 and r3.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r3.text
+
+    # 4. Reviewer role narrowed out by project AgentGrant must be rejected.
+    r4 = make_mandate("grant-narrowed", ["impl-only-a", "rev-narrow-grant"])
+    assert r4.status_code == 422 and r4.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", r4.text
+
+    # 5. Valid executor + independent reviewer pair succeeds, and sole reviewer is reserved for review.
+    ok = make_mandate("valid-pair", ["org-team-agent", "impl-only-a"])
+    assert ok.status_code == 200, ok.text
+    work = dispatched((team, goal, role, ok.json()), key="sole-reviewer-pair")
+    with browser.app.state.SessionLocal() as db:
+        head = db.get(WorkTaskHead, work["task_head_id"])
+        # impl-only-a can execute; org-team-agent (the sole reviewer in this pair) is reserved for reviewer.
+        assert work_guard(db, space_id, head.task_head_id, profile_id="impl-only-a", role="implementer") is not None
+        assert work_guard(db, space_id, head.task_head_id, profile_id="org-team-agent", role="reviewer") is not None
+        with pytest.raises(HTTPException) as exc:
+            work_guard(db, space_id, head.task_head_id, profile_id="org-team-agent", role="implementer")
+        assert exc.value.detail["code"] == "ORGANIZATION_PROFILE_ROLES"
+
+    # 6. Pre-existing single-profile mandate in DB is still blocked at dispatch before creating work.
+    from app.organization_models import OrganizationMandate
+    with browser.app.state.SessionLocal() as db:
+        legacy = db.get(OrganizationMandate, ok.json()["id"])
+        legacy.profile_ids_json = dumps_json(["org-team-agent"])
+        saved_auth = loads_json(legacy.authorization_json, {})
+        saved_auth["resources"]["profiles"] = [p for p in saved_auth["resources"]["profiles"] if p["id"] == "org-team-agent"]
+        # Recompute exact authorization_json so mandate() passes while reviewer pre-check catches the 1-profile pool.
+        from app.organization_runtime import mandate_authorization
+        from app.organization_models import OrganizationObjective as Obj, OrganizationResponsibility as Resp
+        actor = load_delegated_actor(db, space_id, owner["user"]["id"])
+        legacy.authorization_json = dumps_json(mandate_authorization(
+            db, actor, db.get(Obj, goal["id"]), db.get(Resp, role["id"]), ["org-backend"], ["org-team-agent"]
+        ))
+        db.commit()
+    before_links = None
+    with browser.app.state.SessionLocal() as db:
+        before_links = db.query(OrganizationWorkLink).count()
+    blocked = call(team[0], "POST", f'/objectives/{goal["id"]}/dispatch', {"request_key": "legacy-single",
+        "expected_version": 1, "mandate_id": ok.json()["id"], "project_id": "org-backend",
+        "title": "旧单配置派工", "brief": "不应卡在等待审查", "acceptance": ["检查"], "source_key": "legacy-single"})
+    assert blocked.status_code == 422 and blocked.json()["detail"]["code"] == "ORGANIZATION_REVIEWER_UNAVAILABLE", blocked.text
+    with browser.app.state.SessionLocal() as db:
+        assert db.query(OrganizationWorkLink).count() == before_links

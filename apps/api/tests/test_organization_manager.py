@@ -199,7 +199,7 @@ def test_three_accounts_delegate_two_projects_concurrently_and_accept_common_goa
             "request_key": "accept-role", "expected_version": 2}).status_code == 200
         authorized = call(people[index], "POST", f'/objectives/{goal["id"]}/mandates', {"request_key": "authorize",
             "expected_version": 1, "responsibility_id": role["id"], "project_ids": [project_id],
-            "profile_ids": ["org-team-agent"], "authority": "read_workspace"})
+            "profile_ids": ["org-team-agent", "org-team-reviewer"], "authority": "read_workspace"})
         assert authorized.status_code == 200, authorized.text
         thread = browser.post('/api/assistant/threads', headers=headers, json={}).json()
         managers.append((browser, headers, thread["thread_id"], {"project_ids": [project_id], "authority": "read_workspace",

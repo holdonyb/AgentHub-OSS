@@ -124,6 +124,29 @@ describe('organization collaboration', () => {
       max_concurrency: 4, request_key: expect.any(String) });
   });
 
+  it('blocks saving a mandate until selected profiles can satisfy independent review', async () => {
+    const load = get.getMockImplementation()!;
+    get.mockImplementation(async (path, options) => path.endsWith('/runtime') ? {
+      profiles: [
+        { profile_id: 'impl-a', name: '实现者 A', provider: 'codex', status: 'ready', roles: ['implementer', 'planner'] },
+        { profile_id: 'impl-b', name: '实现者 B', provider: 'claude', status: 'ready', roles: ['implementer', 'planner'] },
+        { profile_id: 'rev-c', name: '审查者 C', provider: 'claude', status: 'ready', roles: ['reviewer'] },
+      ],
+      mandates: [],
+      signals: [],
+    } : load(path, options));
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    fireEvent.click(await screen.findByText('创建有范围的运行授权'));
+    fireEvent.change(screen.getByLabelText('职责'), { target: { value: 'role' } });
+    fireEvent.click(screen.getByLabelText(/实现者 A/));
+    fireEvent.click(screen.getByLabelText(/实现者 B/));
+    expect(screen.getByRole('alert')).toHaveTextContent('无法同时满足执行与独立审查');
+    expect(screen.getByRole('button', { name: '保存运行授权' })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/审查者 C/));
+    expect(screen.getByRole('button', { name: '保存运行授权' })).toBeEnabled();
+  });
+
   it('persists only opaque identity, isolates accounts and spaces, and clears completed requests', async () => {
     const first = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });
     const retry = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });
