@@ -1,9 +1,67 @@
-.voice-action-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 1rem; background: #10182799; }
-.voice-action-dialog { width: min(38rem, 100%); max-height: 90dvh; overflow: auto; padding: 1.5rem; border-radius: 1rem; background: var(--surface, #fff); color: var(--text, #18212f); box-shadow: 0 1rem 3rem #0004; }
-.voice-action-target { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; }
-.voice-action-target dd { margin: 0; overflow-wrap: anywhere; }
-.voice-action-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: .75rem; border: 1px solid #7c879344; border-radius: .5rem; }
-.voice-action-buttons { display: flex; flex-wrap: wrap; gap: .75rem; justify-content: flex-end; margin-top: 1rem; }
-.voice-action-buttons button { padding: .6rem .9rem; border: 1px solid #7c879366; border-radius: .5rem; }
-.voice-action-buttons button:disabled { opacity: .55; }
-.theme-dark .voice-action-dialog { background: #17202e; color: #edf3fa; }
+.voice-action-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--ah-overlay);
+  backdrop-filter: blur(6px);
+}
+.voice-action-dialog {
+  width: min(38rem, 100%);
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-panel);
+  background: var(--ah-surface);
+  color: var(--ah-text);
+  box-shadow: var(--ah-shadow-float);
+}
+.voice-action-target {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  font-size: 13.5px;
+}
+.voice-action-target dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.voice-action-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ah-font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 12px 14px;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: var(--ah-radius-control);
+  background: var(--ah-code-bg);
+}
+.voice-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.voice-action-buttons button {
+  padding: 8px 14px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-control);
+  background: var(--ah-surface-soft);
+  color: var(--ah-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ah-ease-out), border-color 140ms var(--ah-ease-out), transform 120ms var(--ah-ease-out);
+}
+.voice-action-buttons button:hover:not(:disabled) {
+  background: var(--ah-surface-hover);
+}
+.voice-action-buttons button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

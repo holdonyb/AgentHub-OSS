@@ -1,6 +1,6 @@
-.assistant-backdrop { position: fixed; inset: 0; z-index: 130; background: var(--ah-overlay); display: grid; place-items: center; padding: 24px; }
+.assistant-backdrop { position: fixed; inset: 0; z-index: 130; background: var(--ah-overlay); backdrop-filter: blur(6px); display: grid; place-items: center; padding: 24px; }
 .assistant-backdrop[hidden] { display: none; }
-.assistant-panel { width: min(100%, 860px); height: min(880px, calc(100dvh - 48px)); display: flex; flex-direction: column; min-height: 0; background: var(--ah-surface); color: var(--ah-text); border: 1px solid var(--ah-border); border-radius: 16px; box-shadow: var(--ah-shadow-card); overflow: hidden; }
+.assistant-panel { width: min(100%, 880px); height: min(880px, calc(100dvh - 48px)); display: flex; flex-direction: column; min-height: 0; background: var(--ah-surface); color: var(--ah-text); border: 1px solid var(--ah-border); border-radius: 16px; box-shadow: var(--ah-shadow-float); overflow: hidden; }
 .assistant-panel.has-reading { width: min(1320px, 100%); }
 .assistant-panel button, .assistant-panel input, .assistant-panel select, .assistant-panel textarea { color: inherit; }
 .assistant-panel button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--ah-border); background: var(--ah-surface); border-radius: 8px; padding: 7px 10px; font-size: 13px; }
@@ -22,12 +22,12 @@
 .assistant-empty { display: grid; justify-items: start; gap: 12px; max-width: 460px; padding: 35px 0; }
 .assistant-empty h2 { margin: 0; font-size: 22px; }
 .assistant-empty p { color: var(--ah-muted); line-height: 1.7; margin: 0; }
-.assistant-turn { margin-bottom: 26px; overflow-wrap: anywhere; }
-.assistant-user-message { background: var(--ah-surface-soft); padding: 12px 14px; border-radius: 10px; margin-bottom: 15px; }
-.assistant-user-message > p { margin: 7px 0; white-space: pre-wrap; line-height: 1.6; }
+.assistant-turn { margin-bottom: 26px; overflow-wrap: anywhere; content-visibility: auto; contain-intrinsic-size: auto 140px; contain: layout style; }
+.assistant-user-message { background: var(--ah-surface-soft); border: 1px solid var(--ah-border-soft); padding: 13px 15px; border-radius: 12px; margin-bottom: 16px; }
+.assistant-user-message > p { margin: 7px 0; white-space: pre-wrap; line-height: 1.65; }
 .assistant-turn strong { font-size: 13px; }
 .assistant-answer > strong { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; color: var(--ah-accent); }
-.assistant-answer .rich-preview { font-size: 14px; line-height: 1.75; }
+.assistant-answer .rich-preview { font-size: 14.5px; line-height: 1.78; }
 .assistant-panel .rich-preview pre { overflow: auto; max-width: 100%; }
 .assistant-panel .rich-preview img { max-width: 100%; }
 .assistant-panel .rich-preview table { display: block; max-width: 100%; overflow-x: auto; }

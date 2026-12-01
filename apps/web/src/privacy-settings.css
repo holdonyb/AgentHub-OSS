@@ -1,12 +1,88 @@
-.privacy-settings-backdrop { position: fixed; inset: 0; z-index: 920; display: grid; place-items: center; padding: 1rem; background: #10182799; }
-.privacy-settings-panel { width: min(48rem, 100%); max-height: 92dvh; overflow: auto; padding: 1.5rem; border-radius: 1rem; background: #fff; color: #18212f; box-shadow: 0 1rem 3rem #0004; }
-.privacy-settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-.privacy-settings-panel button { padding: .6rem .8rem; border: 1px solid #7c879366; border-radius: .5rem; }
-.privacy-settings-panel button:disabled { opacity: .5; }
-.privacy-setting { display: flex; align-items: start; gap: .65rem; margin-block: .8rem; }
-.privacy-setting input { flex: 0 0 auto; margin-top: .25rem; }
-.privacy-setting-row { padding-block: .25rem; }
-.privacy-setting-row small { display: block; margin-left: 1.7rem; }
-.privacy-recovery, .privacy-deletion { margin-block: 1rem; padding: 1rem; border: 1px solid #b0702388; border-radius: .6rem; }
-.privacy-deletion button { margin: .3rem .4rem .3rem 0; }
-.theme-dark .privacy-settings-panel { background: #17202e; color: #edf3fa; }
+.privacy-settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 920;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--ah-overlay);
+  backdrop-filter: blur(6px);
+}
+.privacy-settings-panel {
+  width: min(48rem, 100%);
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-panel);
+  background: var(--ah-surface);
+  color: var(--ah-text);
+  box-shadow: var(--ah-shadow-float);
+}
+.privacy-settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--ah-border-soft);
+}
+.privacy-settings-panel button {
+  padding: 8px 13px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-control);
+  background: var(--ah-surface-soft);
+  color: var(--ah-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ah-ease-out), border-color 140ms var(--ah-ease-out), transform 120ms var(--ah-ease-out);
+}
+.privacy-settings-panel button:hover:not(:disabled) {
+  background: var(--ah-surface-hover);
+}
+.privacy-settings-panel button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+.privacy-settings-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.privacy-setting {
+  display: flex;
+  align-items: start;
+  gap: 10px;
+  margin-block: 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.privacy-setting input {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  accent-color: var(--ah-accent);
+}
+.privacy-setting-row {
+  padding-block: 6px;
+  border-bottom: 1px solid var(--ah-border-soft);
+}
+.privacy-setting-row:last-child {
+  border-bottom: 0;
+}
+.privacy-setting-row small {
+  display: block;
+  margin-left: 24px;
+  color: var(--ah-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.privacy-recovery,
+.privacy-deletion {
+  margin-block: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--ah-status-warning);
+  border-radius: var(--ah-radius-card);
+  background: var(--ah-status-warning-bg);
+}
+.privacy-deletion button {
+  margin: 6px 8px 4px 0;
+}

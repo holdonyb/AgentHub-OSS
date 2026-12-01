@@ -16,7 +16,7 @@ import { RuntimeOverview } from '../features/cockpit/RuntimeOverviewView';
 import { projectRuntimeOverview } from '../features/cockpit/runtimeOverview';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
-import { createThemedStyles, useThemeColors } from '../ui/theme';
+import { createThemedStyles, hitSlop, useThemeColors, type ThemeColors } from '../ui/theme';
 import { formatLastActivity, sessionActivityAt, sessionStatusLabel, sortSessionsByRecentActivity } from './resourcePresentation';
 import { SessionDetailScreen } from './SessionDetailScreen';
 
@@ -97,10 +97,27 @@ interface SessionRowProps {
   onPress(item: NativeSessionSummary): void;
 }
 
+function sessionStatusColors(status: NativeSessionStatus, colors: ThemeColors) {
+  if (status === 'running' || status === 'queued') {
+    return { dot: colors.warning, bg: colors.warningSoft, text: colors.warning };
+  }
+  if (status === 'needs_reply') {
+    return { dot: colors.accent, bg: colors.accentSoft, text: colors.accent };
+  }
+  if (status === 'failed' || status === 'terminated') {
+    return { dot: colors.danger, bg: colors.dangerSoft, text: colors.danger };
+  }
+  if (status === 'ready') {
+    return { dot: colors.success, bg: colors.successSoft, text: colors.success };
+  }
+  return { dot: colors.muted, bg: colors.surfaceMuted, text: colors.muted };
+}
+
 const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, onPress }: SessionRowProps) {
   const styles = useStyles();
   const colors = useThemeColors();
   const summary = item.activity_summary || item.last_message || item.project_name || item.workspace_root || '';
+  const tone = sessionStatusColors(item.status, colors);
   return (
     <Pressable
       accessibilityLabel={batchSelecting ? `选择会话 ${item.title}` : `打开会话 ${item.title}`}
@@ -115,7 +132,7 @@ const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, on
     >
       <View style={styles.cardTitleRow}>
         <Text numberOfLines={2} style={styles.cardTitle}>{item.title}</Text>
-        <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={20} />
+        <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={18} />
       </View>
       <View style={styles.metadataRow}>
         <View style={styles.badge}><Text style={styles.badgeText}>{item.backend}</Text></View>
@@ -123,7 +140,10 @@ const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, on
       </View>
       {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
       <View style={styles.footerRow}>
-        <Text style={styles.statusText}>{sessionStatusLabel(item.status)}</Text>
+        <View style={[styles.statusPill, { backgroundColor: tone.bg }]}>
+          <View style={[styles.statusDot, { backgroundColor: tone.dot }]} />
+          <Text style={[styles.statusText, { color: tone.text }]}>{sessionStatusLabel(item.status)}</Text>
+        </View>
         <Text style={styles.activityText}>{formatLastActivity(sessionActivityAt(item))}</Text>
       </View>
     </Pressable>
@@ -542,6 +562,7 @@ export function SessionsScreen({
               <Pressable
                 accessibilityLabel={searchOpen ? '关闭会话搜索' : '打开会话搜索'}
                 accessibilityRole="button"
+                hitSlop={hitSlop}
                 onPress={() => {
                   if (searchOpen && query) setQuery('');
                   setSearchOpen((open) => !open);
@@ -555,6 +576,7 @@ export function SessionsScreen({
               <Pressable
                 accessibilityLabel="新建会话"
                 accessibilityRole="button"
+                hitSlop={hitSlop}
                 onPress={() => void openLaunch()}
                 style={({ pressed }) => [styles.headerIconAction, styles.headerPrimaryAction, pressed && styles.cardPressed]}
               >
@@ -1194,12 +1216,12 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
     paddingHorizontal: 13,
   },
   archiveChipSelected: { backgroundColor: colors.accent, borderColor: colors.accent },
-  archiveChipText: { color: colors.text, fontSize: 14, fontWeight: '700' },
+  archiveChipText: { color: colors.text, fontSize: 13, fontWeight: '600' },
   archiveChipTextSelected: { color: colors.onAccent },
   filterButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
+    borderColor: colors.borderSoft,
     borderRadius: 999,
     borderWidth: 1,
     flexDirection: 'row',
@@ -1209,13 +1231,13 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
     paddingHorizontal: 11,
   },
   filterButtonActive: { backgroundColor: colors.accent, borderColor: colors.accent },
-  filterButtonText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
+  filterButtonText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   filterButtonTextActive: { color: colors.onAccent },
   searchWrap: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 10,
+    borderColor: colors.borderSoft,
+    borderRadius: 12,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
@@ -1237,22 +1259,24 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
   },
   card: {
     backgroundColor: colors.surface,
-    borderColor: colors.border,
+    borderColor: colors.borderSoft,
     borderRadius: 14,
     borderWidth: 1,
-    gap: 7,
-    padding: 12,
+    gap: 8,
+    padding: 14,
   },
-  cardPressed: { opacity: 0.72 },
+  cardPressed: { backgroundColor: colors.surfaceMuted },
   cardTitleRow: { alignItems: 'flex-start', flexDirection: 'row', gap: 10 },
-  cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '700', lineHeight: 23 },
+  cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '600', lineHeight: 22 },
   metadataRow: { alignItems: 'center', flexDirection: 'row', gap: 7 },
   summaryText: { color: colors.muted, fontSize: 13, lineHeight: 20 },
-  badge: { backgroundColor: colors.surfaceMuted, borderRadius: 4, paddingHorizontal: 7, paddingVertical: 3 },
-  badgeText: { color: colors.text, fontSize: 12, fontWeight: '700' },
+  badge: { backgroundColor: colors.surfaceMuted, borderRadius: 6, paddingHorizontal: 7, paddingVertical: 3 },
+  badgeText: { color: colors.text, fontSize: 11.5, fontWeight: '500' },
   workerText: { color: colors.muted, flex: 1, fontSize: 12 },
-  footerRow: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
-  statusText: { color: colors.accent, fontSize: 12, fontWeight: '700' },
+  footerRow: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 },
+  statusPill: { alignItems: 'center', borderRadius: 999, flexDirection: 'row', gap: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  statusDot: { borderRadius: 4, height: 7, width: 7 },
+  statusText: { color: colors.accent, fontSize: 12, fontWeight: '500' },
   activityText: { color: colors.muted, fontSize: 12 },
   emptyMatch: { alignItems: 'center', gap: 8, paddingTop: 36 },
   emptyMatchText: { color: colors.muted, fontSize: 13 },

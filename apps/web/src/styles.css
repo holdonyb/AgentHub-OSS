@@ -5174,7 +5174,6 @@ textarea:disabled {
     max-width: 100%;
     overflow: hidden;
     gap: 8px;
-    transition: padding 160ms ease, gap 160ms ease;
   }
 
   .thread-head > div:first-child {
@@ -5665,9 +5664,9 @@ textarea:disabled {
     padding: 8px;
     border-color: var(--ah-border);
     background: var(--ah-surface);
-    box-shadow: 0 -12px 34px var(--ah-focus);
-    backdrop-filter: blur(18px);
-    transition: padding 160ms ease, gap 160ms ease, box-shadow 160ms ease;
+    box-shadow: var(--ah-shadow-composer);
+    backdrop-filter: blur(14px);
+    transition: border-color 150ms var(--ah-ease-out), background-color 150ms var(--ah-ease-out);
   }
 
   .reply-box,
@@ -5690,7 +5689,7 @@ textarea:disabled {
     align-items: center;
     gap: 5px 6px;
     padding: 6px;
-    box-shadow: 0 -8px 24px var(--ah-focus);
+    box-shadow: var(--ah-shadow-composer);
   }
 
   .reply-box.is-compact .reply-mode-tabs,

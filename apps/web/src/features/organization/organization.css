@@ -1,32 +1,32 @@
-.organization-backdrop { position: fixed; inset: 0; z-index: 160; background: var(--ah-overlay); display: flex; justify-content: flex-end; }
-.organization-panel { background: var(--ah-bg-elevated); color: var(--ah-text); width: min(980px, 100%); height: 100%; overflow-y: auto; padding: 24px; box-shadow: var(--ah-shadow-float); outline: none; }
+.organization-backdrop { position: fixed; inset: 0; z-index: 160; background: var(--ah-overlay); backdrop-filter: blur(6px); display: flex; justify-content: flex-end; }
+.organization-panel { background: var(--ah-bg-elevated); color: var(--ah-text); width: min(980px, 100%); height: 100%; overflow-y: auto; padding: 26px 28px; border-left: 1px solid var(--ah-border); box-shadow: var(--ah-shadow-float); outline: none; }
 .organization-panel header, .organization-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.organization-panel h2 { font-size: 25px; margin: 4px 0 16px; }
-.organization-panel h3 { font-size: 18px; margin: 18px 0 12px; }
+.organization-panel h2 { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; margin: 4px 0 16px; }
+.organization-panel h3 { font-size: 17px; font-weight: 600; margin: 18px 0 12px; }
 .organization-panel h4 { margin: 18px 0 8px; font-weight: 600; }
 .organization-transparency { border-top: 1px solid var(--ah-border-soft); margin-top: 24px; padding-top: 12px; }
-.organization-session-entry { border-left: 2px solid var(--ah-border); padding: 12px; margin: 12px 0; min-width: 0; }
-.organization-session-entry pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13px; }
-.organization-panel p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.organization-panel button { border: 1px solid var(--ah-border); border-radius: 8px; padding: 8px 12px; min-height: 40px; color: inherit; background: transparent; cursor: pointer; }
-.organization-panel button:hover { background: var(--ah-surface-soft); }
+.organization-session-entry { border-left: 2px solid var(--ah-border); padding: 12px; margin: 12px 0; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 72px; }
+.organization-session-entry pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--ah-font-mono); font-size: 13px; line-height: 1.6; }
+.organization-panel p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+.organization-panel button { border: 1px solid var(--ah-border); border-radius: 9px; padding: 8px 13px; min-height: 38px; color: inherit; background: var(--ah-surface); cursor: pointer; font-weight: 500; transition: background-color 140ms var(--ah-ease-out), border-color 140ms var(--ah-ease-out), transform 110ms var(--ah-ease-out); }
+.organization-panel button:hover:not(:disabled) { background: var(--ah-surface-soft); }
 .organization-panel button:disabled { opacity: .5; cursor: default; }
 .organization-panel button:focus-visible, .organization-panel input:focus-visible, .organization-panel textarea:focus-visible, .organization-panel select:focus-visible { outline: 2px solid var(--ah-accent); outline-offset: 2px; }
-.organization-panel label { display: grid; gap: 6px; font-size: 13px; margin: 10px 0; min-width: 0; }
-.organization-panel input, .organization-panel textarea, .organization-panel select { width: 100%; min-width: 0; border: 1px solid var(--ah-border); border-radius: 6px; padding: 9px; background: transparent; color: inherit; }
+.organization-panel label { display: grid; gap: 6px; font-size: 13px; margin: 10px 0; min-width: 0; color: var(--ah-muted-strong); }
+.organization-panel input, .organization-panel textarea, .organization-panel select { width: 100%; min-width: 0; border: 1px solid var(--ah-border); border-radius: 8px; padding: 9px 11px; background: var(--ah-bg); color: var(--ah-text); font-size: 13.5px; }
 .organization-panel textarea { min-height: 80px; resize: vertical; }
 .organization-panel fieldset { min-width: 0; border: 0; padding: 0; }
 .organization-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
-.organization-summary { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 18px 0; border-block: 1px solid var(--ah-border-soft); }
+.organization-summary { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 18px 0; border-block: 1px solid var(--ah-border-soft); font-variant-numeric: tabular-nums; }
 .organization-summary span { flex: 1; min-width: 160px; }
 .organization-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
 .organization-objective { display: flex; flex-direction: column; gap: 8px; width: 100%; text-align: left; margin: 8px 0; }
 .organization-objective.selected { border-color: var(--ah-accent); background: var(--ah-accent-soft); }
-.organization-objective span, .organization-work span { font-size: 12px; opacity: .75; }
-.organization-card { border: 1px solid var(--ah-border-soft); border-radius: 8px; padding: 14px; margin: 8px 0; }
+.organization-objective span, .organization-work span { font-size: 12px; color: var(--ah-muted); }
+.organization-card { border: 1px solid var(--ah-border-soft); border-radius: 12px; padding: 15px 16px; margin: 10px 0; background: var(--ah-surface); box-shadow: var(--ah-shadow-xs); content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .organization-panel summary { cursor: pointer; margin-top: 12px; }
-.organization-detail, .organization-form { margin-top: 24px; border-top: 1px solid var(--ah-border); padding-top: 12px; }
-.organization-handoff { border: 1px solid var(--ah-border-soft); border-radius: 12px; padding: 0 16px 12px; }
+.organization-detail, .organization-form { margin-top: 24px; border-top: 1px solid var(--ah-border-soft); padding-top: 14px; }
+.organization-handoff { border: 1px solid var(--ah-border-soft); border-radius: 12px; padding: 4px 16px 14px; background: var(--ah-surface); box-shadow: var(--ah-shadow-xs); }
 .organization-detail article[tabindex="-1"]:focus { outline: 2px solid var(--ah-accent); outline-offset: 4px; }
 .organization-work { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; }
 .organization-work small { width: 100%; color: var(--ah-status-warning); }
