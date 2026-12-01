@@ -1,0 +1,130 @@
+import type { ReactElement } from 'react';
+import { AgentHubApiError } from '@agenthub/client-core';
+import App from './App';
+import { createMobileApi } from './api/mobileApi';
+import { bootstrapSession } from './auth/bootstrapSession';
+
+jest.mock('./api/mobileApi', () => ({ createMobileApi: jest.fn() }));
+jest.mock('./auth/bootstrapSession', () => ({ bootstrapSession: jest.fn() }));
+jest.mock('./storage/expoSecureStore', () => ({ expoSecureStore: {} }));
+jest.mock('./notifications/pushRegistration', () => ({
+  currentPushDeviceId: jest.fn(async () => null),
+  revokeCurrentPushDevice: jest.fn(async () => true),
+}));
+jest.mock('./ui/themePreference', () => ({ loadAndApplyThemePreference: jest.fn(async () => true) }));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
+jest.mock('react-native-safe-area-context', () => {
+  const React = require('react');
+  const { View } = require('react-native');
+  return { SafeAreaProvider: ({ children }: { children: unknown }) => React.createElement(View, null, children) };
+});
+jest.mock('./screens/LoadingScreen', () => ({ LoadingScreen: () => null }));
+jest.mock('./screens/ServerSetupScreen', () => ({ ServerSetupScreen: () => null }));
+jest.mock('./screens/LoginScreen', () => {
+  const React = require('react');
+  const { Text } = require('react-native');
+  return { LoginScreen: ({ error }: { error: string | null }) => React.createElement(Text, null, error) };
+});
+jest.mock('./navigation/MainTabs', () => {
+  const React = require('react');
+  const { View, Text } = require('react-native');
+  return {
+    MainTabs: (props: Record<string, unknown>) => {
+      const [privateContent] = React.useState('private controller history and file preview');
+      React.useEffect(() => () => mockPrivateControllersUnmount(), []);
+      return React.createElement(View, { ...props, testID: 'private-tabs' }, React.createElement(Text, null, privateContent));
+    },
+  };
+});
+
+interface TestInstance {
+  props: Record<string, unknown>;
+  findByProps(props: Record<string, unknown>): TestInstance;
+}
+interface TestRenderer {
+  root: TestInstance;
+  toJSON(): unknown;
+  unmount(): void;
+}
+interface TestRendererApi {
+  act(callback: () => void | Promise<void>): void | Promise<void>;
+  create(element: ReactElement): TestRenderer;
+}
+const { act, create } = jest.requireActual('react-test-renderer') as TestRendererApi;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const mockPrivateControllersUnmount = jest.fn();
+const mounted: TestRenderer[] = [];
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.mocked(bootstrapSession).mockResolvedValue({
+    route: 'main',
+    config: { serverUrl: 'https://agenthub.example.com', allowPrivateHttp: false },
+    auth: {
+      user: { id: 'user-1', email: 'viewer@example.com', role: 'viewer' },
+      csrf_token: 'csrf',
+      space: { space_id: 'space-a', name: 'A', slug: 'a', mode: 'team', role: 'viewer' },
+    },
+    error: null,
+  });
+  jest.mocked(createMobileApi).mockReturnValue({} as ReturnType<typeof createMobileApi>);
+});
+
+afterEach(async () => {
+  await act(async () => {
+    for (const renderer of mounted.splice(0)) renderer.unmount();
+  });
+});
+
+async function renderMain(): Promise<TestRenderer> {
+  let renderer!: TestRenderer;
+  await act(async () => {
+    renderer = create(<App />);
+  });
+  mounted.push(renderer);
+  await act(async () => { await Promise.resolve(); });
+  expect(JSON.stringify(renderer.toJSON())).toContain('private controller history and file preview');
+  return renderer;
+}
+
+function reportError(renderer: TestRenderer, error: AgentHubApiError): void {
+  const onRequestError = renderer.root.findByProps({ testID: 'private-tabs' }).props.onRequestError;
+  if (typeof onRequestError !== 'function') throw new Error('Missing private screen error handler');
+  onRequestError(error);
+}
+
+describe('native account boundary', () => {
+  it('seeds the persistent API with the Space recovered by bootstrap', async () => {
+    await renderMain();
+    expect(createMobileApi).toHaveBeenCalledWith('https://agenthub.example.com', undefined, 'space-a');
+  });
+
+  it.each([401, 403, 404, 410])('unmounts private controllers after HTTP %i', async (status) => {
+    const renderer = await renderMain();
+    await act(async () => reportError(renderer, new AgentHubApiError({ status, message: 'Unavailable' })));
+
+    expect(mockPrivateControllersUnmount).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('private controller history and file preview');
+    expect(JSON.stringify(renderer.toJSON())).toContain('请重新登录');
+  });
+
+  it('clears private controllers when the bound Space changes unexpectedly', async () => {
+    const renderer = await renderMain();
+    await act(async () => reportError(renderer, new AgentHubApiError({
+      status: 409, code: 'SPACE_MISMATCH', message: 'Space changed',
+    })));
+
+    expect(mockPrivateControllersUnmount).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('private controller history and file preview');
+  });
+
+  it('leaves a confirmation-required operation error with its screen rather than signing out', async () => {
+    const renderer = await renderMain();
+    await act(async () => reportError(renderer, new AgentHubApiError({
+      status: 409, code: 'VOICE_CONFIRMATION_REQUIRED', message: 'Explicit confirmation required',
+    })));
+
+    expect(mockPrivateControllersUnmount).not.toHaveBeenCalled();
+    expect(JSON.stringify(renderer.toJSON())).toContain('private controller history and file preview');
+  });
+});

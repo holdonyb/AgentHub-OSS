@@ -4,7 +4,7 @@ import json
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -16,8 +16,12 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+pysqlite:///./agenthub.db"
     bootstrap_token: str | None = None
     worker_registration_token: str | None = None
+    inference_only_worker_ids: Annotated[frozenset[str], NoDecode] = frozenset()
     cookie_secure: bool = True
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:43073"])
+    trusted_proxy_ips: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"]
+    )
     rate_limit_enabled: bool = True
     login_rate_limit_count: Annotated[int, Field(ge=1)] = 5
     login_rate_limit_window_seconds: Annotated[int, Field(ge=1)] = 300
@@ -25,6 +29,42 @@ class Settings(BaseSettings):
     mutation_rate_limit_window_seconds: Annotated[int, Field(ge=1)] = 60
     heartbeat_offline_seconds: Annotated[int, Field(ge=1)] = 180
     claimed_job_stale_seconds: Annotated[int, Field(ge=1)] = 900
+    runtime_fabric_enabled: bool = False
+    runtime_fabric_shadow_enabled: bool = False
+    work_graph_enabled: bool = False
+    work_graph_shadow_enabled: bool = False
+    work_graph_v2_shadow_enabled: bool = False
+    work_graph_v2_api_enabled: bool = False
+    organization_enabled: bool = False
+    webcodex_connections_file: str = ""
+    work_graph_v2_canonical_writes_enabled: bool = False
+    orchestration_v1_api_enabled: bool = False
+    orchestration_v1_writes_enabled: bool = False
+    orchestration_v1_scheduler_enabled: bool = False
+    external_mcp_enabled: bool = False
+    external_public_base_url: str | None = None
+    orchestration_v1_scheduler_interval_seconds: Annotated[float, Field(ge=1, le=300)] = 5.0
+    work_graph_v2_max_tasks_per_project: Annotated[int, Field(ge=1, le=100_000)] = 1000
+    work_graph_v2_max_relations_per_project: Annotated[int, Field(ge=1, le=200_000)] = 2000
+    work_graph_v2_max_steps_per_run: Annotated[int, Field(ge=1, le=2048)] = 128
+    work_graph_v2_max_dependencies_per_run: Annotated[int, Field(ge=1, le=8192)] = 512
+    work_graph_v2_max_checkpoint_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 64 * 1024
+    work_graph_v2_max_handoff_bytes: Annotated[int, Field(ge=1024, le=2 * 1024 * 1024)] = 128 * 1024
+    work_graph_v2_max_artifacts_per_proposal: Annotated[int, Field(ge=1, le=1024)] = 256
+    work_graph_v2_max_review_note_bytes: Annotated[int, Field(ge=256, le=128 * 1024)] = 20 * 1024
+    work_graph_v2_max_receipt_response_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 64 * 1024
+    runtime_fabric_max_events_per_batch: Annotated[int, Field(ge=1, le=1000)] = 100
+    runtime_fabric_max_event_bytes: Annotated[int, Field(ge=256, le=1024 * 1024)] = 64 * 1024
+    runtime_fabric_max_batch_bytes: Annotated[int, Field(ge=1024, le=16 * 1024 * 1024)] = 256 * 1024
+    runtime_fabric_max_pending_events: Annotated[int, Field(ge=1, le=256)] = 256
+    runtime_fabric_max_pending_bytes: Annotated[int, Field(ge=1024, le=1024 * 1024)] = 1024 * 1024
+    runtime_fabric_state_ttl_seconds: Annotated[int, Field(ge=30, le=300)] = 90
+    runtime_fabric_capability_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 300
+    runtime_fabric_provenance_skew_seconds: Annotated[int, Field(ge=60, le=604800)] = 86400
+    runtime_fabric_lease_renew_seconds: Annotated[int, Field(ge=30, le=3600)] = 180
+    runtime_fabric_lease_ttl_seconds: Annotated[int, Field(ge=60, le=7200)] = 300
+    runtime_fabric_rate_limit_count: Annotated[int, Field(ge=1, le=100_000)] = 600
+    runtime_fabric_rate_limit_window_seconds: Annotated[int, Field(ge=1, le=3600)] = 60
     orphaned_claimed_job_grace_seconds: Annotated[int, Field(ge=1)] = 120
     default_session_job_timeout_seconds: Annotated[int, Field(ge=60)] = 3600
     legacy_file_job_body_ttl_seconds: Annotated[int, Field(ge=60)] = 86400
@@ -76,9 +116,67 @@ class Settings(BaseSettings):
     voice_agent_model: str = "gpt-4.1-mini"
     voice_agent_timeout_seconds: Annotated[float, Field(ge=1, le=120)] = 30.0
 
+    @model_validator(mode="after")
+    def validate_runtime_fabric_bounds(self) -> "Settings":
+        if self.runtime_fabric_lease_renew_seconds >= self.runtime_fabric_lease_ttl_seconds:
+            raise ValueError("Runtime Fabric lease renew deadline must precede lease expiry")
+        if self.runtime_fabric_max_event_bytes > self.runtime_fabric_max_batch_bytes:
+            raise ValueError("Runtime Fabric event bound cannot exceed the batch bound")
+        if self.runtime_fabric_max_event_bytes > self.runtime_fabric_max_pending_bytes:
+            raise ValueError("Runtime Fabric event bound cannot exceed the pending-byte bound")
+        if self.work_graph_v2_canonical_writes_enabled and not self.work_graph_v2_api_enabled:
+            raise ValueError("Work Graph V2 API must be enabled before canonical writes")
+        if self.orchestration_v1_writes_enabled and not self.orchestration_v1_api_enabled:
+            raise ValueError("Orchestration V1 API must be enabled before writes")
+        if self.orchestration_v1_scheduler_enabled and not self.orchestration_v1_writes_enabled:
+            raise ValueError("Orchestration V1 writes must be enabled before continuous dispatch")
+        if self.external_mcp_enabled and not (
+            self.external_public_base_url and self.work_graph_v2_canonical_writes_enabled
+            and self.orchestration_v1_writes_enabled
+        ):
+            raise ValueError("External MCP requires a public origin and enabled canonical Work/orchestration writes")
+        if self.work_graph_v2_max_checkpoint_bytes > self.work_graph_v2_max_handoff_bytes:
+            raise ValueError("Work Graph V2 checkpoint bound cannot exceed the handoff bound")
+        if self.work_graph_v2_max_review_note_bytes > self.work_graph_v2_max_handoff_bytes:
+            raise ValueError("Work Graph V2 review-note bound cannot exceed the handoff bound")
+        return self
+
+    @property
+    def work_graph_canonical_projection_enabled(self) -> bool:
+        return self.work_graph_enabled or self.work_graph_v2_canonical_writes_enabled
+
+    @property
+    def work_graph_shadow_projection_enabled(self) -> bool:
+        return self.work_graph_shadow_enabled or self.work_graph_v2_shadow_enabled
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def normalize_cors_origins(cls, value: object) -> list[str] | object:
+        return cls._normalize_string_list(value)
+
+    @field_validator("trusted_proxy_ips", mode="before")
+    @classmethod
+    def normalize_trusted_proxy_ips(cls, value: object) -> list[str] | object:
+        return cls._normalize_string_list(value)
+
+    @field_validator("inference_only_worker_ids", mode="before")
+    @classmethod
+    def normalize_inference_only_worker_ids(cls, value: object) -> frozenset[str] | object:
+        if isinstance(value, (set, frozenset, tuple)):
+            return frozenset(str(item).strip() for item in value if str(item).strip())
+        normalized = cls._normalize_string_list(value)
+        if isinstance(normalized, list):
+            items: list[str] = []
+            for entry in normalized:
+                for part in str(entry).split(","):
+                    cleaned = part.strip().strip("'\"")
+                    if cleaned:
+                        items.append(cleaned)
+            return frozenset(items)
+        return normalized
+
+    @staticmethod
+    def _normalize_string_list(value: object) -> list[str] | object:
         if isinstance(value, list):
             return value
         if not isinstance(value, str):

@@ -37,10 +37,10 @@ export default function App() {
     error: null,
   });
   const [busy, setBusy] = useState(false);
-  const [themeReady, setThemeReady] = useState(false);
   const api = useMemo(
-    () => runtime.config ? createMobileApi(runtime.config.serverUrl) : null,
-    [runtime.config],
+    () => runtime.config ? createMobileApi(runtime.config.serverUrl, undefined,
+      runtime.auth?.space === null ? null : runtime.auth?.space?.space_id) : null,
+    [runtime.config, runtime.auth?.user.id, runtime.auth?.space?.space_id, runtime.auth?.space === null],
   );
 
   useEffect(() => {
@@ -56,11 +56,10 @@ export default function App() {
   useEffect(() => {
     if (!api || runtime.route !== 'main') return;
     let active = true;
-    setThemeReady(false);
-    void loadAndApplyThemePreference(async () => (
-      await api.getSettings()
-    ).preferences.theme_mode).finally(() => {
-      if (active) setThemeReady(true);
+    void loadAndApplyThemePreference(async () => {
+      const mode = (await api.getSettings()).preferences.theme_mode;
+      if (!active) throw new Error('Theme load cancelled');
+      return mode;
     });
     return () => {
       active = false;
@@ -83,7 +82,6 @@ export default function App() {
     setRuntime((current) => ({ ...current, error: null }));
     try {
       const auth = await api.login(email, password);
-      setThemeReady(false);
       setRuntime({ route: 'main', config: runtime.config, auth, error: null });
     } catch (error) {
       setRuntime((current) => ({ ...current, route: 'login', error: loginErrorMessage(error) }));
@@ -93,13 +91,13 @@ export default function App() {
   }
 
   function handleRequestError(error: unknown) {
-    if (!(error instanceof AgentHubApiError) || error.status !== 401) return;
-    setThemeReady(false);
+    if (!(error instanceof AgentHubApiError)
+      || !([401, 403, 404, 410].includes(error.status) || error.code === 'SPACE_MISMATCH')) return;
     setRuntime((current) => current.config ? {
       route: 'login',
       config: current.config,
       auth: null,
-      error: '登录已过期，请重新登录',
+      error: error.status === 401 ? '登录已过期，请重新登录' : '选定资源或空间已不可访问。请重新登录以检查当前权限。',
     } : current);
   }
 
@@ -109,7 +107,6 @@ export default function App() {
     try {
       const deviceId = await currentPushDeviceId().catch(() => null);
       await api.logout(runtime.auth.csrf_token, deviceId ?? undefined);
-      setThemeReady(false);
       setRuntime({ route: 'login', config: runtime.config, auth: null, error: null });
     } catch (error) {
       if (error instanceof AgentHubApiError && error.status === 401) {
@@ -129,7 +126,6 @@ export default function App() {
         await revokeCurrentPushDevice(api, runtime.auth.csrf_token).catch(() => false);
       }
       await repository.clear();
-      setThemeReady(false);
       setRuntime({ route: 'server-setup', config: null, auth: null, error: null });
     } catch (error) {
       setRuntime((current) => ({ ...current, error: loginErrorMessage(error) }));
@@ -152,8 +148,9 @@ export default function App() {
       />
     );
   } else if (runtime.route === 'main' && runtime.config && runtime.auth && api) {
-    content = themeReady ? (
+    content = (
       <MainTabs
+        key={`${runtime.config.serverUrl}:${runtime.auth.user.id}:${runtime.auth.space?.space_id ?? ''}`}
         api={api}
         busy={busy}
         csrfToken={runtime.auth.csrf_token}
@@ -164,7 +161,7 @@ export default function App() {
         serverUrl={runtime.config.serverUrl}
         user={runtime.auth.user}
       />
-    ) : <LoadingScreen />;
+    );
   } else {
     content = <LoadingScreen />;
   }

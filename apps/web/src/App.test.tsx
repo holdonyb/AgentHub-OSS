@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession, Job } from '@agenthub/protocol';
 import App, {
@@ -9,6 +9,7 @@ import App, {
   workspaceJobMatchesTarget,
 } from './App';
 import type { MessageRenderKind } from './messageRenderPreview';
+import { clearActiveSpace, clearLocalSignOut, rememberLocalSignOut, setAuthenticatedSpace } from './api';
 
 const capacitorApp = vi.hoisted(() => ({
   addListener: vi.fn(),
@@ -834,6 +835,8 @@ describe('AgentHub console', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    clearActiveSpace();
+    clearLocalSignOut();
     vi.stubGlobal('confirm', vi.fn(() => true));
     nativeNotifications.notifyNativePendingPermission.mockResolvedValue('unsupported');
     nativeNotifications.notifyNativeStatus.mockResolvedValue('unsupported');
@@ -969,9 +972,166 @@ describe('AgentHub console', () => {
 
   afterEach(() => {
     cleanup();
+    clearActiveSpace();
+    clearLocalSignOut();
     delete window.AgentHubAndroid;
     window.history.pushState({}, '', '/');
     vi.unstubAllGlobals();
+  });
+
+  it.each([401, 403, 404, 410])('discards loaded private content before re-authenticating after sync returns %s', async (status) => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    let revoked = false;
+    let resolveAuth!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (revoked && url.includes('/api/sync/session/sess-1')) return jsonResponse({ detail: { code: 'RESOURCE_ACCESS_DENIED' } }, status);
+      if (revoked && url.endsWith('/api/auth/me')) return new Promise<Response>((resolve) => { resolveAuth = resolve; });
+      if (revoked && ['/api/sessions', '/api/tasks', '/api/permissions'].some((path) => url.endsWith(path))) return jsonResponse({ items: [] });
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    expect(await screen.findByText('继续修复标题')).toBeInTheDocument();
+    const composer = screen.getByRole('textbox', { name: '回复当前会话' });
+    fireEvent.change(composer, { target: { value: 'private unsent draft' } });
+    revoked = true;
+    fireEvent.focus(window);
+    await waitFor(() => expect(resolveAuth).toBeTypeOf('function'));
+    expect(screen.queryByText('继续修复标题')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('private unsent draft')).not.toBeInTheDocument();
+    expect(screen.queryByText('允许执行 pytest')).not.toBeInTheDocument();
+    await act(async () => resolveAuth(await jsonResponse(
+      status === 401 ? {} : { user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-new' },
+      status === 401 ? 401 : 200,
+    )));
+    expect(await screen.findByRole('button', { name: status === 401 ? '登录' : '退出登录' })).toBeInTheDocument();
+    expect(screen.queryByText('继续修复标题')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('private unsent draft')).not.toBeInTheDocument();
+  });
+
+  it('keeps loaded content and the unsent draft after a transient sync failure', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/api/sync/session/sess-1')
+      ? Promise.reject(new TypeError('offline')) : originalFetch(input, init));
+    render(<App />);
+    expect(await screen.findByText('继续修复标题')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox', { name: '回复当前会话' }), { target: { value: 'recoverable draft' } });
+    fireEvent.focus(window);
+    expect(await screen.findByText('同步失败，稍后重试')).toBeInTheDocument();
+    expect(screen.getByText('继续修复标题')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('recoverable draft')).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/api/auth/me'))).toHaveLength(1);
+  });
+
+  it('removes an unselected revoked session even when the inbox delta is empty', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    let revoked = false;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/sessions')) return jsonResponse(revoked ? sessionPayload : twoSessionPayload);
+      if (url.includes('/api/sync/inbox')) return jsonResponse({ ...inboxSyncPayload,
+        authorized_session_ids: revoked ? ['sess-1'] : ['sess-1', 'sess-2'] });
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    expect(await screen.findByText('同步状态验证')).toBeInTheDocument();
+    expect(screen.getByText('继续修复标题')).toBeInTheDocument();
+    revoked = true;
+    fireEvent.focus(window);
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/api/auth/me'))).toHaveLength(2));
+    expect(await screen.findByText('继续修复标题')).toBeInTheDocument();
+    expect(screen.queryByText('同步状态验证')).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes('/api/sync/session/sess-2'))).toBe(false);
+  });
+
+  it('uses the active space role and scope instead of the account global role', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    const space = { space_id: 'spc-team', name: 'Team workspace', slug: 'team', mode: 'team', role: 'viewer' };
+    setAuthenticatedSpace(space.space_id);
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/api/auth/me')) return jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1', space });
+      if (String(input).endsWith('/api/spaces')) return jsonResponse({ items: [space] });
+      return originalFetch(input, init);
+    });
+    render(<App />);
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith('/api/spaces'))).toBe(true));
+    fireEvent.click(await screen.findByLabelText('切换空间'));
+    expect(await screen.findByLabelText('当前空间')).toHaveValue('spc-team');
+    expect(screen.getByRole('button', { name: '新建会话' })).toBeDisabled();
+    const workerRead = vi.mocked(fetch).mock.calls.find(([input]) => String(input).endsWith('/api/workers'));
+    expect(workerRead?.[1]?.headers).toMatchObject({ 'X-AgentHub-Space': 'spc-team' });
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith('/api/secrets'))).toBe(false);
+  });
+
+  it('does not load business data when the selected space is denied', async () => {
+    setAuthenticatedSpace('spc-revoked');
+    vi.mocked(fetch).mockImplementation(() => jsonResponse({ detail: { code: 'SPACE_FORBIDDEN' } }, 403));
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '返回默认空间' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('无法访问所选空间');
+    expect(vi.mocked(fetch).mock.calls.every(([input]) => String(input).endsWith('/api/auth/me'))).toBe(true);
+  });
+
+  it('labels the independently selected space in the desktop island window', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    window.history.replaceState({}, '', '/?view=island');
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/api/auth/me') ? jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1', space: { space_id: 'personal-space', name: 'Island personal space', mode: 'private', slug: 'personal', role: 'owner' } }) : originalFetch(input, init));
+    render(<App />);
+    expect(await screen.findByText('Island personal space')).toHaveClass('island-space-name');
+  });
+
+  it('rejects an older server silently returning another space', async () => {
+    setAuthenticatedSpace('spc-team');
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '返回默认空间' })).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.every(([input]) => String(input).endsWith('/api/auth/me'))).toBe(true);
+  });
+
+  it('blocks a saved non-default selection in the older Android notification bridge', async () => {
+    setAuthenticatedSpace('spc-team');
+    const startService = vi.fn(() => true);
+    const stopService = vi.fn(() => true);
+    window.AgentHubAndroid = { startNotificationService: startService, stopNotificationService: stopService };
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '返回默认空间' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('此客户端暂不支持切换空间');
+    expect(startService).not.toHaveBeenCalled();
+    expect(stopService).toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('shows space creation without loading business data for a user with no memberships', async () => {
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/auth/me')) return jsonResponse({ user: { email: 'member@example.com', role: 'viewer' }, csrf_token: 'csrf-1', space: null });
+      if (String(input).endsWith('/api/spaces')) return jsonResponse({ items: [] });
+      return jsonResponse({}, 403);
+    });
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: '开始使用空间' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '新建空间' })).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.every(([input]) => ['/api/auth/me', '/api/spaces'].includes(String(input)))).toBe(true);
+  });
+
+  it('does not auto-authenticate after a local sign-out with failed server revocation', async () => {
+    rememberLocalSignOut('failed');
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('服务器会话未能确认撤销');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('clears private content when server logout fails and stays signed out on remount', async () => {
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/api/auth/logout') ? jsonResponse({}, 503) : originalFetch(input, init));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '退出登录' }));
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('服务器会话未能确认撤销');
+    cleanup();
+    const calls = vi.mocked(fetch).mock.calls.length;
+    render(<App />);
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.length).toBe(calls);
   });
 
   it('flushes Android WebView cookies after login before loading the console', async () => {
@@ -1001,9 +1161,9 @@ describe('AgentHub console', () => {
 
     render(<App />);
 
-    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'owner@example.com' } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret' } });
-    fireEvent.click(screen.getByRole('button', { name: /Sign in/ }));
+    fireEvent.change(await screen.findByLabelText('邮箱'), { target: { value: 'owner@example.com' } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
 
     await waitFor(() => expect(flushCookies).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('会话收件箱')).toBeInTheDocument();
@@ -1123,6 +1283,109 @@ describe('AgentHub console', () => {
     expect(screen.getByRole('button', { name: /修复移动控制台/ })).toBeInTheDocument();
   });
 
+  it('opens Work OS by default for a new install when the Server advertises Work Graph V2', async () => {
+    // Resolve the real lazy module before Testing Library's UI polling timeout starts.
+    await import('./features/work-os/WorkOsShell');
+    const workInbox = {
+      schema: 'work-graph.inbox.v2',
+      lens: 'my_work',
+      counts: { my_work: 1, needs_attention: 0, needs_review: 1, team_queue: 1 },
+      items: [
+        {
+          task_head_id: 'work-head-1', task_id: 'work-task-1', project_id: 'work-project-1',
+          project_name: 'AgentHub', brief_markdown: 'Make orchestration visible.',
+          version: 1, projection_revision: 1, lifecycle_state: 'active',
+          execution_state: 'running', review_state: 'pending', attention_state: 'review_required',
+          current_run_id: 'work-run-1', title: 'Ship Work OS', updated_at: '2026-09-01T00:00:00Z',
+        },
+      ],
+      truncated: false,
+    };
+    const workDetail = {
+      schema: 'work-graph.task-detail.v2',
+      task: {
+        ...workInbox.items[0],
+        acceptance_criteria: [{ key: 'ready', text: 'Mission Control is usable' }],
+        criterion_digest: 'a'.repeat(64),
+      },
+      runs: [], steps: [], dependencies: [], executions: [], checkpoints: [], handoffs: [], evidence: [], reviews: [],
+    };
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({
+          user: { id: 'user-1', email: 'owner@example.com', role: 'owner' },
+          csrf_token: 'csrf-1',
+          space: { space_id: 'space-1', name: 'Design partners', slug: 'design-partners', mode: 'team', role: 'owner' },
+        });
+      }
+      if (url.endsWith('/api/settings')) return jsonResponse({
+        ...settingsPayload,
+        features: { work_graph_v2_api_enabled: true, work_graph_v2_canonical_writes_enabled: false },
+      });
+      if (url.includes('/api/work-graph/v2/inbox')) return jsonResponse(workInbox);
+      if (url.endsWith('/api/work-graph/v2/tasks/work-head-1')) return jsonResponse(workDetail);
+      if (url.endsWith('/api/sessions')) return jsonResponse(sessionPayload);
+      if (url.endsWith('/api/tasks')) return jsonResponse(taskPayload);
+      if (url.endsWith('/api/tasks/task-1')) return jsonResponse(taskDetailPayload);
+      if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) return jsonResponse(providersPayload);
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/sess-1/timeline')) return jsonResponse(timelinePayload);
+      if (url.includes('/api/sync/status')) return jsonResponse(syncStatusPayload);
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '任务控制台' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Ship Work OS' })).toBeInTheDocument();
+    await waitFor(() => expect(localStorage.getItem('agenthub.appMode')).toBe('workbench'));
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/work-graph/v2/inbox?lens=my_work',
+      expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }),
+    );
+  });
+
+  it('preserves an existing Session mode preference when Work OS becomes available', async () => {
+    localStorage.setItem('agenthub.appMode', 'session');
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({
+          user: { id: 'user-1', email: 'owner@example.com', role: 'owner' },
+          csrf_token: 'csrf-1',
+          space: { space_id: 'space-1', name: 'Design partners', slug: 'design-partners', mode: 'team', role: 'owner' },
+        });
+      }
+      if (url.endsWith('/api/settings')) return jsonResponse({
+        ...settingsPayload,
+        features: { work_graph_v2_api_enabled: true, work_graph_v2_canonical_writes_enabled: false },
+      });
+      if (url.endsWith('/api/sessions')) return jsonResponse(sessionPayload);
+      if (url.endsWith('/api/tasks')) return jsonResponse(taskPayload);
+      if (url.endsWith('/api/tasks/task-1')) return jsonResponse(taskDetailPayload);
+      if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) return jsonResponse(providersPayload);
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/sess-1/timeline')) return jsonResponse(timelinePayload);
+      if (url.includes('/api/sync/status')) return jsonResponse(syncStatusPayload);
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: /会话收件箱/ })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '任务控制台' })).not.toBeInTheDocument();
+    expect(localStorage.getItem('agenthub.appMode')).toBe('session');
+  });
+
   it('uses one explained mobile workspace menu instead of three crowded mode tabs', async () => {
     render(<App />);
 
@@ -1234,7 +1497,7 @@ describe('AgentHub console', () => {
     fireEvent.click(within(composer).getByRole('button', { name: /提交任务/ }));
 
     expect(await screen.findByRole('button', { name: /修复登录页移动端布局/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Accept/ }));
+    fireEvent.click(screen.getByRole('button', { name: '验收通过' }));
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/tasks/task-1/review', expect.any(Object)));
   });
 
@@ -1378,7 +1641,7 @@ describe('AgentHub console', () => {
       expect(counters.inboxDelta).toBeGreaterThanOrEqual(2);
       expect(counters.sessionDelta).toBeGreaterThanOrEqual(2);
     });
-    expect(screen.getByText('底部保持跟随的新回复')).toBeInTheDocument();
+    expect(await screen.findByText('底部保持跟随的新回复')).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText('Transcript').scrollTop).toBe(780));
   });
 
@@ -2650,7 +2913,7 @@ describe('AgentHub console', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/auth/logout', expect.any(Object)));
-    expect(await screen.findByText('Sign in')).toBeInTheDocument();
+    expect(await screen.findByText('登录')).toBeInTheDocument();
   }, 10000);
 
   it('sends Claude launch requests with the selected interaction bridge', async () => {
@@ -4562,13 +4825,13 @@ describe('AgentHub console', () => {
 
     fireEvent.click(within(mobileNav).getByRole('button', { name: '节点' }));
     expect(await screen.findByRole('heading', { name: '节点诊断' })).toBeInTheDocument();
-    const workersPane = screen.getByLabelText('节点');
+    const workersPane = screen.getByRole('region', { name: '节点', hidden: true });
     expect(within(workersPane).getByText('win-main')).toBeInTheDocument();
     expect(within(workersPane).getByText(/527e7b0/)).toBeInTheDocument();
     expect(within(workersPane).getByText(/排队 1/)).toBeInTheDocument();
 
     fireEvent.click(within(mobileNav).getByRole('button', { name: '我的' }));
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     expect(screen.getByText('owner@example.com')).toBeInTheDocument();
     expect(screen.getByText(/节点：1\/1 在线/)).toBeInTheDocument();
   });
@@ -4633,7 +4896,7 @@ describe('AgentHub console', () => {
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     expect(screen.getByText(/当前 APK：1\.4 \(5\)/)).toBeInTheDocument();
     expect(screen.getByText('当前 WebView 客户端')).toBeInTheDocument();
     expect(screen.getByText('原生 Workbench 客户端')).toBeInTheDocument();
@@ -4725,7 +4988,7 @@ describe('AgentHub console', () => {
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '更新当前版' }));
 
@@ -4742,14 +5005,14 @@ describe('AgentHub console', () => {
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
 
-    expect(await screen.findByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     expect(document.querySelector('.app-shell')?.className).toContain('theme-light');
 
-    fireEvent.click(screen.getByRole('button', { name: '深色' }));
+    fireEvent.click(within(document.querySelector('.theme-toggle') as HTMLElement).getByRole('button', { name: '深色' }));
     expect(document.querySelector('.app-shell')?.className).toContain('theme-dark');
     expect(localStorage.getItem('agenthub.theme')).toBe('dark');
 
-    fireEvent.click(screen.getByRole('button', { name: '浅色' }));
+    fireEvent.click(within(document.querySelector('.theme-toggle') as HTMLElement).getByRole('button', { name: '浅色' }));
     expect(document.querySelector('.app-shell')?.className).toContain('theme-light');
     expect(localStorage.getItem('agenthub.theme')).toBe('light');
   });
@@ -4761,7 +5024,7 @@ describe('AgentHub console', () => {
     fireEvent.click(screen.getByRole('button', { name: /我的/ }));
 
     const mePane = await screen.findByLabelText('我的');
-    expect(within(mePane).getByRole('heading', { name: '设备与更新' })).toBeInTheDocument();
+    expect(within(mePane).getByRole('heading', { name: '偏好与设备' })).toBeInTheDocument();
     fireEvent.change(within(mePane).getAllByRole('combobox', { name: '界面语言' })[0], { target: { value: 'en-US' } });
 
     await waitFor(() => {
@@ -4769,9 +5032,9 @@ describe('AgentHub console', () => {
       expect(within(mobileNavigation).getByRole('button', { name: 'Sessions' })).toBeInTheDocument();
       expect(within(mobileNavigation).getByRole('button', { name: 'Me' })).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: 'Workers' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Files' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Device & Updates' })).toBeInTheDocument();
+    expect(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Workers' })).toBeInTheDocument();
+    expect(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Files' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Preferences & Devices' })).toBeInTheDocument();
     await waitFor(() => expect(localStorage.getItem('agenthub.locale')).toBe('en-US'));
 
     const mobileNavigation = screen.getByRole('navigation', { name: 'Mobile navigation' });
@@ -4782,10 +5045,10 @@ describe('AgentHub console', () => {
     expect(screen.getByText('Sort: recent activity')).toBeInTheDocument();
     expect(screen.queryByText('收件箱')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Workers' }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Workers' }));
     expect(await screen.findByRole('heading', { name: 'Worker Diagnostics' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: 'Files' }));
     expect(await screen.findByRole('heading', { name: 'File Browser' })).toBeInTheDocument();
     expect(screen.getByText('Workspace root')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy path' })).toBeInTheDocument();
@@ -4799,7 +5062,7 @@ describe('AgentHub console', () => {
       expect(within(localizedNavigation).getByRole('button', { name: '會話' })).toBeInTheDocument();
       expect(within(localizedNavigation).getByRole('button', { name: '我的' })).toBeInTheDocument();
     });
-    expect(await screen.findByRole('heading', { name: '設備與更新' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '偏好與設備' })).toBeInTheDocument();
     expect(within(await screen.findByLabelText('我的')).getAllByRole('combobox', { name: '界面語言' })[0]).toHaveValue(
       'zh-TW',
     );
@@ -4906,7 +5169,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /文件/ }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: /文件/ }));
 
     expect(await screen.findByRole('heading', { name: '文件浏览器' })).toBeInTheDocument();
     expect(screen.getAllByText('README.md').length).toBeGreaterThan(0);
@@ -5462,7 +5725,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /文件/ }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: /文件/ }));
     expect(await screen.findByRole('heading', { name: '文件浏览器' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '编辑文本' }));
@@ -5642,7 +5905,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '修复移动控制台' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /文件/ }));
+    fireEvent.click(within(document.querySelector('.mobile-nav') as HTMLElement).getByRole('button', { name: /文件/ }));
     expect(await screen.findByRole('heading', { name: '文件浏览器' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '新建文件夹' }));
@@ -6137,12 +6400,16 @@ describe('AgentHub console', () => {
     expect(stopTrack).toHaveBeenCalled();
   });
 
-  it('records voice in assistant mode and sends the transcript to the voice turn endpoint', async () => {
+  it('previews recorded assistant actions and submits only after explicit confirmation', async () => {
+    const space = { space_id: 'space-1', name: 'Design partners', slug: 'design-partners', mode: 'team', role: 'owner' };
+    let previewContext = '';
+    let previewRevision = 0;
     vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith('/api/auth/me')) {
-        return jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1' });
+        return jsonResponse({ user: { id: 'user-1', email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1', space });
       }
+      if (url.endsWith('/api/spaces')) return jsonResponse({ items: [space] });
       if (url.endsWith('/api/sessions')) return jsonResponse(sessionPayload);
       if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
       if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
@@ -6154,17 +6421,36 @@ describe('AgentHub console', () => {
       if (url.endsWith('/api/voice/transcribe')) {
         return jsonResponse({ text: '帮我继续推进这个任务' });
       }
-      if (url.endsWith('/api/voice/turn')) {
-        expect(init?.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-1' });
-        expect(JSON.parse(String(init?.body ?? '{}'))).toEqual({
+      if (url.endsWith('/api/voice-actions/v1/previews')) {
+        expect(init?.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-1', 'X-AgentHub-Space': 'space-1' });
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        expect(body).toEqual({
+          context_id: expect.stringMatching(/^voice-context-/),
+          target_revision: expect.any(Number),
           session_id: 'sess-1',
           utterance: '帮我继续推进这个任务',
           source: 'web',
         });
+        previewContext = body.context_id;
+        previewRevision = body.target_revision;
         return jsonResponse({
-          spoken_text: '已发送给当前会话。',
-          status: 'ok',
-          actions: [{ tool: 'send_session_input', status: 'ok', job: { job_id: 'job-voice', status: 'queued' } }],
+          schema: 'voice-actions.preview.v1', preview_id: 'preview-web-1',
+          context_id: previewContext, target_revision: previewRevision,
+          target: { space_id: 'space-1', space_name: 'Design partners', worker_id: 'win-main', worker_name: 'Development machine',
+            project_id: 'project-1', project_name: 'AgentHub', session_id: 'sess-1', session_title: '修复移动控制台' },
+          spoken_text: '请确认目标和内容。', requires_confirmation: true,
+          confirmation_token: 'confirm-web-1', expires_at: new Date(Date.now() + 300000).toISOString(),
+          actions: [{ name: 'send_session_input', session_id: 'sess-1', prompt: '帮我继续推进这个任务', reply_mode: 'direct' }],
+        });
+      }
+      if (url.endsWith('/api/voice-actions/v1/previews/preview-web-1/commit')) {
+        expect(init?.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-1', 'X-AgentHub-Space': 'space-1' });
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        expect(body).toEqual({ mutation_id: expect.stringMatching(/^voice-commit-/), context_id: previewContext,
+          target_revision: previewRevision, confirmation_token: 'confirm-web-1' });
+        return jsonResponse({
+          schema: 'voice-actions.commit.v1', preview_id: 'preview-web-1', mutation_id: body.mutation_id,
+          status: 'queued', spoken_text: '已加入当前会话的执行队列。',
         });
       }
       if (url.includes('/api/sync/inbox')) return jsonResponse(inboxSyncPayload);
@@ -6198,9 +6484,18 @@ describe('AgentHub console', () => {
     fireEvent.click(screen.getByRole('button', { name: '语音' }));
     fireEvent.click(await screen.findByRole('button', { name: '停止' }));
 
-    await waitFor(() => expect(screen.getByText('已发送给当前会话。')).toBeInTheDocument());
+    const dialog = await screen.findByRole('dialog', { name: '确认语音操作' });
+    const confirm = await within(dialog).findByRole('button', { name: '确认并提交' });
+    expect(within(dialog).getByText('Development machine')).toBeInTheDocument();
+    expect(within(dialog).getByText('修复移动控制台')).toBeInTheDocument();
+    expect(within(dialog).getByText('帮我继续推进这个任务')).toBeInTheDocument();
     expect(screen.getByLabelText('回复当前会话')).toHaveValue('');
-    expect(globalThis.fetch).toHaveBeenCalledWith('/api/voice/turn', expect.objectContaining({ method: 'POST' }));
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/commit'))).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/input'))).toBe(false);
+    fireEvent.click(confirm);
+    expect(await screen.findByText('已加入当前会话的执行队列。')).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/commit'))).toHaveLength(1);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/api/voice/turn'))).toBe(false);
     expect(stopTrack).toHaveBeenCalled();
   });
 
@@ -6704,7 +6999,7 @@ describe('AgentHub console', () => {
     expect(counters.sessions).toBe(1);
     expect(counters.timeline).toBe(1);
     expect(counters.providers).toBe(1);
-    expect(screen.getByText('增量同步到了新回复')).toBeInTheDocument();
+    expect(await screen.findByText('增量同步到了新回复')).toBeInTheDocument();
   });
 
   it('falls back to a full timeline refresh when session summary changes but delta items stay empty', async () => {
@@ -8548,8 +8843,8 @@ describe('AgentHub console', () => {
     expect(screen.queryByText('sess-1')).toBeNull();
     expect(screen.getByText('等你回复：确认标题和摘要')).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('Quick reply'), { target: { value: '继续执行' } });
-    fireEvent.click(screen.getByRole('button', { name: /Send/ }));
+    fireEvent.change(screen.getByLabelText('快捷回复'), { target: { value: '继续执行' } });
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith(
@@ -8558,7 +8853,7 @@ describe('AgentHub console', () => {
       );
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Open full console/ }));
+    fireEvent.click(screen.getByRole('button', { name: /打开完整控制台/ }));
     expect(showMain).toHaveBeenCalledTimes(1);
   });
 

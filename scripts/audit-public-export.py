@@ -30,6 +30,7 @@ class AuditRule:
 
 RULES = (
     AuditRule("private-domain", ("agenthub.ifix.xin",)),
+    AuditRule("private-host-key", ("60.205.57.216", "34.59.41.27", "openai_bj2.pem")),
     AuditRule("owner-handle", ("holdonyb",)),
     AuditRule("private-deploy-env", ("AGENTHUB_DEPLOY_HOST", "AGENTHUB_DEPLOY_USER", "AGENTHUB_DEPLOY_SSH_KEY")),
     AuditRule("private-publish-script", ("publish-apk.ps1", "deploy-vm.ps1")),

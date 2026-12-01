@@ -10,6 +10,128 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('mobile API', () => {
+  it('scopes team reads and versioned handoff acceptance to the authenticated Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>().mockResolvedValue(jsonResponse({}));
+    const api = createMobileApi('https://agenthub.example.com', fetcher, 'team-space');
+    const controller = new AbortController();
+    await api.getTeamOverview(controller.signal);
+    await api.getTeamSessions('goal/one', controller.signal);
+    await api.getTeamSessionPage('goal/one', { id: 'session/one', kind: 'assistant', title: '', shared: true }, 49, controller.signal);
+    await api.acceptTeamAssignment('assignment/one', { expected_version: 7, request_key: 'accept-1' }, 'csrf');
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://agenthub.example.com/api/organization',
+      'https://agenthub.example.com/api/organization/objectives/goal%2Fone/sessions',
+      'https://agenthub.example.com/api/organization/objectives/goal%2Fone/sessions/assistant/session%2Fone?after=49&limit=50',
+      'https://agenthub.example.com/api/organization/assignments/assignment%2Fone/accept',
+    ]);
+    for (const [, options] of fetcher.mock.calls) expect(new Headers(options?.headers).get('X-AgentHub-Space')).toBe('team-space');
+    expect(fetcher.mock.calls[2]?.[1]?.signal).toBe(controller.signal);
+    expect(new Headers(fetcher.mock.calls[3]?.[1]?.headers).get('X-CSRF-Token')).toBe('csrf');
+    expect(JSON.parse(String(fetcher.mock.calls[3]?.[1]?.body))).toEqual({ expected_version: 7, request_key: 'accept-1' });
+  });
+
+  it('rejects team access when there is no accessible Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>();
+    const api = createMobileApi('https://agenthub.example.com', fetcher, null);
+    await expect(api.getTeamOverview()).rejects.toMatchObject({ code: 'SPACE_REQUIRED' });
+    await expect(api.acceptTeamAssignment('assignment', { expected_version: 1, request_key: 'key' }, 'csrf')).rejects.toMatchObject({ code: 'SPACE_REQUIRED' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it('shows a connection hint without exposing native transport diagnostics', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockRejectedValue(new TypeError('fetch failed: java.net.ConnectException: /127.0.0.1:61675'));
+    await expect(createMobileApi('https://agenthub.example.com', fetcher).me())
+      .rejects.toThrow('无法连接服务器，请检查网络或服务器地址后重试。');
+  });
+
+  it('preserves cancellation and HTTP authentication errors', async () => {
+    const abort = new Error('Cancelled');
+    abort.name = 'AbortError';
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockRejectedValueOnce(abort)
+      .mockResolvedValueOnce(jsonResponse({ detail: { code: 'AUTH_REQUIRED', message: 'Sign in required' } }, 401));
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+    await expect(api.me()).rejects.toBe(abort);
+    await expect(api.me()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+  });
+
+  const scopedAuth = (spaceId = 'space-a', role = 'viewer') => ({
+    user: { id: 'user-1', email: 'owner@example.com', role: 'owner' },
+    csrf_token: 'csrf',
+    space: { space_id: spaceId, name: 'Selected space', slug: spaceId, mode: 'team', role },
+  });
+
+  it('uses the Space role and pins reads and writes to the authenticated Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse(scopedAuth()))
+      .mockResolvedValueOnce(jsonResponse({ items: [] }))
+      .mockResolvedValueOnce(jsonResponse({ job: { job_id: 'job-1' } }));
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+
+    await expect(api.login('owner@example.com', 'password')).resolves.toMatchObject({ user: { role: 'viewer' } });
+    await api.listSessions();
+    await api.sendSessionInput('session-1', { prompt: 'Explicit reply' }, 'csrf');
+
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has('X-AgentHub-Space')).toBe(false);
+    expect(new Headers(fetcher.mock.calls[1]?.[1]?.headers).get('X-AgentHub-Space')).toBe('space-a');
+    const writeHeaders = new Headers(fetcher.mock.calls[2]?.[1]?.headers);
+    expect(writeHeaders.get('X-AgentHub-Space')).toBe('space-a');
+    expect(writeHeaders.get('X-CSRF-Token')).toBe('csrf');
+  });
+
+  it('keeps the bootstrap Space when the App creates its persistent API instance', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValue(jsonResponse({ items: [] }));
+    await createMobileApi('https://agenthub.example.com', fetcher, 'space-a').listWorkers();
+
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get('X-AgentHub-Space')).toBe('space-a');
+  });
+
+  it('rejects an unexpected Space change and blocks later resource requests', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse(scopedAuth('space-b')));
+    const api = createMobileApi('https://agenthub.example.com', fetcher, 'space-a');
+
+    await expect(api.me()).rejects.toMatchObject({ status: 409, code: 'SPACE_MISMATCH' });
+    await expect(api.listSessions()).rejects.toMatchObject({ status: 403, code: 'SPACE_REQUIRED' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get('X-AgentHub-Space')).toBe('space-a');
+  });
+
+  it('treats explicit null Space as unavailable instead of a legacy server', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({ ...scopedAuth(), space: null }));
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+
+    await expect(api.me()).rejects.toMatchObject({ status: 403, code: 'SPACE_REQUIRED' });
+    await expect(api.sendSessionInput('session-1', { prompt: 'Never sent' }, 'csrf'))
+      .rejects.toMatchObject({ code: 'SPACE_REQUIRED' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the legacy role and transport only when the server omits Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({ user: scopedAuth().user, csrf_token: 'csrf' }))
+      .mockResolvedValueOnce(jsonResponse({ items: [] }));
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+
+    await expect(api.me()).resolves.toMatchObject({ user: { role: 'owner' } });
+    await api.listSessions();
+    expect(new Headers(fetcher.mock.calls[1]?.[1]?.headers).has('X-AgentHub-Space')).toBe(false);
+  });
+
+  it.each([[403, 'RESOURCE_ACCESS_DENIED'], [409, 'VOICE_CONFIRMATION_REQUIRED']])(
+    'propagates HTTP %i instead of reporting a successful write', async (status, code) => {
+      const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+        .mockResolvedValue(jsonResponse({ detail: { code, message: 'Action not accepted' } }, Number(status)));
+      const api = createMobileApi('https://agenthub.example.com', fetcher, 'space-a');
+
+      await expect(api.sendSessionInput('session-1', { prompt: 'Explicit reply' }, 'csrf'))
+        .rejects.toMatchObject({ status, code });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('logs in through client-core using the configured server origin', async () => {
     const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>(async () =>
       jsonResponse({

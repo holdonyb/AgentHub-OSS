@@ -1,7 +1,9 @@
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 
 export function LoadingScreen() {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <View style={styles.screen}>
       <ActivityIndicator color={colors.accent} size="large" />
@@ -10,7 +12,7 @@ export function LoadingScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: {
     alignItems: 'center',
     backgroundColor: colors.canvas,
@@ -22,4 +24,4 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: 15,
   },
-});
+}));

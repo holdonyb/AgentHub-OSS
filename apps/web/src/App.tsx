@@ -41,8 +41,9 @@ import {
   X,
   UserCircle,
   Users,
+  UsersRound,
 } from 'lucide-react';
-import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -63,7 +64,15 @@ import type {
   User,
   Worker,
 } from '@agenthub/protocol';
-import { apiGet, apiPatch, apiPost, apiPutRaw } from './api';
+import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
+import { invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
+import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
+import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
+import { clearPrivacyRecoveryForUser } from './privacyRecovery';
+import { clearAssistantRecovery, type ReadingContext, type AssistantWorkScope } from './features/assistant/assistantTypes';
+import { JobProgress } from './features/assistant/JobProgress';
+import { oauthAuthorizationResume } from './externalOAuth';
+import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
 import {
   listenForNativeNotificationActions,
   notifyNativePendingPermission,
@@ -72,6 +81,9 @@ import {
 } from './nativeNotifications';
 import { startStreamingVoice, type StreamingVoiceController, type VoiceStreamAuthPayload } from './voiceStreaming';
 import { RuntimeCockpit } from './RuntimeCockpitView';
+import { WorkspaceNavigation } from './WorkspaceNavigation';
+import { useAppearance, type ThemePreference, type ResolvedTheme } from './appearance';
+import { useDialogFocus } from './useDialogFocus';
 import { projectRuntimeCockpit } from './runtimeCockpit';
 import {
   formatRelativeTime,
@@ -89,12 +101,20 @@ import {
   buildSandboxedSrcDoc,
   detectMessageRenderKind,
   renderMarkdownPreview,
+  renderInlineMarkdown,
   sanitizeHtmlPreview,
   sanitizeRunnableHtml,
   type MessageRenderKind,
 } from './messageRenderPreview';
 
-type LoadState = 'loading' | 'ready' | 'login' | 'error';
+const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
+const OrganizationPanel = lazy(() => import('./features/organization/OrganizationPanel').then((module) => ({ default: module.OrganizationPanel })));
+const AssistantPanel = lazy(() => import('./features/assistant/AssistantPanel').then((module) => ({ default: module.AssistantPanel })));
+const SessionHandoff = lazy(() => import('./features/assistant/SessionHandoff').then((module) => ({ default: module.SessionHandoff })));
+const ExternalConnectionsPanel = lazy(() => import('./ExternalConnectionsPanel').then((module) => ({ default: module.ExternalConnectionsPanel })));
+const PrivacySettingsPanel = lazy(() => import('./PrivacySettingsPanel').then((module) => ({ default: module.PrivacySettingsPanel })));
+
+type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
 type WorkspaceView = 'explorer' | 'preview';
 type ProviderFilter = 'all' | 'codex' | 'claude' | 'kimi' | 'opencode';
@@ -109,7 +129,7 @@ type LaunchMode = 'none' | 'start' | 'fork';
 type AppMode = 'cockpit' | 'session' | 'workbench';
 type NativeMicrophoneState = 'granted' | 'denied' | 'unavailable';
 type ApkUpdateStatus = 'idle' | 'checking' | 'ready' | 'failed';
-type ThemeMode = 'dark' | 'light';
+type ThemeMode = ThemePreference;
 type VoiceMode = 'streaming' | 'standard';
 type VoiceInputMode = 'standard' | 'streaming';
 type VoiceInteractionMode = 'dictation' | 'assistant';
@@ -153,7 +173,6 @@ const ANDROID_DOWNLOAD_CHANNELS = {
   },
 } as const;
 type AndroidDownloadChannelKey = keyof typeof ANDROID_DOWNLOAD_CHANNELS;
-const THEME_STORAGE_KEY = 'agenthub.theme';
 const APP_MODE_STORAGE_KEY = 'agenthub.appMode';
 const LOCALE_STORAGE_KEY = 'agenthub.locale';
 const VOICE_INPUT_MODE_STORAGE_KEY = 'agenthub.voiceInputMode';
@@ -225,18 +244,19 @@ declare global {
 interface AuthPayload {
   user: User;
   csrf_token: string;
-  space?: {
-    space_id: string;
-    name: string;
-    slug: string;
-    mode: string;
-    role?: string | null;
-  } | null;
+  space?: SpaceSummary | null;
+  spaces?: SpaceSummary[];
+}
+
+function userForSpace(payload: AuthPayload): User {
+  if (!payload.space) return payload.user;
+  const role = payload.space.role;
+  return { ...payload.user, role: role === 'owner' || role === 'admin' || role === 'operator' || role === 'viewer' ? role : 'viewer' };
 }
 
 interface UserPreferences {
   locale: LocaleCode;
-  theme_mode: ThemeMode;
+  theme_mode: ResolvedTheme;
   voice_mode: VoiceMode;
   voice_language: string;
   quick_replies: string[];
@@ -255,6 +275,13 @@ type WorkerWithRuntimeSettings = Worker & {
 interface AgentHubSettings {
   preferences: UserPreferences;
   worker_runtime_defaults: WorkerRuntimeDefaults;
+  features?: {
+    organization_enabled?: boolean;
+    work_graph_v2_api_enabled?: boolean;
+    work_graph_v2_canonical_writes_enabled?: boolean;
+    orchestration_v1_api_enabled?: boolean;
+    orchestration_v1_writes_enabled?: boolean;
+  };
   options: {
     locales: Array<{ value: LocaleCode; label: string }>;
     theme_modes: Array<{ value: ThemeMode; label: string }>;
@@ -315,12 +342,6 @@ interface ApkUpdateState {
 
 interface VoiceStreamAuthResponse extends VoiceStreamAuthPayload {}
 
-interface VoiceTurnResponse {
-  spoken_text: string;
-  status: 'ok' | 'partial' | 'failed';
-  actions: Array<Record<string, unknown>>;
-}
-
 type ApkUpdateStates = Record<AndroidDownloadChannelKey, ApkUpdateState>;
 
 function AgentHubBrandMark({ size = 22, className = '' }: { size?: number; className?: string }) {
@@ -366,6 +387,8 @@ interface NotificationInboxItem {
   createdAt?: string | null;
   sessionId?: string | null;
   permissionId?: string | null;
+  sourceType?: string | null;
+  sourceId?: string | null;
   serverStatus?: NotificationRecord['status'];
 }
 
@@ -399,6 +422,7 @@ interface InboxSyncPayload {
   cursor: string;
   items: AgentSession[];
   removed_session_ids: string[];
+  authorized_session_ids?: string[] | null;
 }
 
 interface SessionSyncPayload {
@@ -408,6 +432,7 @@ interface SessionSyncPayload {
   next_after_seq: number;
   next_after_cursor?: string;
   has_more: boolean;
+  timeline_digest?: string;
 }
 
 interface PermissionSyncPayload {
@@ -1711,20 +1736,21 @@ async function writeTextToClipboard(value: string) {
   }
 }
 
-function initialThemeMode(): ThemeMode {
-  try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
-  } catch {
-    return 'light';
-  }
-}
-
 function initialAppMode(): AppMode {
   try {
     const stored = localStorage.getItem(APP_MODE_STORAGE_KEY);
     return stored === 'cockpit' || stored === 'workbench' ? stored : 'session';
   } catch {
     return 'session';
+  }
+}
+
+function hasStoredAppMode(): boolean {
+  try {
+    const stored = localStorage.getItem(APP_MODE_STORAGE_KEY);
+    return stored === 'cockpit' || stored === 'workbench' || stored === 'session';
+  } catch {
+    return false;
   }
 }
 
@@ -1766,6 +1792,12 @@ function defaultSettings(): AgentHubSettings {
       max_concurrent_jobs: 2,
       job_poll_interval_seconds: 5,
       heartbeat_interval_seconds: 30,
+    },
+    features: {
+      work_graph_v2_api_enabled: false,
+      work_graph_v2_canonical_writes_enabled: false,
+      orchestration_v1_api_enabled: false,
+      orchestration_v1_writes_enabled: false,
     },
     options: {
       locales: [
@@ -2194,7 +2226,7 @@ function workspaceFileBlob(file: WorkspaceFileReadResult) {
 }
 
 function workspaceFileDataUrl(file: WorkspaceFileReadResult) {
-  if (file.content_url) return file.content_url;
+  if (file.content_url) return spaceResourceUrl(file.content_url);
   if (typeof file.data_base64 === 'string' && file.data_base64) {
     return `data:${file.content_type || 'application/octet-stream'};base64,${file.data_base64}`;
   }
@@ -2575,22 +2607,29 @@ function workspaceFilePathFromLink(href: string, workspaceRoot?: string | null) 
   return normalizeRelativeWorkspaceFilePath(candidate);
 }
 
-function TimelineText({
+const TimelineText = memo(function TimelineText({
   text,
   allowRenderPreview = false,
   onOpenWorkspaceFile,
+  onReadWithAssistant,
+  messageSeq,
+  onReadMessage,
 }: {
   text?: string | null;
   allowRenderPreview?: boolean;
   onOpenWorkspaceFile?: (href: string) => boolean;
+  onReadWithAssistant?: () => void;
+  messageSeq?: number;
+  onReadMessage?: (seq: number, text: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
   const { value, wasTruncated } = timelineTextState(text);
   const shouldCollapse = value.length > 640 || value.split('\n').length > 8;
-  const displayText = shouldCollapse && !expanded ? compactText(value, 640) : value;
+  const displayText = shouldCollapse && !expanded ? `${value.slice(0, 640)}…` : value;
   const hasText = Boolean(value.trim());
+  const inlineMarkdown = useMemo(() => allowRenderPreview && value.length <= 1200 && (/(^|\n)\s*(#{1,6}\s|[-*] |```|\|.+?\|)/m.test(value) || /\*\*[^*\n]+\*\*|`[^`\n]+`/.test(value)) ? renderInlineMarkdown(value) : '', [allowRenderPreview, value]);
   const detectedKind = useMemo(
     () => (viewerOpen && allowRenderPreview ? detectMessageRenderKind(value) : 'plain'),
     [allowRenderPreview, value, viewerOpen],
@@ -2633,7 +2672,12 @@ function TimelineText({
     event.stopPropagation();
     setViewerOpen(false);
   };
-  const viewer = (
+  const handleReadWithAssistant = onReadWithAssistant
+    ? onReadWithAssistant
+    : onReadMessage && typeof messageSeq === 'number' && hasText
+      ? () => onReadMessage(messageSeq, value)
+      : undefined;
+  const viewer = viewerOpen ? (
     <div className="fulltext-backdrop" role="presentation">
       <section className="fulltext-dialog" role="dialog" aria-modal="true" aria-label="全文阅读">
         <header>
@@ -2706,6 +2750,7 @@ function TimelineText({
           </>
         ) : null}
         <footer>
+          {handleReadWithAssistant ? <button className="message-action-button" type="button" onClick={() => { setViewerOpen(false); handleReadWithAssistant(); }}><Bot size={13} />与管家一起读</button> : null}
           <button className="message-action-button" type="button" onClick={copyText}>
             <Copy size={13} />
             {copied ? '已复制' : '复制全文'}
@@ -2713,15 +2758,16 @@ function TimelineText({
         </footer>
       </section>
     </div>
-  );
+  ) : null;
 
   return (
     <div className="message-text">
-      <p>{displayText || '暂无输出'}</p>
+      {inlineMarkdown ? <div className="rich-preview inline-markdown" onClick={handleMarkdownPreviewClick} dangerouslySetInnerHTML={{ __html: inlineMarkdown }} /> : <p>{displayText || '暂无输出'}</p>}
       {wasTruncated && <span className="message-truncation-warning">内容已截断</span>}
       {hasText && (
         <div className="message-actions" aria-label="消息操作">
-          {shouldCollapse && (
+          {handleReadWithAssistant ? <button className="message-action-button" type="button" onClick={handleReadWithAssistant}><Bot size={13} /><span className="message-action-label">与管家一起读</span></button> : null}
+          {shouldCollapse && !inlineMarkdown && (
             <button
               className="message-action-button"
               type="button"
@@ -2755,10 +2801,10 @@ function TimelineText({
           </button>
         </div>
       )}
-      {viewerOpen && createPortal(viewer, document.body)}
+      {viewer && createPortal(viewer, document.body)}
     </div>
   );
-}
+});
 
 function QuestionAnswerForm({
   questions,
@@ -3014,6 +3060,8 @@ function notificationItemsFromRecords(records: NotificationRecord[] = []): Notif
       createdAt: record.created_at,
       sessionId: record.session_id,
       permissionId: record.source_type === 'permission' ? record.source_id : null,
+      sourceType: record.source_type,
+      sourceId: record.source_id,
       serverStatus: record.status,
     }))
     .sort((left, right) => {
@@ -3021,6 +3069,43 @@ function notificationItemsFromRecords(records: NotificationRecord[] = []): Notif
       const rightTime = parseApiDate(right.createdAt)?.getTime() ?? 0;
       return rightTime - leftTime;
     });
+}
+
+function sameNotificationRecords(current: NotificationRecord[] | null, incoming: NotificationRecord[]): boolean {
+  if (!current || current.length !== incoming.length) return false;
+  for (let i = 0; i < current.length; i += 1) {
+    const left = current[i];
+    const right = incoming[i];
+    if (
+      left.notification_id !== right.notification_id
+      || left.status !== right.status
+      || left.read_at !== right.read_at
+      || left.delivered_at !== right.delivered_at
+      || left.title !== right.title
+      || left.body !== right.body
+      || left.session_id !== right.session_id
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameJobList(left: Job[], right: Job[]): boolean {
+  if (left.length !== right.length) return false;
+  const byId = new Map(left.map((job) => [job.job_id, job]));
+  for (const job of right) {
+    const existing = byId.get(job.job_id);
+    if (!existing) return false;
+    if (
+      existing.status !== job.status
+      || existing.updated_at !== job.updated_at
+      || JSON.stringify(existing) !== JSON.stringify(job)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function mergeRevisionedSession(current: AgentSession, incoming: AgentSession): AgentSession {
@@ -3067,6 +3152,7 @@ function WorkbenchShell({
   onReviewTask: (action: TaskReviewAction, note?: string) => void;
 }) {
   const [filter, setFilter] = useState<TaskInboxFilter>('all');
+  const [taskQuery, setTaskQuery] = useState('');
   const [reviewNote, setReviewNote] = useState('');
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const selectedTask = taskDetail?.task ?? tasks.find((task) => task.task_id === selectedTaskId) ?? tasks[0] ?? null;
@@ -3074,6 +3160,7 @@ function WorkbenchShell({
   const blocked = tasks.filter((task) => task.status === 'blocked' || task.status === 'needs_approval').length;
   const working = tasks.filter((task) => task.status === 'working' || task.status === 'queued').length;
   const filteredTasks = tasks.filter((task) => {
+    if (!`${task.title} ${task.brief_markdown} ${task.workspace_root ?? ''}`.toLocaleLowerCase().includes(taskQuery.trim().toLocaleLowerCase())) return false;
     if (filter === 'ready') return task.status === 'ready_to_review';
     if (filter === 'blocked') return task.status === 'blocked' || task.status === 'needs_approval';
     if (filter === 'working') return task.status === 'working' || task.status === 'queued';
@@ -3133,6 +3220,7 @@ function WorkbenchShell({
         </div>
       </aside>
       <section className="task-list" aria-label="Tasks">
+        <label className="runtime-search task-search"><Search size={15} /><input aria-label={pickLocale(locale, '搜索任务', 'Search tasks')} value={taskQuery} onChange={event => setTaskQuery(event.target.value)} placeholder={pickLocale(locale, '搜索任务', 'Search tasks')} />{taskQuery ? <button type="button" aria-label={pickLocale(locale, '清除任务搜索', 'Clear task search')} onClick={() => setTaskQuery('')}><X size={14} /></button> : null}</label>
         <div className="task-list-head">
           <div>
             <strong>{filters.find((item) => item.key === filter)?.label}</strong>
@@ -3239,7 +3327,7 @@ function WorkbenchShell({
                   <>
                     <button type="button" className="task-action-primary" onClick={() => submitReview('accept')}>
                       <Check size={16} />
-                      Accept
+                      {pickLocale(locale, '验收通过', 'Accept')}
                     </button>
                     <button type="button" disabled={!reviewNote.trim()} onClick={() => submitReview('request_changes')}>
                       <RotateCcw size={16} />
@@ -3273,12 +3361,66 @@ function WorkbenchShell({
 }
 
 function App() {
+  const [accessView, setAccessView] = useState({ generation: 0, blocked: false });
+  const onAccessLoss = useCallback(() => {
+    stopNativeNotificationService();
+    setAuthenticatedUser(null);
+    // Discard every private controller, including previews and file contents.
+    // Repeated denial must not cause an automatic authentication loop.
+    setAccessView((current) => ({ generation: current.generation + 1, blocked: current.generation > 0 }));
+  }, []);
+  if (accessView.blocked) {
+    const locale = initialLocale();
+    return <main className="center-shell text-ink bg-paper"><section>
+      <p role="alert">{pickLocale(locale, '访问权限已变化，已关闭原有内容。请重新加载当前可访问的工作区。', 'Access has changed and previous content has been closed. Reload your available workspace.')}</p>
+      <button type="button" onClick={() => setAccessView({ generation: 0, blocked: false })}>{pickLocale(locale, '重新加载', 'Reload')}</button>
+    </section></main>;
+  }
+  return <AppSession key={accessView.generation} onAccessLoss={onAccessLoss} />;
+}
+
+function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
+  useDialogFocus();
   const isIslandView = new URLSearchParams(window.location.search).get('view') === 'island';
   const [loadState, setLoadState] = useState<LoadState>('loading');
+  useLayoutEffect(() => {
+    if (loadState === 'ready') return subscribeAccessLoss(onAccessLoss);
+  }, [loadState, onAccessLoss]);
   const [user, setUser] = useState<User | null>(null);
+  const [activeSpace, setActiveSpace] = useState<SpaceSummary | null>(null);
+  const [externalConnectionsOpen, setExternalConnectionsOpen] = useState(false);
+  const [privacySettingsOpen, setPrivacySettingsOpen] = useState(false);
+  const [organizationOpen, setOrganizationOpen] = useState(false);
+  const [assistantWorkRequest, setAssistantWorkRequest] = useState<AssistantWorkScope | null>(null);
+  useEffect(() => { setAssistantWorkRequest(null); }, [user?.id, activeSpace?.space_id]);
   const [csrfToken, setCsrfToken] = useState('');
-  const [appMode, setAppMode] = useState<AppMode>(() => initialAppMode());
+  const oauthResumeStarted = useRef(false);
+  useEffect(() => {
+    if (oauthResumeStarted.current || !user?.id || !csrfToken || !['ready', 'spaces'].includes(loadState)) return;
+    const target = oauthAuthorizationResume(window.location.search, window.location.origin);
+    if (target) { oauthResumeStarted.current = true; window.location.assign(target); }
+  }, [user?.id, csrfToken, loadState]);
+  const [availableSpaces, setAvailableSpaces] = useState<SpaceSummary[] | undefined>();
+  const [authError, setAuthError] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
+  const [appMode, updateAppMode] = useState<AppMode>(() => initialAppMode());
+  const [workOsBusy, setWorkOsBusy] = useState(false);
+  const workOsBusyRef = useRef(false);
+  workOsBusyRef.current = workOsBusy;
+  const setAppMode = useCallback((mode: AppMode) => {
+    if (!workOsBusyRef.current) updateAppMode(mode);
+  }, []);
+  const hadStoredAppModeRef = useRef(hasStoredAppMode());
   const [mobileModeMenuOpen, setMobileModeMenuOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [sessionHandoffOpen, setSessionHandoffOpen] = useState(false);
+  const [assistantWorkTarget, setAssistantWorkTarget] = useState<string | null>(null);
+  const [assistantVisited, setAssistantVisited] = useState(false);
+  const [assistantReading, setAssistantReading] = useState<ReadingContext | null>(null);
+  const openAssistant = (reading?: ReadingContext) => {
+    if (reading) setAssistantReading(reading);
+    setAssistantVisited(true); setAssistantOpen(true); setMobileModeMenuOpen(false);
+  };
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -3338,12 +3480,15 @@ function App() {
   const [isSavingFileEditor, setIsSavingFileEditor] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [isTranscriptScrolled, setIsTranscriptScrolled] = useState(false);
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => initialThemeMode());
+  const { theme: themeMode, preference: themePreference, setPreference: setThemePreference, adoptAccountTheme } = useAppearance();
   const [locale, setLocale] = useState<LocaleCode>(() => initialLocale());
   const [settings, setSettings] = useState<AgentHubSettings>(() => defaultSettings());
   const [voiceInputMode, setVoiceInputMode] = useState<VoiceInputMode>(() => initialVoiceInputMode());
   const [voiceInteractionMode, setVoiceInteractionMode] = useState<VoiceInteractionMode>(() => initialVoiceInteractionMode());
   const [lastSyncedAt, setLastSyncedAt] = useState('');
+  const lastSyncedAtStateUpdatedRef = useRef(0);
+  const statusDetailsOpenRef = useRef(false);
+  statusDetailsOpenRef.current = statusDetailsOpen;
   const [notificationPermission, setNotificationPermission] = useState<NotificationState>(() => notificationState());
   const [nativeVersion] = useState<NativeAppVersion | null>(() => nativeAppVersion());
   const [apkUpdates, setApkUpdates] = useState<ApkUpdateStates>({
@@ -3503,6 +3648,25 @@ function App() {
     [filteredSessions, selectedId, sessions],
   );
   const selectedFastMode = useMemo(() => sessionFastMode(selectedSession), [selectedSession]);
+  const voiceRecovery = useMutationRecovery(activeSpace?.space_id ?? '', csrfToken);
+  const voiceActions = useVoiceActions({
+    spaceId: activeSpace?.space_id ?? '', sessionId: selectedSession?.session_id ?? null,
+    userId: user?.id ?? null, csrfToken,
+    onSpoken: (text) => { setNotice(text); speakVoiceAssistantReply(text); },
+    onCommitted: () => { void Promise.allSettled([
+      loadInboxDelta(sessionArchiveView), loadPermissionDelta(),
+      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
+    ]); },
+  });
+  const voiceRecoveredRevision = useRef(0);
+  useEffect(() => {
+    if (voiceRecovery.confirmedRevision === voiceRecoveredRevision.current) return;
+    voiceRecoveredRevision.current = voiceRecovery.confirmedRevision;
+    void Promise.allSettled([
+      loadInboxDelta(sessionArchiveView), loadPermissionDelta(),
+      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
+    ]);
+  }, [voiceRecovery.confirmedRevision]);
   const fileWorker = workers.find((worker) => worker.worker_id === fileWorkerId);
 
   useEffect(() => {
@@ -3548,9 +3712,11 @@ function App() {
         : undefined,
     [providers, selectedSession],
   );
-  const selectedTimeline = selectedSession
-    ? sessionTimeline(selectedSession, timelineBySession[selectedSession.session_id])
-    : [];
+  const selectedRawTimeline = selectedSession ? timelineBySession[selectedSession.session_id] : undefined;
+  const selectedTimeline = useMemo(
+    () => (selectedSession ? sessionTimeline(selectedSession, selectedRawTimeline) : []),
+    [selectedRawTimeline, selectedSession],
+  );
   const pendingPermissions = useMemo(
     () => permissions.filter((permission) => permission.status === 'pending'),
     [permissions],
@@ -3562,9 +3728,10 @@ function App() {
   const firstPendingPermission = pendingPermissions[0];
   const visiblePendingPermission =
     pendingPermissions.find((permission) => !dismissedPermissionToastIds.has(permission.permission_id)) ?? null;
-  const selectedPermissions = selectedSession
-    ? pendingPermissions.filter((permission) => permission.session_id === selectedSession.session_id)
-    : [];
+  const selectedPermissions = useMemo(
+    () => (selectedSession ? pendingPermissions.filter((permission) => permission.session_id === selectedSession.session_id) : []),
+    [pendingPermissions, selectedSession],
+  );
   const selectedWorker = selectedSession
     ? workers.find((worker) => worker.worker_id === selectedSession.worker_id)
     : undefined;
@@ -3598,16 +3765,24 @@ function App() {
     !isPreparingAttachment;
   const composerFocusedState = !composerExpanded && !composerCompact;
   const threadPaneClassName = `thread-pane ${isTranscriptScrolled && !statusDetailsOpen ? 'is-reading' : ''}`.trim();
-  const selectedJobs = selectedSession
-    ? jobs
-        .filter((job) => job.target_session_id === selectedSession.session_id)
-        .sort((left, right) => jobTime(right) - jobTime(left))
-    : [];
-  const fileJobs = fileWorker && fileWorkspaceRoot
-    ? workspaceJobs.filter((job) =>
-        workspaceJobMatchesTarget(job, fileWorker.worker_id, fileWorkspaceRoot, fileWorker.os),
-      )
-    : selectedJobs;
+  const selectedJobs = useMemo(
+    () =>
+      selectedSession
+        ? jobs
+            .filter((job) => job.target_session_id === selectedSession.session_id)
+            .sort((left, right) => jobTime(right) - jobTime(left))
+        : [],
+    [jobs, selectedSession],
+  );
+  const fileJobs = useMemo(
+    () =>
+      fileWorker && fileWorkspaceRoot
+        ? workspaceJobs.filter((job) =>
+            workspaceJobMatchesTarget(job, fileWorker.worker_id, fileWorkspaceRoot, fileWorker.os),
+          )
+        : selectedJobs,
+    [fileWorker, fileWorkspaceRoot, selectedJobs, workspaceJobs],
+  );
   const selectedCancelableJob = selectedSession ? cancellableSessionInputJob(selectedJobs) : null;
   const selectedTimelineWithJobs = useMemo(
     () => mergeTimelineItems(selectedTimeline, jobTimelineItems(selectedSession, selectedJobs, selectedTimeline)),
@@ -4086,8 +4261,9 @@ function App() {
         setServerNotifications(null);
         return null;
       }
-      setServerNotifications(payload.items);
-      return payload.items;
+      const incoming = payload.items;
+      setServerNotifications((current) => (sameNotificationRecords(current, incoming) ? current : incoming));
+      return incoming;
     } catch (error) {
       if ((error as { status?: number }).status === 404) {
         setServerNotifications(null);
@@ -4144,8 +4320,8 @@ function App() {
     try {
       const payload = await apiGet<AgentHubSettings>('/api/settings');
       setSettings(payload);
+      adoptAccountTheme(payload.preferences.theme_mode);
       setLocale(payload.preferences.locale);
-      setThemeMode(payload.preferences.theme_mode);
       setVoiceInputMode(payload.preferences.voice_mode);
       setWorkerInstallDraft((current) => ({
         ...current,
@@ -4162,13 +4338,21 @@ function App() {
   }
 
   function mergeSessionList(current: AgentSession[], incoming: AgentSession[], removedSessionIds: string[]) {
+    if (incoming.length === 0 && removedSessionIds.length === 0) return current;
     const next = new Map(current.map((session) => [session.session_id, session]));
-    removedSessionIds.forEach((sessionId) => next.delete(sessionId));
+    let changed = false;
+    removedSessionIds.forEach((sessionId) => {
+      if (next.delete(sessionId)) changed = true;
+    });
     incoming.forEach((session) => {
       const existing = next.get(session.session_id);
-      next.set(session.session_id, existing ? mergeRevisionedSession(existing, session) : session);
+      const merged = existing ? mergeRevisionedSession(existing, session) : session;
+      if (!existing || JSON.stringify(existing) !== JSON.stringify(merged)) {
+        changed = true;
+        next.set(session.session_id, merged);
+      }
     });
-    return Array.from(next.values());
+    return changed ? Array.from(next.values()) : current;
   }
 
   function mergePermissions(current: AgentPermission[], incoming: AgentPermission[]) {
@@ -4204,6 +4388,8 @@ function App() {
   }
 
   function replaceSessionJobs(current: Job[], sessionId: string, incoming: Job[]) {
+    const previousForSession = current.filter((job) => job.target_session_id === sessionId);
+    if (sameJobList(previousForSession, incoming)) return current;
     const next = new Map(
       current.filter((job) => job.target_session_id !== sessionId).map((job) => [job.job_id, job]),
     );
@@ -4260,6 +4446,14 @@ function App() {
     if (cursor) params.set('cursor', cursor);
     const path = params.toString() ? `/api/sync/inbox?${params.toString()}` : '/api/sync/inbox';
     const payload = await apiGet<InboxSyncPayload>(path);
+    if (payload.authorized_session_ids) {
+      const authorized = new Set(payload.authorized_session_ids);
+      const cachedIds = [...sessionsRef.current.map((session) => session.session_id), ...Object.keys(timelineBySessionRef.current)];
+      if (cachedIds.some((id) => !authorized.has(id))) {
+        invalidateAccessContext();
+        throw new DOMException('Access context changed', 'AbortError');
+      }
+    }
     inboxCursorRef.current[archiveView] = payload.cursor;
     if (payload.items.length === 0 && payload.removed_session_ids.length === 0) return payload;
     const merged = mergeSessionList(sessionsRef.current, payload.items, payload.removed_session_ids);
@@ -4608,14 +4802,18 @@ function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, [loadState, isIslandView]);
 
+  const handleAndroidNativeBackRef = useRef(handleAndroidNativeBack);
+  handleAndroidNativeBackRef.current = handleAndroidNativeBack;
+
   useEffect(() => {
-    window.AgentHubHandleAndroidBack = handleAndroidNativeBack;
+    const handler = () => handleAndroidNativeBackRef.current();
+    window.AgentHubHandleAndroidBack = handler;
     return () => {
-      if (window.AgentHubHandleAndroidBack === handleAndroidNativeBack) {
+      if (window.AgentHubHandleAndroidBack === handler) {
         delete window.AgentHubHandleAndroidBack;
       }
     };
-  });
+  }, []);
 
   useEffect(() => {
     if (loadState !== 'ready' || isIslandView) return undefined;
@@ -4647,14 +4845,6 @@ function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
-    } catch {
-      // Ignore storage failures in embedded WebViews.
-    }
-  }, [themeMode]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(LOCALE_STORAGE_KEY, locale);
     } catch {
       // Ignore storage failures in embedded WebViews.
@@ -4679,17 +4869,50 @@ function App() {
 
   useEffect(() => {
     let active = true;
+    const signedOut = localSignOutReason();
+    if (signedOut) {
+      stopNativeNotificationService();
+      if (signedOut !== 'complete') setAuthError(pickLocale(locale, '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。', 'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.'));
+      setLoadState('login');
+      return;
+    }
+    if (window.AgentHubAndroid && getStoredSpaceId()) {
+      stopNativeNotificationService();
+      setAuthError(pickLocale(locale, '此客户端暂不支持切换空间。请返回默认空间，或在浏览器中打开所选空间。', 'This client does not support switching spaces yet. Return to your default space or open the selected space in a browser.'));
+      setLoadState('login');
+      return;
+    }
     apiGet<AuthPayload>('/api/auth/me')
       .then(async (payload) => {
         if (!active) return;
-        setUser(payload.user);
+        const requestedSpace = getStoredSpaceId();
+        if (requestedSpace && payload.space?.space_id !== requestedSpace) throw new Error('SPACE_MISMATCH');
+        setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+        setAuthenticatedUser(payload.user.id ?? null);
+        const scopedUser = userForSpace(payload);
+        setUser(scopedUser);
+        setActiveSpace(payload.space ?? null);
+        setAvailableSpaces(payload.spaces);
         setCsrfToken(payload.csrf_token);
-        await loadSettings();
-        await loadData(payload.csrf_token, payload.user);
+        if (payload.space === null) {
+          stopNativeNotificationService();
+          setLoadState('spaces');
+          return;
+        }
+        const loadedSettings = await loadSettings();
+        if (active && !hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
+          setAppMode('workbench');
+        }
+        await loadData(payload.csrf_token, scopedUser);
         if (active) setLoadState('ready');
       })
       .catch(() => {
-        if (active) setLoadState('login');
+        if (active) {
+          setUser(null);
+          setCsrfToken('');
+          if (getStoredSpaceId()) setAuthError(pickLocale(locale, '无法访问所选空间，请重新登录或返回默认空间。', 'The selected space is unavailable. Sign in again or return to your default space.'));
+          setLoadState('login');
+        }
       });
     return () => {
       active = false;
@@ -4828,16 +5051,21 @@ function App() {
       inFlight = true;
       try {
         const selectedSessionId = selectedIdRef.current;
+        const sessionsBeforeSync = sessionsRef.current;
         const selectedBeforeSync =
           selectedSessionId
-            ? sessionsRef.current.find((session) => session.session_id === selectedSessionId) ?? null
+            ? sessionsBeforeSync.find((session) => session.session_id === selectedSessionId) ?? null
             : null;
-        const inboxDelta = await loadInboxDelta(sessionArchiveView);
-        await loadPermissionDelta();
-        await loadNotificationLedger();
-        if (selectedSessionId) {
-          const timelineBeforeDelta = timelineBySessionRef.current[selectedSessionId] ?? [];
-          const sessionDelta = await loadSessionDelta(selectedSessionId);
+        const timelineBeforeDelta = selectedSessionId ? (timelineBySessionRef.current[selectedSessionId] ?? []) : [];
+        const [inboxDelta, , , sessionDelta] = await Promise.all([
+          loadInboxDelta(sessionArchiveView),
+          loadPermissionDelta(),
+          loadNotificationLedger(),
+          selectedSessionId ? loadSessionDelta(selectedSessionId) : Promise.resolve(null),
+        ]);
+        let sessionChanged = false;
+        if (selectedSessionId && sessionDelta) {
+          sessionChanged = sessionDelta.items.length > 0;
           const selectedInboxSession =
             inboxDelta?.items.find((session) => session.session_id === selectedSessionId) ?? null;
           const selectedSyncedSession = selectedInboxSession ?? sessionDelta.session;
@@ -4860,24 +5088,57 @@ function App() {
             (summaryChanged && (sessionDelta.items.length === 0 || timelineStillMissingSummary)) ||
             timelineStillBehindSession
           ) {
+            sessionChanged = true;
             await loadTimelineForSession(selectedSessionId, { force: true });
           }
           const deltaHasConversationItem = sessionDelta.items.some((item) =>
             ['user_message', 'assistant_message', 'reasoning'].includes(item.item_type),
           );
-          await refreshSelectedTimelineIfDigestChanged(selectedSessionId, {
-            allowFullReload: sessionDelta.items.length === 0 || !deltaHasConversationItem,
-          });
+          const allowFullReload = sessionDelta.items.length === 0 || !deltaHasConversationItem;
+          if (sessionDelta.timeline_digest) {
+            const nextDigest = sessionDelta.timeline_digest;
+            const previousDigest = selectedTimelineDigestRef.current[selectedSessionId];
+            const hasLoadedTimeline = Boolean(timelineBySessionRef.current[selectedSessionId]);
+            if (
+              allowFullReload &&
+              ((previousDigest && previousDigest !== nextDigest) || (!previousDigest && hasLoadedTimeline))
+            ) {
+              sessionChanged = true;
+              await loadTimelineForSession(selectedSessionId, { force: true });
+            }
+            selectedTimelineDigestRef.current[selectedSessionId] = nextDigest;
+          } else {
+            await refreshSelectedTimelineIfDigestChanged(selectedSessionId, {
+              allowFullReload,
+            });
+          }
         }
-        setLastSyncedAt(new Date().toISOString());
-      } catch {
+        const now = Date.now();
+        const dataChanged =
+          sessionChanged
+          || sessionsRef.current !== sessionsBeforeSync
+          || (inboxDelta?.items.length ?? 0) > 0
+          || (inboxDelta?.removed_session_ids.length ?? 0) > 0;
+        if (
+          dataChanged
+          || statusDetailsOpenRef.current
+          || mobilePaneRef.current === 'me'
+          || now - lastSyncedAtStateUpdatedRef.current >= 55_000
+        ) {
+          lastSyncedAtStateUpdatedRef.current = now;
+          setLastSyncedAt(new Date(now).toISOString());
+        }
+      } catch (error) {
+        if ((error as { name?: string })?.name === 'AbortError') return;
         if (!stopped) setNotice('同步失败，稍后重试');
       } finally {
         inFlight = false;
       }
     };
 
-    const intervalId = window.setInterval(() => void syncNow(), 15000);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') void syncNow();
+    }, 15000);
     const handleFocus = () => void syncNow();
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') void syncNow();
@@ -4898,6 +5159,17 @@ function App() {
         if (attachment.preview_url) URL.revokeObjectURL(attachment.preview_url);
       });
       replyAttachmentsRef.current = [];
+      streamingVoiceShouldCommitRef.current = false;
+      streamingVoiceControllerRef.current?.stop();
+      streamingVoiceControllerRef.current = null;
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        if (recorder.state === 'recording') recorder.stop();
+      }
+      audioChunksRef.current = [];
+      window.speechSynthesis?.cancel();
       mediaRecorderRef.current = null;
       recordingStartedAtRef.current = null;
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -4908,17 +5180,42 @@ function App() {
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (signingIn) return;
     const form = new FormData(event.currentTarget);
-    const payload = await apiPost<AuthPayload>('/api/auth/login', {
-      email: String(form.get('email')),
-      password: String(form.get('password')),
-    });
-    flushNativeCookies();
-    setUser(payload.user);
-    setCsrfToken(payload.csrf_token);
-    await loadSettings();
-    await loadData(payload.csrf_token);
-    setLoadState('ready');
+    setSigningIn(true);
+    setAuthError('');
+    clearActiveSpace();
+    setAuthenticatedUser(null);
+    try {
+      const payload = await apiPost<AuthPayload>('/api/auth/login', {
+        email: String(form.get('email')),
+        password: String(form.get('password')),
+      });
+      flushNativeCookies();
+      clearLocalSignOut();
+      setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+      setAuthenticatedUser(payload.user.id ?? null);
+      const scopedUser = userForSpace(payload);
+      setUser(scopedUser);
+      setActiveSpace(payload.space ?? null);
+      setAvailableSpaces(payload.spaces);
+      setCsrfToken(payload.csrf_token);
+      if (payload.space === null) {
+        stopNativeNotificationService();
+        setLoadState('spaces');
+        return;
+      }
+      const loadedSettings = await loadSettings();
+      if (!hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
+        setAppMode('workbench');
+      }
+      await loadData(payload.csrf_token, scopedUser);
+      setLoadState('ready');
+    } catch {
+      setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your email and password and try again.'));
+    } finally {
+      setSigningIn(false);
+    }
   }
 
   async function handleRefresh() {
@@ -4942,7 +5239,8 @@ function App() {
   }
 
   async function handleThemeModeChange(nextTheme: ThemeMode) {
-    setThemeMode(nextTheme);
+    setThemePreference(nextTheme);
+    if (nextTheme === 'system') return;
     try {
       await patchPreferences({ theme_mode: nextTheme });
     } catch (error) {
@@ -5034,23 +5332,45 @@ function App() {
   }
 
   async function handleLogout() {
+    if (user?.id) clearPrivacyRecoveryForUser(user.id);
+    if (user?.id) clearAssistantRecovery(user.id);
+    setAssistantOpen(false); setAssistantVisited(false); setAssistantReading(null);
+    setAuthenticatedUser(null, true);
     stopNativeNotificationService();
-    await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
-    setUser(null);
-    setCsrfToken('');
-    setSessions([]);
-    setWorkers([]);
-    setJobs([]);
-    setEvents([]);
-    setSchedules([]);
-    setProviders([]);
-    setPermissions([]);
-    setSecrets([]);
-    setTimelineBySession({});
-    pendingOptimisticTimelineRef.current = {};
-    selectedIdRef.current = null;
-    setSelectedId(null);
-    setLoadState('login');
+    rememberLocalSignOut('pending');
+    setLoadState('loading');
+    let revokeFailed = false;
+    try {
+      await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
+    } catch {
+      revokeFailed = true;
+    } finally {
+      rememberLocalSignOut(revokeFailed ? 'failed' : 'complete');
+      clearActiveSpace();
+      setActiveSpace(null);
+      setAvailableSpaces(undefined);
+      setAuthError(revokeFailed ? pickLocale(locale, '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。', 'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.') : '');
+      setUser(null);
+      setCsrfToken('');
+      setSessions([]);
+      setWorkers([]);
+      setJobs([]);
+      setEvents([]);
+      setSchedules([]);
+      setProviders([]);
+      setPermissions([]);
+      setSecrets([]);
+      setTasks([]);
+      setTaskDetail(null);
+      setSelectedTaskId(null);
+      setReply('');
+      setTimelineBySession({});
+      pendingOptimisticTimelineRef.current = {};
+      selectedIdRef.current = null;
+      setSelectedId(null);
+      setLoadState('login');
+      window.location.replace(`/?signed_out=1${revokeFailed ? '&server_revoke=failed' : ''}`);
+    }
   }
 
   async function handleLaunchSubmit(event: FormEvent<HTMLFormElement>) {
@@ -5359,7 +5679,6 @@ function App() {
     const payload = await apiPatch<{ preferences: UserPreferences }>('/api/settings/preferences', values, csrfToken);
     setSettings((current) => ({ ...current, preferences: payload.preferences }));
     setLocale(payload.preferences.locale);
-    setThemeMode(payload.preferences.theme_mode);
     setVoiceInputMode(payload.preferences.voice_mode);
     return payload.preferences;
   }
@@ -5464,6 +5783,15 @@ function App() {
     }
     if (item.sessionId) {
       openSession(item.sessionId, 'thread');
+      return;
+    }
+    if (
+      item.sourceType?.startsWith('organization_')
+      && settings.features?.organization_enabled
+      && user?.id
+      && activeSpace
+    ) {
+      setOrganizationOpen(true);
     }
   }
 
@@ -5783,24 +6111,7 @@ function App() {
       setNotice('请先选择一个会话');
       return;
     }
-    setNotice('语音助手正在处理');
-    const payload = await apiPost<VoiceTurnResponse>(
-      '/api/voice/turn',
-      {
-        session_id: selectedSession.session_id,
-        utterance,
-        source: window.AgentHubAndroid ? 'android' : 'web',
-      },
-      csrfToken,
-    );
-    const spoken = payload.spoken_text.trim() || (payload.status === 'failed' ? '语音助手处理失败' : '语音助手已处理');
-    setNotice(spoken);
-    speakVoiceAssistantReply(spoken);
-    await Promise.allSettled([
-      loadInboxDelta(sessionArchiveView),
-      loadPermissionDelta(),
-      loadSessionDelta(selectedSession.session_id),
-    ]);
+    await voiceActions.requestPreview(utterance);
   }
 
   async function stopStreamingVoiceRecording(options?: { commit?: boolean; notice?: string }) {
@@ -6792,7 +7103,7 @@ function App() {
   function handleDownloadWorkspaceFile(file: WorkspaceFileReadResult) {
     if (file.content_url) {
       const anchor = document.createElement('a');
-      anchor.href = file.content_url;
+      anchor.href = spaceResourceUrl(file.content_url);
       anchor.download = file.filename || file.path.split('/').pop() || 'agenthub-file';
       anchor.rel = 'noopener';
       document.body.appendChild(anchor);
@@ -6985,29 +7296,89 @@ function App() {
     window.location.href = url.toString();
   }
 
+  const handleOpenWorkspaceFileLinkRef = useRef(handleOpenWorkspaceFileLink);
+  handleOpenWorkspaceFileLinkRef.current = handleOpenWorkspaceFileLink;
+  const stableOpenWorkspaceFileLink = useCallback((href: string) => handleOpenWorkspaceFileLinkRef.current(href), []);
+
+  const readMessageWithAssistantRef = useRef((seq: number, messageText: string) => {
+    if (!selectedSession) return;
+    openAssistant({
+      source_type: 'session_message',
+      source_id: String(seq),
+      session_id: selectedSession.session_id,
+      title: `${(selectedSession.display_title || selectedSession.title || '会话文章').slice(0, 210)}${messageText.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : ''}`,
+      content: messageText.slice(0, 32000),
+    });
+  });
+  readMessageWithAssistantRef.current = (seq: number, messageText: string) => {
+    if (!selectedSession) return;
+    openAssistant({
+      source_type: 'session_message',
+      source_id: String(seq),
+      session_id: selectedSession.session_id,
+      title: `${(selectedSession.display_title || selectedSession.title || '会话文章').slice(0, 210)}${messageText.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : ''}`,
+      content: messageText.slice(0, 32000),
+    });
+  };
+  const stableReadMessageWithAssistant = useCallback(
+    (seq: number, messageText: string) => readMessageWithAssistantRef.current(seq, messageText),
+    [],
+  );
+
+  const latestCommandJob = useMemo(
+    () =>
+      selectedJobs.reduce<Job | undefined>((latest, job) => {
+        if (!['session_input', 'session_start'].includes(job.kind)) return latest;
+        return !latest || (job.created_at ?? '') > (latest.created_at ?? '') ? job : latest;
+      }, undefined),
+    [selectedJobs],
+  );
+
   if (loadState === 'loading') {
-    return <main className="center-shell text-ink bg-paper">Loading AgentHub...</main>;
+    return <main className="center-shell" role="status"><div className="loading-state"><AgentHubBrandMark size={36} /><strong>AgentHub</strong><span>{pickLocale(locale, '正在连接你的工作区…', 'Connecting to your workspace…')}</span><span className="loading-line" /></div></main>;
+  }
+  if (loadState === 'spaces') {
+    return (
+      <main className="login-shell text-ink bg-paper">
+        <section className="login-panel">
+          <div className="brand-row">AgentHub</div>
+          <h1>{pickLocale(locale, '开始使用空间', 'Start with a space')}</h1>
+          {window.AgentHubAndroid ? <p>{pickLocale(locale, '请在浏览器中创建空间或打开邀请链接。', 'Create a space or open your invitation in a browser.')}</p> : (
+            <SpaceSwitcher emptyState currentSpace={null} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={selectSpaceAndReload} />
+          )}
+          <button type="button" onClick={handleLogout}>{text.logout}</button>
+        </section>
+      </main>
+    );
   }
 
   if (loadState === 'login') {
     return (
-      <main className="login-shell text-ink bg-paper">
+      <main className="login-shell">
+        <section className="login-intro"><div className="login-wordmark"><AgentHubBrandMark size={32} />AgentHub</div><span className="login-eyebrow">YOUR AGENTS. YOUR WORKSPACE.</span><h1>{pickLocale(locale, '让每一份工作，\n都有清晰的进展。', 'A clear view of\nevery agent at work.')}</h1><p>{pickLocale(locale, '连接你的机器，与 Agent 协作。会话、任务和交付物，在一个工作区里井然有序。', 'Connect your machines and work with your agents. Sessions, tasks and deliverables, together in one workspace.')}</p><div className="login-providers"><span>Codex</span><span>Claude</span><span>Kimi</span><span>OpenCode</span></div></section>
         <form className="login-panel" onSubmit={handleLogin}>
           <div className="brand-row">
             <AgentHubBrandMark size={24} />
             <span>AgentHub</span>
           </div>
+          <div className="login-welcome"><h2>{pickLocale(locale, '欢迎回来', 'Welcome back')}</h2><p>{pickLocale(locale, '登录并继续你的工作', 'Sign in to continue your work')}</p></div>
           <label>
-            Email
+            {pickLocale(locale, '邮箱', 'Email')}
             <input name="email" type="email" autoComplete="email" required />
           </label>
           <label>
-            Password
+            {pickLocale(locale, '密码', 'Password')}
             <input name="password" type="password" autoComplete="current-password" required />
           </label>
-          <button type="submit">
+          {authError ? <p className="login-error" role="alert">{authError}</p> : null}
+          {getStoredSpaceId() ? (
+            <button type="button" onClick={() => { clearActiveSpace(); window.location.reload(); }}>
+              {pickLocale(locale, '返回默认空间', 'Return to default space')}
+            </button>
+          ) : null}
+          <button type="submit" disabled={signingIn} aria-busy={signingIn}>
             <LogIn size={17} />
-            Sign in
+            {signingIn ? pickLocale(locale, '正在登录…', 'Signing in…') : pickLocale(locale, '登录', 'Sign in')}
           </button>
         </form>
       </main>
@@ -7017,7 +7388,9 @@ function App() {
   if (isIslandView) {
     return (
       <IslandConsole
+        locale={locale}
         user={user}
+        activeSpace={activeSpace}
         sessions={sessions}
         selectedSession={selectedSession}
         selectedId={selectedId}
@@ -7047,9 +7420,60 @@ function App() {
     );
   }
 
+  const workOsAvailable = Boolean(
+    settings.features?.work_graph_v2_api_enabled && activeSpace?.space_id,
+  );
+
   return (
-    <main className={`app-shell mode-${appMode} theme-${themeMode} text-ink bg-paper`}>
+    <main className={`app-shell mode-${appMode} theme-${themeMode} ${workOsAvailable ? 'work-os-enabled' : ''} text-ink bg-paper`}>
+      {organizationOpen && settings.features?.organization_enabled && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开组织…', 'Opening organization…')}</p>}><OrganizationPanel
+        key={`${user.id}:${activeSpace.space_id}`} userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
+        canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} canOperate={activeSpace.role !== 'viewer'}
+        onDiscuss={(scope) => { setOrganizationOpen(false); setAssistantWorkRequest(scope); setAssistantReading(null); setAssistantVisited(true); setAssistantOpen(true); }}
+        onClose={() => setOrganizationOpen(false)} onOpenWork={(taskHeadId) => { setOrganizationOpen(false); setAssistantWorkTarget(taskHeadId); setAppMode('workbench'); }}
+      /></Suspense> : null}
+      {assistantVisited && activeSpace && user?.id ? <Suspense fallback={assistantOpen ? <div className="fulltext-backdrop"><p role="status">{pickLocale(locale, '正在打开管家…', 'Opening assistant…')}</p></div> : null}><AssistantPanel
+        key={`${user.id}:${activeSpace.space_id}`} userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
+        open={assistantOpen} readingRequest={assistantReading} workRequest={assistantWorkRequest} sessions={sessions} canDispatch={canOperate(user)}
+        onClose={() => { setAssistantOpen(false); setAssistantWorkRequest(null); }}
+        onPrivacy={() => { setAssistantOpen(false); setPrivacySettingsOpen(true); }}
+        onOpenSession={(sessionId) => { setAssistantOpen(false); setAppMode('session'); openSession(sessionId); }}
+        onOpenWork={(taskHeadId) => {
+          if (workOsBusyRef.current) { setNotice(pickLocale(locale, '请先完成工作台中的当前操作。', 'Finish the current workbench action first.')); return; }
+          setAssistantOpen(false); setAssistantWorkTarget(taskHeadId); setAppMode('workbench');
+        }}
+      /></Suspense> : null}
+      {sessionHandoffOpen && selectedSession && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在准备交接…', 'Preparing handoff…')}</p>}><SessionHandoff
+        key={`${user.id}:${activeSpace.space_id}:${selectedSession.session_id}`} sessionId={selectedSession.session_id}
+        userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
+        onClose={() => setSessionHandoffOpen(false)} onOpenSession={(sessionId) => { setAppMode('session'); openSession(sessionId); }}
+        onOpenWork={(taskHeadId) => { setAssistantWorkTarget(taskHeadId); setAppMode('workbench'); }}
+      /></Suspense> : null}
+      {externalConnectionsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开外部连接…', 'Opening external connections…')}</p>}><ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /></Suspense> : null}
+      {privacySettingsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开隐私设置…', 'Opening privacy settings…')}</p>}><PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
+        setSessions((current) => current.filter((item) => item.session_id !== sessionId));
+        setSelectedId(null); selectedIdRef.current = null; setReply('');
+        setSelectedSessionIds((current) => { const next = new Set(current); next.delete(sessionId); return next; });
+        setTimelineBySession((current) => { const next = { ...current }; delete next[sessionId]; return next; });
+        setTimelineHasOlder((current) => { const next = { ...current }; delete next[sessionId]; return next; });
+        delete pendingOptimisticTimelineRef.current[sessionId];
+        setPermissions((current) => current.filter((item) => item.session_id !== sessionId));
+        setJobs((current) => current.filter((item) => item.target_session_id !== sessionId));
+        setServerNotifications((current) => current?.filter((item) => item.session_id !== sessionId) ?? null);
+        setNotice(pickLocale(locale, '服务器会话内容已删除。', 'Server session content deleted.', '伺服器會話內容已刪除。'));
+        void loadInboxDelta(sessionArchiveView);
+      }} /></Suspense> : null}
+      <VoiceActionPreviewDialog voice={voiceActions} locale={locale} />
+      {voiceRecovery.pending && !(appMode === 'workbench' && workOsAvailable) ? <div className="voice-action-backdrop"><div className="voice-action-dialog" role="dialog" aria-modal="true" aria-label={pickLocale(locale, '确认上次操作结果', 'Confirm the previous operation')}><MutationRecoveryNotice recovery={voiceRecovery} locale={locale} /></div></div> : null}
+      <WorkspaceNavigation disabled={workOsBusy}
+        onTeam={settings.features?.organization_enabled && user?.id && activeSpace ? () => setOrganizationOpen(true) : undefined}
+        onAssistant={activeSpace && user?.id ? () => openAssistant() : undefined}
+        mode={appMode} utility={mobilePane} locale={locale} attention={runtimeCockpit.counts.attention} online={onlineWorkers} total={workers.length} preference={themePreference} brandMark={<AgentHubBrandMark size={25} />}
+        onMode={(mode) => { if (workOsBusyRef.current) return; setAppMode(mode); if (mode === 'session') navigateMobilePane('sessions'); }}
+        onUtility={(pane) => { if (workOsBusyRef.current) return; setAppMode('session'); navigateMobilePane(pane); }}
+        onAppearance={(mode) => void handleThemeModeChange(mode)} />
       <header className="topbar">
+        <div className="workspace-breadcrumb"><span>{pickLocale(locale, '工作区', 'Workspace')}</span><span aria-hidden="true">/</span><strong>{appMode === 'cockpit' ? pickLocale(locale, '运行总览', 'Runtime overview') : appMode === 'workbench' ? pickLocale(locale, '任务工作台', 'Task workbench') : mobilePane === 'files' ? pickLocale(locale, '文件', 'Files') : mobilePane === 'workers' ? pickLocale(locale, '节点', 'Workers') : mobilePane === 'me' ? pickLocale(locale, '设置', 'Settings') : pickLocale(locale, '会话', 'Sessions')}</strong></div>
         <div className="brand-row">
           <button
             className="icon-button mobile-only topbar-menu-button"
@@ -7062,7 +7486,17 @@ function App() {
           </button>
           <AgentHubBrandMark size={22} />
           <span>AgentHub</span>
+
+          {!window.AgentHubAndroid ? <SpaceSwitcher currentSpace={activeSpace} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
+            if (workOsBusyRef.current) {
+              setNotice(pickLocale(locale, '请先确认当前工作操作的结果，再切换空间。', 'Confirm the current Work action before switching spaces.', '請先確認目前工作操作的結果，再切換空間。'));
+              return;
+            }
+            stopNativeNotificationService();
+            selectSpaceAndReload(spaceId);
+          }} /> : null}
         </div>
+
         <div className="mobile-worker-signal">
           <span className="status-dot status-good" />
           {t(locale, 'workerSignal', { online: onlineWorkers, total: workers.length })}
@@ -7080,7 +7514,9 @@ function App() {
                 ? pickLocale(locale, '会话', 'Sessions')
                 : appMode === 'cockpit'
                   ? pickLocale(locale, '运行总览', 'Runtime')
-                  : pickLocale(locale, '任务工作台', 'Tasks')}
+                  : workOsAvailable
+                    ? pickLocale(locale, '工作', 'Work')
+                    : pickLocale(locale, '任务工作台', 'Tasks')}
             </span>
             <ChevronDown size={15} />
           </button>
@@ -7090,6 +7526,7 @@ function App() {
                 type="button"
                 role="menuitem"
                 className={appMode === 'session' ? 'selected' : ''}
+                disabled={workOsBusy}
                 onClick={() => {
                   setAppMode('session');
                   setMobileModeMenuOpen(false);
@@ -7106,6 +7543,7 @@ function App() {
                 type="button"
                 role="menuitem"
                 className={appMode === 'cockpit' ? 'selected' : ''}
+                disabled={workOsBusy}
                 onClick={() => {
                   setAppMode('cockpit');
                   setMobileModeMenuOpen(false);
@@ -7122,6 +7560,7 @@ function App() {
                 type="button"
                 role="menuitem"
                 className={appMode === 'workbench' ? 'selected' : ''}
+                disabled={workOsBusy}
                 onClick={() => {
                   setAppMode('workbench');
                   setMobileModeMenuOpen(false);
@@ -7129,11 +7568,21 @@ function App() {
               >
                 <FileText size={19} />
                 <span>
-                  <strong>{pickLocale(locale, '任务工作台', 'Task workbench')}</strong>
-                  <small>{pickLocale(locale, '下发、验收和返工结构化任务', 'Dispatch, review, and rework structured tasks')}</small>
+                  <strong>{workOsAvailable ? pickLocale(locale, '工作', 'Work') : pickLocale(locale, '任务工作台', 'Task workbench')}</strong>
+                  <small>{workOsAvailable ? pickLocale(locale, '编排、验收并恢复团队工作', 'Orchestrate, review, and recover team Work') : pickLocale(locale, '下发、验收和返工结构化任务', 'Dispatch, review, and rework structured tasks')}</small>
                 </span>
                 {appMode === 'workbench' ? <Check size={17} /> : null}
               </button>
+              {user?.id && activeSpace ? <>
+                {settings.features?.organization_enabled ? <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setOrganizationOpen(true); setMobileModeMenuOpen(false); }}><UsersRound size={19} /><span><strong>{pickLocale(locale, '组织', 'Organization')}</strong><small>{pickLocale(locale, '共同目标、职责与交付', 'Shared objectives, responsibilities and delivery')}</small></span></button> : null}
+                <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => openAssistant()}><Bot size={19} /><span><strong>{pickLocale(locale, '管家', 'Assistant')}</strong><small>{pickLocale(locale, '找任务、读文章、跟进结果', 'Find tasks, read articles and follow results')}</small></span></button>
+                <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setExternalConnectionsOpen(true); setMobileModeMenuOpen(false); }}>
+                  <Shield size={19} /><span><strong>{pickLocale(locale, '外部连接', 'External connections', '外部連線')}</strong><small>{pickLocale(locale, '管理应用与项目授权', 'Manage applications and project consent', '管理應用與項目授權')}</small></span>
+                </button>
+                <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => { setPrivacySettingsOpen(true); setMobileModeMenuOpen(false); }}>
+                  <Lock size={19} /><span><strong>{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}</strong><small>{pickLocale(locale, '会话历史使用与服务器内容', 'Session history use and server content', '會話歷史使用與伺服器內容')}</small></span>
+                </button>
+              </> : null}
               <div className="mobile-mode-worker-status">
                 <span className="status-dot status-good" />
                 {t(locale, 'workerSignal', { online: onlineWorkers, total: workers.length })}
@@ -7141,33 +7590,9 @@ function App() {
             </div>
           ) : null}
         </div>
-        <div className="app-mode-switch" role="group" aria-label="AgentHub mode">
-          <button
-            type="button"
-            className={appMode === 'cockpit' ? 'selected' : ''}
-            aria-pressed={appMode === 'cockpit'}
-            onClick={() => setAppMode('cockpit')}
-          >
-            {pickLocale(locale, '运行总览', 'Runtime')}
-          </button>
-          <button
-            type="button"
-            className={appMode === 'workbench' ? 'selected' : ''}
-            aria-pressed={appMode === 'workbench'}
-            onClick={() => setAppMode('workbench')}
-          >
-            {pickLocale(locale, '任务工作台', 'Workbench')}
-          </button>
-          <button
-            type="button"
-            className={appMode === 'session' ? 'selected' : ''}
-            aria-pressed={appMode === 'session'}
-            onClick={() => setAppMode('session')}
-          >
-            {pickLocale(locale, '会话', 'Sessions')}
-          </button>
-        </div>
         <div className="topbar-actions">
+          {settings.features?.organization_enabled && user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy} aria-label={pickLocale(locale, '打开组织', 'Open organization')} title={pickLocale(locale, '组织', 'Organization')} onClick={() => setOrganizationOpen(true)}><UsersRound size={19} /></button> : null}
+          {user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy} aria-label={pickLocale(locale, '打开管家', 'Open assistant')} title={pickLocale(locale, '管家', 'Assistant')} onClick={() => openAssistant()}><Bot size={19} /></button> : null}
           <button
             className="icon-button desktop-workspace-action"
             type="button"
@@ -7177,16 +7602,18 @@ function App() {
           >
             <Folder size={17} />
           </button>
-          <button
-            className="icon-button primary-top-action"
-            type="button"
-            aria-label={appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}
-            onClick={appMode === 'workbench' ? openTaskComposer : openStartSession}
-            disabled={!canOperate(user)}
-          >
-            <Plus size={17} />
-            <span>{appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}</span>
-          </button>
+          {!(workOsAvailable && appMode === 'workbench') ? (
+            <button
+              className="icon-button primary-top-action"
+              type="button"
+              aria-label={appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}
+              onClick={appMode === 'workbench' ? openTaskComposer : openStartSession}
+              disabled={!canOperate(user)}
+            >
+              <Plus size={17} />
+              <span>{appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}</span>
+            </button>
+          ) : null}
           <span className="sync-chip">
             {isRefreshing ? text.syncing : text.autosync}
           </span>
@@ -7196,7 +7623,7 @@ function App() {
             type="button"
             title={themeMode === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
             aria-label={themeMode === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
-            onClick={() => setThemeMode((current) => (current === 'dark' ? 'light' : 'dark'))}
+            onClick={() => void handleThemeModeChange(themeMode === 'dark' ? 'light' : 'dark')}
           >
             {themeMode === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
             <span>{themeMode === 'dark' ? t(locale, 'light') : t(locale, 'dark')}</span>
@@ -7226,6 +7653,12 @@ function App() {
           >
             <Bell size={17} />
             {unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount}</span>}
+          </button>
+          <button className="icon-button" type="button" disabled={workOsBusy || !user?.id || !activeSpace} onClick={() => setExternalConnectionsOpen(true)}>
+            <Shield size={17} />{pickLocale(locale, '外部连接', 'External connections', '外部連線')}
+          </button>
+          <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy || !user?.id || !activeSpace} onClick={() => setPrivacySettingsOpen(true)}>
+            <Lock size={17} />{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}
           </button>
           <button className="icon-button" type="button" onClick={handleLogout}>
             <LogOut size={17} />
@@ -7294,18 +7727,39 @@ function App() {
           }}
         />
       ) : appMode === 'workbench' ? (
-        <WorkbenchShell
-          tasks={tasks}
-          selectedTaskId={selectedTaskId}
-          taskDetail={taskDetail}
-          locale={locale}
-          onSelectTask={(taskId) => {
-            void openTask(taskId).catch(() => setNotice('任务详情同步失败，稍后重试'));
-          }}
-          onReviewTask={(action, note) => {
-            void handleTaskReview(action, note).catch(() => setNotice('任务状态更新失败，稍后重试'));
-          }}
-        />
+        workOsAvailable && activeSpace ? (
+          <Suspense fallback={<div className="work-os-detail-state" role="status">{pickLocale(locale, '正在打开工作空间…', 'Opening the Work workspace…', '正在開啟工作空間…')}</div>}>
+            <WorkOsShell
+              key={activeSpace.space_id}
+              spaceId={activeSpace.space_id}
+              spaceName={activeSpace.name}
+              locale={locale}
+              csrfToken={csrfToken}
+              workGraphWritable={Boolean(settings.features?.work_graph_v2_canonical_writes_enabled && ['owner', 'admin', 'operator'].includes(activeSpace.role ?? user?.role ?? 'viewer'))}
+              orchestrationEnabled={Boolean(settings.features?.orchestration_v1_api_enabled)}
+              orchestrationWritable={Boolean(settings.features?.orchestration_v1_writes_enabled && ['owner', 'admin', 'operator'].includes(activeSpace.role ?? user?.role ?? 'viewer'))}
+              agentPoolWritable={Boolean(settings.features?.orchestration_v1_writes_enabled)}
+              canManageTeam={['owner', 'admin'].includes(activeSpace.role ?? user?.role ?? 'viewer')}
+              onBusyChange={setWorkOsBusy}
+              requestedTaskHeadId={assistantWorkTarget}
+              onTaskRequestOpened={() => setAssistantWorkTarget(null)}
+              onOpenSessions={() => setAppMode('session')}
+            />
+          </Suspense>
+        ) : (
+          <WorkbenchShell
+            tasks={tasks}
+            selectedTaskId={selectedTaskId}
+            taskDetail={taskDetail}
+            locale={locale}
+            onSelectTask={(taskId) => {
+              void openTask(taskId).catch(() => setNotice('任务详情同步失败，稍后重试'));
+            }}
+            onReviewTask={(action, note) => {
+              void handleTaskReview(action, note).catch(() => setNotice('任务状态更新失败，稍后重试'));
+            }}
+          />
+        )
       ) : (
       <section className={`workspace mobile-pane-${mobilePane}`}>
         <aside className="session-list" aria-label={text.mobileSessions}>
@@ -7544,6 +7998,9 @@ function App() {
                     <GitFork size={16} />
                     Fork
                   </button>
+                  <button type="button" className="icon-button desktop-session-action" onClick={() => setSessionHandoffOpen(true)} disabled={!canOperate(user)}>
+                    <GitFork size={16} />{pickLocale(locale, '接续 / 审查', 'Continue / Review')}
+                  </button>
                   <button
                     type="button"
                     className="icon-button desktop-session-action"
@@ -7590,6 +8047,9 @@ function App() {
                         >
                           <GitFork size={16} />
                           Fork
+                        </button>
+                        <button type="button" role="menuitem" onClick={() => { setMobileSessionActionsOpen(false); setSessionHandoffOpen(true); }} disabled={!canOperate(user)}>
+                          <GitFork size={16} />{pickLocale(locale, '接续 / 审查', 'Continue / Review')}
                         </button>
                         <button
                           type="button"
@@ -7679,14 +8139,16 @@ function App() {
                                   ? failureSummary(message.text)
                                   : compactText(message.tool_name || message.text, 90) || '工具调用'}
                               </summary>
-                              <TimelineText text={message.text} onOpenWorkspaceFile={handleOpenWorkspaceFileLink} />
+                              <TimelineText text={message.text} onOpenWorkspaceFile={stableOpenWorkspaceFileLink} />
                             </details>
                           ) : (
                             <>
                               <TimelineText
                                 text={message.text}
                                 allowRenderPreview={message.item_type === 'assistant_message'}
-                                onOpenWorkspaceFile={handleOpenWorkspaceFileLink}
+                                onOpenWorkspaceFile={stableOpenWorkspaceFileLink}
+                                messageSeq={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? message.seq : undefined}
+                                onReadMessage={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? stableReadMessageWithAssistant : undefined}
                               />
                               {attachments.length > 0 && (
                                 <div className="timeline-attachments" aria-label="消息附件">
@@ -7818,6 +8280,11 @@ function App() {
                   </div>
                 )}
             {visibleReplyStatus && <div className="reply-status">{visibleReplyStatus}</div>}
+                {activeSpace && latestCommandJob ? <JobProgress
+                  key={`${activeSpace.space_id}:${selectedSession.session_id}`}
+                  spaceId={activeSpace.space_id} locale={locale}
+                  jobId={latestCommandJob.job_id}
+                /> : null}
                 <div
                   id="composer-options"
                   className={`composer-options ${composerOptionsOpen ? 'is-open' : ''}`}
@@ -7994,6 +8461,7 @@ function App() {
           </div>
           <Panel title={text.preferences} icon={<Smartphone size={16} />} defaultOpen={false}>
             <PreferencesEditor
+              themePreference={themePreference}
               locale={locale}
               preferences={settings.preferences}
               options={settings.options}
@@ -8569,6 +9037,7 @@ function App() {
           onCopyText={(value) => void copyTextToClipboard(value, '文件内容已复制')}
           onDownload={handleDownloadWorkspaceFile}
           onEdit={handleOpenFileEditor}
+          onReadWithAssistant={openAssistant}
           onList={(path) => void handleFileList(path)}
           onRead={(path, capability) => void handleFileRead(path, undefined, capability)}
           onUpload={(path, file, overwrite) => handleFileUpload(path, file, overwrite)}
@@ -8602,7 +9071,7 @@ function App() {
             preferences={settings.preferences}
             options={settings.options}
             workerRuntimeDefaults={settings.worker_runtime_defaults}
-            themeMode={themeMode}
+            themeMode={themePreference}
             canAdmin={canAdmin(user)}
             onLocaleChange={handleLocaleChange}
             onThemeModeChange={handleThemeModeChange}
@@ -8942,6 +9411,7 @@ function MobileFilesPane({
   onCopyText,
   onDownload,
   onEdit,
+  onReadWithAssistant,
   onList,
   onRead,
   onUpload,
@@ -8965,6 +9435,7 @@ function MobileFilesPane({
   onCopyText: (value: string) => void;
   onDownload: (file: WorkspaceFileReadResult) => void;
   onEdit: (file: WorkspaceFileReadResult) => void;
+  onReadWithAssistant: (reading: ReadingContext) => void;
   onList: (path: string) => void;
   onRead: (path: string, capability?: WorkspaceFileEntry['preview_capability']) => void;
   onUpload: (path: string, file: File, overwrite?: boolean) => Promise<WorkspaceFileMutationResult | null>;
@@ -9290,6 +9761,7 @@ function MobileFilesPane({
               </small>
             </span>
             <div className="file-toolbar">
+              {readResult.preview_kind === 'text' && readResult.text && latestCompletedJobByKinds(jobs, ['file_read', 'file_write', 'file_transfer_prepare'])?.kind === 'file_read' ? <button type="button" className="message-action-button" onClick={() => onReadWithAssistant({ source_type: 'workspace_file', source_id: latestCompletedJob(jobs, 'file_read')!.job_id, title: `${(readResult.filename || readResult.path).slice(0, 210)}${readResult.text.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : readResult.truncated ? pickLocale(locale, '（内容片段）', ' (excerpt)') : ''}`, content: readResult.text.slice(0, 32000) })}><Bot size={13} />{pickLocale(locale, '与管家一起读', 'Read with assistant')}</button> : null}
               {readResult.preview_kind === 'text' && (
                 <button type="button" className="native-icon-button small" aria-label={t(locale, 'copyFileContent')} onClick={() => onCopyText(readResult.text || '')}>
                   <Copy size={14} />
@@ -9697,6 +10169,8 @@ function MobileWorkersPane({
 }
 
 function PreferencesEditor({
+  showThemeControl = true,
+  themePreference,
   locale,
   preferences,
   options,
@@ -9704,6 +10178,8 @@ function PreferencesEditor({
   onLocaleChange,
   onThemeModeChange,
 }: {
+  showThemeControl?: boolean;
+  themePreference: ThemePreference;
   locale: LocaleCode;
   preferences: UserPreferences;
   options: AgentHubSettings['options'];
@@ -9759,24 +10235,23 @@ function PreferencesEditor({
             ))}
           </select>
         </label>
-        <label>
+        {showThemeControl && <label>
           {t(locale, 'theme')}
           <select
             aria-label={t(locale, 'theme')}
-            value={draft.theme_mode}
+            value={themePreference}
             onChange={(event) => {
               const nextTheme = event.target.value as ThemeMode;
-              setDraft((current) => ({ ...current, theme_mode: nextTheme }));
               void onThemeModeChange(nextTheme);
             }}
           >
-            {options.theme_modes.map((option) => (
-              <option value={option.value} key={option.value}>
-                {themeModeLabel(locale, option.value)}
+            {(['light', 'dark', 'system'] as const).map((mode) => (
+              <option value={mode} key={mode}>
+                {themeModeLabel(locale, mode)}
               </option>
             ))}
           </select>
-        </label>
+        </label>}
         <label>
           {t(locale, 'voiceMode')}
           <select
@@ -9990,6 +10465,66 @@ function MobileMePane({
         <Smartphone size={22} />
       </div>
 
+      <div className="mobile-panel-card me-account-card">
+        <div className="me-account-head">
+          <UserCircle size={28} />
+          <div>
+            <strong>{user?.email ?? t(locale, 'notLoggedIn')}</strong>
+            <p>{t(locale, 'notificationStatus', { status: notificationLabel, count: pendingCount })}</p>
+          </div>
+        </div>
+        <div className="me-action-row">
+          <button type="button" className="message-action-button" onClick={onNotificationSetup}>
+            <Bell size={13} />
+            {t(locale, 'enableNotifications')}
+          </button>
+          <button type="button" className="message-action-button" onClick={onRestartNotificationGuard}>
+            <Activity size={13} />
+            {t(locale, 'restartGuard')}
+          </button>
+        </div>
+      </div>
+
+      <div className="mobile-panel-card me-theme-card">
+        <strong>{t(locale, 'appearance')}</strong>
+        <p>{t(locale, 'appearanceCopy')}</p>
+        <div className="theme-toggle" role="group" aria-label={t(locale, 'appearanceMode')}>
+          {(['light', 'dark', 'system'] as ThemeMode[]).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              className={themeMode === mode ? 'selected' : ''}
+              aria-pressed={themeMode === mode}
+              onClick={() => onThemeModeChange(mode)}
+            >
+              {themeModeLabel(locale, mode)}
+            </button>
+          ))}
+        </div>
+        <PreferencesEditor
+          showThemeControl={false}
+          themePreference={themeMode}
+          locale={locale}
+          preferences={preferences}
+          options={options}
+          onSave={onVoicePreferenceChange}
+          onLocaleChange={onLocaleChange}
+          onThemeModeChange={async (mode) => onThemeModeChange(mode)}
+        />
+      </div>
+
+      {canAdmin && (
+        <div className="mobile-panel-card me-theme-card">
+          <strong>{t(locale, 'workerDefaultsTitle')}</strong>
+          <p>{t(locale, 'workerDefaultsCopy')}</p>
+          <WorkerRuntimeDefaultsEditor
+            locale={locale}
+            runtime={workerRuntimeDefaults}
+            onSave={onWorkerRuntimeDefaultsChange}
+          />
+        </div>
+      )}
+
       <div className="me-download-channels">
         <div className="me-download-toolbar" role="group" aria-label={pickLocale(locale, 'Android 客户端更新', 'Android client updates')}>
           <span>{pickLocale(locale, 'Android 客户端', 'Android clients')}</span>
@@ -10040,64 +10575,6 @@ function MobileMePane({
           </div>
         </div>
       </div>
-
-      <div className="mobile-panel-card me-account-card">
-        <div className="me-account-head">
-          <UserCircle size={28} />
-          <div>
-            <strong>{user?.email ?? t(locale, 'notLoggedIn')}</strong>
-            <p>{t(locale, 'notificationStatus', { status: notificationLabel, count: pendingCount })}</p>
-          </div>
-        </div>
-        <div className="me-action-row">
-          <button type="button" className="message-action-button" onClick={onNotificationSetup}>
-            <Bell size={13} />
-            {t(locale, 'enableNotifications')}
-          </button>
-          <button type="button" className="message-action-button" onClick={onRestartNotificationGuard}>
-            <Activity size={13} />
-            {t(locale, 'restartGuard')}
-          </button>
-        </div>
-      </div>
-
-      <div className="mobile-panel-card me-theme-card">
-        <strong>{t(locale, 'appearance')}</strong>
-        <p>{t(locale, 'appearanceCopy')}</p>
-        <div className="theme-toggle" role="group" aria-label={t(locale, 'appearanceMode')}>
-          {(['dark', 'light'] as ThemeMode[]).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              className={themeMode === mode ? 'selected' : ''}
-              aria-pressed={themeMode === mode}
-              onClick={() => onThemeModeChange(mode)}
-            >
-              {themeModeLabel(locale, mode)}
-            </button>
-          ))}
-        </div>
-        <PreferencesEditor
-          locale={locale}
-          preferences={preferences}
-          options={options}
-          onSave={onVoicePreferenceChange}
-          onLocaleChange={onLocaleChange}
-          onThemeModeChange={async (mode) => onThemeModeChange(mode)}
-        />
-      </div>
-
-      {canAdmin && (
-        <div className="mobile-panel-card me-theme-card">
-          <strong>{t(locale, 'workerDefaultsTitle')}</strong>
-          <p>{t(locale, 'workerDefaultsCopy')}</p>
-          <WorkerRuntimeDefaultsEditor
-            locale={locale}
-            runtime={workerRuntimeDefaults}
-            onSave={onWorkerRuntimeDefaultsChange}
-          />
-        </div>
-      )}
 
       <div className="me-status-grid">
         <div className="mobile-panel-card me-metric-card">
@@ -10157,10 +10634,10 @@ function SessionLaunchDialog({
   const title = mode === 'fork' ? 'Fork 会话' : '新建会话';
   return (
     <div className="dialog-backdrop" role="presentation">
-      <form className="launch-dialog" aria-label={title} onSubmit={onSubmit}>
+      <form className="launch-dialog" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}>
         <div className="dialog-head">
           <div>
-            <p>{mode === 'fork' && selectedSession ? sessionTitle(selectedSession) : '选择 worker 和 backend 后启动真实 session'}</p>
+            <p>{mode === 'fork' && selectedSession ? sessionTitle(selectedSession) : '选择节点和 Agent，开始一项新工作'}</p>
             <h2>{title}</h2>
           </div>
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}>
@@ -10364,7 +10841,9 @@ function SessionLaunchDialog({
 }
 
 function IslandConsole({
+  locale,
   user,
+  activeSpace,
   sessions,
   selectedSession,
   selectedId,
@@ -10388,7 +10867,9 @@ function IslandConsole({
   onPermission,
   onOpenFullConsole,
 }: {
+  locale: LocaleCode;
   user: User | null;
+  activeSpace: SpaceSummary | null;
   sessions: AgentSession[];
   selectedSession?: AgentSession;
   selectedId: string | null;
@@ -10430,13 +10911,14 @@ function IslandConsole({
           <span>AgentHub Island</span>
         </div>
         <div className="topbar-actions">
+          {activeSpace ? <span className="role-chip island-space-name" title={activeSpace.name}>{activeSpace.name}</span> : null}
           {user && <span className="role-chip">{user.role}</span>}
-          <button className="icon-button" title="Refresh" onClick={onRefresh}>
+          <button className="icon-button" title={t(locale, 'refresh')} onClick={onRefresh}>
             <RefreshCw size={16} />
           </button>
-          <button className="icon-button" onClick={onOpenFullConsole}>
+          <button className="icon-button" aria-label={pickLocale(locale, '打开完整控制台', 'Open full console')} onClick={onOpenFullConsole}>
             <TerminalSquare size={16} />
-            <span>Open full console</span>
+            <span>{pickLocale(locale, '打开完整控制台', 'Open full console')}</span>
           </button>
         </div>
       </header>
@@ -10451,11 +10933,11 @@ function IslandConsole({
             <span className={`status-dot ${statusClass(session.status)}`} />
             <span>
               <strong>{sessionTitle(session)}</strong>
-              <small>{session.backend} · {session.status}</small>
+              <small>{backendLabel(session.backend)} · {statusLabel(session.status, locale)}</small>
             </span>
           </button>
         ))}
-        {compactSessions.length === 0 && <p className="empty">No sessions registered.</p>}
+        {compactSessions.length === 0 && <p className="empty">{pickLocale(locale, '暂无会话', 'No sessions yet')}</p>}
       </section>
 
       {selectedSession ? (
@@ -10465,7 +10947,7 @@ function IslandConsole({
               <p>{selectedSession.backend} · {selectedSession.namespace}</p>
               <h1>{sessionTitle(selectedSession)}</h1>
             </div>
-            <span className={`state-pill ${statusClass(selectedSession.status)}`}>{selectedSession.status}</span>
+            <span className={`state-pill ${statusClass(selectedSession.status)}`}>{statusLabel(selectedSession.status, locale)}</span>
           </div>
 
           <section className="island-activity" aria-label="Activity">
@@ -10474,10 +10956,10 @@ function IslandConsole({
           </section>
 
           <form className="island-reply" onSubmit={onReply}>
-            <label htmlFor="island-reply">Quick reply</label>
+            <label htmlFor="island-reply">{pickLocale(locale, '快捷回复', 'Quick reply')}</label>
             <textarea
               id="island-reply"
-              aria-label="Quick reply"
+              aria-label={pickLocale(locale, '快捷回复', 'Quick reply')}
               value={reply}
               onChange={(event) => onReplyChange(event.target.value)}
               onKeyDown={onReplyKeyDown}
@@ -10489,7 +10971,7 @@ function IslandConsole({
             <div className="reply-actions">
               <button type="submit" disabled={!canReply}>
                 <Send size={16} />
-                Send
+                {pickLocale(locale, '发送', 'Send')}
               </button>
             </div>
           </form>
@@ -10504,7 +10986,7 @@ function IslandConsole({
                 </article>
               ))
             ) : (
-              <p>{selectedSession.last_message || selectedSession.activity_summary || '暂无 transcript 摘要'}</p>
+              <p>{selectedSession.last_message || selectedSession.activity_summary || pickLocale(locale, '暂无会话摘要', 'No session summary yet')}</p>
             )}
           </section>
 
@@ -10524,7 +11006,7 @@ function IslandConsole({
 
           <form className="island-rename" onSubmit={onRename}>
             <label>
-              Session title
+              {pickLocale(locale, '会话标题', 'Session title')}
               <input
                 aria-label="Island session title"
                 name="custom_title"
@@ -10533,14 +11015,14 @@ function IslandConsole({
                 disabled={!canOperate(user)}
               />
             </label>
-            <button type="submit" disabled={!canOperate(user)}>
+            <button type="submit" aria-label={pickLocale(locale, '保存会话标题', 'Save session title')} disabled={!canOperate(user)}>
               <Save size={15} />
             </button>
           </form>
 
           <form className="island-controls" onSubmit={onControls}>
             <label>
-              Model
+              {pickLocale(locale, '模型', 'Model')}
               <input
                 aria-label="Island model"
                 value={controlsDraft.model}
@@ -10560,13 +11042,13 @@ function IslandConsole({
             </label>
             <button type="submit" disabled={!canOperate(user)}>
               <Check size={15} />
-              Save
+              {pickLocale(locale, '保存', 'Save')}
             </button>
           </form>
 
         </section>
       ) : (
-        <div className="empty-detail">Select a session.</div>
+        <div className="empty-detail">{pickLocale(locale, '选择会话开始', 'Select a session to begin')}</div>
       )}
     </main>
   );
@@ -10714,7 +11196,7 @@ function InviteUserDialog({
   onSubmit: (event: FormEvent<HTMLFormElement>) => Promise<void>;
 }) {
   const inviteLink = created
-    ? `${window.location.origin}/invite?token=${encodeURIComponent(created.invite_token)}`
+    ? `${window.location.origin}/invite#token=${encodeURIComponent(created.invite_token)}`
     : '';
 
   return (
@@ -10825,10 +11307,10 @@ function WorkerInstallDialog({
   const commands = enrollment ? workerInstallCommands(draft, enrollment) : '';
   return (
     <div className="dialog-backdrop" role="presentation">
-      <form className="launch-dialog worker-install-dialog" aria-label="添加 Worker" onSubmit={onSubmit}>
+      <form className="launch-dialog worker-install-dialog" role="dialog" aria-modal="true" aria-label="添加 Worker" onSubmit={onSubmit}>
         <div className="dialog-head">
           <div>
-            <p>生成一次性 enrollment token，并直接给出安装命令</p>
+            <p>将 Windows、macOS 或 Linux 机器连接到你的工作区</p>
             <h2>添加 Worker</h2>
           </div>
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}>

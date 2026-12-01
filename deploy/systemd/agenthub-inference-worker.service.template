@@ -1,0 +1,35 @@
+[Unit]
+Description=AgentHub dedicated inference worker (__AGENTHUB_WORKER_ID__)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__AGENTHUB_SERVICE_USER__
+StateDirectory=agenthub-inference-__AGENTHUB_WORKER_ID__
+StateDirectoryMode=0700
+WorkingDirectory=__AGENTHUB_PROJECT_ROOT__
+Environment=AGENTHUB_WORKER_MAX_CONCURRENT_JOBS=1
+EnvironmentFile=__AGENTHUB_ENV_FILE__
+Environment=HOME=/var/lib/agenthub-inference-__AGENTHUB_WORKER_ID__
+Environment=PATH=__AGENTHUB_CLI_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
+ExecStart=__AGENTHUB_PYTHON__ __AGENTHUB_PROJECT_ROOT__/workers/local-linux/agenthub_linux_worker/main.py --worker-id __AGENTHUB_WORKER_ID__ --inference-only-backend __AGENTHUB_INFERENCE_BACKEND__ --worker-token-path /var/lib/agenthub-inference-__AGENTHUB_WORKER_ID__/worker-token
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+UMask=0077
+CPUQuota=200%
+MemoryMax=2G
+TasksMax=128
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

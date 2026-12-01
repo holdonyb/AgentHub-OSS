@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import grant_worker_creator, initialize_space_access, require_worker_access, visible_worker_ids
+
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -7,12 +9,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.job_recovery import recover_stale_running_jobs_for_space
-from app.core.json import dumps_json
+from app.core.json import dumps_json, loads_json
 from app.core.security import generate_token, hash_token
 from app.core.settings_store import default_worker_runtime_defaults, get_worker_runtime_defaults
 from app.core.spaces import ensure_default_space
 from app.models import Worker, WorkerEnrollment, utcnow
-from app.routers.internal import _recover_orphaned_running_jobs, _recover_stale_running_jobs
+from app.orchestration_service import WorkStepLeaseService
+from app.routers.internal import (
+    _recover_orphaned_running_jobs,
+    _recover_stale_running_jobs,
+    _runtime_fabric_advertisement,
+)
 from app.schemas import WorkerEnrollmentCreateIn, WorkerHeartbeatIn, WorkerRegisterIn, WorkerRuntimeSettingsPatchIn
 from app.services import worker_out
 
@@ -111,6 +118,8 @@ def register_worker(payload: WorkerRegisterIn, request: Request, db: DbSession):
 
     space = ensure_default_space(db)
     worker, issued_token = _upsert_worker(db, space_id=space.space_id, payload=payload, worker_token=payload.worker_token)
+    marker = initialize_space_access(db, space.space_id)
+    grant_worker_creator(db, worker, marker.legacy_owner_id)
     write_event(
         db,
         space_id=space.space_id,
@@ -133,6 +142,7 @@ def register_worker(payload: WorkerRegisterIn, request: Request, db: DbSession):
 def heartbeat_worker(
     worker_id: str,
     payload: WorkerHeartbeatIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -161,6 +171,23 @@ def heartbeat_worker(
     if payload.active_job_ids is not None:
         _recover_orphaned_running_jobs(db, worker.worker_id, worker.space_id, payload.active_job_ids)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
+    cancelled_work_job_ids = []
+    active_work_leases = []
+    if payload.active_job_ids is not None and request.app.state.settings.orchestration_v1_api_enabled:
+        WorkStepLeaseService(db).renew_active_job_leases(
+            space_id=str(worker.space_id), worker_id=worker.worker_id,
+            active_job_ids=payload.active_job_ids,
+        )
+    if payload.active_job_ids is not None:
+        # Stop fences remain effective even when new orchestration is disabled.
+        cancelled_work_job_ids = WorkStepLeaseService(db).cancelled_active_work_job_ids(
+            space_id=str(worker.space_id), worker_id=worker.worker_id,
+            active_job_ids=payload.active_job_ids,
+        )
+        active_work_leases = WorkStepLeaseService(db).active_job_lease_watchdogs(
+            space_id=str(worker.space_id), worker_id=worker.worker_id,
+            active_job_ids=payload.active_job_ids,
+        )
     write_event(
         db,
         space_id=worker.space_id,
@@ -172,7 +199,26 @@ def heartbeat_worker(
         payload={"status": worker.status, "transport_state": worker.transport_state},
     )
     db.commit()
-    return {"worker": worker_out(worker), "runtime_settings": runtime_defaults}
+    return {
+        "worker": worker_out(worker),
+        "runtime_settings": runtime_defaults,
+        "runtime_fabric": _runtime_fabric_advertisement(request),
+        "cancelled_work_job_ids": cancelled_work_job_ids,
+        "active_work_leases": active_work_leases,
+    }
+
+
+def _visible_worker_output(db, actor, worker):
+    result = worker_out(worker)
+    roots = []
+    for root in loads_json(worker.workspace_roots_json, []):
+        try:
+            require_worker_access(db, actor, worker.worker_id, "worker.read", root)
+            roots.append(root)
+        except HTTPException:
+            pass
+    result["workspace_roots"] = roots
+    return result
 
 
 @router.get("/api/workers")
@@ -181,11 +227,11 @@ def list_workers(db: DbSession, actor: Actor = Depends(require_min_role("viewer"
         db.commit()
     workers = (
         db.query(Worker)
-        .filter(Worker.space_id == actor.space_id)
+        .filter(Worker.space_id == actor.space_id, Worker.worker_id.in_(visible_worker_ids(db, actor)))
         .order_by(Worker.worker_id.asc())
         .all()
     )
-    return {"items": [worker_out(worker) for worker in workers]}
+    return {"items": [_visible_worker_output(db, actor, worker) for worker in workers]}
 
 
 @router.patch("/api/workers/{worker_id}/runtime-settings")
@@ -202,6 +248,7 @@ def patch_worker_runtime_settings(
     )
     if worker is None:
         raise HTTPException(status_code=404, detail={"message": "Worker not found", "code": "WORKER_NOT_FOUND"})
+    require_worker_access(db, actor, worker_id, "worker.manage")
     updates = payload.model_dump(exclude_none=True)
     if not updates:
         raise HTTPException(status_code=400, detail={"message": "No runtime settings supplied", "code": "WORKER_RUNTIME_SETTINGS_EMPTY"})

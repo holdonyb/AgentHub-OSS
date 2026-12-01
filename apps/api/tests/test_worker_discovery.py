@@ -811,6 +811,8 @@ def test_kimi_probe_replaces_context_with_wire_for_same_session(
 
 
 def test_codex_parser_uses_cached_snapshot_when_file_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_RUNNING_STALE_SECONDS", "315360000")
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_SNAPSHOT_DB", str(tmp_path / "cache.sqlite3"))
     fixture = tmp_path / ".codex" / "sessions" / "2026" / "07" / "21" / "rollout-2026-07-21T10-00-00-cache-test.jsonl"
     fixture.parent.mkdir(parents=True)
     fixture.write_text(
@@ -940,6 +942,8 @@ def test_kimi_parser_uses_bounded_reads_for_large_history(
 def test_kimi_parser_uses_cached_snapshot_when_files_are_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_RUNNING_STALE_SECONDS", "315360000")
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_SNAPSHOT_DB", str(tmp_path / "cache.sqlite3"))
     session_dir = tmp_path / ".kimi" / "sessions" / "workdir" / "kimi-cache"
     session_dir.mkdir(parents=True)
     wire_path = session_dir / "wire.jsonl"

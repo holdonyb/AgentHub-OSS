@@ -4,7 +4,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { VideoView, useVideoPlayer } from 'expo-video';
 import { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
-import { colors } from '../../ui/theme';
+import { createThemedStyles, useThemeColors } from '../../ui/theme';
 
 export function MediaFilePreview({
   kind,
@@ -17,6 +17,8 @@ export function MediaFilePreview({
   dataBase64: string;
   filename?: string;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const uri = useCachedMediaFile(dataBase64, filename);
   if (!uri) {
     return (
@@ -32,6 +34,8 @@ export function MediaFilePreview({
 }
 
 function AudioPreview({ uri }: { contentType: string; uri: string }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const source = useMemo(() => ({ uri }), [uri]);
   const player = useAudioPlayer(source);
   const status = useAudioPlayerStatus(player);
@@ -46,7 +50,7 @@ function AudioPreview({ uri }: { contentType: string; uri: string }) {
         onPress={() => status.playing ? player.pause() : player.play()}
         style={({ pressed }) => [styles.playButton, pressed && styles.pressed]}
       >
-        <Ionicons color={colors.surface} name={status.playing ? 'pause' : 'play'} size={21} />
+        <Ionicons color={colors.onAccent} name={status.playing ? 'pause' : 'play'} size={21} />
       </Pressable>
       <Text style={styles.progress}>{formatDuration(status.currentTime)} / {formatDuration(status.duration)}</Text>
     </View>
@@ -54,6 +58,7 @@ function AudioPreview({ uri }: { contentType: string; uri: string }) {
 }
 
 function VideoPreview({ uri }: { uri: string }) {
+  const styles = useStyles();
   const player = useVideoPlayer(uri);
   return (
     <View accessibilityLabel="视频预览" style={styles.videoStage}>
@@ -86,14 +91,14 @@ function formatDuration(value: number | undefined): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   loading: { alignItems: 'center', flex: 1, gap: 10, justifyContent: 'center' },
   muted: { color: colors.muted, fontSize: 13 },
   audioStage: { alignItems: 'center', flex: 1, gap: 18, justifyContent: 'center' },
   mediaIcon: {
     alignItems: 'center',
     backgroundColor: colors.surfaceMuted,
-    borderRadius: 7,
+    borderRadius: 10,
     height: 72,
     justifyContent: 'center',
     width: 72,
@@ -110,4 +115,4 @@ const styles = StyleSheet.create({
   videoStage: { backgroundColor: '#05070A', flex: 1, justifyContent: 'center' },
   video: { aspectRatio: 16 / 9, width: '100%' },
   pressed: { opacity: 0.75 },
-});
+}));

@@ -1,0 +1,740 @@
+{
+  "format": "agenthub.legacy-sqlite-schema.v1",
+  "source_commit": "b1eb9f97eb916378a3e4c3ab5f8ea2c98f68e4b1",
+  "schema_sha256": "8b53ffeaba974ec0cbd591c03514465ffdcab728b48a9ceeeec063e8a1fb7e52",
+  "baseline_revision": "0008_file_transfers",
+  "schema": [
+    {
+      "type": "index",
+      "name": "ix_access_tokens_user_id",
+      "tbl_name": "access_tokens",
+      "sql": "CREATE INDEX ix_access_tokens_user_id ON access_tokens (user_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_artifacts_artifact_id",
+      "tbl_name": "agent_artifacts",
+      "sql": "CREATE UNIQUE INDEX ix_agent_artifacts_artifact_id ON agent_artifacts (artifact_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_artifacts_kind",
+      "tbl_name": "agent_artifacts",
+      "sql": "CREATE INDEX ix_agent_artifacts_kind ON agent_artifacts (kind)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_artifacts_space_id",
+      "tbl_name": "agent_artifacts",
+      "sql": "CREATE INDEX ix_agent_artifacts_space_id ON agent_artifacts (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_artifacts_space_task_created",
+      "tbl_name": "agent_artifacts",
+      "sql": "CREATE INDEX ix_agent_artifacts_space_task_created ON agent_artifacts (space_id, task_id, created_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_artifacts_task_id",
+      "tbl_name": "agent_artifacts",
+      "sql": "CREATE INDEX ix_agent_artifacts_task_id ON agent_artifacts (task_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_permissions_kind",
+      "tbl_name": "agent_permissions",
+      "sql": "CREATE INDEX ix_agent_permissions_kind ON agent_permissions (kind)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_permissions_permission_id",
+      "tbl_name": "agent_permissions",
+      "sql": "CREATE UNIQUE INDEX ix_agent_permissions_permission_id ON agent_permissions (permission_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_permissions_session_id",
+      "tbl_name": "agent_permissions",
+      "sql": "CREATE INDEX ix_agent_permissions_session_id ON agent_permissions (session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_permissions_status",
+      "tbl_name": "agent_permissions",
+      "sql": "CREATE INDEX ix_agent_permissions_status ON agent_permissions (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_permissions_worker_id",
+      "tbl_name": "agent_permissions",
+      "sql": "CREATE INDEX ix_agent_permissions_worker_id ON agent_permissions (worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_secrets_environment",
+      "tbl_name": "agent_secrets",
+      "sql": "CREATE INDEX ix_agent_secrets_environment ON agent_secrets (environment)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_secrets_name",
+      "tbl_name": "agent_secrets",
+      "sql": "CREATE INDEX ix_agent_secrets_name ON agent_secrets (name)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_secrets_namespace",
+      "tbl_name": "agent_secrets",
+      "sql": "CREATE INDEX ix_agent_secrets_namespace ON agent_secrets (namespace)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_secrets_secret_id",
+      "tbl_name": "agent_secrets",
+      "sql": "CREATE UNIQUE INDEX ix_agent_secrets_secret_id ON agent_secrets (secret_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_secrets_space_id",
+      "tbl_name": "agent_secrets",
+      "sql": "CREATE INDEX ix_agent_secrets_space_id ON agent_secrets (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_sessions_session_id",
+      "tbl_name": "agent_sessions",
+      "sql": "CREATE UNIQUE INDEX ix_agent_sessions_session_id ON agent_sessions (session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_sessions_worker_id",
+      "tbl_name": "agent_sessions",
+      "sql": "CREATE INDEX ix_agent_sessions_worker_id ON agent_sessions (worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_execution_id",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE UNIQUE INDEX ix_agent_task_executions_execution_id ON agent_task_executions (execution_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_job_id",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_job_id ON agent_task_executions (job_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_session_id",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_session_id ON agent_task_executions (session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_space_id",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_space_id ON agent_task_executions (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_space_job",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_space_job ON agent_task_executions (space_id, job_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_space_task_updated",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_space_task_updated ON agent_task_executions (space_id, task_id, updated_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_status",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_status ON agent_task_executions (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_task_executions_task_id",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE INDEX ix_agent_task_executions_task_id ON agent_task_executions (task_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_archived_at",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_archived_at ON agent_tasks (archived_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_latest_job_id",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_latest_job_id ON agent_tasks (latest_job_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_latest_session_id",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_latest_session_id ON agent_tasks (latest_session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_space_id",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_space_id ON agent_tasks (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_space_status_updated",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_space_status_updated ON agent_tasks (space_id, status, updated_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_status",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_status ON agent_tasks (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_target_worker_id",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE INDEX ix_agent_tasks_target_worker_id ON agent_tasks (target_worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_tasks_task_id",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE UNIQUE INDEX ix_agent_tasks_task_id ON agent_tasks (task_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_timeline_item_type",
+      "tbl_name": "agent_timeline",
+      "sql": "CREATE INDEX ix_agent_timeline_item_type ON agent_timeline (item_type)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_timeline_session_id",
+      "tbl_name": "agent_timeline",
+      "sql": "CREATE INDEX ix_agent_timeline_session_id ON agent_timeline (session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_timeline_space_session_created_seq",
+      "tbl_name": "agent_timeline",
+      "sql": "CREATE INDEX ix_agent_timeline_space_session_created_seq ON agent_timeline (space_id, session_id, created_at DESC, seq DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_timeline_space_session_updated_id",
+      "tbl_name": "agent_timeline",
+      "sql": "CREATE INDEX ix_agent_timeline_space_session_updated_id ON agent_timeline(space_id, session_id, updated_at ASC, seq ASC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_agent_timeline_updated_at",
+      "tbl_name": "agent_timeline",
+      "sql": "CREATE INDEX ix_agent_timeline_updated_at ON agent_timeline(updated_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_events_event_id",
+      "tbl_name": "events",
+      "sql": "CREATE UNIQUE INDEX ix_events_event_id ON events (event_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_events_event_type",
+      "tbl_name": "events",
+      "sql": "CREATE INDEX ix_events_event_type ON events (event_type)"
+    },
+    {
+      "type": "index",
+      "name": "ix_events_space_created_at",
+      "tbl_name": "events",
+      "sql": "CREATE INDEX ix_events_space_created_at ON events (space_id, created_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_file_transfers_created_by",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE INDEX ix_file_transfers_created_by ON file_transfers (created_by)"
+    },
+    {
+      "type": "index",
+      "name": "ix_file_transfers_expires_at",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE INDEX ix_file_transfers_expires_at ON file_transfers (expires_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_file_transfers_space_id",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE INDEX ix_file_transfers_space_id ON file_transfers (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_file_transfers_status",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE INDEX ix_file_transfers_status ON file_transfers (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_file_transfers_transfer_id",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE UNIQUE INDEX ix_file_transfers_transfer_id ON file_transfers (transfer_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_file_transfers_worker_id",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE INDEX ix_file_transfers_worker_id ON file_transfers (worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_invites_email",
+      "tbl_name": "invites",
+      "sql": "CREATE INDEX ix_invites_email ON invites (email)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_job_id",
+      "tbl_name": "jobs",
+      "sql": "CREATE UNIQUE INDEX ix_jobs_job_id ON jobs (job_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_kind",
+      "tbl_name": "jobs",
+      "sql": "CREATE INDEX ix_jobs_kind ON jobs (kind)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_space_created_at",
+      "tbl_name": "jobs",
+      "sql": "CREATE INDEX ix_jobs_space_created_at ON jobs (space_id, created_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_space_target_updated_at",
+      "tbl_name": "jobs",
+      "sql": "CREATE INDEX ix_jobs_space_target_updated_at ON jobs (space_id, target_session_id, updated_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_status",
+      "tbl_name": "jobs",
+      "sql": "CREATE INDEX ix_jobs_status ON jobs (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_target_session_id",
+      "tbl_name": "jobs",
+      "sql": "CREATE INDEX ix_jobs_target_session_id ON jobs (target_session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_jobs_worker_id",
+      "tbl_name": "jobs",
+      "sql": "CREATE INDEX ix_jobs_worker_id ON jobs (worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_memories_namespace",
+      "tbl_name": "memories",
+      "sql": "CREATE INDEX ix_memories_namespace ON memories (namespace)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_delivery_id",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE UNIQUE INDEX ix_notification_deliveries_delivery_id ON notification_deliveries (delivery_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_next_attempt_at",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_deliveries_next_attempt_at ON notification_deliveries (next_attempt_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_notification_record_id",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_deliveries_notification_record_id ON notification_deliveries (notification_record_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_provider_ticket_id",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_deliveries_provider_ticket_id ON notification_deliveries (provider_ticket_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_push_device_id",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_deliveries_push_device_id ON notification_deliveries (push_device_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_receipt_next_attempt_at",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_deliveries_receipt_next_attempt_at ON notification_deliveries (receipt_next_attempt_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_deliveries_status",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_deliveries_status ON notification_deliveries (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_delivery_dispatch",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_delivery_dispatch ON notification_deliveries (status, next_attempt_at, created_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_delivery_receipt_dispatch",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE INDEX ix_notification_delivery_receipt_dispatch ON notification_deliveries (status, receipt_next_attempt_at, ticketed_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_recipient_created",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_recipient_created ON notification_records (space_id, recipient_user_id, created_at DESC)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_created_at",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_records_created_at ON notification_records (created_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_notification_id",
+      "tbl_name": "notification_records",
+      "sql": "CREATE UNIQUE INDEX ix_notification_records_notification_id ON notification_records (notification_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_notification_type",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_records_notification_type ON notification_records (notification_type)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_recipient_user_id",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_records_recipient_user_id ON notification_records (recipient_user_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_session_id",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_records_session_id ON notification_records (session_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_space_id",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_records_space_id ON notification_records (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_notification_records_status",
+      "tbl_name": "notification_records",
+      "sql": "CREATE INDEX ix_notification_records_status ON notification_records (status)"
+    },
+    {
+      "type": "index",
+      "name": "ix_provider_snapshots_backend",
+      "tbl_name": "provider_snapshots",
+      "sql": "CREATE INDEX ix_provider_snapshots_backend ON provider_snapshots (backend)"
+    },
+    {
+      "type": "index",
+      "name": "ix_provider_snapshots_worker_id",
+      "tbl_name": "provider_snapshots",
+      "sql": "CREATE INDEX ix_provider_snapshots_worker_id ON provider_snapshots (worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_push_devices_device_id",
+      "tbl_name": "push_devices",
+      "sql": "CREATE UNIQUE INDEX ix_push_devices_device_id ON push_devices (device_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_push_devices_enabled",
+      "tbl_name": "push_devices",
+      "sql": "CREATE INDEX ix_push_devices_enabled ON push_devices (enabled)"
+    },
+    {
+      "type": "index",
+      "name": "ix_push_devices_space_id",
+      "tbl_name": "push_devices",
+      "sql": "CREATE INDEX ix_push_devices_space_id ON push_devices (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_push_devices_user_id",
+      "tbl_name": "push_devices",
+      "sql": "CREATE INDEX ix_push_devices_user_id ON push_devices (user_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_schedules_job_kind",
+      "tbl_name": "schedules",
+      "sql": "CREATE INDEX ix_schedules_job_kind ON schedules (job_kind)"
+    },
+    {
+      "type": "index",
+      "name": "ix_schedules_next_run_at",
+      "tbl_name": "schedules",
+      "sql": "CREATE INDEX ix_schedules_next_run_at ON schedules (next_run_at)"
+    },
+    {
+      "type": "index",
+      "name": "ix_schedules_schedule_id",
+      "tbl_name": "schedules",
+      "sql": "CREATE UNIQUE INDEX ix_schedules_schedule_id ON schedules (schedule_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_schedules_target_worker_id",
+      "tbl_name": "schedules",
+      "sql": "CREATE INDEX ix_schedules_target_worker_id ON schedules (target_worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_session_tokens_user_id",
+      "tbl_name": "session_tokens",
+      "sql": "CREATE INDEX ix_session_tokens_user_id ON session_tokens (user_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_setting_entries_scope_id",
+      "tbl_name": "setting_entries",
+      "sql": "CREATE INDEX ix_setting_entries_scope_id ON setting_entries (scope_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_setting_entries_scope_type",
+      "tbl_name": "setting_entries",
+      "sql": "CREATE INDEX ix_setting_entries_scope_type ON setting_entries (scope_type)"
+    },
+    {
+      "type": "index",
+      "name": "ix_space_memberships_space_id",
+      "tbl_name": "space_memberships",
+      "sql": "CREATE INDEX ix_space_memberships_space_id ON space_memberships (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_space_memberships_user_id",
+      "tbl_name": "space_memberships",
+      "sql": "CREATE INDEX ix_space_memberships_user_id ON space_memberships (user_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_spaces_slug",
+      "tbl_name": "spaces",
+      "sql": "CREATE UNIQUE INDEX ix_spaces_slug ON spaces (slug)"
+    },
+    {
+      "type": "index",
+      "name": "ix_users_email",
+      "tbl_name": "users",
+      "sql": "CREATE UNIQUE INDEX ix_users_email ON users (email)"
+    },
+    {
+      "type": "index",
+      "name": "ix_worker_enrollments_enrollment_id",
+      "tbl_name": "worker_enrollments",
+      "sql": "CREATE UNIQUE INDEX ix_worker_enrollments_enrollment_id ON worker_enrollments (enrollment_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_worker_enrollments_space_id",
+      "tbl_name": "worker_enrollments",
+      "sql": "CREATE INDEX ix_worker_enrollments_space_id ON worker_enrollments (space_id)"
+    },
+    {
+      "type": "index",
+      "name": "ix_workers_worker_id",
+      "tbl_name": "workers",
+      "sql": "CREATE UNIQUE INDEX ix_workers_worker_id ON workers (worker_id)"
+    },
+    {
+      "type": "index",
+      "name": "uq_agent_task_executions_space_task_attempt",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE UNIQUE INDEX uq_agent_task_executions_space_task_attempt ON agent_task_executions (space_id, task_id, attempt_number)"
+    },
+    {
+      "type": "index",
+      "name": "uq_notification_delivery_record_device",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE UNIQUE INDEX uq_notification_delivery_record_device ON notification_deliveries (notification_record_id, push_device_id)"
+    },
+    {
+      "type": "index",
+      "name": "uq_notification_recipient_transition",
+      "tbl_name": "notification_records",
+      "sql": "CREATE UNIQUE INDEX uq_notification_recipient_transition ON notification_records (space_id, recipient_user_id, transition_key)"
+    },
+    {
+      "type": "table",
+      "name": "access_tokens",
+      "tbl_name": "access_tokens",
+      "sql": "CREATE TABLE access_tokens (\n\tid VARCHAR(64) NOT NULL, \n\tuser_id VARCHAR(64) NOT NULL, \n\tname VARCHAR(120) NOT NULL, \n\ttoken_hash VARCHAR(128) NOT NULL, \n\tscopes_json TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\trevoked_at DATETIME, \n\tlast_used_at DATETIME, space_id VARCHAR(64), \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(user_id) REFERENCES users (id), \n\tUNIQUE (token_hash)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_artifacts",
+      "tbl_name": "agent_artifacts",
+      "sql": "CREATE TABLE agent_artifacts (\n\tid VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64), \n\tartifact_id VARCHAR(64) NOT NULL, \n\ttask_id VARCHAR(64) NOT NULL, \n\tkind VARCHAR(40) NOT NULL, \n\ttitle VARCHAR(240) NOT NULL, \n\tpath TEXT, \n\tcontent_markdown TEXT, \n\tmime_type VARCHAR(120), \n\tcreated_by VARCHAR(32) NOT NULL, \n\tversion INTEGER NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_permissions",
+      "tbl_name": "agent_permissions",
+      "sql": "CREATE TABLE agent_permissions (\n\tid VARCHAR(64) NOT NULL, \n\tpermission_id VARCHAR(64) NOT NULL, \n\tsession_id VARCHAR(180) NOT NULL, \n\tworker_id VARCHAR(160) NOT NULL, \n\tbackend VARCHAR(64) NOT NULL, \n\tkind VARCHAR(32) NOT NULL, \n\ttitle VARCHAR(240) NOT NULL, \n\tdescription TEXT NOT NULL, \n\tdetail_json TEXT NOT NULL, \n\tactions_json TEXT NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tresponse_json TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tresolved_at DATETIME, space_id VARCHAR(64), \n\tPRIMARY KEY (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_secrets",
+      "tbl_name": "agent_secrets",
+      "sql": "CREATE TABLE agent_secrets (\n\tid VARCHAR(64) NOT NULL, \n\tsecret_id VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64), \n\tnamespace VARCHAR(120) NOT NULL, \n\tenvironment VARCHAR(80) NOT NULL, \n\tname VARCHAR(160) NOT NULL, \n\tdescription TEXT NOT NULL, \n\tvalue_ciphertext TEXT NOT NULL, \n\tvalue_hash VARCHAR(128) NOT NULL, \n\tcreated_by VARCHAR(64), \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\trevoked_at DATETIME, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_agent_secret_scope_name UNIQUE (space_id, namespace, environment, name), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_sessions",
+      "tbl_name": "agent_sessions",
+      "sql": "CREATE TABLE agent_sessions (\n\tid VARCHAR(64) NOT NULL, \n\tsession_id VARCHAR(180) NOT NULL, \n\tbackend VARCHAR(64) NOT NULL, \n\tworker_id VARCHAR(160) NOT NULL, \n\tworkspace_root TEXT NOT NULL, \n\tproject_name VARCHAR(240) NOT NULL, \n\tnamespace VARCHAR(120) NOT NULL, \n\tmode VARCHAR(64) NOT NULL, \n\truntime_session_ref VARCHAR(240) NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\ttitle VARCHAR(240) NOT NULL, \n\tlast_message TEXT NOT NULL, \n\tmetadata_json TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, display_title VARCHAR(240) NOT NULL DEFAULT '', custom_title VARCHAR(240), heuristic_title VARCHAR(240) NOT NULL DEFAULT '', llm_title VARCHAR(240), activity_summary TEXT NOT NULL DEFAULT '', last_activity_at DATETIME, last_role VARCHAR(32) NOT NULL DEFAULT '', controls_json TEXT NOT NULL DEFAULT '{}', runtime_metadata_json TEXT NOT NULL DEFAULT '{}', space_id VARCHAR(64), archived_at DATETIME, execution_status VARCHAR(32) NOT NULL DEFAULT 'unknown', execution_status_source VARCHAR(32) NOT NULL DEFAULT 'legacy', execution_status_seq INTEGER NOT NULL DEFAULT 0, execution_status_observed_at DATETIME, attention_status VARCHAR(32) NOT NULL DEFAULT 'none', attention_reason VARCHAR(32) NOT NULL DEFAULT '', attention_revision INTEGER NOT NULL DEFAULT 0, attention_changed_at DATETIME, \n\tPRIMARY KEY (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_task_executions",
+      "tbl_name": "agent_task_executions",
+      "sql": "CREATE TABLE agent_task_executions (\n\tid VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64), \n\texecution_id VARCHAR(64) NOT NULL, \n\ttask_id VARCHAR(64) NOT NULL, \n\tjob_id VARCHAR(64), \n\tsession_id VARCHAR(180), \n\tattempt_number INTEGER DEFAULT '1' NOT NULL, \n\tkind VARCHAR(80) NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_agent_task_executions_space_task_attempt UNIQUE (space_id, task_id, attempt_number), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_tasks",
+      "tbl_name": "agent_tasks",
+      "sql": "CREATE TABLE agent_tasks (\n\tid VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64), \n\ttask_id VARCHAR(64) NOT NULL, \n\ttitle VARCHAR(240) NOT NULL, \n\tbrief_markdown TEXT NOT NULL, \n\tsuccess_criteria_markdown TEXT NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tpriority INTEGER NOT NULL, \n\ttarget_worker_id VARCHAR(160), \n\tbackend VARCHAR(64), \n\tworkspace_root TEXT, \n\tnamespace VARCHAR(120) NOT NULL, \n\tlatest_job_id VARCHAR(64), \n\tlatest_session_id VARCHAR(180), \n\tmetadata_json TEXT NOT NULL, \n\tcreated_by VARCHAR(64), \n\tdue_at DATETIME, \n\tarchived_at DATETIME, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "agent_timeline",
+      "tbl_name": "agent_timeline",
+      "sql": "CREATE TABLE agent_timeline (\n\tid VARCHAR(64) NOT NULL, \n\tsession_id VARCHAR(180) NOT NULL, \n\tseq INTEGER NOT NULL, \n\titem_type VARCHAR(64) NOT NULL, \n\trole VARCHAR(32), \n\ttext TEXT NOT NULL, \n\ttool_call_id VARCHAR(160), \n\ttool_name VARCHAR(160), \n\tstatus VARCHAR(32), \n\tpayload_json TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, space_id VARCHAR(64), updated_at DATETIME, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_agent_timeline_session_seq UNIQUE (session_id, seq)\n)"
+    },
+    {
+      "type": "table",
+      "name": "events",
+      "tbl_name": "events",
+      "sql": "CREATE TABLE events (\n\tid VARCHAR(64) NOT NULL, \n\tevent_id VARCHAR(64) NOT NULL, \n\tactor_type VARCHAR(32) NOT NULL, \n\tactor_id VARCHAR(160) NOT NULL, \n\tsource_type VARCHAR(64) NOT NULL, \n\tsource_id VARCHAR(180) NOT NULL, \n\tevent_type VARCHAR(120) NOT NULL, \n\tlevel VARCHAR(32) NOT NULL, \n\tpayload_json TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, space_id VARCHAR(64), \n\tPRIMARY KEY (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "file_transfers",
+      "tbl_name": "file_transfers",
+      "sql": "CREATE TABLE file_transfers (\n\tid VARCHAR(64) NOT NULL, \n\ttransfer_id VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64), \n\tworker_id VARCHAR(160) NOT NULL, \n\tworkspace_root TEXT NOT NULL, \n\trelative_path TEXT NOT NULL, \n\tdirection VARCHAR(24) NOT NULL, \n\tstatus VARCHAR(24) NOT NULL, \n\tcreated_by VARCHAR(64) NOT NULL, \n\tfilename VARCHAR(240) NOT NULL, \n\tcontent_type VARCHAR(160) NOT NULL, \n\tsize_bytes INTEGER, \n\tsha256 VARCHAR(64) NOT NULL, \n\tsource_modified_at VARCHAR(80) NOT NULL, \n\toverwrite BOOLEAN NOT NULL, \n\ttemp_path TEXT NOT NULL, \n\texpires_at DATETIME NOT NULL, \n\tcompleted_at DATETIME, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "invites",
+      "tbl_name": "invites",
+      "sql": "CREATE TABLE invites (\n\tid VARCHAR(64) NOT NULL, \n\temail VARCHAR(320) NOT NULL, \n\trole VARCHAR(32) NOT NULL, \n\ttoken_hash VARCHAR(128) NOT NULL, \n\texpires_at DATETIME NOT NULL, \n\tused_at DATETIME, \n\tcreated_by VARCHAR(64) NOT NULL, \n\tcreated_at DATETIME NOT NULL, space_id VARCHAR(64), \n\tPRIMARY KEY (id), \n\tUNIQUE (token_hash), \n\tFOREIGN KEY(created_by) REFERENCES users (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "jobs",
+      "tbl_name": "jobs",
+      "sql": "CREATE TABLE jobs (\n\tid VARCHAR(64) NOT NULL, \n\tjob_id VARCHAR(64) NOT NULL, \n\tkind VARCHAR(80) NOT NULL, \n\ttarget_session_id VARCHAR(180), \n\tworker_id VARCHAR(160), \n\tbackend VARCHAR(64), \n\tworkspace_root TEXT, \n\tnamespace VARCHAR(120) NOT NULL, \n\tpriority INTEGER NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tpayload_json TEXT NOT NULL, \n\tresult_text TEXT, \n\terror_text TEXT, \n\tcreated_by VARCHAR(64), \n\tclaimed_at DATETIME, \n\tcompleted_at DATETIME, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, space_id VARCHAR(64), \n\tPRIMARY KEY (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "memories",
+      "tbl_name": "memories",
+      "sql": "CREATE TABLE memories (\n\tid VARCHAR(64) NOT NULL, \n\tnamespace VARCHAR(120) NOT NULL, \n\tobservation TEXT NOT NULL, \n\tsource VARCHAR(240) NOT NULL, \n\tproject_name VARCHAR(240), \n\tbackend VARCHAR(64), \n\tcreated_by VARCHAR(160) NOT NULL, \n\tcreated_at DATETIME NOT NULL, space_id VARCHAR(64), \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_memory_entry UNIQUE (namespace, observation, source)\n)"
+    },
+    {
+      "type": "table",
+      "name": "notification_deliveries",
+      "tbl_name": "notification_deliveries",
+      "sql": "CREATE TABLE notification_deliveries (\n\tid VARCHAR(64) NOT NULL, \n\tdelivery_id VARCHAR(64) NOT NULL, \n\tnotification_record_id VARCHAR(64) NOT NULL, \n\tpush_device_id VARCHAR(64) NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tattempts INTEGER NOT NULL, \n\tnext_attempt_at DATETIME, \n\treceipt_attempts INTEGER NOT NULL, \n\treceipt_next_attempt_at DATETIME, \n\tprovider_ticket_id VARCHAR(240), \n\tprovider_receipt_id VARCHAR(240), \n\tlast_error TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tticketed_at DATETIME, \n\tdelivered_at DATETIME, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_notification_delivery_record_device UNIQUE (notification_record_id, push_device_id), \n\tFOREIGN KEY(notification_record_id) REFERENCES notification_records (id), \n\tFOREIGN KEY(push_device_id) REFERENCES push_devices (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "notification_records",
+      "tbl_name": "notification_records",
+      "sql": "CREATE TABLE notification_records (\n\tid VARCHAR(64) NOT NULL, \n\tnotification_id VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64) NOT NULL, \n\trecipient_user_id VARCHAR(64) NOT NULL, \n\ttransition_key VARCHAR(240) NOT NULL, \n\tnotification_type VARCHAR(32) NOT NULL, \n\tsource_type VARCHAR(32) NOT NULL, \n\tsource_id VARCHAR(180) NOT NULL, \n\tsession_id VARCHAR(180), \n\ttitle VARCHAR(240) NOT NULL, \n\tbody TEXT NOT NULL, \n\tseverity VARCHAR(16) NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tdelivered_at DATETIME, \n\tread_at DATETIME, \n\tacknowledged_at DATETIME, \n\tdismissed_at DATETIME, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_notification_recipient_transition UNIQUE (space_id, recipient_user_id, transition_key), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id), \n\tFOREIGN KEY(recipient_user_id) REFERENCES users (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "provider_snapshots",
+      "tbl_name": "provider_snapshots",
+      "sql": "CREATE TABLE provider_snapshots (\n\tid VARCHAR(64) NOT NULL, \n\tworker_id VARCHAR(160) NOT NULL, \n\tbackend VARCHAR(64) NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tmodels_json TEXT NOT NULL, \n\tmodes_json TEXT NOT NULL, \n\tfeatures_json TEXT NOT NULL, \n\tdiagnostics_json TEXT NOT NULL, \n\tfetched_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, space_id VARCHAR(64), \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_provider_snapshot_worker_backend UNIQUE (worker_id, backend)\n)"
+    },
+    {
+      "type": "table",
+      "name": "push_devices",
+      "tbl_name": "push_devices",
+      "sql": "CREATE TABLE push_devices (\n\tid VARCHAR(64) NOT NULL, \n\tdevice_id VARCHAR(160) NOT NULL, \n\tspace_id VARCHAR(64) NOT NULL, \n\tuser_id VARCHAR(64) NOT NULL, \n\tplatform VARCHAR(16) NOT NULL, \n\ttransport VARCHAR(16) NOT NULL, \n\tpush_token TEXT NOT NULL, \n\tapp_version VARCHAR(64) NOT NULL, \n\tenabled BOOLEAN NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tlast_seen_at DATETIME NOT NULL, \n\trevoked_at DATETIME, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id), \n\tFOREIGN KEY(user_id) REFERENCES users (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "schedules",
+      "tbl_name": "schedules",
+      "sql": "CREATE TABLE schedules (\n\tid VARCHAR(64) NOT NULL, \n\tschedule_id VARCHAR(64) NOT NULL, \n\tname VARCHAR(160) NOT NULL, \n\tjob_kind VARCHAR(80) NOT NULL, \n\tenabled BOOLEAN NOT NULL, \n\tinterval_seconds INTEGER NOT NULL, \n\ttarget_worker_id VARCHAR(160), \n\tbackend VARCHAR(64), \n\tnamespace VARCHAR(120) NOT NULL, \n\tpayload_json TEXT NOT NULL, \n\tcreated_by VARCHAR(64), \n\tlast_run_at DATETIME, \n\tnext_run_at DATETIME, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, space_id VARCHAR(64), \n\tPRIMARY KEY (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "session_tokens",
+      "tbl_name": "session_tokens",
+      "sql": "CREATE TABLE session_tokens (\n\tid VARCHAR(64) NOT NULL, \n\tuser_id VARCHAR(64) NOT NULL, \n\ttoken_hash VARCHAR(128) NOT NULL, \n\tcsrf_hash VARCHAR(128) NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\trevoked_at DATETIME, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(user_id) REFERENCES users (id), \n\tUNIQUE (token_hash)\n)"
+    },
+    {
+      "type": "table",
+      "name": "setting_entries",
+      "tbl_name": "setting_entries",
+      "sql": "CREATE TABLE setting_entries (\n\tid VARCHAR(64) NOT NULL, \n\tscope_type VARCHAR(32) NOT NULL, \n\tscope_id VARCHAR(64) NOT NULL, \n\t\"key\" VARCHAR(120) NOT NULL, \n\tvalue_json TEXT NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_setting_scope_key UNIQUE (scope_type, scope_id, \"key\")\n)"
+    },
+    {
+      "type": "table",
+      "name": "space_memberships",
+      "tbl_name": "space_memberships",
+      "sql": "CREATE TABLE space_memberships (\n\tid VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64) NOT NULL, \n\tuser_id VARCHAR(64) NOT NULL, \n\trole VARCHAR(32) NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_space_membership_space_user UNIQUE (space_id, user_id), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id), \n\tFOREIGN KEY(user_id) REFERENCES users (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "spaces",
+      "tbl_name": "spaces",
+      "sql": "CREATE TABLE spaces (\n\tspace_id VARCHAR(64) NOT NULL, \n\tname VARCHAR(160) NOT NULL, \n\tslug VARCHAR(160) NOT NULL, \n\tmode VARCHAR(32) NOT NULL, \n\tcreated_by VARCHAR(64), \n\tcreated_at DATETIME NOT NULL, \n\tarchived_at DATETIME, \n\tPRIMARY KEY (space_id), \n\tFOREIGN KEY(created_by) REFERENCES users (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "users",
+      "tbl_name": "users",
+      "sql": "CREATE TABLE users (\n\tid VARCHAR(64) NOT NULL, \n\temail VARCHAR(320) NOT NULL, \n\tpassword_hash TEXT NOT NULL, \n\trole VARCHAR(32) NOT NULL, \n\tis_active BOOLEAN NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "worker_enrollments",
+      "tbl_name": "worker_enrollments",
+      "sql": "CREATE TABLE worker_enrollments (\n\tid VARCHAR(64) NOT NULL, \n\tenrollment_id VARCHAR(64) NOT NULL, \n\tspace_id VARCHAR(64) NOT NULL, \n\tlabel VARCHAR(160) NOT NULL, \n\ttoken_hash VARCHAR(128) NOT NULL, \n\tcreated_by VARCHAR(64), \n\tcreated_at DATETIME NOT NULL, \n\texpires_at DATETIME NOT NULL, \n\tused_at DATETIME, \n\trevoked_at DATETIME, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(space_id) REFERENCES spaces (space_id), \n\tUNIQUE (token_hash), \n\tFOREIGN KEY(created_by) REFERENCES users (id)\n)"
+    },
+    {
+      "type": "table",
+      "name": "workers",
+      "tbl_name": "workers",
+      "sql": "CREATE TABLE workers (\n\tid VARCHAR(64) NOT NULL, \n\tworker_id VARCHAR(160) NOT NULL, \n\tmachine_name VARCHAR(240) NOT NULL, \n\tos VARCHAR(64) NOT NULL, \n\ttoken_hash VARCHAR(128) NOT NULL, \n\treachable_backends_json TEXT NOT NULL, \n\tworkspace_roots_json TEXT NOT NULL, \n\tcapabilities_json TEXT NOT NULL, \n\tstatus VARCHAR(32) NOT NULL, \n\tlast_heartbeat_at DATETIME, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, space_id VARCHAR(64), connection_mode VARCHAR(32) NOT NULL DEFAULT 'private', transport_state VARCHAR(64) NOT NULL DEFAULT 'polling', worker_version VARCHAR(64), max_concurrent_jobs INTEGER NOT NULL DEFAULT 2, job_poll_interval_seconds INTEGER NOT NULL DEFAULT 5, heartbeat_interval_seconds INTEGER NOT NULL DEFAULT 30, \n\tPRIMARY KEY (id)\n)"
+    }
+  ]
+}

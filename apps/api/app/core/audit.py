@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.json import dumps_json
+from app.core.audit_privacy import audit_payload
 from app.core.notifications import notify_for_audit_event
 from app.models import Event
 
@@ -29,7 +30,7 @@ def write_event(
         source_id=source_id,
         event_type=event_type,
         level=level,
-        payload_json=dumps_json(payload or {}),
+        payload_json=dumps_json(audit_payload(payload or {}, source_type=source_type, event_type=event_type, level=level)),
     )
     db.add(event)
     notify_for_audit_event(

@@ -243,7 +243,7 @@ describe('native session detail', () => {
     expect(text.indexOf('请检查消息同步。')).toBeLessThan(text.indexOf('已经定位到同步游标。'));
     expect(
       renderer.root.findByProps({ accessibilityLabel: '会话详情安全区域' }).props.edges,
-    ).toEqual(['top', 'bottom']);
+    ).toEqual(['top']); // The containing tab bar already owns the bottom inset.
     await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '返回会话列表' })));
     expect(onBack).toHaveBeenCalledTimes(1);
   });

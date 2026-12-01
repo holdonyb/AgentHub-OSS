@@ -1,7 +1,8 @@
 import { Image, StyleSheet, Text, View, type ImageStyle, type TextStyle, type ViewStyle } from 'react-native';
-import { colors } from './theme';
+import { createThemedStyles } from './theme';
 
 export function BrandHeader({ subtitle }: { subtitle: string }) {
+  const styles = useStyles();
   return (
     <View style={styles.header}>
       <Image source={require('../../assets/icon.png')} style={styles.logo} />
@@ -13,7 +14,7 @@ export function BrandHeader({ subtitle }: { subtitle: string }) {
   );
 }
 
-const styles = StyleSheet.create<{
+const useStyles = createThemedStyles((colors) => StyleSheet.create<{
   header: ViewStyle;
   logo: ImageStyle;
   copy: ViewStyle;
@@ -44,4 +45,4 @@ const styles = StyleSheet.create<{
     fontSize: 14,
     lineHeight: 20,
   },
-});
+}));

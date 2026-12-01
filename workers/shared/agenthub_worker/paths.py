@@ -59,7 +59,7 @@ def infer_claude_workspace_root_from_runtime_ref(path: str) -> str:
     return ""
 
 
-def default_agent_session_roots(home: str | None = None) -> list[Path]:
+def default_agent_session_roots(home: str | None = None, *, include_missing: bool = False) -> list[Path]:
     home_value = home or os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home())
     home_path = Path(home_value)
     candidates = [
@@ -68,4 +68,4 @@ def default_agent_session_roots(home: str | None = None) -> list[Path]:
         home_path / ".kimi" / "sessions",
         home_path / ".local" / "share" / "opencode",
     ]
-    return [path for path in candidates if path.exists()]
+    return [path for path in candidates if include_missing or path.exists()]

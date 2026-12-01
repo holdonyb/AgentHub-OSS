@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ActivityIndicator, AppState, FlatList, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ActivityIndicator, AppState, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import type {
   MobileApi,
@@ -16,7 +16,7 @@ import { RuntimeOverview } from '../features/cockpit/RuntimeOverviewView';
 import { projectRuntimeOverview } from '../features/cockpit/runtimeOverview';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, hitSlop, useThemeColors, type ThemeColors } from '../ui/theme';
 import { formatLastActivity, sessionActivityAt, sessionStatusLabel, sortSessionsByRecentActivity } from './resourcePresentation';
 import { SessionDetailScreen } from './SessionDetailScreen';
 
@@ -90,6 +90,68 @@ const defaultComposerPreferences: Pick<NativeUserPreferences, 'quick_replies' | 
   voice_language: 'zh-CN',
 };
 
+interface SessionRowProps {
+  item: NativeSessionSummary;
+  batchSelecting: boolean;
+  selected: boolean;
+  onPress(item: NativeSessionSummary): void;
+}
+
+function sessionStatusColors(status: NativeSessionStatus, colors: ThemeColors) {
+  if (status === 'running' || status === 'queued') {
+    return { dot: colors.warning, bg: colors.warningSoft, text: colors.warning };
+  }
+  if (status === 'needs_reply') {
+    return { dot: colors.accent, bg: colors.accentSoft, text: colors.accent };
+  }
+  if (status === 'failed' || status === 'terminated') {
+    return { dot: colors.danger, bg: colors.dangerSoft, text: colors.danger };
+  }
+  if (status === 'ready') {
+    return { dot: colors.success, bg: colors.successSoft, text: colors.success };
+  }
+  return { dot: colors.muted, bg: colors.surfaceMuted, text: colors.muted };
+}
+
+const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, onPress }: SessionRowProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
+  const summary = item.activity_summary || item.last_message || item.project_name || item.workspace_root || '';
+  const tone = sessionStatusColors(item.status, colors);
+  return (
+    <Pressable
+      accessibilityLabel={batchSelecting ? `选择会话 ${item.title}` : `打开会话 ${item.title}`}
+      accessibilityRole="button"
+      accessibilityState={batchSelecting ? { selected } : undefined}
+      onPress={() => onPress(item)}
+      style={({ pressed }) => [
+        styles.card,
+        selected && styles.cardSelected,
+        pressed && styles.cardPressed,
+      ]}
+    >
+      <View style={styles.cardTitleRow}>
+        <Text numberOfLines={2} style={styles.cardTitle}>{item.title}</Text>
+        <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={18} />
+      </View>
+      <View style={styles.metadataRow}>
+        <View style={styles.badge}><Text style={styles.badgeText}>{item.backend}</Text></View>
+        <Text numberOfLines={1} style={styles.workerText}>{item.worker_id}</Text>
+      </View>
+      {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
+      <View style={styles.footerRow}>
+        <View style={[styles.statusPill, { backgroundColor: tone.bg }]}>
+          <View style={[styles.statusDot, { backgroundColor: tone.dot }]} />
+          <Text style={[styles.statusText, { color: tone.text }]}>{sessionStatusLabel(item.status)}</Text>
+        </View>
+        <Text style={styles.activityText}>{formatLastActivity(sessionActivityAt(item))}</Text>
+      </View>
+    </Pressable>
+  );
+});
+
+const sessionKeyExtractor = (item: NativeSessionSummary) => item.session_id;
+
 export function SessionsScreen({
   api,
   onRequestError,
@@ -115,6 +177,8 @@ export function SessionsScreen({
   onOpenFile?(target: RequestedFileTarget): void;
   onOpenTask?(taskId: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [selectedSession, setSelectedSession] = useState<NativeSessionSummary | null>(null);
   const [viewMode, setViewMode] = useState<'overview' | 'inbox'>('inbox');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -248,22 +312,23 @@ export function SessionsScreen({
     let previousState = AppState.currentState;
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (previousState !== 'active' && nextState === 'active') {
-        void resource.reload();
+        void resource.reloadSilently();
         void loadComposerPreferences();
-        if (viewMode === 'overview') void overviewResource.reload();
+        if (viewMode === 'overview') void overviewResource.reloadSilently();
       }
       previousState = nextState;
     });
     const timer = setInterval(() => {
-      void resource.reload();
-      if (viewMode === 'overview') void overviewResource.reload();
+      if (previousState === 'background' || previousState === 'inactive') return;
+      void resource.reloadSilently();
+      if (viewMode === 'overview') void overviewResource.reloadSilently();
     }, 15_000);
 
     return () => {
       clearInterval(timer);
       subscription?.remove?.();
     };
-  }, [loadComposerPreferences, overviewResource.reload, resource.reload, viewMode]);
+  }, [loadComposerPreferences, overviewResource.reloadSilently, resource.reloadSilently, viewMode]);
 
   useEffect(() => {
     if (!requestedSessionId) return;
@@ -436,6 +501,32 @@ export function SessionsScreen({
     }
   }
 
+  const batchSelectingRef = useRef(batchSelecting);
+  batchSelectingRef.current = batchSelecting;
+  const handleSessionPress = useCallback((item: NativeSessionSummary) => {
+    if (batchSelectingRef.current) {
+      setSelectedSessionIds((current) => {
+        const next = new Set(current);
+        if (next.has(item.session_id)) next.delete(item.session_id);
+        else next.add(item.session_id);
+        return next;
+      });
+    } else {
+      setSelectedSession(item);
+    }
+  }, []);
+  const renderSession = useCallback(
+    ({ item }: { item: NativeSessionSummary }) => (
+      <SessionRow
+        batchSelecting={batchSelecting}
+        item={item}
+        onPress={handleSessionPress}
+        selected={selectedSessionIds.has(item.session_id)}
+      />
+    ),
+    [batchSelecting, handleSessionPress, selectedSessionIds],
+  );
+
   if (selectedSession) {
     return (
       <SessionDetailScreen
@@ -445,7 +536,7 @@ export function SessionsScreen({
         csrfToken={csrfToken}
         onBack={() => {
           setSelectedSession(null);
-          void resource.reload();
+          void resource.reloadSilently();
         }}
         onRequestError={onRequestError}
         focusedPermissionId={requestedPermissionId}
@@ -455,38 +546,6 @@ export function SessionsScreen({
         session={selectedSession}
         voiceLanguage={composerPreferences.voice_language}
       />
-    );
-  }
-
-  function renderSession({ item }: { item: NativeSessionSummary }) {
-    const summary = item.activity_summary || item.last_message || item.project_name || item.workspace_root || '';
-    const selected = selectedSessionIds.has(item.session_id);
-    return (
-      <Pressable
-        accessibilityLabel={batchSelecting ? `选择会话 ${item.title}` : `打开会话 ${item.title}`}
-        accessibilityRole="button"
-        accessibilityState={batchSelecting ? { selected } : undefined}
-        onPress={() => batchSelecting ? toggleBatchSession(item.session_id) : setSelectedSession(item)}
-        style={({ pressed }) => [
-          styles.card,
-          selected && styles.cardSelected,
-          pressed && styles.cardPressed,
-        ]}
-      >
-        <View style={styles.cardTitleRow}>
-          <Text numberOfLines={2} style={styles.cardTitle}>{item.title}</Text>
-          <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={20} />
-        </View>
-        <View style={styles.metadataRow}>
-          <View style={styles.badge}><Text style={styles.badgeText}>{item.backend}</Text></View>
-          <Text numberOfLines={1} style={styles.workerText}>{item.worker_id}</Text>
-        </View>
-        {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
-        <View style={styles.footerRow}>
-          <Text style={styles.statusText}>{sessionStatusLabel(item.status)}</Text>
-          <Text style={styles.activityText}>{formatLastActivity(sessionActivityAt(item))}</Text>
-        </View>
-      </Pressable>
     );
   }
 
@@ -503,23 +562,25 @@ export function SessionsScreen({
               <Pressable
                 accessibilityLabel={searchOpen ? '关闭会话搜索' : '打开会话搜索'}
                 accessibilityRole="button"
+                hitSlop={hitSlop}
                 onPress={() => {
                   if (searchOpen && query) setQuery('');
                   setSearchOpen((open) => !open);
                 }}
                 style={({ pressed }) => [styles.headerIconAction, searchOpen && styles.headerIconActionSelected, pressed && styles.cardPressed]}
               >
-                <Ionicons color={searchOpen ? colors.surface : colors.accent} name={searchOpen ? 'close' : 'search-outline'} size={20} />
+                <Ionicons color={searchOpen ? colors.onAccent : colors.accent} name={searchOpen ? 'close' : 'search-outline'} size={20} />
               </Pressable>
             ) : null}
             {canOperate ? (
               <Pressable
                 accessibilityLabel="新建会话"
                 accessibilityRole="button"
+                hitSlop={hitSlop}
                 onPress={() => void openLaunch()}
                 style={({ pressed }) => [styles.headerIconAction, styles.headerPrimaryAction, pressed && styles.cardPressed]}
               >
-                <Ionicons color={colors.surface} name="add" size={21} />
+                <Ionicons color={colors.onAccent} name="add" size={21} />
               </Pressable>
             ) : null}
           </>
@@ -543,7 +604,7 @@ export function SessionsScreen({
           }}
           style={[styles.viewModeButton, viewMode === 'overview' && styles.viewModeButtonSelected]}
         >
-          <Ionicons color={viewMode === 'overview' ? colors.surface : colors.muted} name="pulse-outline" size={17} />
+          <Ionicons color={viewMode === 'overview' ? colors.onAccent : colors.muted} name="pulse-outline" size={17} />
           <Text style={[styles.viewModeText, viewMode === 'overview' && styles.viewModeTextSelected]}>总览</Text>
         </Pressable>
         <Pressable
@@ -553,7 +614,7 @@ export function SessionsScreen({
           onPress={() => setViewMode('inbox')}
           style={[styles.viewModeButton, viewMode === 'inbox' && styles.viewModeButtonSelected]}
         >
-          <Ionicons color={viewMode === 'inbox' ? colors.surface : colors.muted} name="chatbubbles-outline" size={17} />
+          <Ionicons color={viewMode === 'inbox' ? colors.onAccent : colors.muted} name="chatbubbles-outline" size={17} />
           <Text style={[styles.viewModeText, viewMode === 'inbox' && styles.viewModeTextSelected]}>会话</Text>
         </Pressable>
       </View>
@@ -609,7 +670,7 @@ export function SessionsScreen({
           onPress={() => setFilterOpen(true)}
           style={({ pressed }) => [styles.filterButton, activeFilterCount > 0 && styles.filterButtonActive, pressed && styles.cardPressed]}
         >
-          <Ionicons color={activeFilterCount > 0 ? colors.surface : colors.accent} name="options-outline" size={17} />
+          <Ionicons color={activeFilterCount > 0 ? colors.onAccent : colors.accent} name="options-outline" size={17} />
           <Text style={[styles.filterButtonText, activeFilterCount > 0 && styles.filterButtonTextActive]}>
             {activeFilterCount > 0 ? `已筛选 ${activeFilterCount} 项` : '筛选'}
           </Text>
@@ -693,7 +754,11 @@ export function SessionsScreen({
         <FlatList
           contentContainerStyle={styles.list}
           data={filteredSessions}
-          keyExtractor={(item) => item.session_id}
+          initialNumToRender={12}
+          keyExtractor={sessionKeyExtractor}
+          maxToRenderPerBatch={10}
+          removeClippedSubviews={Platform.OS === 'android'}
+          windowSize={7}
           ListEmptyComponent={showEmptyMatches ? (
             <View style={styles.emptyMatch}>
               <Ionicons color={colors.muted} name="search-outline" size={22} />
@@ -811,7 +876,7 @@ export function SessionsScreen({
                 onPress={() => void submitBatchArchive()}
                 style={({ pressed }) => [styles.primaryButton, batchBusy && styles.disabled, pressed && styles.cardPressed]}
               >
-                {batchBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                {batchBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                 <Text style={styles.primaryButtonText}>{archiveView === 'archived' ? '确认恢复' : '确认归档'}</Text>
               </Pressable>
             </View>
@@ -995,7 +1060,7 @@ export function SessionsScreen({
                       onPress={() => void submitLaunch()}
                       style={({ pressed }) => [styles.submitLaunch, pressed && styles.cardPressed, launchBusy && styles.disabled]}
                     >
-                      {launchBusy ? <ActivityIndicator color={colors.surface} size="small" /> : <Ionicons color={colors.surface} name="play" size={16} />}
+                      {launchBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : <Ionicons color={colors.onAccent} name="play" size={16} />}
                       <Text style={styles.submitLaunchText}>{launchBusy ? '正在提交' : '创建会话'}</Text>
                     </Pressable>
                   </>
@@ -1010,6 +1075,7 @@ export function SessionsScreen({
 }
 
 function LaunchChoiceSection({ label, children }: { label: string; children: ReactNode }) {
+  const styles = useStyles();
   return (
     <View style={styles.choiceSection}>
       <Text style={styles.fieldLabel}>{label}</Text>
@@ -1029,6 +1095,7 @@ function ChoiceChip({
   onPress(): void;
   selected: boolean;
 }) {
+  const styles = useStyles();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -1077,13 +1144,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '请求失败，请重试';
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: { backgroundColor: colors.canvas, flex: 1 },
   headerIconAction: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
@@ -1103,15 +1170,15 @@ const styles = StyleSheet.create({
   },
   batchBar: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'flex-end', paddingBottom: 7, paddingHorizontal: 16 },
   batchCount: { color: colors.muted, flex: 1, fontSize: 13, fontWeight: '700' },
-  batchPrimary: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 7, minHeight: 36, justifyContent: 'center', paddingHorizontal: 16 },
-  batchPrimaryText: { color: colors.surface, fontSize: 14, fontWeight: '800' },
-  batchSecondary: { alignItems: 'center', borderColor: colors.border, borderRadius: 7, borderWidth: 1, flexDirection: 'row', gap: 6, justifyContent: 'center', minHeight: 36, paddingHorizontal: 12 },
-  batchSecondaryText: { color: colors.accent, fontSize: 14, fontWeight: '800' },
+  batchPrimary: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 10, minHeight: 36, justifyContent: 'center', paddingHorizontal: 16 },
+  batchPrimaryText: { color: colors.onAccent, fontSize: 14, fontWeight: '600' },
+  batchSecondary: { alignItems: 'center', borderColor: colors.border, borderRadius: 10, borderWidth: 1, flexDirection: 'row', gap: 6, justifyContent: 'center', minHeight: 36, paddingHorizontal: 12 },
+  batchSecondaryText: { color: colors.accent, fontSize: 14, fontWeight: '600' },
   cardSelected: { borderColor: colors.accent, borderWidth: 2 },
   confirmActions: { flexDirection: 'row', gap: 10, justifyContent: 'flex-end', marginTop: 18 },
-  confirmCard: { alignSelf: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 8, borderWidth: 1, maxWidth: 420, padding: 20, width: '88%' },
+  confirmCard: { alignSelf: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 14, borderWidth: 1, maxWidth: 420, padding: 20, width: '88%' },
   confirmDescription: { color: colors.muted, fontSize: 14, lineHeight: 21, marginTop: 8 },
-  confirmTitle: { color: colors.text, fontSize: 19, fontWeight: '900' },
+  confirmTitle: { color: colors.text, fontSize: 19, fontWeight: '600' },
   viewModeSwitch: {
     alignSelf: 'center',
     backgroundColor: colors.surface,
@@ -1133,8 +1200,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   viewModeButtonSelected: { backgroundColor: colors.accent },
-  viewModeText: { color: colors.muted, fontSize: 14, fontWeight: '800' },
-  viewModeTextSelected: { color: colors.surface },
+  viewModeText: { color: colors.muted, fontSize: 14, fontWeight: '600' },
+  viewModeTextSelected: { color: colors.onAccent },
   list: { gap: 8, paddingBottom: 24, paddingHorizontal: 16 },
   archiveSwitch: { alignItems: 'center', flexDirection: 'row', gap: 6, marginBottom: 8, paddingHorizontal: 16 },
   archiveChip: {
@@ -1149,12 +1216,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
   },
   archiveChipSelected: { backgroundColor: colors.accent, borderColor: colors.accent },
-  archiveChipText: { color: colors.text, fontSize: 14, fontWeight: '700' },
-  archiveChipTextSelected: { color: colors.surface },
+  archiveChipText: { color: colors.text, fontSize: 13, fontWeight: '600' },
+  archiveChipTextSelected: { color: colors.onAccent },
   filterButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
+    borderColor: colors.borderSoft,
     borderRadius: 999,
     borderWidth: 1,
     flexDirection: 'row',
@@ -1164,13 +1231,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
   },
   filterButtonActive: { backgroundColor: colors.accent, borderColor: colors.accent },
-  filterButtonText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
-  filterButtonTextActive: { color: colors.surface },
+  filterButtonText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
+  filterButtonTextActive: { color: colors.onAccent },
   searchWrap: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 12,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
@@ -1192,30 +1259,32 @@ const styles = StyleSheet.create({
   },
   card: {
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 14,
     borderWidth: 1,
-    gap: 7,
-    padding: 12,
+    gap: 8,
+    padding: 14,
   },
-  cardPressed: { opacity: 0.72 },
+  cardPressed: { backgroundColor: colors.surfaceMuted },
   cardTitleRow: { alignItems: 'flex-start', flexDirection: 'row', gap: 10 },
-  cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '700', lineHeight: 20 },
+  cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '600', lineHeight: 22 },
   metadataRow: { alignItems: 'center', flexDirection: 'row', gap: 7 },
-  summaryText: { color: colors.muted, fontSize: 12, lineHeight: 17 },
-  badge: { backgroundColor: colors.surfaceMuted, borderRadius: 4, paddingHorizontal: 7, paddingVertical: 3 },
-  badgeText: { color: colors.text, fontSize: 12, fontWeight: '700' },
+  summaryText: { color: colors.muted, fontSize: 13, lineHeight: 20 },
+  badge: { backgroundColor: colors.surfaceMuted, borderRadius: 6, paddingHorizontal: 7, paddingVertical: 3 },
+  badgeText: { color: colors.text, fontSize: 11.5, fontWeight: '500' },
   workerText: { color: colors.muted, flex: 1, fontSize: 12 },
-  footerRow: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
-  statusText: { color: colors.accent, fontSize: 12, fontWeight: '700' },
+  footerRow: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 },
+  statusPill: { alignItems: 'center', borderRadius: 999, flexDirection: 'row', gap: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  statusDot: { borderRadius: 4, height: 7, width: 7 },
+  statusText: { color: colors.accent, fontSize: 12, fontWeight: '500' },
   activityText: { color: colors.muted, fontSize: 12 },
   emptyMatch: { alignItems: 'center', gap: 8, paddingTop: 36 },
   emptyMatchText: { color: colors.muted, fontSize: 13 },
   noticeBanner: {
     alignItems: 'center',
-    backgroundColor: '#ECFDF3',
-    borderColor: '#ABEFC6',
-    borderRadius: 7,
+    backgroundColor: colors.successSoft,
+    borderColor: colors.successSoft,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 8,
@@ -1228,53 +1297,53 @@ const styles = StyleSheet.create({
   modalBackdrop: { backgroundColor: 'rgba(15, 23, 42, 0.48)', flex: 1, justifyContent: 'flex-end' },
   filterSheet: {
     backgroundColor: colors.canvas,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     gap: 13,
     maxHeight: '78%',
     padding: 18,
   },
   sheetHeader: { alignItems: 'flex-start', flexDirection: 'row', gap: 12 },
-  sheetEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
-  sheetTitle: { color: colors.text, fontSize: 21, fontWeight: '800', marginTop: 3 },
+  sheetEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
+  sheetTitle: { color: colors.text, fontSize: 21, fontWeight: '600', marginTop: 3 },
   sheetClose: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
     marginLeft: 'auto',
     width: 40,
   },
-  filterSectionTitle: { color: colors.text, fontSize: 13, fontWeight: '800', marginTop: 2 },
+  filterSectionTitle: { color: colors.text, fontSize: 13, fontWeight: '600', marginTop: 2 },
   filterChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   filterFooter: { flexDirection: 'row', gap: 10, marginTop: 8 },
   secondaryButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flex: 1,
     justifyContent: 'center',
     minHeight: 46,
   },
-  secondaryButtonText: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  secondaryButtonText: { color: colors.text, fontSize: 14, fontWeight: '600' },
   primaryButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flex: 2,
     justifyContent: 'center',
     minHeight: 46,
   },
-  primaryButtonText: { color: colors.surface, fontSize: 14, fontWeight: '800' },
+  primaryButtonText: { color: colors.onAccent, fontSize: 14, fontWeight: '600' },
   launchSheet: {
     backgroundColor: colors.canvas,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     maxHeight: '92%',
     minHeight: '56%',
   },
@@ -1287,14 +1356,14 @@ const styles = StyleSheet.create({
     padding: 18,
   },
   launchHeaderCopy: { flex: 1, gap: 4 },
-  launchEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
-  launchTitle: { color: colors.text, fontSize: 22, fontWeight: '800' },
+  launchEyebrow: { color: colors.accent, fontSize: 11, fontWeight: '600' },
+  launchTitle: { color: colors.text, fontSize: 22, fontWeight: '600' },
   launchDescription: { color: colors.muted, fontSize: 13, lineHeight: 19 },
   closeButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 40,
     justifyContent: 'center',
@@ -1303,15 +1372,15 @@ const styles = StyleSheet.create({
   launchLoading: { alignItems: 'center', flex: 1, gap: 10, justifyContent: 'center', padding: 32 },
   launchLoadingText: { color: colors.muted, fontSize: 14 },
   launchContent: { gap: 14, padding: 18, paddingBottom: 32 },
-  launchError: { backgroundColor: '#FEF3F2', color: colors.danger, fontSize: 13, lineHeight: 19, padding: 10 },
+  launchError: { backgroundColor: colors.dangerSoft, color: colors.danger, fontSize: 13, lineHeight: 19, padding: 10 },
   launchEmpty: { color: colors.muted, fontSize: 14, lineHeight: 21, paddingVertical: 18, textAlign: 'center' },
   choiceSection: { gap: 8 },
-  fieldLabel: { color: colors.text, fontSize: 13, fontWeight: '800' },
+  fieldLabel: { color: colors.text, fontSize: 13, fontWeight: '600' },
   choiceWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   choiceChip: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     maxWidth: '100%',
     minHeight: 38,
@@ -1324,7 +1393,7 @@ const styles = StyleSheet.create({
   launchInput: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 15,
@@ -1335,13 +1404,13 @@ const styles = StyleSheet.create({
   submitLaunch: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     flexDirection: 'row',
     gap: 8,
     justifyContent: 'center',
     marginTop: 4,
     minHeight: 48,
   },
-  submitLaunchText: { color: colors.surface, fontSize: 15, fontWeight: '800' },
+  submitLaunchText: { color: colors.onAccent, fontSize: 15, fontWeight: '600' },
   disabled: { opacity: 0.52 },
-});
+}));

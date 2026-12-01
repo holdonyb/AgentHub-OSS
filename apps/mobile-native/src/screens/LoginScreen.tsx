@@ -10,7 +10,7 @@ import {
   View,
 } from 'react-native';
 import { BrandHeader } from '../ui/BrandHeader';
-import { colors } from '../ui/theme';
+import { createThemedStyles } from '../ui/theme';
 
 interface LoginScreenProps {
   serverUrl: string;
@@ -21,6 +21,7 @@ interface LoginScreenProps {
 }
 
 export function LoginScreen({ serverUrl, busy, error, onLogin, onChangeServer }: LoginScreenProps) {
+  const styles = useStyles();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
@@ -82,7 +83,7 @@ export function LoginScreen({ serverUrl, busy, error, onLogin, onChangeServer }:
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   keyboard: { backgroundColor: colors.canvas, flex: 1 },
   screen: {
     flexGrow: 1,
@@ -109,7 +110,7 @@ const styles = StyleSheet.create({
   input: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 16,
@@ -120,11 +121,11 @@ const styles = StyleSheet.create({
   primaryButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     justifyContent: 'center',
     minHeight: 52,
   },
   primaryButtonPressed: { backgroundColor: colors.accentPressed },
-  primaryButtonText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
+  primaryButtonText: { color: colors.onAccent, fontSize: 16, fontWeight: '700' },
   disabled: { opacity: 0.5 },
-});
+}));

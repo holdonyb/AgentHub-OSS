@@ -29,6 +29,7 @@ def test_bootstrap_creates_owner_once_and_hashes_password(client: TestClient) ->
 
 def test_login_is_rate_limited_and_cookie_mutations_require_csrf(client: TestClient) -> None:
     bootstrap_owner(client)
+    worker = create_worker(client)
 
     for _ in range(3):
         response = client.post(
@@ -43,11 +44,10 @@ def test_login_is_rate_limited_and_cookie_mutations_require_csrf(client: TestCli
     assert limited.status_code == 429
 
     # A fresh client gets its own rate-limit bucket.
-    with TestClient(client.app) as browser:
+    with TestClient(client.app, client=("203.0.113.10", 50000)) as browser:
         login_payload = browser.post(
             "/api/auth/login",
             json={"email": "owner@example.com", "password": "Correct Horse Battery Staple 42"},
-            headers={"X-Forwarded-For": "203.0.113.10"},
         )
         assert login_payload.status_code == 200, login_payload.text
 
@@ -56,7 +56,7 @@ def test_login_is_rate_limited_and_cookie_mutations_require_csrf(client: TestCli
 
         allowed = browser.post(
             "/api/jobs",
-            json={"kind": "health_check", "namespace": "default", "payload": {}},
+            json={"kind": "health_check", "worker_id": worker["worker"]["worker_id"], "namespace": "default", "payload": {}},
             headers={"X-CSRF-Token": login_payload.json()["csrf_token"]},
         )
         assert allowed.status_code == 200, allowed.text

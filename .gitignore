@@ -27,3 +27,5 @@ apps/desktop/release/
 .superpowers/
 
 .worktrees/
+.deps/
+output/

@@ -430,7 +430,7 @@ def test_voice_transcribe_can_use_openai_compatible_whisper_provider(client: Tes
     assert calls["file"] == ("voice.webm", b"webm-audio", "audio/webm")
 
 
-def test_voice_turn_can_send_input_to_selected_session(client: TestClient, monkeypatch) -> None:
+def test_voice_turn_requires_preview_before_sending_input(client: TestClient, monkeypatch) -> None:
     bootstrap_owner(client)
     owner_login = login(client)
     headers = auth_headers(owner_login)
@@ -477,16 +477,12 @@ def test_voice_turn_can_send_input_to_selected_session(client: TestClient, monke
         json={"session_id": "sess-voice", "utterance": "帮我问一下当前进展", "source": "web"},
     )
 
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["spoken_text"] == "我会发给当前会话。"
-    assert payload["actions"][0]["tool"] == "send_session_input"
-    assert payload["actions"][0]["status"] == "ok"
-    assert payload["actions"][0]["job"]["kind"] == "session_input"
-    assert payload["actions"][0]["job"]["payload"]["prompt"] == "请总结当前进展"
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "VOICE_CONFIRMATION_REQUIRED"
+    assert client.get("/api/jobs", headers=headers).json()["items"] == []
 
 
-def test_voice_turn_can_answer_pending_user_choice(client: TestClient, monkeypatch) -> None:
+def test_voice_turn_cannot_answer_pending_user_choice_without_manual_review(client: TestClient, monkeypatch) -> None:
     bootstrap_owner(client)
     owner_login = login(client)
     headers = auth_headers(owner_login)
@@ -570,10 +566,8 @@ def test_voice_turn_can_answer_pending_user_choice(client: TestClient, monkeypat
         json={"session_id": "sess-choice", "utterance": "选第一个 S3 兼容", "source": "android"},
     )
 
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["actions"][0]["tool"] == "respond_permission"
-    assert payload["actions"][0]["permission"]["status"] == "answered"
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "VOICE_CONFIRMATION_REQUIRED"
     jobs_response = client.get("/api/jobs", headers=headers)
     assert jobs_response.status_code == 200, jobs_response.text
-    assert any(job["payload"].get("answered_permission_id") == permission_id for job in jobs_response.json()["items"])
+    assert not any(job["payload"].get("answered_permission_id") == permission_id for job in jobs_response.json()["items"])
