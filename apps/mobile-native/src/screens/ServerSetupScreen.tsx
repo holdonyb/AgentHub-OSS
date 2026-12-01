@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { validateServerUrl, type ServerConfig, type ServerUrlValidationReason } from '../config/serverConfig';
 import { BrandHeader } from '../ui/BrandHeader';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 
 const validationMessages: Record<ServerUrlValidationReason, string> = {
   required: '请输入 AgentHub 服务器地址',
@@ -29,6 +29,8 @@ interface ServerSetupScreenProps {
 }
 
 export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerSetupScreenProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [serverUrl, setServerUrl] = useState('');
   const [allowPrivateHttp, setAllowPrivateHttp] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
@@ -100,7 +102,7 @@ export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerS
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   keyboard: { backgroundColor: colors.canvas, flex: 1 },
   screen: {
     flexGrow: 1,
@@ -115,7 +117,7 @@ const styles = StyleSheet.create({
   input: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 16,
@@ -134,12 +136,12 @@ const styles = StyleSheet.create({
   primaryButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,
-    borderRadius: 7,
+    borderRadius: 10,
     minHeight: 52,
     justifyContent: 'center',
   },
   primaryButtonPressed: { backgroundColor: colors.accentPressed },
-  primaryButtonText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
+  primaryButtonText: { color: colors.onAccent, fontSize: 16, fontWeight: '700' },
   disabled: { opacity: 0.55 },
   securityNote: { color: colors.muted, fontSize: 12, lineHeight: 18, textAlign: 'center' },
-});
+}));

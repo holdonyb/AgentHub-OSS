@@ -25,8 +25,24 @@ BODY_FIELDS = {"data_base64", "text"}
 def _strip_body(value: Any) -> tuple[dict[str, Any], bool]:
     if not isinstance(value, dict):
         return {}, False
-    stripped = {key: item for key, item in value.items() if key not in BODY_FIELDS}
-    changed = len(stripped) != len(value)
+    stripped = {}
+    changed = False
+    for key, item in value.items():
+        if key in BODY_FIELDS:
+            changed = True
+            continue
+        if isinstance(item, dict):
+            item, nested_changed = _strip_body(item)
+            changed = changed or nested_changed
+        elif isinstance(item, list):
+            entries = []
+            for entry in item:
+                if isinstance(entry, dict):
+                    entry, nested_changed = _strip_body(entry)
+                    changed = changed or nested_changed
+                entries.append(entry)
+            item = entries
+        stripped[key] = item
     if changed:
         stripped["body_expired"] = True
     return stripped, changed
@@ -51,12 +67,19 @@ def prune_expired_file_job_bodies(
     changed_count = 0
     for job in query.all():
         payload, payload_changed = _strip_body(loads_json(job.payload_json, {}))
-        result, result_changed = _strip_body(loads_json(job.result_text, {}))
+        parsed_result = loads_json(job.result_text, [])
+        result, result_changed = _strip_body(parsed_result)
+        unstructured_result = bool(job.result_text) and not isinstance(parsed_result, dict)
+        error_changed = bool(job.error_text) and job.error_text != "Workspace file operation failed"
         if payload_changed:
             job.payload_json = dumps_json(payload)
-        if result_changed:
+        if unstructured_result:
+            job.result_text = None
+        elif result_changed:
             job.result_text = dumps_json(result)
-        if payload_changed or result_changed:
+        if error_changed:
+            job.error_text = "Workspace file operation failed"
+        if payload_changed or result_changed or unstructured_result or error_changed:
             job.updated_at = now or utcnow()
             changed_count += 1
     return changed_count

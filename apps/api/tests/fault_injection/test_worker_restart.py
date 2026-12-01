@@ -112,3 +112,50 @@ def test_fi_1_worker_restart_marks_orphaned_active_job_and_unblocks_session(clie
         },
     )
     assert report_path.exists()
+
+
+def test_worker_restart_requeues_idempotent_snapshot_job(client: TestClient) -> None:
+    bootstrap_owner(client)
+    worker = create_worker(client, worker_id="snapshot-restart-worker")
+    worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
+    with client.app.state.SessionLocal() as db:
+        claimed_at = utcnow() - timedelta(seconds=180)
+        db.add(
+            Job(
+                job_id="job-snapshot-orphaned",
+                space_id=worker["worker"]["space_id"],
+                kind="workspace_snapshot_apply",
+                worker_id="snapshot-restart-worker",
+                workspace_root="E:/work/receiver",
+                status="running",
+                payload_json='{"snapshot_id":"wss-retry"}',
+                claimed_at=claimed_at,
+                updated_at=claimed_at,
+            )
+        )
+        db.commit()
+
+    heartbeat = client.post(
+        "/api/workers/snapshot-restart-worker/heartbeat",
+        json={"status": "online", "active_job_ids": []},
+        headers=worker_headers,
+    )
+    assert heartbeat.status_code == 200, heartbeat.text
+
+    with client.app.state.SessionLocal() as db:
+        job = db.query(Job).filter(Job.job_id == "job-snapshot-orphaned").one()
+        event = (
+            db.query(Event)
+            .filter(
+                Event.source_id == job.job_id,
+                Event.event_type == "job.retry_scheduled",
+            )
+            .one()
+        )
+        assert job.status == "queued"
+        assert job.claimed_at is None
+        assert job.completed_at is None
+        assert loads_json(job.payload_json, {})["_snapshot_retry_attempt"] == 1
+        assert loads_json(event.payload_json, {})["reason"] == (
+            "worker_restart_without_active_job"
+        )

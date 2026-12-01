@@ -4,12 +4,13 @@ from datetime import timedelta
 
 from app.core.json import dumps_json
 from app.models import Event, Job, utcnow
-from conftest import auth_headers, bootstrap_owner, login
+from conftest import auth_headers, bootstrap_owner, create_worker, login
 
 
 def test_slo_source_returns_windowed_events_and_jobs(client) -> None:
     bootstrap_owner(client)
     auth = login(client)
+    create_worker(client)
     headers = auth_headers(auth)
     space_id = auth["space"]["space_id"]
     now = utcnow()
@@ -18,6 +19,8 @@ def test_slo_source_returns_windowed_events_and_jobs(client) -> None:
         recent_job = Job(
             space_id=space_id,
             job_id="job-recent",
+            worker_id="win-main",
+            created_by=auth["user"]["id"],
             kind="session_input",
             status="succeeded",
             created_at=now - timedelta(days=1),
@@ -26,6 +29,8 @@ def test_slo_source_returns_windowed_events_and_jobs(client) -> None:
         old_job = Job(
             space_id=space_id,
             job_id="job-old",
+            worker_id="win-main",
+            created_by=auth["user"]["id"],
             kind="session_input",
             status="failed",
             created_at=now - timedelta(days=8),

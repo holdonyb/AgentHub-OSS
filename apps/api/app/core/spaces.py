@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
+import json
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
-from app.models import Space, SpaceMembership, User, new_id, utcnow
+from app.models import SettingEntry, Space, SpaceMembership, User, new_id, utcnow
 
 if TYPE_CHECKING:
     from app.core.deps import Actor
@@ -15,6 +16,50 @@ if TYPE_CHECKING:
 SPACE_HEADER = "X-AgentHub-Space"
 ROLE_RANK = {"viewer": 10, "operator": 20, "admin": 30, "owner": 40}
 SLUG_RE = re.compile(r"[^a-z0-9]+")
+ACTIVE_SPACE_KEY = "active_space_id"
+
+
+def preferred_space_id(db: Session, user_id: str) -> str | None:
+    entry = (
+        db.query(SettingEntry)
+        .filter(
+            SettingEntry.scope_type == "user",
+            SettingEntry.scope_id == user_id,
+            SettingEntry.key == ACTIVE_SPACE_KEY,
+        )
+        .one_or_none()
+    )
+    if entry is None:
+        return None
+    try:
+        value = json.loads(entry.value_json)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def set_preferred_space(db: Session, user_id: str, space_id: str) -> None:
+    entry = (
+        db.query(SettingEntry)
+        .filter(
+            SettingEntry.scope_type == "user",
+            SettingEntry.scope_id == user_id,
+            SettingEntry.key == ACTIVE_SPACE_KEY,
+        )
+        .one_or_none()
+    )
+    if entry is None:
+        entry = SettingEntry(
+            scope_type="user",
+            scope_id=user_id,
+            key=ACTIVE_SPACE_KEY,
+            value_json=json.dumps(space_id),
+        )
+        db.add(entry)
+    else:
+        entry.value_json = json.dumps(space_id)
+        entry.updated_at = utcnow()
+    db.flush()
 
 
 def slugify_space_name(value: str) -> str:
@@ -88,27 +133,42 @@ def resolve_actor_space(
     if actor.actor_type != "user" or actor.user is None:
         return actor
     requested_space_id = request.headers.get(SPACE_HEADER, "").strip()
+    # Media elements and download navigation cannot supply custom headers.
+    # Accept an explicit space only on authenticated transfer GETs; membership
+    # and transfer ownership are still checked on every request.
+    if request.method == "GET" and request.url.path.startswith("/api/workspaces/files/transfers/"):
+        media_space_id = request.query_params.get("space_id", "").strip()
+        if requested_space_id and media_space_id and requested_space_id != media_space_id:
+            raise HTTPException(status_code=403, detail={"message": "Space selection does not match", "code": "SPACE_TOKEN_MISMATCH"})
+        requested_space_id = requested_space_id or media_space_id
     pinned_space_id = actor.access_token.space_id if actor.access_token is not None else None
     if pinned_space_id and requested_space_id and requested_space_id != pinned_space_id:
         raise HTTPException(
             status_code=403,
             detail={"message": "Token is bound to another space", "code": "SPACE_TOKEN_MISMATCH"},
         )
-    target_space_id = pinned_space_id or requested_space_id
+    target_space_id = (
+        pinned_space_id
+        or requested_space_id
+        or preferred_space_id(db, actor.user.id)
+    )
     memberships = (
         db.query(SpaceMembership)
-        .filter(SpaceMembership.user_id == actor.user.id)
-        .order_by(SpaceMembership.created_at.asc())
+        .join(Space, Space.space_id == SpaceMembership.space_id)
+        .filter(SpaceMembership.user_id == actor.user.id, Space.archived_at.is_(None))
+        .order_by(SpaceMembership.created_at.asc(), SpaceMembership.id.asc())
         .all()
     )
     membership = None
     if target_space_id:
         membership = next((row for row in memberships if row.space_id == target_space_id), None)
-        if membership is None and required:
-            raise HTTPException(
-                status_code=403,
-                detail={"message": "User is not a member of this space", "code": "SPACE_FORBIDDEN"},
-            )
+        if membership is None:
+            if requested_space_id or pinned_space_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"message": "User is not a member of this space", "code": "SPACE_FORBIDDEN"},
+                )
+            membership = memberships[0] if memberships else None
     elif memberships:
         membership = memberships[0]
     elif required:
@@ -117,7 +177,7 @@ def resolve_actor_space(
             detail={"message": "User does not belong to any space", "code": "SPACE_REQUIRED"},
         )
     actor.space_membership = membership
-    actor.space_id = membership.space_id if membership is not None else target_space_id or None
+    actor.space_id = membership.space_id if membership is not None else None
     actor.space_role = membership.role if membership is not None else None
     actor.space = db.query(Space).filter(Space.space_id == actor.space_id).one_or_none() if actor.space_id else None
     return actor
@@ -128,7 +188,7 @@ def require_space_role(actor: "Actor", min_role: str) -> "Actor":
         raise HTTPException(status_code=403, detail={"message": "User token required", "code": "USER_REQUIRED"})
     if actor.space_id is None:
         raise HTTPException(status_code=409, detail={"message": "Active space is required", "code": "SPACE_REQUIRED"})
-    effective_role = actor.space_role or actor.user.role
+    effective_role = actor.space_role
     if ROLE_RANK.get(effective_role, 0) < ROLE_RANK[min_role]:
         raise HTTPException(status_code=403, detail={"message": "Insufficient role", "code": "FORBIDDEN"})
     return actor

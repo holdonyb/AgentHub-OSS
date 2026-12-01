@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, filter_sessions_query, require_session_access, require_worker_access
+
 import base64
 import binascii
 import re
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import case
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy import case, select
 from sqlalchemy.orm import load_only
 
 from app.core.audit import write_event
@@ -15,8 +17,21 @@ from app.core.config import get_settings
 from app.core.job_recovery import recover_stale_running_jobs_for_space
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import mark_session_attention_seen, set_session_status
-from app.models import AgentPermission, AgentSession, AgentTimeline, Job, ProviderSnapshot, Worker, utcnow
+from app.models import (
+    AgentPermission,
+    AgentSession,
+    AgentTimeline,
+    Job,
+    ProviderSnapshot,
+    RuntimeCapability,
+    RuntimeConversation,
+    RuntimeProjectionRecord,
+    Worker,
+    utcnow,
+)
+from app.routers.workspace_files import _require_workspace
 from app.schemas import (
+    RuntimeProjectionEnvelopeOut,
     SessionBtwIn,
     SessionControlsIn,
     SessionCreateIn,
@@ -33,7 +48,9 @@ from app.schemas import (
     SessionInputIn,
     SessionRenameIn,
     SessionStartIn,
+    WorkspaceFileTargetIn,
 )
+from app.runtime_fabric_service import RuntimeFabricService
 from app.services import (
     EMPTY_ACTIVITY_SUMMARIES,
     SESSION_STATES,
@@ -107,8 +124,9 @@ def _is_machine_title(value: str) -> bool:
         return True
     if normalized in ACK_TITLES:
         return True
-    machine_chars = sum(ch.isdigit() or ch in "abcdef-_" for ch in normalized)
-    return machine_chars >= max(12, int(len(normalized) * 0.65))
+    # Ordinary names such as "Database refresh" contain many hex letters too.
+    # Require the complete value to look like a runtime identifier.
+    return re.fullmatch(r"[0-9a-f][0-9a-f_:t.\-]{7,}", normalized) is not None
 
 
 def _naive_utc(value: datetime | None) -> datetime | None:
@@ -508,6 +526,10 @@ def _create_worker_job(
     payload: dict[str, object],
     target_session_id: str | None = None,
 ) -> Job:
+    if kind.startswith("file_"):
+        _, workspace_root = _require_workspace(db, actor, WorkspaceFileTargetIn(
+            worker_id=worker_id, workspace_root=workspace_root,
+        ), allow_descendant=True)
     job = Job(
         space_id=actor.space_id,
         kind=kind,
@@ -521,13 +543,18 @@ def _create_worker_job(
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     return job
 
 
 def upsert_session(db: DbSession, payload: SessionCreateIn, *, space_id: str | None) -> AgentSession:
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, space_id, payload.session_id, lock=True)
     if payload.status not in SESSION_STATES:
         raise HTTPException(status_code=400, detail={"message": "Invalid session status", "code": "SESSION_STATUS_INVALID"})
     session = db.query(AgentSession).filter(AgentSession.space_id == space_id, AgentSession.session_id == payload.session_id).one_or_none()
+    if session is not None and session.worker_id != payload.worker_id:
+        raise HTTPException(409, detail={"code": "SESSION_WORKER_MISMATCH", "message": "Session belongs to another worker"})
     is_new_session = session is None
     if session is None:
         session = AgentSession(space_id=space_id, session_id=payload.session_id)
@@ -592,6 +619,10 @@ def create_session(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_worker_access(db, actor, payload.worker_id, "worker.execute", payload.workspace_root)
+    existing = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == payload.session_id).one_or_none()
+    if existing is not None:
+        require_session_access(db, actor, payload.session_id, "session.control")
     session = upsert_session(db, payload, space_id=actor.space_id)
     write_event(
         db,
@@ -620,6 +651,7 @@ def list_sessions(
     if recover_stale_running_jobs_for_space(db, actor.space_id):
         db.commit()
     query = db.query(AgentSession).options(load_only(*SESSION_LIST_LOAD_ONLY)).filter(AgentSession.space_id == actor.space_id)
+    query = filter_sessions_query(db, actor, query)
     query = query.filter(AgentSession.archived_at.is_not(None) if archived else AgentSession.archived_at.is_(None))
     if backend:
         query = query.filter(AgentSession.backend == backend)
@@ -690,6 +722,7 @@ def start_session(
 ):
     backend = payload.backend.strip().lower()
     workspace_root = payload.workspace_root.strip()
+    require_worker_access(db, actor, payload.worker_id, "worker.execute", workspace_root)
     _require_worker_backend_available(db, actor.space_id, payload.worker_id, backend)
     controls = _normalize_controls(payload.controls, backend=backend)
     job = _create_worker_job(
@@ -721,25 +754,173 @@ def start_session(
         payload={"worker_id": payload.worker_id, "backend": backend},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.get("/api/sessions/{session_id}")
 def get_session(session_id: str, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
+    require_session_access(db, actor, session_id, "session.read")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
     return {"session": session_out(session)}
 
 
-@router.post("/api/sessions/{session_id}/attention/seen")
-def mark_attention_seen(
+def _runtime_timestamp(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    aware = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return aware.isoformat().replace("+00:00", "Z")
+
+
+def _runtime_projection_field(projection: RuntimeProjectionRecord, field: str) -> dict[str, object]:
+    return {
+        "state": getattr(projection, f"{field}_state"),
+        "event_id": getattr(projection, f"{field}_event_id"),
+        "source": getattr(projection, f"{field}_source"),
+        "observed_at": _runtime_timestamp(getattr(projection, f"{field}_observed_at")),
+        "valid_until": _runtime_timestamp(getattr(projection, f"{field}_valid_until")),
+        "request_id": projection.attention_request_id if field.startswith("attention_") else None,
+    }
+
+
+@router.get(
+    "/api/sessions/{session_id}/runtime-projection/v1",
+    response_model=RuntimeProjectionEnvelopeOut,
+)
+def get_runtime_projection(
     session_id: str,
+    request: Request,
+    response: Response,
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    require_session_access(db, actor, session_id, "session.read")
+    if not request.app.state.settings.runtime_fabric_enabled:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Runtime projection is not enabled",
+                "code": "RUNTIME_PROJECTION_UNAVAILABLE",
+            },
+        )
+    conversation = (
+        db.query(RuntimeConversation)
+        .filter(
+            RuntimeConversation.space_id == actor.space_id,
+            RuntimeConversation.compat_session_id == session_id,
+        )
+        .one_or_none()
+    )
+    if conversation is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Runtime projection is not available for this session",
+                "code": "RUNTIME_PROJECTION_UNAVAILABLE",
+            },
+        )
+    RuntimeFabricService(db).expire_due(
+        space_id=actor.space_id,
+        conversation_id=conversation.conversation_id,
+        limit=1,
+    )
+    projection = (
+        db.query(RuntimeProjectionRecord)
+        .filter(
+            RuntimeProjectionRecord.space_id == actor.space_id,
+            RuntimeProjectionRecord.conversation_id == conversation.conversation_id,
+        )
+        .one_or_none()
+    )
+    if projection is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Runtime projection is not available for this session",
+                "code": "RUNTIME_PROJECTION_UNAVAILABLE",
+            },
+        )
+    capabilities = (
+        db.query(RuntimeCapability)
+        .filter(
+            RuntimeCapability.space_id == actor.space_id,
+            RuntimeCapability.runtime_id == projection.runtime_id,
+            RuntimeCapability.generation == projection.generation,
+        )
+        .order_by(RuntimeCapability.capability_key)
+        .all()
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "projection": {
+            "protocol_version": "1",
+            "conversation_id": conversation.conversation_id,
+            "runtime_id": projection.runtime_id,
+            "compat_session_id": conversation.compat_session_id,
+            "provider": conversation.provider,
+            "generation": projection.generation,
+            "revision": projection.revision,
+            **{
+                field: _runtime_projection_field(projection, field)
+                for field in (
+                    "control",
+                    "execution",
+                    "attention_kind",
+                    "attention_ack",
+                    "connectivity",
+                    "health",
+                )
+            },
+            "capabilities": [
+                {
+                    "capability_key": capability.capability_key,
+                    "value": loads_json(capability.value_json, None),
+                    "availability": capability.availability,
+                    "event_id": capability.winning_event_id,
+                    "source": capability.winning_source,
+                    "observed_at": _runtime_timestamp(capability.observed_at),
+                    "valid_until": _runtime_timestamp(capability.valid_until),
+                }
+                for capability in capabilities
+            ],
+        }
+    }
+
+
+@router.post("/api/sessions/{session_id}/attention/seen")
+def mark_attention_seen(
+    session_id: str,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    require_session_access(db, actor, session_id, "session.read")
     session = _require_session(db, actor.space_id, session_id)
     mark_session_attention_seen(session)
+    if request.app.state.settings.runtime_fabric_enabled:
+        projection = db.scalar(
+            select(RuntimeProjectionRecord).where(
+                RuntimeProjectionRecord.space_id == actor.space_id,
+                RuntimeProjectionRecord.conversation_id
+                == select(RuntimeConversation.conversation_id)
+                .where(
+                    RuntimeConversation.space_id == actor.space_id,
+                    RuntimeConversation.compat_session_id == session_id,
+                )
+                .scalar_subquery(),
+            )
+        )
+        if projection is not None and projection.attention_request_id:
+            RuntimeFabricService(db).record_server_state(
+                space_id=actor.space_id,
+                compat_session_id=session_id,
+                actor_id=actor.actor_id,
+                field="attention_ack",
+                value="seen",
+                source="human_ack",
+                request_id=projection.attention_request_id,
+            )
     db.commit()
     return {"session": session_out(session)}
 
@@ -751,6 +932,7 @@ def fork_session(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.input")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -759,6 +941,7 @@ def fork_session(
     backend = (payload.backend or session.backend).strip().lower()
     workspace_root = (payload.workspace_root or session.workspace_root).strip()
     namespace = (payload.namespace or session.namespace or "default").strip() or "default"
+    require_worker_access(db, actor, worker_id, "worker.execute", workspace_root)
     _require_worker_backend_available(db, actor.space_id, worker_id, backend)
     controls = (
         _normalize_controls(payload.controls, backend=backend)
@@ -800,7 +983,7 @@ def fork_session(
         payload={"source_session_id": session.session_id, "worker_id": worker_id, "backend": backend},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/btw")
@@ -810,6 +993,7 @@ def btw_session(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.input")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -852,7 +1036,7 @@ def btw_session(
         payload={"source_session_id": session.session_id, "worker_id": session.worker_id, "backend": session.backend},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/list")
@@ -862,6 +1046,7 @@ def list_session_files(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.read")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -888,7 +1073,7 @@ def list_session_files(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/read")
@@ -898,6 +1083,7 @@ def read_session_file(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.read")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -933,7 +1119,7 @@ def read_session_file(
         },
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/search")
@@ -943,6 +1129,7 @@ def search_session_files(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.read")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -974,7 +1161,7 @@ def search_session_files(
         payload={"session_id": session.session_id, "path": payload.path, "query": payload.query},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/write")
@@ -984,6 +1171,7 @@ def write_session_file(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.write")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1014,7 +1202,7 @@ def write_session_file(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/upload")
@@ -1024,6 +1212,7 @@ def upload_session_file(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.write")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1056,7 +1245,7 @@ def upload_session_file(
         payload={"session_id": session.session_id, "path": payload.path, "filename": payload.filename},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/create")
@@ -1066,6 +1255,7 @@ def create_session_file(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.write")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1092,7 +1282,7 @@ def create_session_file(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/mkdir")
@@ -1102,6 +1292,7 @@ def mkdir_session_file(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.write")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1128,7 +1319,7 @@ def mkdir_session_file(
         payload={"session_id": session.session_id, "path": payload.path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/files/rename")
@@ -1138,6 +1329,7 @@ def rename_session_file(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "file.write")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1168,7 +1360,7 @@ def rename_session_file(
         payload={"session_id": session.session_id, "path": payload.path, "new_path": payload.new_path},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 def _safe_attachment_filename(value: str, content_type: str) -> str:
@@ -1251,6 +1443,7 @@ def send_session_input(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.input")
     attachments = _normalize_session_attachments(payload)
     raw_prompt = payload.prompt.strip()
     if not raw_prompt and not attachments:
@@ -1319,6 +1512,7 @@ def send_session_input(
     session.updated_at = utcnow()
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     expire_superseded_pending_permissions(
         db,
         session,
@@ -1356,7 +1550,7 @@ def send_session_input(
         payload={"kind": job.kind, "session_id": session.session_id},
     )
     db.commit()
-    return {"job": job_out(job)}
+    return {"job": job_out(job, reader_id=actor.actor_id)}
 
 
 @router.post("/api/sessions/{session_id}/fast/refresh")
@@ -1365,6 +1559,7 @@ def refresh_session_fast_mode(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     session = _require_session(db, actor.space_id, session_id)
     _require_codex_native_fast(db, session)
     job = _create_worker_job(
@@ -1392,7 +1587,7 @@ def refresh_session_fast_mode(
         payload={"session_id": session.session_id},
     )
     db.commit()
-    return {"job": job_out(job), "session": session_out(session)}
+    return {"job": job_out(job, reader_id=actor.actor_id), "session": session_out(session)}
 
 
 @router.post("/api/sessions/{session_id}/fast")
@@ -1402,6 +1597,7 @@ def toggle_session_fast_mode(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     session = _require_session(db, actor.space_id, session_id)
     _require_codex_native_fast(db, session)
     job = _create_worker_job(
@@ -1430,7 +1626,7 @@ def toggle_session_fast_mode(
         payload={"session_id": session.session_id, "enabled": payload.enabled},
     )
     db.commit()
-    return {"job": job_out(job), "session": session_out(session)}
+    return {"job": job_out(job, reader_id=actor.actor_id), "session": session_out(session)}
 
 
 @router.post("/api/sessions/{session_id}/rename")
@@ -1440,6 +1636,7 @@ def rename_session(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1467,6 +1664,7 @@ def update_session_controls(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
@@ -1499,6 +1697,7 @@ def archive_session(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     return _set_session_archive(session_id=session_id, archived=True, db=db, actor=actor)
 
 
@@ -1508,18 +1707,30 @@ def unarchive_session(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     return _set_session_archive(session_id=session_id, archived=False, db=db, actor=actor)
 
 
 @router.post("/api/sessions/{session_id}/terminate")
 def terminate_session(
     session_id: str,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("admin")),
 ):
+    require_session_access(db, actor, session_id, "session.control")
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    if request.app.state.settings.runtime_fabric_enabled:
+        RuntimeFabricService(db).record_server_state(
+            space_id=actor.space_id,
+            compat_session_id=session_id,
+            actor_id=actor.actor_id,
+            field="control",
+            value="cancel_requested",
+            source="human_control",
+        )
     set_session_status(session, "terminated", source="user")
     session.updated_at = utcnow()
     write_event(

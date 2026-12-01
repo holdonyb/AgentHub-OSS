@@ -18,6 +18,7 @@ from app.models import AgentArtifact, AgentPermission, AgentSession, AgentTask, 
 
 
 ALLOWED_JOB_KINDS = {
+    "workspace_prepare",
     "session_input",
     "session_start",
     "session_fork",
@@ -41,6 +42,8 @@ ALLOWED_JOB_KINDS = {
     "file_rename",
     "file_transfer_prepare",
     "file_transfer_apply",
+    "workspace_snapshot_prepare",
+    "workspace_snapshot_apply",
 }
 TIMELINE_ACTIVITY_SKEW_TOLERANCE = timedelta(hours=14)
 EMPTY_ACTIVITY_SUMMARIES = {"", "当前空闲"}
@@ -105,8 +108,8 @@ def _is_machine_title(value: str) -> bool:
         return True
     if normalized in ACK_TITLES:
         return True
-    machine_chars = sum(ch.isdigit() or ch in "abcdef-_:t." for ch in normalized)
-    return machine_chars >= max(8, int(len(normalized) * 0.62))
+    # Match identifiers, rather than counting hex letters in a human name.
+    return re.fullmatch(r"[0-9a-f][0-9a-f_:t.\-]{7,}", normalized) is not None
 
 
 def _backend_label(backend: str) -> str:
@@ -374,6 +377,8 @@ def ensure_codex_plan_exit_permission(
     existing = _matching_plan_exit_permission(db, session, plan_text)
     if existing is not None:
         if existing.status == "pending":
+            from app.privacy_deletion import guard_session_content
+            guard_session_content(db, session.space_id, session.session_id, lock=True)
             set_session_status(session, "needs_reply", source="permission")
             session.last_activity_at = utcnow()
             session.updated_at = session.last_activity_at
@@ -381,6 +386,9 @@ def ensure_codex_plan_exit_permission(
             session.last_role = "assistant"
             session.activity_summary = "等待你处理计划审批"
         return existing
+
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, session.space_id, session.session_id, lock=True)
 
     detail: dict[str, Any] = {
         "source": CODEX_PLAN_EXIT_SOURCE,
@@ -609,12 +617,17 @@ def expire_pending_plan_exit_permissions_no_longer_waiting_on_timeline(
         return 0
     now = utcnow()
     expired = 0
+    guarded = False
     for permission in permissions:
         plan_item = _plan_exit_permission_plan_item(session, permission, items)
         if plan_item is None:
             continue
         if not any(_timeline_item_supersedes_plan(session, item, plan_item) for item in items):
             continue
+        if not guarded:
+            from app.privacy_deletion import guard_session_content
+            guard_session_content(db, session.space_id, session.session_id, lock=True)
+            guarded = True
         permission.status = "expired"
         permission.response_json = dumps_json({"action": "expired", "reason": "timeline_no_longer_waiting"})
         permission.resolved_at = now
@@ -714,15 +727,19 @@ def ensure_missing_codex_plan_exit_permission_from_session_timeline(
     *,
     source_type: str = "timeline_open",
     limit: int = 300,
+    rows: list[AgentTimeline] | None = None,
 ) -> tuple[AgentPermission | None, int]:
-    rows = (
-        db.query(AgentTimeline)
-        .filter(AgentTimeline.space_id == session.space_id)
-        .filter(AgentTimeline.session_id == session.session_id)
-        .order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc())
-        .limit(max(1, min(limit, 500)))
-        .all()
-    )
+    if (session.backend or "").strip().lower() != "codex" or session.archived_at is not None:
+        return None, 0
+    if rows is None:
+        rows = (
+            db.query(AgentTimeline)
+            .filter(AgentTimeline.space_id == session.space_id)
+            .filter(AgentTimeline.session_id == session.session_id)
+            .order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc())
+            .limit(max(1, min(limit, 500)))
+            .all()
+        )
     latest = _latest_live_codex_plan_item(session, rows)
     if latest is None:
         expired = expire_pending_plan_exit_permissions_no_longer_waiting_on_timeline(db, session, rows)
@@ -883,6 +900,8 @@ def upsert_timeline_items(
     replace: bool = False,
     space_id: str | None = None,
 ) -> list[AgentTimeline]:
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, space_id, session_id, lock=True)
     existing_query = db.query(AgentTimeline).filter(AgentTimeline.session_id == session_id)
     if space_id is not None:
         existing_query = existing_query.filter(AgentTimeline.space_id == space_id)
@@ -1023,9 +1042,27 @@ def _job_queue_reason(job: Job, payload: dict[str, Any]) -> tuple[str | None, st
     return "waiting_for_available_worker", "等待可用 worker 领取"
 
 
-def job_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any]:
+FILE_JOB_METADATA_FIELDS = {
+    "path", "new_path", "filename", "content_type", "offset_bytes", "max_bytes",
+    "max_results", "include_hidden", "expected_modified_at", "overwrite",
+    "reveal_sensitive", "transfer_id", "body_expired", "workspace_root",
+}
+
+
+def _file_job_payload_metadata(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    return {key: value for key, value in payload.items() if key in FILE_JOB_METADATA_FIELDS}
+
+
+def job_out(job: Job, *, include_private_payload: bool = False, reader_id: str | None = None) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
+    hide_file_body = job.kind.startswith("file_") and not include_private_payload and (
+        not reader_id or reader_id != job.created_by
+    )
+    if hide_file_body:
+        payload = _file_job_payload_metadata(payload)
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
     return {
         "space_id": job.space_id,
@@ -1038,11 +1075,13 @@ def job_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any
         "namespace": job.namespace,
         "priority": job.priority,
         "status": job.status,
+        "claimed_at": job.claimed_at,
+        "completed_at": job.completed_at,
         "queue_reason": queue_reason,
         "queue_reason_text": queue_reason_text,
         "payload": payload,
-        "result_text": strip_ansi(job.result_text or "") if job.result_text is not None else None,
-        "error_text": strip_ansi(job.error_text or "") if job.error_text is not None else None,
+        "result_text": None if hide_file_body else strip_ansi(job.result_text or "") if job.result_text is not None else None,
+        "error_text": "Workspace file operation failed" if hide_file_body and job.error_text else strip_ansi(job.error_text or "") if job.error_text is not None else None,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -1051,6 +1090,9 @@ def job_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any
 def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
+    hide_file_body = job.kind.startswith("file_") and not include_private_payload
+    if hide_file_body:
+        payload = _file_job_payload_metadata(payload)
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
     return {
         "space_id": job.space_id,
@@ -1067,13 +1109,14 @@ def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[
         "queue_reason_text": queue_reason_text,
         "payload": payload,
         "result_text": None,
-        "error_text": _compact(job.error_text or "", 400) if job.error_text is not None else None,
+        "error_text": "Workspace file operation failed" if hide_file_body and job.error_text else _compact(job.error_text or "", 400) if job.error_text is not None else None,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
 
 
 def event_out(event: Event) -> dict[str, Any]:
+    from app.core.audit_privacy import audit_payload
     return {
         "space_id": event.space_id,
         "event_id": event.event_id,
@@ -1083,7 +1126,8 @@ def event_out(event: Event) -> dict[str, Any]:
         "source_id": event.source_id,
         "event_type": event.event_type,
         "level": event.level,
-        "payload": loads_json(event.payload_json, {}),
+        "payload": audit_payload(loads_json(event.payload_json, {}), source_type=event.source_type,
+                                 event_type=event.event_type, level=event.level),
         "created_at": event.created_at,
     }
 
@@ -1387,6 +1431,9 @@ openai_asr = OpenAIWhisperAsrFacade()
 
 
 def schedule_out(schedule: Schedule) -> dict[str, Any]:
+    payload = loads_json(schedule.payload_json, {})
+    if schedule.job_kind.startswith("file_"):
+        payload = _file_job_payload_metadata(payload)
     return {
         "space_id": schedule.space_id,
         "schedule_id": schedule.schedule_id,
@@ -1397,7 +1444,7 @@ def schedule_out(schedule: Schedule) -> dict[str, Any]:
         "target_worker_id": schedule.target_worker_id,
         "backend": schedule.backend,
         "namespace": schedule.namespace,
-        "payload": loads_json(schedule.payload_json, {}),
+        "payload": payload,
         "last_run_at": schedule.last_run_at,
         "next_run_at": schedule.next_run_at,
         "created_at": schedule.created_at,

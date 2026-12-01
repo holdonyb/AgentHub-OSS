@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 Role = Literal["owner", "admin", "operator", "viewer"]
@@ -46,6 +46,381 @@ RuntimeStatus = Literal["started", "running", "completed", "failed"]
 PermissionKind = Literal["tool", "tool_approval", "command_approval", "plan", "plan_exit", "question", "mode", "other"]
 PermissionAction = Literal["allow", "deny", "answer", "edit_and_allow"]
 PermissionStatus = Literal["pending", "allowed", "denied", "answered", "expired"]
+
+
+class RuntimeStrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class WorkGraphStrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RepositoryRefCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    remote_url: str = Field(min_length=1, max_length=2048)
+    base_commit: str = Field(min_length=40, max_length=64)
+
+
+class WorkspaceBindingCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    workspace_root: str = Field(min_length=1, max_length=4096)
+    observed_base_commit: str = Field(min_length=40, max_length=64)
+    dirty: bool
+
+
+class FileRefCaptureIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    workspace_binding_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    relative_path: str = Field(min_length=1, max_length=4096)
+    captured_base_commit: str = Field(min_length=40, max_length=64)
+    expected_sha256: str = Field(min_length=64, max_length=64)
+    observed_sha256: str = Field(min_length=64, max_length=64)
+    byte_size: int = Field(ge=0)
+    producer_kind: Literal["worker_capture", "attempt", "transfer"]
+    producer_id: str = Field(min_length=1, max_length=160)
+
+
+class WorkspaceSnapshotObjectIn(WorkGraphStrictModel):
+    object_id: str = Field(min_length=1, max_length=128)
+    kind: Literal["commit_bundle", "patch_bundle", "untracked_file"]
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    relative_path: str | None = Field(default=None, min_length=1, max_length=4096)
+    file_ref_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class WorkspaceSnapshotTransferSpecIn(WorkGraphStrictModel):
+    capture_id: str = Field(min_length=1, max_length=128)
+    kind: Literal["commit_bundle", "patch_bundle", "untracked_file"]
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    relative_path: str | None = Field(default=None, min_length=1, max_length=4096)
+    file_ref_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class WorkspaceSnapshotTransferAllocateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    source_workspace_binding_id: str = Field(min_length=1, max_length=64)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    source_execution_link_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    objects: list[WorkspaceSnapshotTransferSpecIn] = Field(
+        min_length=1, max_length=4096
+    )
+
+
+class WorkspaceSnapshotRegisterIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    repository_ref_id: str = Field(min_length=1, max_length=64)
+    source_workspace_binding_id: str = Field(min_length=1, max_length=64)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    source_execution_link_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    base_commit: str = Field(min_length=40, max_length=64)
+    head_commit: str = Field(min_length=40, max_length=64)
+    objects: list[WorkspaceSnapshotObjectIn] = Field(min_length=1, max_length=4096)
+
+
+class WorkspaceSnapshotObservationIn(WorkGraphStrictModel):
+    object_id: str = Field(min_length=1, max_length=128)
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+    complete: bool
+
+
+class WorkspaceSnapshotAcknowledgeIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    snapshot_id: str = Field(min_length=1, max_length=64)
+    handoff_id: str = Field(min_length=1, max_length=64)
+    receiver_workspace_binding_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    observed_manifest_sha256: str = Field(min_length=64, max_length=64)
+    receiver_base_commit: str = Field(min_length=40, max_length=64)
+    observations: list[WorkspaceSnapshotObservationIn] = Field(
+        min_length=1, max_length=4096
+    )
+
+
+class WorkProjectCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=240)
+    description_markdown: str = Field(default="", max_length=64 * 1024)
+
+
+class WorkTaskCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=64)
+    expected_version: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=240)
+    brief_markdown: str = Field(min_length=1, max_length=64 * 1024)
+    acceptance_criteria: list[str] = Field(min_length=1, max_length=64)
+
+
+class WorkProjectUpdateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    name: str = Field(min_length=1, max_length=240)
+    description_markdown: str = Field(default="", max_length=64 * 1024)
+
+
+class WorkVersionMutationIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+
+
+class WorkExecutionBindIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(min_length=1, max_length=64)
+    step_id: str = Field(min_length=1, max_length=64)
+    expected_step_version: int = Field(ge=1)
+    attempt_number: int = Field(ge=1)
+    execution_id: str | None = Field(default=None, min_length=1, max_length=64)
+    job_id: str | None = Field(default=None, min_length=1, max_length=64)
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    runtime_generation: int | None = Field(default=None, ge=1)
+    link_reason: str = Field(min_length=1, max_length=120)
+
+
+class WorkAdoptionStartIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    source_task_ids: list[str] = Field(min_length=1, max_length=1000)
+
+
+class WorkAdoptionBatchIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1)
+    batch_size: int = Field(ge=1, le=1000)
+
+
+class WorkStepTransitionIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    execution_id: str = Field(min_length=1, max_length=64)
+    expected_step_version: int = Field(ge=1)
+    state: Literal["queued", "running", "blocked", "succeeded", "failed", "cancelled"]
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    runtime_generation: int | None = Field(default=None, ge=1)
+
+
+class WorkCheckpointCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(min_length=1, max_length=64)
+    step_id: str = Field(min_length=1, max_length=64)
+    expected_task_version: int = Field(ge=1)
+    expected_run_version: int = Field(ge=1)
+    expected_step_version: int = Field(ge=1)
+    predecessor_checkpoint_id: str | None = Field(default=None, min_length=1, max_length=64)
+    execution_link_id: str = Field(min_length=1, max_length=64)
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    runtime_generation: int | None = Field(default=None, ge=1)
+    summary_markdown: str = Field(default="", max_length=48 * 1024)
+    state: dict[str, Any]
+    payload_schema: str = Field(min_length=1, max_length=120)
+
+
+class WorkHandoffCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(min_length=1, max_length=64)
+    step_id: str = Field(min_length=1, max_length=64)
+    expected_task_version: int = Field(ge=1)
+    expected_run_version: int = Field(ge=1)
+    expected_step_version: int = Field(ge=1)
+    source_checkpoint_id: str = Field(min_length=1, max_length=64)
+    execution_link_id: str = Field(min_length=1, max_length=64)
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    runtime_generation: int | None = Field(default=None, ge=1)
+    objective_markdown: str = Field(min_length=1, max_length=64 * 1024)
+    constraints: dict[str, Any] = Field(default_factory=dict)
+    acceptance_criteria: list[Any] = Field(default_factory=list, max_length=256)
+    unresolved_risks: list[Any] = Field(default_factory=list, max_length=256)
+    artifact_refs: list[str] = Field(default_factory=list, max_length=256)
+    checkpoint_refs: list[str] = Field(min_length=1, max_length=256)
+    workspace_context: dict[str, Any] = Field(default_factory=dict)
+    requested_role: str = Field(min_length=1, max_length=120)
+    authority_policy: dict[str, Any] = Field(default_factory=dict)
+    required_capabilities: list[str] = Field(default_factory=list, max_length=256)
+    receiver_worker_selector: str | None = Field(default=None, min_length=1, max_length=160)
+    receiver_provider_selector: str | None = Field(default=None, min_length=1, max_length=64)
+    receiver_runtime_selector: str | None = Field(default=None, min_length=1, max_length=160)
+    envelope_schema: str = Field(min_length=1, max_length=120)
+
+
+class WorkHandoffAcknowledgeIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    observed_envelope_sha256: str = Field(min_length=64, max_length=64)
+    decision: Literal["accepted", "rejected"]
+    reason_classification: str = Field(min_length=1, max_length=120)
+    receiver_runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    receiver_runtime_generation: int | None = Field(default=None, ge=1)
+
+
+class WorkArtifactEvidenceCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    artifact_id: str = Field(min_length=1, max_length=64)
+    run_id: str = Field(min_length=1, max_length=64)
+    step_id: str = Field(min_length=1, max_length=64)
+    checkpoint_id: str | None = Field(default=None, min_length=1, max_length=64)
+    execution_link_id: str = Field(min_length=1, max_length=64)
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    runtime_generation: int | None = Field(default=None, ge=1)
+    content_kind: str = Field(min_length=1, max_length=64)
+    source_kind: str = Field(min_length=1, max_length=64)
+    mime_type: str = Field(min_length=1, max_length=160)
+    byte_size: int = Field(ge=0)
+    sha256: str = Field(min_length=64, max_length=64)
+    criterion_keys: list[str] = Field(default_factory=list, max_length=256)
+
+
+class WorkArtifactVerificationIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    criterion_key: str = Field(min_length=1, max_length=120)
+    predecessor_artifact_verification_id: str | None = Field(
+        default=None, min_length=1, max_length=64
+    )
+    sequence: int = Field(ge=1)
+    decision: Literal["criterion_verified", "rejected"]
+    reason_classification: str = Field(min_length=1, max_length=120)
+
+
+class WorkCompletionProposalIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(min_length=1, max_length=64)
+    expected_task_version: int = Field(ge=1)
+    expected_run_revision: int = Field(ge=1)
+    artifact_evidence_ids: list[str] = Field(min_length=1, max_length=256)
+    note_markdown: str = Field(default="", max_length=20 * 1024)
+
+
+class WorkReviewDecisionIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_task_version: int = Field(ge=1)
+    expected_run_revision: int = Field(ge=1)
+    decision: Literal["accept", "reject"]
+    note_markdown: str = Field(default="", max_length=20 * 1024)
+
+
+class WorkReviewChangesIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_task_version: int = Field(ge=1)
+    expected_run_revision: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=20 * 1024)
+
+
+class WorkExecutionPlanStepIn(WorkGraphStrictModel):
+    key: str = Field(min_length=1, max_length=120)
+    kind: Literal["plan", "research", "implement", "test", "review"]
+    title: str = Field(min_length=1, max_length=240)
+    objective_markdown: str = Field(min_length=1, max_length=64 * 1024)
+    required_capabilities: list[str] = Field(default_factory=list, max_length=128)
+    authority_ceiling: Literal["read_workspace", "write_workspace"]
+    depends_on: list[str] = Field(default_factory=list, max_length=31)
+
+
+class WorkExecutionPlanCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_task_version: int = Field(ge=1)
+    steps: list[WorkExecutionPlanStepIn] = Field(min_length=1, max_length=32)
+
+
+class WorkRunCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    task_head_id: str = Field(min_length=1, max_length=64)
+    expected_task_version: int = Field(ge=1)
+
+
+class WorkStepCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_run_version: int = Field(ge=1)
+    key: str = Field(min_length=1, max_length=120)
+    kind: Literal["plan", "research", "implement", "test", "review", "release", "custom"]
+    custom_subtype: str | None = Field(default=None, min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=240)
+    objective_markdown: str = Field(min_length=1, max_length=64 * 1024)
+    sequence_hint: int = Field(ge=0)
+    required_capabilities: list[str] = Field(default_factory=list, max_length=256)
+    authority_policy: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkStepDependencyCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_run_version: int = Field(ge=1)
+    prerequisite_step_id: str = Field(min_length=1, max_length=64)
+    dependent_step_id: str = Field(min_length=1, max_length=64)
+
+
+class WorkTaskRelationCreateIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_graph_version: int = Field(ge=1)
+    kind: Literal["parent", "blocks", "related"]
+    source_task_head_id: str = Field(min_length=1, max_length=64)
+    target_task_head_id: str = Field(min_length=1, max_length=64)
+
+
+class WorkTaskRelationDeleteIn(WorkGraphStrictModel):
+    mutation_id: str = Field(min_length=1, max_length=128)
+    expected_graph_version: int = Field(ge=1)
+
+
+class RuntimeAdapterIn(RuntimeStrictModel):
+    name: str = Field(min_length=1, max_length=80)
+    version: str = Field(min_length=1, max_length=64)
+
+
+class RuntimePreviousIn(RuntimeStrictModel):
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=64)
+    generation: int | None = Field(default=None, ge=1)
+
+
+class RuntimeOpenIn(RuntimeStrictModel):
+    worker_id: str = Field(min_length=1, max_length=160)
+    producer_epoch: str = Field(min_length=36, max_length=36)
+    provider: str = Field(min_length=1, max_length=32)
+    provider_scope_ref: str = Field(min_length=1, max_length=180)
+    provider_conversation_ref: str = Field(min_length=1, max_length=320)
+    provider_runtime_ref: str | None = Field(default=None, min_length=1, max_length=320)
+    compat_session_id: str = Field(min_length=1, max_length=180)
+    adapter: RuntimeAdapterIn
+    protocol_version: Literal["1"] = "1"
+    mode: Literal["attach", "start", "handoff"]
+    open_idempotency_key: str = Field(min_length=1, max_length=128)
+    previous: RuntimePreviousIn = Field(default_factory=RuntimePreviousIn)
+
+
+class RuntimeEventIn(RuntimeStrictModel):
+    seq: int = Field(ge=1)
+    event_id: str = Field(min_length=1, max_length=128)
+    provider_event_id: str | None = Field(default=None, min_length=1, max_length=320)
+    event_type: str = Field(min_length=1, max_length=120)
+    source: str = Field(min_length=1, max_length=64)
+    payload_schema: str = Field(min_length=1, max_length=120)
+    provider_at: datetime | None = None
+    observed_at: datetime | None = None
+    payload: dict[str, Any]
+
+    @field_validator("provider_at", "observed_at")
+    @classmethod
+    def require_timestamp_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("RUNTIME_TIMESTAMP_TIMEZONE_REQUIRED")
+        return value
+
+
+class RuntimeEventBatchIn(RuntimeStrictModel):
+    batch_id: str = Field(min_length=1, max_length=128)
+    worker_id: str = Field(min_length=1, max_length=160)
+    runtime_id: str = Field(min_length=1, max_length=64)
+    generation: int = Field(ge=1)
+    producer_epoch: str = Field(min_length=36, max_length=36)
+    stream_id: str = Field(min_length=1, max_length=80)
+    first_seq: int = Field(ge=1)
+    last_seq: int = Field(ge=1)
+    events: list[RuntimeEventIn] = Field(min_length=1, max_length=1000)
 
 
 class UserOut(BaseModel):
@@ -249,6 +624,7 @@ class WorkerRuntimeSettingsIn(BaseModel):
 class SettingsOut(BaseModel):
     preferences: UserPreferencesOut
     worker_runtime_defaults: WorkerRuntimeSettingsOut
+    features: dict[str, bool] = Field(default_factory=dict)
     options: dict[str, Any] = Field(default_factory=dict)
     limits: dict[str, Any] = Field(default_factory=dict)
 
@@ -343,6 +719,46 @@ class AgentTimelineItemOut(BaseModel):
     payload: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+
+
+class RuntimeProjectionFieldOut(BaseModel):
+    state: str
+    event_id: str | None = None
+    source: str | None = None
+    observed_at: str | None = None
+    valid_until: str | None = None
+    request_id: str | None = None
+
+
+class RuntimeCapabilityProjectionOut(BaseModel):
+    capability_key: str
+    value: Any = None
+    availability: Literal["known", "unavailable", "unknown"]
+    event_id: str
+    source: str
+    observed_at: str | None = None
+    valid_until: str | None = None
+
+
+class RuntimeProjectionV1Out(BaseModel):
+    protocol_version: Literal["1"] = "1"
+    conversation_id: str
+    runtime_id: str
+    compat_session_id: str
+    provider: str
+    generation: int
+    revision: int
+    control: RuntimeProjectionFieldOut
+    execution: RuntimeProjectionFieldOut
+    attention_kind: RuntimeProjectionFieldOut
+    attention_ack: RuntimeProjectionFieldOut
+    connectivity: RuntimeProjectionFieldOut
+    health: RuntimeProjectionFieldOut
+    capabilities: list[RuntimeCapabilityProjectionOut] = Field(default_factory=list)
+
+
+class RuntimeProjectionEnvelopeOut(BaseModel):
+    projection: RuntimeProjectionV1Out
 
 
 class TimelinePublishIn(BaseModel):
@@ -761,6 +1177,9 @@ class InboxSyncOut(BaseModel):
     cursor: str
     items: list[SessionOut]
     removed_session_ids: list[str] = Field(default_factory=list)
+    # Complete current read scope, independent of the delta cursor or archive tab.
+    # Older clients ignore this additive field; no session content is included.
+    authorized_session_ids: list[str] | None = None
 
 
 class SessionSyncOut(BaseModel):
@@ -770,6 +1189,7 @@ class SessionSyncOut(BaseModel):
     next_after_seq: int = 0
     next_after_cursor: str = ""
     has_more: bool = False
+    timeline_digest: str = ""
 
 
 class PermissionSyncOut(BaseModel):

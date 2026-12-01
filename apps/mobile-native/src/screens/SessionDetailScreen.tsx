@@ -1,8 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   BackHandler,
   FlatList,
   Image,
@@ -34,7 +35,7 @@ import type {
 } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceState } from '../ui/ResourceState';
-import { colors } from '../ui/theme';
+import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { formatLastActivity, parseApiDate, sessionActivityAt, sessionStatusLabel } from './resourcePresentation';
 import {
   buildQuestionResponse,
@@ -276,6 +277,206 @@ function buildControlsPayload(draft: SessionControlsDraft, backend: string): Nat
   return payload;
 }
 
+interface TimelineItemRowProps {
+  item: NativeTimelineItem;
+  sessionId: string;
+  expanded: boolean;
+  toolExpanded: boolean;
+  onOpenMarkdownLink(url: string): void;
+  onOpenAttachment(path: string | null | undefined, url: string | null | undefined): void;
+  onOpenFile?(sessionId: string, path: string): void;
+  onToggleExpand(key: string): void;
+  onToggleToolExpand(key: string): void;
+  onCopyText(text: string): void;
+  onOpenReader(item: NativeTimelineItem): void;
+  onOpenToolReader(output: string): void;
+}
+
+const TimelineItemRow = memo(function TimelineItemRow({
+  item,
+  sessionId,
+  expanded,
+  toolExpanded,
+  onOpenMarkdownLink,
+  onOpenAttachment,
+  onOpenFile,
+  onToggleExpand,
+  onToggleToolExpand,
+  onCopyText,
+  onOpenReader,
+  onOpenToolReader,
+}: TimelineItemRowProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
+  const isTool = item.item_type === 'tool_call';
+  const text = item.text || '';
+  const supportsMarkdown = !isTool && isMarkdownText(text);
+  const canOpenReader = Boolean(text.trim()) && (text.length > 120 || supportsMarkdown);
+  const canExpandInline = !isTool && text.trim().length > 120;
+  const output = isTool ? toolOutput(item) : '';
+  const canOpenToolReader = isTool && output.length > 120;
+  const fileLinks = useMemo(() => (!isTool ? extractLocalPaths(text) : []), [isTool, text]);
+  const persistedAttachments = useMemo(() => timelineAttachments(item), [item]);
+  const inlineMarkdown = canExpandInline && !expanded && text.length > 1_200
+    ? `${text.slice(0, 1_200)}…`
+    : text;
+  const key = itemKey(item);
+  return (
+    <View style={[
+      styles.timelineItem,
+      item.role === 'user' && styles.timelineItemUser,
+      item.item_type === 'error' && styles.timelineItemError,
+    ]}>
+      <View style={styles.timelineMeta}>
+        <Text style={styles.timelineRole}>{timelineLabel(item)}</Text>
+        <Text style={styles.timelineTime}>{timelineTime(item.created_at)}</Text>
+      </View>
+      {isTool ? (
+        <View style={styles.toolCard}>
+          <Text style={styles.toolName}>{item.tool_name || 'tool_call'}</Text>
+          <Text numberOfLines={toolExpanded ? undefined : 2} selectable style={styles.timelineText}>{toolSummary(item)}</Text>
+          {toolExpanded && output ? (
+            <Text selectable style={styles.toolOutput}>{output}</Text>
+          ) : null}
+        </View>
+      ) : supportsMarkdown ? (
+        <RichMarkdown onLinkPress={onOpenMarkdownLink} value={inlineMarkdown || '暂无内容'} />
+      ) : (
+        <Text numberOfLines={canExpandInline && !expanded ? 6 : undefined} selectable style={styles.timelineText}>
+          {text || '暂无内容'}
+        </Text>
+      )}
+      {persistedAttachments.length > 0 ? (
+        <View accessibilityLabel={`附件 ${persistedAttachments.length}`} style={styles.persistedAttachmentGroup}>
+          <Text style={styles.persistedAttachmentTitle}>附件 {persistedAttachments.length}</Text>
+          <View style={styles.persistedAttachmentRow}>
+            {persistedAttachments.map((attachment, index) => (
+              <Pressable
+                accessibilityLabel={`附件 ${attachment.filename}`}
+                accessibilityRole={attachment.path || attachment.url ? 'button' : undefined}
+                disabled={!attachment.path && !attachment.url}
+                key={`${attachment.filename}-${index}`}
+                onPress={() => onOpenAttachment(attachment.path, attachment.url)}
+                style={({ pressed }) => [
+                  styles.persistedAttachmentChip,
+                  pressed && (attachment.path || attachment.url) ? styles.pressed : null,
+                ]}
+              >
+                <Ionicons color={colors.accent} name={attachment.content_type.startsWith('image/') ? 'image-outline' : 'document-text-outline'} size={15} />
+                <View style={styles.persistedAttachmentCopy}>
+                  <Text numberOfLines={1} style={styles.persistedAttachmentName}>{attachment.filename}</Text>
+                  <Text numberOfLines={1} style={styles.persistedAttachmentMeta}>
+                    {[attachment.content_type, attachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')}
+                  </Text>
+                </View>
+                {attachment.path || attachment.url ? (
+                  <Ionicons color={colors.muted} name="chevron-forward" size={14} />
+                ) : null}
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
+      {fileLinks.length > 0 ? (
+        <View style={styles.fileLinkRow}>
+          {fileLinks.slice(0, 3).map((path) => (
+            <Pressable
+              accessibilityLabel={`打开文件 ${path.split('/').pop() || path}`}
+              accessibilityRole="button"
+              key={path}
+              onPress={() => onOpenFile?.(sessionId, path)}
+              style={({ pressed }) => [styles.fileLinkButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={colors.accent} name="document-text-outline" size={15} />
+              <Text numberOfLines={1} style={styles.fileLinkText}>{path.split('/').pop() || path}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+      <View style={styles.timelineActions}>
+        {isTool && output ? (
+          <Pressable
+            accessibilityLabel={toolExpanded ? '收起工具输出' : '查看工具输出'}
+            accessibilityRole="button"
+            onPress={() => onToggleToolExpand(key)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name={toolExpanded ? 'chevron-up-outline' : 'code-slash-outline'} size={15} />
+            <Text style={styles.readerButtonText}>{toolExpanded ? '收起工具输出' : '查看工具输出'}</Text>
+          </Pressable>
+        ) : null}
+        {canOpenToolReader ? (
+          <Pressable
+            accessibilityLabel="全文阅读工具输出"
+            accessibilityRole="button"
+            onPress={() => onOpenToolReader(output)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name="expand-outline" size={15} />
+            <Text style={styles.readerButtonText}>全文阅读</Text>
+          </Pressable>
+        ) : null}
+        {canExpandInline ? (
+          <Pressable
+            accessibilityLabel={expanded ? '收起全文' : '展开全文'}
+            accessibilityRole="button"
+            onPress={() => onToggleExpand(key)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name={expanded ? 'chevron-up-outline' : 'chevron-down-outline'} size={15} />
+            <Text style={styles.readerButtonText}>{expanded ? '收起' : '展开全文'}</Text>
+          </Pressable>
+        ) : null}
+        {!isTool && text.trim() ? (
+          <Pressable
+            accessibilityLabel="复制全文"
+            accessibilityRole="button"
+            onPress={() => onCopyText(text)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name="copy-outline" size={15} />
+            <Text style={styles.readerButtonText}>复制全文</Text>
+          </Pressable>
+        ) : null}
+        {canOpenReader ? (
+          <Pressable
+            accessibilityLabel="全文阅读"
+            accessibilityRole="button"
+            onPress={() => onOpenReader(item)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name="expand-outline" size={15} />
+            <Text style={styles.readerButtonText}>全文阅读</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      {timelineItemStatusLabel(item.status) ? (
+        <View style={styles.timelineFooter}>
+          <Text style={styles.timelineStatus}>{timelineItemStatusLabel(item.status)}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}, (prev, next) => (
+  prev.expanded === next.expanded
+  && prev.toolExpanded === next.toolExpanded
+  && prev.sessionId === next.sessionId
+  && prev.item.session_id === next.item.session_id
+  && prev.item.seq === next.item.seq
+  && prev.item.role === next.item.role
+  && prev.item.text === next.item.text
+  && prev.item.status === next.item.status
+  && prev.item.created_at === next.item.created_at
+  && prev.item.item_type === next.item.item_type
+  && prev.item.tool_name === next.item.tool_name
+  && (
+    prev.item.payload === next.item.payload
+    || JSON.stringify(prev.item.payload ?? null) === JSON.stringify(next.item.payload ?? null)
+  )
+));
+
+const timelineKeyExtractor = (item: NativeTimelineItem) => `${item.session_id}:${item.seq}`;
+
 function PermissionCard({
   permission,
   busy,
@@ -289,6 +490,8 @@ function PermissionCard({
   focused?: boolean;
   onRespond(action: NativePermissionAction, response?: Record<string, unknown>): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const questions = useMemo(() => permissionQuestions(permission), [permission]);
   const choices = useMemo(() => permissionChoices(permission), [permission]);
   const [selected, setSelected] = useState<Record<string, NativePermissionChoice>>({});
@@ -422,7 +625,7 @@ function PermissionCard({
               pressed && styles.pressed,
             ]}
           >
-            {busy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+            {busy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
             <Text style={styles.primaryActionText}>{busy ? '提交中' : '提交选择'}</Text>
           </Pressable>
         </View>
@@ -469,7 +672,7 @@ function PermissionCard({
             onPress={() => onRespond('allow')}
             style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed]}
           >
-            {busy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+            {busy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
             <Text style={styles.primaryActionText}>{busy ? '提交中' : '批准'}</Text>
           </Pressable>
         </View>
@@ -515,6 +718,8 @@ export function SessionDetailScreen({
   focusedPermissionId?: string | null;
   onFocusedPermissionHandled?(permissionId: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [reply, setReply] = useState('');
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<Array<NativePendingImage | NativePendingFile>>([]);
@@ -575,7 +780,7 @@ export function SessionDetailScreen({
       api.getSession(session.session_id),
       api.getSessionTimeline(session.session_id),
       api.listPermissions(session.session_id, 'pending'),
-      api.listJobs(),
+      api.listJobs(session.session_id),
     ]);
     return {
       session: sessionPayload.session,
@@ -694,8 +899,21 @@ export function SessionDetailScreen({
   useEffect(() => {
     const active = ['queued', 'running'].includes(currentSession.status) ||
       (currentJob ? ['queued', 'running'].includes(currentJob.status) : false);
-    const timer = setInterval(() => void resource.reloadSilently(), active ? 3_000 : 15_000);
-    return () => clearInterval(timer);
+    let previousState = AppState.currentState;
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (previousState !== 'active' && nextState === 'active') {
+        void resource.reloadSilently();
+      }
+      previousState = nextState;
+    });
+    const timer = setInterval(() => {
+      if (previousState === 'background' || previousState === 'inactive') return;
+      void resource.reloadSilently();
+    }, active ? 3_000 : 15_000);
+    return () => {
+      clearInterval(timer);
+      subscription?.remove?.();
+    };
   }, [currentJob?.status, currentSession.status, resource.reloadSilently]);
 
   useEffect(() => {
@@ -1153,168 +1371,88 @@ export function SessionDetailScreen({
     }
   }
 
-  function renderTimelineItem(item: NativeTimelineItem) {
-    const isTool = item.item_type === 'tool_call';
-    const text = item.text || '';
-    const supportsMarkdown = !isTool && isMarkdownText(text);
-    const canOpenReader = Boolean(text.trim()) && (text.length > 120 || supportsMarkdown);
-    const canExpandInline = !isTool && text.trim().length > 120;
-    const expanded = expandedItems.has(itemKey(item));
-    const toolExpanded = expandedToolItems.has(itemKey(item));
-    const output = isTool ? toolOutput(item) : '';
-    const canOpenToolReader = isTool && output.length > 120;
-    const fileLinks = !isTool ? extractLocalPaths(text) : [];
-    const persistedAttachments = timelineAttachments(item);
-    const inlineMarkdown = canExpandInline && !expanded && text.length > 1_200
-      ? `${text.slice(0, 1_200)}…`
-      : text;
-    return (
-      <View style={[
-        styles.timelineItem,
-        item.role === 'user' && styles.timelineItemUser,
-        item.item_type === 'error' && styles.timelineItemError,
-      ]}>
-        <View style={styles.timelineMeta}>
-          <Text style={styles.timelineRole}>{timelineLabel(item)}</Text>
-          <Text style={styles.timelineTime}>{timelineTime(item.created_at)}</Text>
-        </View>
-        {isTool ? (
-          <View style={styles.toolCard}>
-            <Text style={styles.toolName}>{item.tool_name || 'tool_call'}</Text>
-            <Text numberOfLines={toolExpanded ? undefined : 2} selectable style={styles.timelineText}>{toolSummary(item)}</Text>
-            {toolExpanded && output ? (
-              <Text selectable style={styles.toolOutput}>{output}</Text>
-            ) : null}
-          </View>
-        ) : supportsMarkdown ? (
-          <RichMarkdown onLinkPress={(url) => void openMarkdownLink(url)} value={inlineMarkdown || '暂无内容'} />
-        ) : (
-          <Text numberOfLines={canExpandInline && !expanded ? 6 : undefined} selectable style={styles.timelineText}>
-            {text || '暂无内容'}
-          </Text>
-        )}
-        {persistedAttachments.length > 0 ? (
-          <View accessibilityLabel={`附件 ${persistedAttachments.length}`} style={styles.persistedAttachmentGroup}>
-            <Text style={styles.persistedAttachmentTitle}>附件 {persistedAttachments.length}</Text>
-            <View style={styles.persistedAttachmentRow}>
-              {persistedAttachments.map((attachment, index) => (
-                <Pressable
-                  accessibilityLabel={`附件 ${attachment.filename}`}
-                  accessibilityRole={attachment.path || attachment.url ? 'button' : undefined}
-                  disabled={!attachment.path && !attachment.url}
-                  key={`${attachment.filename}-${index}`}
-                  onPress={() => void openTimelineAttachment(attachment.path, attachment.url)}
-                  style={({ pressed }) => [
-                    styles.persistedAttachmentChip,
-                    pressed && (attachment.path || attachment.url) ? styles.pressed : null,
-                  ]}
-                >
-                  <Ionicons color={colors.accent} name={attachment.content_type.startsWith('image/') ? 'image-outline' : 'document-text-outline'} size={15} />
-                  <View style={styles.persistedAttachmentCopy}>
-                    <Text numberOfLines={1} style={styles.persistedAttachmentName}>{attachment.filename}</Text>
-                    <Text numberOfLines={1} style={styles.persistedAttachmentMeta}>
-                      {[attachment.content_type, attachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')}
-                    </Text>
-                  </View>
-                  {attachment.path || attachment.url ? (
-                    <Ionicons color={colors.muted} name="chevron-forward" size={14} />
-                  ) : null}
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        ) : null}
-        {fileLinks.length > 0 ? (
-          <View style={styles.fileLinkRow}>
-            {fileLinks.slice(0, 3).map((path) => (
-              <Pressable
-                accessibilityLabel={`打开文件 ${path.split('/').pop() || path}`}
-                accessibilityRole="button"
-                key={path}
-                onPress={() => onOpenFile?.(session.session_id, path)}
-                style={({ pressed }) => [styles.fileLinkButton, pressed && styles.pressed]}
-              >
-                <Ionicons color={colors.accent} name="document-text-outline" size={15} />
-                <Text numberOfLines={1} style={styles.fileLinkText}>{path.split('/').pop() || path}</Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
-        <View style={styles.timelineActions}>
-          {isTool && output ? (
-            <Pressable
-              accessibilityLabel={toolExpanded ? '收起工具输出' : '查看工具输出'}
-              accessibilityRole="button"
-              onPress={() => setExpandedToolItems((current) => {
-                const next = new Set(current);
-                if (toolExpanded) next.delete(itemKey(item));
-                else next.add(itemKey(item));
-                return next;
-              })}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name={toolExpanded ? 'chevron-up-outline' : 'code-slash-outline'} size={15} />
-              <Text style={styles.readerButtonText}>{toolExpanded ? '收起工具输出' : '查看工具输出'}</Text>
-            </Pressable>
-          ) : null}
-          {canOpenToolReader ? (
-            <Pressable
-              accessibilityLabel="全文阅读工具输出"
-              accessibilityRole="button"
-              onPress={() => openToolReader(output)}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name="expand-outline" size={15} />
-              <Text style={styles.readerButtonText}>全文阅读</Text>
-            </Pressable>
-          ) : null}
-          {canExpandInline ? (
-            <Pressable
-              accessibilityLabel={expanded ? '收起全文' : '展开全文'}
-              accessibilityRole="button"
-              onPress={() => setExpandedItems((current) => {
-                const next = new Set(current);
-                if (expanded) next.delete(itemKey(item));
-                else next.add(itemKey(item));
-                return next;
-              })}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name={expanded ? 'chevron-up-outline' : 'chevron-down-outline'} size={15} />
-              <Text style={styles.readerButtonText}>{expanded ? '收起' : '展开全文'}</Text>
-            </Pressable>
-          ) : null}
-          {!isTool && text.trim() ? (
-            <Pressable
-              accessibilityLabel="复制全文"
-              accessibilityRole="button"
-              onPress={() => void copyTimelineText(text)}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name="copy-outline" size={15} />
-              <Text style={styles.readerButtonText}>复制全文</Text>
-            </Pressable>
-          ) : null}
-          {canOpenReader ? (
-            <Pressable
-              accessibilityLabel="全文阅读"
-              accessibilityRole="button"
-              onPress={() => openReader(item)}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name="expand-outline" size={15} />
-              <Text style={styles.readerButtonText}>全文阅读</Text>
-            </Pressable>
-          ) : null}
-        </View>
-        {timelineItemStatusLabel(item.status) ? (
-          <View style={styles.timelineFooter}>
-            <Text style={styles.timelineStatus}>{timelineItemStatusLabel(item.status)}</Text>
-          </View>
-        ) : null}
-      </View>
-    );
-  }
+  const openMarkdownLinkRef = useRef(openMarkdownLink);
+  openMarkdownLinkRef.current = openMarkdownLink;
+  const openTimelineAttachmentRef = useRef(openTimelineAttachment);
+  openTimelineAttachmentRef.current = openTimelineAttachment;
+  const onOpenFileRef = useRef(onOpenFile);
+  onOpenFileRef.current = onOpenFile;
+  const copyTimelineTextRef = useRef(copyTimelineText);
+  copyTimelineTextRef.current = copyTimelineText;
+  const openReaderRef = useRef(openReader);
+  openReaderRef.current = openReader;
+  const openToolReaderRef = useRef(openToolReader);
+  openToolReaderRef.current = openToolReader;
+
+  const stableOpenMarkdownLink = useCallback((url: string) => {
+    void openMarkdownLinkRef.current(url);
+  }, []);
+  const stableOpenAttachment = useCallback((path: string | null | undefined, url: string | null | undefined) => {
+    void openTimelineAttachmentRef.current(path, url);
+  }, []);
+  const stableOpenFile = useCallback((sessionId: string, path: string) => {
+    onOpenFileRef.current?.(sessionId, path);
+  }, []);
+  const stableCopyText = useCallback((text: string) => {
+    void copyTimelineTextRef.current(text);
+  }, []);
+  const stableOpenReader = useCallback((item: NativeTimelineItem) => {
+    openReaderRef.current(item);
+  }, []);
+  const stableOpenToolReader = useCallback((output: string) => {
+    openToolReaderRef.current(output);
+  }, []);
+  const toggleExpandItem = useCallback((key: string) => {
+    setExpandedItems((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+  const toggleExpandToolItem = useCallback((key: string) => {
+    setExpandedToolItems((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const renderTimelineItem = useCallback(
+    ({ item }: { item: NativeTimelineItem }) => {
+      const key = itemKey(item);
+      return (
+        <TimelineItemRow
+          expanded={expandedItems.has(key)}
+          item={item}
+          onCopyText={stableCopyText}
+          onOpenAttachment={stableOpenAttachment}
+          onOpenFile={stableOpenFile}
+          onOpenMarkdownLink={stableOpenMarkdownLink}
+          onOpenReader={stableOpenReader}
+          onOpenToolReader={stableOpenToolReader}
+          onToggleExpand={toggleExpandItem}
+          onToggleToolExpand={toggleExpandToolItem}
+          sessionId={session.session_id}
+          toolExpanded={expandedToolItems.has(key)}
+        />
+      );
+    },
+    [
+      expandedItems,
+      expandedToolItems,
+      session.session_id,
+      stableCopyText,
+      stableOpenAttachment,
+      stableOpenFile,
+      stableOpenMarkdownLink,
+      stableOpenReader,
+      stableOpenToolReader,
+      toggleExpandItem,
+      toggleExpandToolItem,
+    ],
+  );
 
   const detailHeader = data ? (
     <View style={styles.detailHeaderContent}>
@@ -1381,7 +1519,7 @@ export function SessionDetailScreen({
                   onPress={() => void terminateSession()}
                   style={({ pressed }) => [styles.dangerAction, pressed && styles.pressed]}
                 >
-                  {terminating ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                  {terminating ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                   <Text style={styles.dangerActionText}>{terminating ? '终止中' : '确认终止'}</Text>
                 </Pressable>
               </View>
@@ -1494,7 +1632,7 @@ export function SessionDetailScreen({
   ) : null;
 
   return (
-    <SafeAreaView accessibilityLabel="会话详情安全区域" edges={['top', 'bottom']} style={styles.safeArea}>
+    <SafeAreaView accessibilityLabel="会话详情安全区域" edges={['top']} style={styles.safeArea}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 0}
@@ -1559,7 +1697,11 @@ export function SessionDetailScreen({
             accessibilityLabel="会话消息列表"
             contentContainerStyle={styles.timelineList}
             data={visibleTimelineItems}
-            keyExtractor={(item) => `${item.session_id}:${item.seq}`}
+            initialNumToRender={12}
+            keyExtractor={timelineKeyExtractor}
+            maxToRenderPerBatch={8}
+            removeClippedSubviews={Platform.OS === 'android'}
+            windowSize={7}
             ListEmptyComponent={(
               <View style={styles.emptyTimeline}>
                 <Ionicons color={colors.muted} name="chatbubble-ellipses-outline" size={25} />
@@ -1580,8 +1722,8 @@ export function SessionDetailScreen({
                 tintColor={colors.accent}
               />
             )}
-            scrollEventThrottle={16}
-            renderItem={({ item }) => renderTimelineItem(item)}
+            scrollEventThrottle={64}
+            renderItem={renderTimelineItem}
           />
         )}
 
@@ -1592,7 +1734,7 @@ export function SessionDetailScreen({
             onPress={() => scrollToBottom(true)}
             style={({ pressed }) => [styles.scrollToBottomButton, pressed && styles.pressed]}
           >
-            <Ionicons color={colors.surface} name="arrow-down" size={18} />
+            <Ionicons color={colors.onAccent} name="arrow-down" size={18} />
           </Pressable>
         ) : null}
 
@@ -1744,7 +1886,7 @@ export function SessionDetailScreen({
                 <ActivityIndicator color={colors.accent} size="small" />
               ) : (
                 <Ionicons
-                  color={voiceRecorder.isRecording ? colors.surface : colors.accent}
+                  color={voiceRecorder.isRecording ? colors.onAccent : colors.accent}
                   name={voiceRecorder.isRecording ? 'stop' : 'mic-outline'}
                   size={21}
                 />
@@ -1776,9 +1918,9 @@ export function SessionDetailScreen({
               ]}
             >
               {sending ? (
-                <ActivityIndicator color={colors.surface} size="small" />
+                <ActivityIndicator color={colors.onAccent} size="small" />
               ) : (
-                <Ionicons color={colors.surface} name="send" size={20} />
+                <Ionicons color={colors.onAccent} name="send" size={20} />
               )}
             </Pressable>
           </View>
@@ -1969,7 +2111,7 @@ export function SessionDetailScreen({
                         onPress={() => void saveControls()}
                         style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed, controlsBusy && styles.disabled]}
                       >
-                        {controlsBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                        {controlsBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                         <Text style={styles.primaryActionText}>{controlsBusy ? '保存中' : '保存运行控制'}</Text>
                       </Pressable>
                     </View>
@@ -2034,7 +2176,7 @@ export function SessionDetailScreen({
                       onPress={() => void submitSessionAction()}
                       style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed, sessionActionBusy && styles.disabled]}
                     >
-                      {sessionActionBusy ? <ActivityIndicator color={colors.surface} size="small" /> : null}
+                      {sessionActionBusy ? <ActivityIndicator color={colors.onAccent} size="small" /> : null}
                       <Text style={styles.primaryActionText}>{sessionActionBusy ? '提交中' : submitActionText(sessionAction)}</Text>
                     </Pressable>
                   </View>
@@ -2126,6 +2268,8 @@ function SessionActionButton({
   label: string;
   onPress(): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -2151,6 +2295,7 @@ function ControlChoiceGroup({
   selectedValue: string;
   onSelect(value: string): void;
 }) {
+  const styles = useStyles();
   return (
     <View style={styles.controlGroup}>
       <Text style={styles.controlLabel}>{title}</Text>
@@ -2186,6 +2331,7 @@ function ControlChoiceChip({
   onPress(): void;
   selected: boolean;
 }) {
+  const styles = useStyles();
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
@@ -2223,48 +2369,48 @@ function submitActionLabel(action: Exclude<SessionActionKind, null>): string {
   return '确认恢复会话';
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   safeArea: { backgroundColor: colors.canvas, flex: 1 },
   keyboardView: { flex: 1 },
   header: {
     alignItems: 'center',
-    borderBottomColor: colors.border,
+    borderBottomColor: colors.borderSoft,
     borderBottomWidth: 1,
     flexDirection: 'row',
     gap: 10,
-    minHeight: 64,
-    paddingHorizontal: 12,
+    minHeight: 62,
+    paddingHorizontal: 14,
     paddingVertical: 9,
   },
   headerCopy: { flex: 1, gap: 2 },
-  eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800' },
-  headerTitle: { color: colors.text, fontSize: 17, fontWeight: '700' },
+  eyebrow: { color: colors.accent, fontSize: 11.5, fontWeight: '500' },
+  headerTitle: { color: colors.text, fontSize: 17, fontWeight: '600' },
   iconButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 10,
     borderWidth: 1,
-    height: 44,
+    height: 42,
     justifyContent: 'center',
-    width: 44,
+    width: 42,
   },
-  timelineList: { paddingBottom: 12, paddingHorizontal: 14 },
+  timelineList: { paddingBottom: 14, paddingHorizontal: 14 },
   detailHeaderContent: { paddingTop: 14 },
   sessionMeta: {
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 14,
     borderWidth: 1,
     gap: 8,
     padding: 14,
   },
   metaRow: { alignItems: 'center', flexDirection: 'row', gap: 7 },
-  backendBadge: { backgroundColor: colors.surfaceMuted, borderRadius: 4, paddingHorizontal: 8, paddingVertical: 4 },
-  backendText: { color: colors.text, fontSize: 12, fontWeight: '800', textTransform: 'uppercase' },
+  backendBadge: { backgroundColor: colors.surfaceMuted, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  backendText: { color: colors.text, fontSize: 11.5, fontWeight: '500', textTransform: 'uppercase' },
   metaText: { color: colors.muted, flexShrink: 1, fontSize: 12 },
   metaDivider: { color: colors.border, fontSize: 13 },
-  statusText: { color: colors.accent, fontSize: 12, fontWeight: '700' },
+  statusText: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   workspaceText: { color: colors.text, fontSize: 13, lineHeight: 19 },
   activityText: { color: colors.muted, fontSize: 12 },
   terminateArea: { alignItems: 'flex-start', gap: 8, paddingTop: 10 },
@@ -2273,9 +2419,9 @@ const styles = StyleSheet.create({
   sessionActionNotice: { alignItems: 'center', flexDirection: 'row', gap: 7, paddingHorizontal: 4, paddingTop: 10 },
   sessionActionNoticeText: { color: colors.success, fontSize: 13, fontWeight: '700' },
   confirmCard: {
-    backgroundColor: '#FEF3F2',
-    borderColor: '#FECDCA',
-    borderRadius: 7,
+    backgroundColor: colors.dangerSoft,
+    borderColor: colors.dangerSoft,
+    borderRadius: 14,
     borderWidth: 1,
     gap: 7,
     padding: 13,
@@ -2285,18 +2431,18 @@ const styles = StyleSheet.create({
   confirmText: { color: colors.danger, fontSize: 13 },
   confirmActions: { flexDirection: 'row', gap: 9, justifyContent: 'flex-end' },
   sessionActionBackdrop: { backgroundColor: 'rgba(15, 23, 42, 0.48)', flex: 1, justifyContent: 'flex-end' },
-  sessionActionSheet: { backgroundColor: colors.canvas, borderTopLeftRadius: 14, borderTopRightRadius: 14, maxHeight: '80%' },
+  sessionActionSheet: { backgroundColor: colors.canvas, borderTopLeftRadius: 22, borderTopRightRadius: 22, maxHeight: '80%' },
   sessionActionHeader: { alignItems: 'center', borderBottomColor: colors.border, borderBottomWidth: 1, flexDirection: 'row', gap: 12, padding: 16 },
   sessionActionHeaderCopy: { flex: 1, gap: 3 },
-  sessionActionTitle: { color: colors.text, fontSize: 20, fontWeight: '800' },
-  sessionActionError: { backgroundColor: '#FEF3F2', color: colors.danger, fontSize: 13, lineHeight: 19, marginHorizontal: 16, marginTop: 14, padding: 10 },
+  sessionActionTitle: { color: colors.text, fontSize: 20, fontWeight: '600' },
+  sessionActionError: { backgroundColor: colors.dangerSoft, color: colors.danger, fontSize: 13, lineHeight: 19, marginHorizontal: 16, marginTop: 14, padding: 10 },
   sessionActionList: { padding: 16 },
   sessionActionButton: { alignItems: 'center', borderBottomColor: colors.border, borderBottomWidth: 1, flexDirection: 'row', gap: 12, minHeight: 58, paddingHorizontal: 4 },
   sessionActionButtonText: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '700' },
   sessionActionOverview: { gap: 14, paddingBottom: 20 },
   sessionActionForm: { gap: 12, padding: 16 },
   sessionActionHint: { color: colors.muted, fontSize: 13, lineHeight: 19 },
-  sessionActionInput: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 7, borderWidth: 1, color: colors.text, fontSize: 14, minHeight: 44, paddingHorizontal: 12 },
+  sessionActionInput: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 10, borderWidth: 1, color: colors.text, fontSize: 14, minHeight: 44, paddingHorizontal: 12 },
   sessionActionPrompt: { minHeight: 118, paddingTop: 11 },
   sessionActionFooter: { flexDirection: 'row', gap: 10, justifyContent: 'flex-end', paddingTop: 6 },
   controlsSection: { gap: 12, paddingHorizontal: 16 },
@@ -2314,7 +2460,7 @@ const styles = StyleSheet.create({
     minHeight: 34,
     paddingHorizontal: 12,
   },
-  controlChipSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  controlChipSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   controlChipText: { color: colors.text, fontSize: 12, fontWeight: '600' },
   controlChipTextSelected: { color: colors.accent },
   toggleRow: {
@@ -2344,10 +2490,10 @@ const styles = StyleSheet.create({
   },
   toggleBadgeSelected: { backgroundColor: colors.accent, borderColor: colors.accent },
   toggleBadgeText: { color: colors.muted, fontSize: 12, fontWeight: '700' },
-  toggleBadgeTextSelected: { color: colors.surface },
+  toggleBadgeTextSelected: { color: colors.onAccent },
   permissionSection: { gap: 10, paddingTop: 18 },
   sectionHeading: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'space-between', paddingBottom: 9, paddingTop: 18 },
-  sectionTitle: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  sectionTitle: { color: colors.text, fontSize: 15, fontWeight: '600' },
   orderText: { color: colors.muted, fontSize: 11 },
   messageHeadingActions: { alignItems: 'center', flexDirection: 'row', gap: 8 },
   messageSearchButton: {
@@ -2383,11 +2529,11 @@ const styles = StyleSheet.create({
   },
   loadOlderText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
   countBadge: { backgroundColor: colors.surfaceMuted, borderRadius: 10, minWidth: 22, paddingHorizontal: 7, paddingVertical: 3 },
-  countText: { color: colors.accent, fontSize: 11, fontWeight: '800', textAlign: 'center' },
+  countText: { color: colors.accent, fontSize: 11, fontWeight: '600', textAlign: 'center' },
   permissionCard: {
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     gap: 12,
     padding: 14,
@@ -2395,7 +2541,7 @@ const styles = StyleSheet.create({
   permissionHeading: { alignItems: 'flex-start', flexDirection: 'row', gap: 10 },
   permissionIcon: { alignItems: 'center', backgroundColor: colors.surfaceMuted, borderRadius: 6, height: 34, justifyContent: 'center', width: 34 },
   permissionCopy: { flex: 1, gap: 4 },
-  permissionTitle: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  permissionTitle: { color: colors.text, fontSize: 15, fontWeight: '600' },
   permissionDescription: { color: colors.muted, fontSize: 13, lineHeight: 18 },
   question: { gap: 8 },
   questionTitle: { color: colors.text, fontSize: 14, fontWeight: '700' },
@@ -2404,14 +2550,14 @@ const styles = StyleSheet.create({
   choice: {
     alignItems: 'flex-start',
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 10,
     minHeight: 48,
     padding: 11,
   },
-  choiceSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  choiceSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   radio: { alignItems: 'center', borderColor: colors.border, borderRadius: 9, borderWidth: 1, height: 18, justifyContent: 'center', marginTop: 1, width: 18 },
   radioSelected: { borderColor: colors.accent },
   radioDot: { backgroundColor: colors.accent, borderRadius: 4, height: 8, width: 8 },
@@ -2422,7 +2568,7 @@ const styles = StyleSheet.create({
   noteInput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.text,
     fontSize: 13,
@@ -2431,32 +2577,32 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   permissionActions: { flexDirection: 'row', gap: 9, justifyContent: 'flex-end' },
-  primaryAction: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 7, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
-  primaryActionText: { color: colors.surface, fontSize: 13, fontWeight: '800' },
-  secondaryAction: { alignItems: 'center', borderColor: colors.border, borderRadius: 7, borderWidth: 1, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
+  primaryAction: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 10, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
+  primaryActionText: { color: colors.onAccent, fontSize: 13, fontWeight: '600' },
+  secondaryAction: { alignItems: 'center', borderColor: colors.border, borderRadius: 10, borderWidth: 1, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
   secondaryActionText: { color: colors.text, fontSize: 13, fontWeight: '700' },
-  dangerAction: { alignItems: 'center', backgroundColor: colors.danger, borderRadius: 7, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
-  dangerActionText: { color: colors.surface, fontSize: 13, fontWeight: '800' },
+  dangerAction: { alignItems: 'center', backgroundColor: colors.danger, borderRadius: 10, flexDirection: 'row', gap: 7, justifyContent: 'center', minHeight: 44, paddingHorizontal: 15 },
+  dangerActionText: { color: colors.onAccent, fontSize: 13, fontWeight: '600' },
   choiceActionList: { gap: 8 },
-  choiceAction: { borderColor: colors.accent, borderRadius: 7, borderWidth: 1, gap: 3, justifyContent: 'center', minHeight: 48, paddingHorizontal: 12, paddingVertical: 9 },
-  choiceActionText: { color: colors.accent, fontSize: 13, fontWeight: '800' },
+  choiceAction: { borderColor: colors.accent, borderRadius: 10, borderWidth: 1, gap: 3, justifyContent: 'center', minHeight: 48, paddingHorizontal: 12, paddingVertical: 9 },
+  choiceActionText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   choiceActionDescription: { color: colors.muted, fontSize: 12 },
   inlineError: { color: colors.danger, fontSize: 12, lineHeight: 18 },
   timelineItem: {
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 14,
     borderWidth: 1,
-    gap: 7,
-    marginBottom: 9,
-    padding: 13,
+    gap: 8,
+    marginBottom: 10,
+    padding: 14,
   },
-  timelineItemUser: { backgroundColor: '#EEF6FF', borderColor: '#BFDBFE' },
-  timelineItemError: { backgroundColor: '#FEF3F2', borderColor: '#FECDCA' },
+  timelineItemUser: { backgroundColor: colors.accentSoft, borderColor: colors.borderSoft },
+  timelineItemError: { backgroundColor: colors.dangerSoft, borderColor: colors.dangerSoft },
   timelineMeta: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
-  timelineRole: { color: colors.text, fontSize: 12, fontWeight: '800' },
-  timelineTime: { color: colors.muted, fontSize: 11 },
-  timelineText: { color: colors.text, fontSize: 14, lineHeight: 21 },
+  timelineRole: { color: colors.text, fontSize: 12.5, fontWeight: '600' },
+  timelineTime: { color: colors.muted, fontSize: 11.5 },
+  timelineText: { color: colors.text, fontSize: 14.5, lineHeight: 22 },
   timelineStatus: { color: colors.muted, fontSize: 11 },
   timelineActions: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   timelineFooter: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', minHeight: 20 },
@@ -2477,11 +2623,11 @@ const styles = StyleSheet.create({
     width: 44,
   },
   toolCard: { gap: 6 },
-  toolName: { color: colors.accent, fontSize: 12, fontWeight: '800' },
+  toolName: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   toolOutput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     color: colors.muted,
     fontFamily: 'monospace',
@@ -2509,7 +2655,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 7,
@@ -2554,7 +2700,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 7,
@@ -2578,7 +2724,7 @@ const styles = StyleSheet.create({
     minHeight: 28,
     paddingHorizontal: 2,
   },
-  composerOptionsText: { color: colors.accent, fontSize: 12, fontWeight: '800' },
+  composerOptionsText: { color: colors.accent, fontSize: 12, fontWeight: '600' },
   composerOptionsMeta: { color: colors.muted, fontSize: 11 },
   modeRow: { flexDirection: 'row', gap: 7, paddingRight: 12 },
   modeButton: {
@@ -2591,25 +2737,25 @@ const styles = StyleSheet.create({
     minHeight: 32,
     paddingHorizontal: 12,
   },
-  modeButtonSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
-  modeButtonText: { color: colors.text, fontSize: 12, fontWeight: '700' },
-  modeButtonTextSelected: { color: colors.accent },
+  modeButtonSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+  modeButtonText: { color: colors.text, fontSize: 12, fontWeight: '500' },
+  modeButtonTextSelected: { color: colors.accent, fontWeight: '600' },
   quickReplyButton: {
     alignItems: 'center',
     backgroundColor: colors.canvas,
-    borderColor: colors.border,
+    borderColor: colors.borderSoft,
     borderRadius: 999,
     borderWidth: 1,
     justifyContent: 'center',
     minHeight: 32,
     paddingHorizontal: 11,
   },
-  quickReplyText: { color: colors.text, fontSize: 12, fontWeight: '600' },
-  composerRow: { alignItems: 'flex-end', flexDirection: 'row', gap: 7 },
+  quickReplyText: { color: colors.text, fontSize: 12, fontWeight: '500' },
+  composerRow: { alignItems: 'flex-end', flexDirection: 'row', gap: 8 },
   attachButton: {
     alignItems: 'center',
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 12,
     borderWidth: 1,
     height: 44,
     justifyContent: 'center',
@@ -2619,7 +2765,7 @@ const styles = StyleSheet.create({
   replyInput: {
     backgroundColor: colors.canvas,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 14,
     borderWidth: 1,
     color: colors.text,
     flex: 1,
@@ -2630,7 +2776,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
-  sendButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 7, height: 44, justifyContent: 'center', width: 44 },
+  sendButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 10, height: 44, justifyContent: 'center', width: 44 },
   sendState: { color: colors.accent, fontSize: 12, fontWeight: '700' },
   sendStateError: { color: colors.danger },
   sendStateSuccess: { color: colors.success },
@@ -2651,12 +2797,12 @@ const styles = StyleSheet.create({
     padding: 16,
     width: '100%',
   },
-  attachmentPickerTitle: { color: colors.text, fontSize: 18, fontWeight: '800' },
+  attachmentPickerTitle: { color: colors.text, fontSize: 18, fontWeight: '600' },
   attachmentPickerHint: { color: colors.muted, fontSize: 12, lineHeight: 18, marginBottom: 3 },
   attachmentPickerAction: {
     alignItems: 'center',
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 11,
@@ -2665,7 +2811,7 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
   },
   attachmentPickerCopy: { flex: 1, gap: 2 },
-  attachmentPickerActionTitle: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  attachmentPickerActionTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
   attachmentPickerActionHint: { color: colors.muted, fontSize: 12, lineHeight: 17 },
   readerBackdrop: {
     backgroundColor: 'rgba(11, 18, 32, 0.42)',
@@ -2683,7 +2829,7 @@ const styles = StyleSheet.create({
   },
   readerHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
   readerHeaderActions: { alignItems: 'center', flexDirection: 'row', gap: 6 },
-  readerTitle: { color: colors.text, fontSize: 20, fontWeight: '800' },
+  readerTitle: { color: colors.text, fontSize: 20, fontWeight: '600' },
   readerTabs: { flexDirection: 'row', gap: 8, paddingBottom: 12, paddingTop: 14 },
   readerTab: {
     alignItems: 'center',
@@ -2694,11 +2840,11 @@ const styles = StyleSheet.create({
     minHeight: 38,
     paddingHorizontal: 16,
   },
-  readerTabSelected: { backgroundColor: '#EEF6FF', borderColor: colors.accent },
+  readerTabSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   readerTabText: { color: colors.text, fontSize: 13, fontWeight: '700' },
   readerTabTextSelected: { color: colors.accent },
   readerScroll: { paddingBottom: 28 },
   readerBody: { color: colors.text, fontSize: 15, lineHeight: 24 },
   pressed: { opacity: 0.68 },
   disabled: { opacity: 0.45 },
-});
+}));

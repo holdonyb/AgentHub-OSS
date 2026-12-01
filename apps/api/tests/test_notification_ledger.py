@@ -311,6 +311,13 @@ def test_notification_delivery_state_is_isolated_per_recipient(client: TestClien
         worker_id = worker["worker"]["worker_id"]
         worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
         _create_session(client, owner_headers, worker_id, "recipient-isolation-session")
+        grant = client.post(
+            f"/api/resource-access/v1/workers/{worker_id}/grants", headers=owner_headers,
+            json={"mutation_id": "grant-recipient-viewer", "expected_version": 0,
+                  "user_id": accepted.json()["user"]["id"], "state": "active",
+                  "capabilities": ["worker.read", "session.read"]},
+        )
+        assert grant.status_code == 200, grant.text
         requested = client.post(
             "/api/internal/permissions/requested",
             headers=worker_headers,

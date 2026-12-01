@@ -1,4 +1,5 @@
-import { createAgentHubClient, type FetchLike } from '@agenthub/client-core';
+import { AgentHubApiError, createAgentHubClient, type FetchLike } from '@agenthub/client-core';
+import type { ObjectiveHandoff, ObjectiveHandoffWork } from '@agenthub/protocol';
 
 export interface NativeUser {
   id: string;
@@ -413,6 +414,7 @@ export interface NativeWorkerRuntimeDefaults {
 }
 
 export interface NativeSettings {
+  features?: { organization_enabled?: boolean };
   preferences: NativeUserPreferences;
   worker_runtime_defaults: NativeWorkerRuntimeDefaults;
   options: Record<string, unknown>;
@@ -519,7 +521,74 @@ export interface NativeListPayload<T> {
   items: T[];
 }
 
+export interface NativeTeamObjective {
+  id: string;
+  title: string;
+  description: string;
+  criteria: string[];
+  state: string;
+}
+
+export interface NativeTeamObjectiveDetail extends NativeTeamObjective {
+  content_version: number;
+  handoff?: ObjectiveHandoff;
+  work: ObjectiveHandoffWork[];
+}
+
+export interface NativeTeamResponsibility {
+  id: string;
+  title: string;
+  description: string;
+  state: string;
+  version: number;
+  assignments: { id: string; user_id: string; state: string; checkpoint: string }[];
+}
+
+export interface NativeTeamOverview {
+  settings: { purpose: string; state: string };
+  objectives: NativeTeamObjective[];
+  responsibilities: NativeTeamResponsibility[];
+  members: { user_id: string; label: string; role: string }[];
+}
+
+export interface NativeSharedSession {
+  id: string;
+  kind: 'native' | 'assistant';
+  title: string;
+  shared: boolean;
+  automatic?: boolean;
+}
+
+export interface NativeSharedSessions {
+  enabled: boolean;
+  sessions: NativeSharedSession[];
+}
+
+export interface NativeSharedSessionItem {
+  seq: number;
+  role?: string | null;
+  item_type: string;
+  text: string;
+  answer?: string;
+  tool_name?: string | null;
+  error?: string;
+  payload?: unknown;
+  tools?: unknown;
+}
+
+export interface NativeSharedSessionPage {
+  items: NativeSharedSessionItem[];
+  next_after: number;
+  has_more: boolean;
+}
+
 export interface MobileApi {
+  getTeamOverview(signal?: AbortSignal): Promise<NativeTeamOverview>;
+  getTeamObjective(objectiveId: string, signal?: AbortSignal): Promise<NativeTeamObjectiveDetail>;
+  getTeamEvidence(taskId: string, evidenceId: string, signal?: AbortSignal): Promise<{ content_markdown: string }>;
+  getTeamSessions(objectiveId: string, signal?: AbortSignal): Promise<NativeSharedSessions>;
+  getTeamSessionPage(objectiveId: string, session: NativeSharedSession, after?: number, signal?: AbortSignal): Promise<NativeSharedSessionPage>;
+  acceptTeamAssignment(assignmentId: string, payload: { expected_version: number; request_key: string }, csrfToken: string): Promise<unknown>;
   login(email: string, password: string): Promise<NativeAuthPayload>;
   me(): Promise<NativeAuthPayload>;
   logout(csrfToken: string, deviceId?: string): Promise<{ ok: boolean }>;
@@ -535,7 +604,7 @@ export interface MobileApi {
     sessionId?: string,
     status?: NativePermission['status'],
   ): Promise<NativeListPayload<NativePermission>>;
-  listJobs(): Promise<NativeListPayload<NativeJob>>;
+  listJobs(sessionId?: string): Promise<NativeListPayload<NativeJob>>;
   getJob(jobId: string): Promise<{ job: NativeJob }>;
   listNotifications(): Promise<NativeListPayload<NativeNotificationRecord>>;
   markNotificationDelivered(
@@ -711,15 +780,66 @@ export interface MobileApi {
   getLatestRelease(): Promise<NativeReleaseMetadata>;
 }
 
-export function createMobileApi(baseUrl: string, fetcher?: FetchLike): MobileApi {
-  const client = createAgentHubClient({ baseUrl, fetcher });
+export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpaceId?: string | null): MobileApi {
+  // Undefined is the legacy server contract; null explicitly has no accessible Space.
+  let spaceId = initialSpaceId;
+  const fetchTransport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
+  const transport: FetchLike = async (input, init) => {
+    try {
+      return await fetchTransport(input, init);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      throw new Error('无法连接服务器，请检查网络或服务器地址后重试。');
+    }
+  };
+  const client = createAgentHubClient({ baseUrl, fetcher: (input, init) => {
+    const path = new URL(String(input), baseUrl).pathname;
+    const accountAction = path === '/api/auth/login' || path === '/api/auth/logout';
+    if (!accountAction && path !== '/api/auth/me' && spaceId === null) {
+      return Promise.reject(new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
+        message: '当前没有可访问的空间。请在网页端创建或加入空间后重新登录。' }));
+    }
+    if (accountAction || !spaceId) return transport(input, init);
+    const headers = new Headers(init?.headers);
+    headers.set('X-AgentHub-Space', spaceId);
+    return transport(input, { ...init, headers });
+  } });
+  const bindAuth = (auth: NativeAuthPayload): NativeAuthPayload => {
+    if (auth.space === null) {
+      spaceId = null;
+      throw new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
+        message: '当前没有可访问的空间。请在网页端创建或加入空间后重新登录。' });
+    }
+    if (spaceId && auth.space?.space_id !== spaceId) {
+      spaceId = null;
+      throw new AgentHubApiError({ status: 409, code: 'SPACE_MISMATCH',
+        message: '当前空间已发生变化。请重新登录并确认访问范围。' });
+    }
+    if (auth.space === undefined) return auth;
+    spaceId = auth.space.space_id;
+    const role = auth.space.role;
+    return { ...auth, user: { ...auth.user, role: role === 'owner' || role === 'admin' || role === 'operator' ? role : 'viewer' } };
+  };
   const sessionPath = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessionId)}`;
   const absoluteServerUrl = (path: string) => new URL(path, `${new URL(baseUrl).origin}/`).toString();
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
-    login: (email, password) =>
-      client.post<NativeAuthPayload>('/api/auth/login', { email, password }),
-    me: () => client.get<NativeAuthPayload>('/api/auth/me'),
+    getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),
+    getTeamObjective: (objectiveId, signal) => client.get<NativeTeamObjectiveDetail>(
+      `/api/organization/objectives/${encodeURIComponent(objectiveId)}`, { signal }),
+    getTeamEvidence: (taskId, evidenceId, signal) => client.get<{ content_markdown: string }>(
+      `/api/work-graph/v2/tasks/${encodeURIComponent(taskId)}/evidence/${encodeURIComponent(evidenceId)}/content`, { signal }),
+    getTeamSessions: (objectiveId, signal) => client.get<NativeSharedSessions>(
+      `/api/organization/objectives/${encodeURIComponent(objectiveId)}/sessions`, { signal }),
+    getTeamSessionPage: (objectiveId, session, after = -1, signal) => client.get<NativeSharedSessionPage>(
+      `/api/organization/objectives/${encodeURIComponent(objectiveId)}/sessions/${encodeURIComponent(session.kind)}/${encodeURIComponent(session.id)}?after=${after}&limit=50`, { signal }),
+    acceptTeamAssignment: (assignmentId, payload, csrfToken) => client.post<unknown>(
+      `/api/organization/assignments/${encodeURIComponent(assignmentId)}/accept`, payload, { csrfToken }),
+    login: async (email, password) => {
+      spaceId = undefined;
+      return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
+    },
+    me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),
     logout: (csrfToken, deviceId) =>
       client.post<{ ok: boolean }>(
         '/api/auth/logout',
@@ -752,7 +872,10 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike): MobileApi
       client.get<NativeListPayload<NativePermission>>(
         `/api/permissions?status=${encodeURIComponent(status)}${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`,
       ),
-    listJobs: () => client.get<NativeListPayload<NativeJob>>('/api/jobs?limit=200'),
+    listJobs: (sessionId) =>
+      client.get<NativeListPayload<NativeJob>>(
+        `/api/jobs?limit=200${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`,
+      ),
     getJob: (jobId) => client.get<{ job: NativeJob }>(`/api/jobs/${encodeURIComponent(jobId)}`),
     listNotifications: () =>
       client.get<NativeListPayload<NativeNotificationRecord>>('/api/notifications?limit=200'),

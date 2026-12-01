@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgentHubApiError } from '@agenthub/client-core';
 
 export interface AsyncResourceState<T> {
   data: T | null;
@@ -45,6 +46,7 @@ export function failResourceLoad<T>(
 ): AsyncResourceState<T> {
   return {
     ...state,
+    data: error instanceof AgentHubApiError && [401, 403, 404, 410].includes(error.status) ? null : state.data,
     error: error instanceof Error ? error.message : '请求失败，请稍后重试',
     loading: false,
     refreshing: false,

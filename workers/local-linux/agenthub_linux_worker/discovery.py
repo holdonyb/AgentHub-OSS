@@ -22,6 +22,7 @@ def discover_capabilities() -> dict[str, bool]:
         "opencode": shutil.which("opencode") is not None,
         "tmux": shutil.which("tmux") is not None,
         "file_transfer_v2": True,
+        "workspace_snapshot_v1": True,
     }
 
 

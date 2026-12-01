@@ -5,6 +5,71 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from conftest import auth_headers, bootstrap_owner, create_worker, login
+from app.models import Job
+from app.core.json import dumps_json
+from app.core.resource_access import capture_snapshot_job_authorization, load_delegated_actor
+from tests.test_agent_pool_api import _seed_leasable_step, _lease_payload
+
+
+def test_snapshot_jobs_retry_after_ack_loss_before_terminal_failure(
+    client: TestClient,
+) -> None:
+    from app.models import WorkExecutionLink
+    owner = bootstrap_owner(client)
+    space_id, user_id = owner["space"]["space_id"], owner["user"]["id"]
+    _seed_leasable_step(client, space_id, user_id)
+    client.app.state.settings.orchestration_v1_api_enabled = True
+    client.app.state.settings.orchestration_v1_writes_enabled = True
+    source = client.post("/api/orchestration/v1/work-steps/wst-lease-api/leases",
+                         headers=auth_headers(owner), json=_lease_payload())
+    assert source.status_code == 200, source.text
+    worker_headers = {"Authorization": "Bearer lease-api-worker-token"}
+    with client.app.state.SessionLocal() as db:
+        source_job = db.query(Job).filter(Job.job_id == source.json()["job_id"]).one()
+        source_job.status = "succeeded"
+        link = db.query(WorkExecutionLink).filter(WorkExecutionLink.job_id == source_job.job_id).one()
+        job = Job(
+                job_id="job-snapshot-retry",
+                space_id=space_id,
+                kind="workspace_snapshot_prepare",
+                worker_id="worker-lease-api",
+                workspace_root="/work/agenthub",
+                status="queued",
+                payload_json=dumps_json({"handoff_id": "who-retry", "project_id": "wpr-lease-api",
+                                         "source_execution_link_id": link.execution_link_id}),
+                created_by="worker-lease-api",
+            )
+        db.add(job)
+        db.flush()
+        capture_snapshot_job_authorization(db, load_delegated_actor(db, space_id, user_id), job.job_id)
+        db.commit()
+
+    for attempt in range(1, 6):
+        claimed = client.post(
+            "/api/internal/jobs/claim",
+            headers=worker_headers,
+            json={"worker_id": "worker-lease-api"},
+        )
+        assert claimed.status_code == 200, claimed.text
+        assert claimed.json()["job"]["job_id"] == "job-snapshot-retry"
+        failed = client.post(
+            "/api/internal/jobs/job-snapshot-retry/fail",
+            headers=worker_headers,
+            json={
+                "worker_id": "worker-lease-api",
+                "error_text": "simulated lost acknowledgement",
+            },
+        )
+        assert failed.status_code == 200, failed.text
+        expected_status = "queued" if attempt < 5 else "failed"
+        assert failed.json()["job"]["status"] == expected_status
+
+    empty = client.post(
+        "/api/internal/jobs/claim",
+        headers=worker_headers,
+        json={"worker_id": "worker-lease-api"},
+    )
+    assert empty.status_code == 204, empty.text
 
 
 def test_discovered_timeline_is_queryable_and_updates_session_tail(client: TestClient) -> None:

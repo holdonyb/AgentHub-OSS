@@ -15,6 +15,20 @@ import agenthub_worker.runtime as runtime_module
 import agenthub_worker.discovery as discovery_module
 from agenthub_worker.providers import AgentProvider
 from agenthub_worker.runtime import WorkerRuntime
+from agenthub_worker.runtime_events import RuntimeOutboxFull
+
+
+def _event(event_id: str) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "provider_event_id": f"provider-{event_id}",
+        "event_type": "execution.changed",
+        "source": "provider_structured",
+        "payload_schema": "execution.changed.v1",
+        "provider_at": None,
+        "observed_at": "2026-08-12T01:00:00Z",
+        "payload": {"execution": "running"},
+    }
 
 
 class FakeClient:
@@ -68,7 +82,50 @@ def test_worker_runtime_keeps_enough_timeline_for_mobile_review() -> None:
     assert runtime_module.MAX_RUNTIME_TIMELINE_ITEMS >= 300
 
 
-def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("status", [409, 422])
+def test_preparation_terminal_rejection_does_not_report_failure_twice(monkeypatch, capsys, background, status):
+    import httpx
+    job = {"job_id": "prep-rejected", "kind": "workspace_prepare", "payload": {}}
+    class RejectedClient(FakeClient):
+        def complete_job(self, job_id, result_text):
+            response = httpx.Response(status, request=httpx.Request("POST", "https://synthetic.invalid/complete"),
+                json={"detail": {"code": "WORKSPACE_REPOSITORY_MISMATCH", "job_id": job_id,
+                                 "job_terminal_status": "failed"}})
+            response.raise_for_status()
+    client = RejectedClient(jobs=[job])
+    runtime = WorkerRuntime(client, "test-worker", [Path(".")], lambda: {}, lambda roots: [])
+    monkeypatch.setattr(runtime_module, "execute_job", lambda *args, **kwargs: "synthetic observation")
+    try:
+        if background:
+            runtime._run_job_and_report(job)
+        else:
+            runtime._drain_jobs()
+        assert client.failed == client.completed == []
+        assert "failed to report" not in capsys.readouterr().err
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("kind,status,detail", [
+    ("session_input", 409, {"job_id": "prep-rejected", "job_terminal_status": "failed"}),
+    ("workspace_prepare", 409, {"job_id": "different", "job_terminal_status": "failed"}),
+    ("workspace_prepare", 409, {"code": "JOB_STATE_INVALID"}),
+    ("workspace_prepare", 403, {"job_id": "prep-rejected", "job_terminal_status": "failed"}),
+    ("workspace_prepare", 500, {"job_id": "prep-rejected", "job_terminal_status": "failed"}),
+])
+def test_completion_errors_without_exact_terminal_receipt_remain_errors(kind, status, detail):
+    import httpx
+    response = httpx.Response(status, request=httpx.Request("POST", "https://synthetic.invalid/complete"),
+                              json={"detail": detail})
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        response.raise_for_status()
+    assert not runtime_module._preparation_rejection_was_recorded(
+        {"kind": kind, "job_id": "prep-rejected"}, error.value)
+
+
+def test_worker_runtime_heartbeats_and_publishes_discovered_sessions(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: True)
     client = FakeClient()
     runtime = WorkerRuntime(
         client=client,
@@ -93,13 +150,173 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions() -> None:
             "status": "online",
             "reachable_backends": ["codex"],
             "workspace_roots": ["E:/work"],
-            "capabilities": {"codex": True, "claude": False},
+            "capabilities": {"codex": True, "claude": False, "assistant_inference_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True},
             "active_job_ids": [],
         }
     ]
     assert client.published_sessions[0][0]["worker_id"] == "test-worker"
     assert client.published_providers[0][0]["backend"] == "codex"
     assert client.published_providers[0][0]["status"] == "ready"
+
+
+def test_worker_advertises_runtime_events_flat_capability_and_requires_server_opt_in(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: True)
+    client = FakeClient(
+        heartbeat_worker={"worker_id": "test-worker"},
+    )
+    runtime = WorkerRuntime(
+        client=client,
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+    )
+
+    runtime.heartbeat_once()
+
+    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "assistant_inference_v1": True, "runtime_events_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True}
+    assert client.heartbeats[-1]["reachable_backends"] == ["codex"]
+    assert runtime.runtime_fabric_enabled is False
+    runtime.shutdown()
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_work_capability_advertisement_requires_local_containment(monkeypatch, supported):
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: supported)
+    client = FakeClient()
+    runtime = WorkerRuntime(client=client, worker_id="test-worker", workspace_roots=[],
+        discover_capabilities=lambda: {"codex": True, "work_execution_process_containment_v1": True},
+        discover_sessions=lambda roots: [])
+    try:
+        runtime.heartbeat_once()
+        capabilities = client.heartbeats[-1]["capabilities"]
+        assert capabilities["codex"] is True
+        for name in ("workspace_controls", "cancellation", "lease_watchdog", "preparation", "process_containment"):
+            assert capabilities[f"work_execution_{name}_v1"] is supported
+    finally:
+        runtime.shutdown()
+
+
+def test_containment_failure_cancels_local_attempts_and_immediately_heartbeats(monkeypatch):
+    from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
+    monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: False)
+    def unavailable(*args, **kwargs):
+        raise WorkContainmentUnavailable("synthetic guardian failure")
+    monkeypatch.setattr(runtime_module, "execute_job", unavailable)
+    client = FakeClient()
+    runtime = WorkerRuntime(client=client, worker_id="test-worker", workspace_roots=[],
+        discover_capabilities=lambda: {"codex": True}, discover_sessions=lambda roots: [])
+    other_attempt = threading.Event()
+    runtime._work_cancellations["other-active-attempt"] = other_attempt
+    try:
+        with pytest.raises(WorkContainmentUnavailable):
+            runtime._execute_scoped_job({"job_id": "faulted", "kind": "session_input"})
+        assert other_attempt.is_set()
+        assert client.heartbeats[-1]["capabilities"]["work_execution_process_containment_v1"] is False
+    finally:
+        runtime.shutdown()
+
+
+def test_worker_applies_only_explicit_enabled_runtime_fabric_advertisement(tmp_path: Path) -> None:
+    class RuntimeServerClient(FakeClient):
+        def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.heartbeats.append(payload)
+            return {
+                "worker": {"worker_id": "test-worker"},
+                "runtime_fabric": {
+                    "enabled": True,
+                    "protocol_version": "1",
+                    "supported_payload_schemas": ["execution.changed.v1"],
+                    "limits": {
+                        "max_events_per_batch": 25,
+                        "max_event_bytes": 4096,
+                        "max_batch_bytes": 8192,
+                        "max_pending_events": 8,
+                        "max_pending_bytes": 16384,
+                    },
+                    "ttl_seconds": {"structured_state": 120, "capability": 600},
+                },
+            }
+
+    runtime = WorkerRuntime(
+        client=RuntimeServerClient(),
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+    )
+
+    runtime.heartbeat_once()
+
+    assert runtime.runtime_fabric_enabled is True
+    assert runtime.runtime_fabric_settings["limits"]["max_events_per_batch"] == 25
+    runtime.shutdown()
+
+
+def test_runtime_endpoint_404_suppresses_reprobe_across_heartbeats(tmp_path: Path) -> None:
+    class RuntimeServerClient(FakeClient):
+        def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.heartbeats.append(payload)
+            return {
+                "worker": {"worker_id": "test-worker"},
+                "runtime_fabric": {
+                    "enabled": True,
+                    "protocol_version": "1",
+                    "supported_payload_schemas": ["execution.changed.v1"],
+                    "limits": {
+                        "max_events_per_batch": 25,
+                        "max_event_bytes": 4096,
+                        "max_batch_bytes": 8192,
+                        "max_pending_events": 8,
+                        "max_pending_bytes": 16384,
+                    },
+                    "ttl_seconds": {"structured_state": 120, "capability": 600},
+                },
+            }
+
+    runtime = WorkerRuntime(
+        client=RuntimeServerClient(),
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+    )
+    runtime.heartbeat_once()
+    assert runtime.runtime_fabric_enabled is True
+
+    runtime.handle_runtime_transport_failure(404)
+    runtime.heartbeat_once()
+
+    assert runtime.runtime_fabric_enabled is False
+    runtime.shutdown()
+
+
+def test_degraded_outbox_surfaces_degraded_worker_health(tmp_path: Path) -> None:
+    client = FakeClient()
+    runtime = WorkerRuntime(
+        client=client,
+        worker_id="test-worker",
+        workspace_roots=[Path("C:/Work")],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=tmp_path / "runtime-events",
+        runtime_outbox_bounds={"max_events": 1, "max_disk_bytes": 4096, "max_event_bytes": 2048},
+    )
+    assert runtime.runtime_event_outbox is not None
+    runtime.runtime_event_outbox.enqueue("conversation-1", "provider-events", _event("event-1"))
+    with pytest.raises(RuntimeOutboxFull):
+        runtime.runtime_event_outbox.enqueue("conversation-1", "provider-events", _event("event-2"))
+
+    runtime.heartbeat_once()
+
+    assert client.heartbeats[-1]["status"] == "degraded"
+    assert client.heartbeats[-1]["capabilities"]["runtime_events_v1"] is True
+    runtime.shutdown()
 
 
 def test_worker_runtime_marks_discovery_publication_after_summary_and_timeline_succeed() -> None:

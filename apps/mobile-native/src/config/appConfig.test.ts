@@ -1,4 +1,5 @@
 import appConfig from '../../app.json';
+import packageConfig from '../../package.json';
 import { buildAppConfig } from '../../app.config';
 
 const { readFileSync } = jest.requireActual('fs') as {
@@ -27,7 +28,7 @@ describe('Expo native identifiers', () => {
 
   it('keeps release metadata inside the Expo configuration object', () => {
     expect(appConfig).not.toHaveProperty('version');
-    expect(appConfig.expo.version).toBe('1.0.10');
+    expect(appConfig.expo.version).toBe(packageConfig.version);
   });
 
   it('limits the iOS insecure transport exception to Tailscale DNS', () => {

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.resource_access import revalidate_job_authorization
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.audit import write_event
@@ -136,6 +138,7 @@ def resolve_worker_secrets(payload: SecretResolveIn, db: DbSession, actor: Actor
         raise HTTPException(status_code=404, detail={"message": "Job not found", "code": "JOB_NOT_FOUND"})
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Secrets can only be resolved for running jobs", "code": "JOB_NOT_RUNNING"})
+    revalidate_job_authorization(db, job)
     allowed_names, allowed_environment, allowed_namespace = _job_secret_controls(job)
     if not names.issubset(allowed_names):
         raise HTTPException(status_code=403, detail={"message": "Secret name is not referenced by this job", "code": "SECRET_REF_NOT_ALLOWED"})

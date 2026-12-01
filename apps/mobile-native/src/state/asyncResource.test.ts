@@ -1,3 +1,4 @@
+import { AgentHubApiError } from '@agenthub/client-core';
 import {
   beginResourceLoad,
   createResourceState,
@@ -49,5 +50,17 @@ describe('async resource state', () => {
 
   it('uses a stable fallback for non-Error failures', () => {
     expect(failResourceLoad(createResourceState(), null).error).toBe('请求失败，请稍后重试');
+  });
+
+  it.each([401, 403, 404, 410])('removes cached private content after HTTP %i', (status) => {
+    const ready = finishResourceLoad(createResourceState<string[]>(), ['private session history']);
+    const denied = new AgentHubApiError({ status, message: 'Resource unavailable' });
+
+    expect(failResourceLoad(beginResourceLoad(ready), denied)).toEqual({
+      data: null,
+      error: 'Resource unavailable',
+      loading: false,
+      refreshing: false,
+    });
   });
 });

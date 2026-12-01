@@ -16,6 +16,7 @@ from typing import Any
 
 from agenthub_protocol.models import AgentTimelineItem, SessionSnapshot
 from agenthub_worker.paths import infer_claude_workspace_root_from_runtime_ref, normalize_workspace_root, project_name_from_root
+from agenthub_worker.session_titles import native_session_title, native_title_text
 
 
 GENERIC_TITLES = {"codex session", "claude session", "kimi session", "opencode session", "session"}
@@ -25,7 +26,7 @@ DEFAULT_DISCOVERY_HEAD_BYTES = 131_072
 DEFAULT_DISCOVERY_TAIL_BYTES = 786_432
 DEFAULT_DISCOVERY_CURSOR_TTL_SECONDS = 300
 DEFAULT_DISCOVERY_PUBLICATION_RECONCILE_SECONDS = 3600
-DISCOVERY_CACHE_VERSION = 2
+DISCOVERY_CACHE_VERSION = 3
 WINDOWS_ACL_REQUIRED = os.name == "nt"
 DISCOVERY_PRUNED_DIRS = {
     ".git",
@@ -1450,7 +1451,7 @@ def _cached_session_snapshot(
     parser: Any,
     stat: Any | None = None,
 ) -> SessionSnapshot:
-    stat = stat or path.stat()
+    stat = stat or (_publication_source(backend, path)[1] if backend in {"codex", "claude"} else path.stat())
     cached = _get_snapshot_cache().load(path, backend, stat)
     if cached is not None and not _cached_running_status_is_stale(cached):
         return cached
@@ -1536,6 +1537,17 @@ def _combined_cache_stat(paths: list[Path]) -> _CacheStat:
 
 
 def _publication_source(backend: str, path: Path) -> tuple[Path, Any]:
+    if backend in {"codex", "claude"}:
+        stat = path.stat()
+        session_id = _codex_session_id_from_path(path) if backend == "codex" else path.stem
+        title, source = native_session_title(path, backend, session_id)
+        if not title:
+            return path, stat
+        # Only this session's saved name affects its cache/publication marker.
+        # Unrelated DB writes must not force all transcripts to be reparsed.
+        marker = f"{stat.st_mtime_ns}|{title}|{source}".encode("utf-8")
+        signature = int.from_bytes(hashlib.sha256(marker).digest()[:8], "big") & ((1 << 63) - 1)
+        return path, _CacheStat(st_size=stat.st_size, st_mtime=stat.st_mtime, st_mtime_ns=signature)
     if backend != "kimi":
         return path, path.stat()
     session_dir = path if path.is_dir() else path.parent
@@ -2227,7 +2239,13 @@ def _parse_codex_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSnap
         fallback_mtime=fallback_mtime,
         metadata={"source": "codex_jsonl", "path": str(path), "explicit_title": explicit_title},
     )
-    if explicit_title and not _is_uuidish(explicit_title):
+    saved_title, title_source = native_session_title(path, "codex", session_id)
+    if saved_title and (title_source != "codex_db_title" or not explicit_title):
+        explicit_title = saved_title
+        snapshot.metadata["explicit_title"] = explicit_title
+        snapshot.metadata["title_source"] = title_source
+    explicit_title = native_title_text(explicit_title, session_id)
+    if explicit_title:
         snapshot.heuristic_title = explicit_title
         snapshot.display_title = explicit_title
         snapshot.title = explicit_title
@@ -2246,18 +2264,23 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
     inferred_workspace_root = _infer_claude_workspace_root_from_path(path)
     messages: list[dict[str, Any]] = []
     explicit_title = ""
+    title_records: list[dict[str, Any]] = []
     hidden_tool_call_ids: set[str] = set()
     for row in rows:
         timestamp = _timestamp(row.get("timestamp"), fallback_mtime)
+        row_type = row.get("type")
+        if row_type in {"custom-title", "ai-title"}:
+            title_records.append(row)
+            continue
         candidate_session_id = str(row.get("sessionId") or row.get("session_id") or "").strip()
         if candidate_session_id:
             session_id = candidate_session_id
         candidate_workspace_root = str(row.get("cwd") or row.get("workspace_root") or "").strip()
         if candidate_workspace_root and not workspace_root:
             workspace_root = candidate_workspace_root
-        if row.get("summary"):
-            explicit_title = str(row["summary"])
-        row_type = row.get("type")
+        if row_type == "summary":
+            title_records.append(row)
+            continue
         if row_type in {"assistant", "user"}:
             message_payload = row.get("message") if isinstance(row.get("message"), dict) else {}
             role = str(message_payload.get("role") or row_type)
@@ -2308,6 +2331,26 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
         if normalized_workspace_root.casefold().startswith(inferred_prefix):
             workspace_root = inferred_workspace_root
     workspace_root = workspace_root or inferred_workspace_root or str(path.parent)
+    saved_title, title_source = native_session_title(path, "claude", session_id)
+    log_titles: dict[str, str] = {}
+    for row in title_records:
+        if row.get("sessionId") and row["sessionId"] != session_id:
+            continue
+        field = {"custom-title": "customTitle", "ai-title": "aiTitle", "summary": "summary"}[row["type"]]
+        if isinstance(row.get(field), str):
+            log_titles[field] = row[field].strip()
+    for title, source in (
+        (log_titles.get("customTitle", ""), "claude_custom_title"),
+        (saved_title if title_source == "claude_index_customTitle" else "", title_source),
+        (log_titles.get("aiTitle", ""), "claude_ai_title"),
+        (saved_title if title_source == "claude_index_aiTitle" else "", title_source),
+        (log_titles.get("summary", ""), "claude_summary"),
+        (saved_title, title_source),
+    ):
+        title = native_title_text(title, session_id)
+        if title:
+            explicit_title, title_source = title, source
+            break
     snapshot = _snapshot(
         session_id=session_id,
         backend="claude",
@@ -2315,9 +2358,9 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
         runtime_session_ref=str(path),
         messages=messages,
         fallback_mtime=fallback_mtime,
-        metadata={"source": "claude_jsonl", "path": str(path), "explicit_title": explicit_title},
+        metadata={"source": "claude_jsonl", "path": str(path), "explicit_title": explicit_title, "title_source": title_source},
     )
-    if explicit_title and not _is_uuidish(explicit_title):
+    if explicit_title:
         snapshot.heuristic_title = explicit_title
         snapshot.display_title = explicit_title
         snapshot.title = explicit_title

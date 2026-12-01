@@ -149,7 +149,14 @@ def _persist_notification_records(
     if payload is None:
         return
     memberships = db.query(SpaceMembership).filter(SpaceMembership.space_id == space_id).all()
+    from app.core.resource_access import load_delegated_actor, require_session_access
+    from fastapi import HTTPException
     for membership in memberships:
+        try:
+            recipient = load_delegated_actor(db, space_id, membership.user_id)
+            require_session_access(db, recipient, str(payload["session_id"] or ""))
+        except HTTPException:
+            continue
         existing = (
             db.query(NotificationRecord)
             .filter(
@@ -193,6 +200,91 @@ def _persist_notification_records(
                     push_device_id=device.id,
                 )
             )
+
+
+def emit_organization_notifications(
+    db: Session,
+    *,
+    space_id: str | None,
+    source_type: str,
+    source_id: str,
+    transition_key: str,
+    notification_type: str,
+    title: str,
+    body: str,
+    severity: str = "info",
+    recipient_user_ids: list[str] | None = None,
+    exclude_user_id: str | None = None,
+    enqueue_push: bool = True,
+) -> int:
+    if not space_id or source_type not in {"organization_objective", "organization_responsibility"}:
+        return 0
+    query = db.query(SpaceMembership).filter(SpaceMembership.space_id == space_id)
+    if recipient_user_ids is not None:
+        unique_ids = sorted(set(recipient_user_ids))
+        if not unique_ids:
+            return 0
+        query = query.filter(SpaceMembership.user_id.in_(unique_ids))
+    memberships = query.all()
+    from fastapi import HTTPException
+    from app.core.resource_access import load_delegated_actor, require_source_access
+
+    safe_title = _notification_summary(title, "组织协作动态", limit=NOTIFICATION_TITLE_LIMIT)
+    safe_body = _notification_summary(body, "请打开组织协作查看最新状态。", limit=NOTIFICATION_BODY_LIMIT)
+    created = 0
+    for membership in memberships:
+        if exclude_user_id and membership.user_id == exclude_user_id:
+            continue
+        try:
+            recipient = load_delegated_actor(db, space_id, membership.user_id)
+            require_source_access(db, recipient, source_type, source_id, organization_enabled=True)
+        except HTTPException:
+            continue
+        existing = (
+            db.query(NotificationRecord)
+            .filter(
+                NotificationRecord.space_id == space_id,
+                NotificationRecord.recipient_user_id == membership.user_id,
+                NotificationRecord.transition_key == transition_key,
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            continue
+        record = NotificationRecord(
+            space_id=space_id,
+            recipient_user_id=membership.user_id,
+            transition_key=transition_key,
+            notification_type=notification_type,
+            source_type=source_type,
+            source_id=source_id,
+            session_id=None,
+            title=safe_title,
+            body=safe_body,
+            severity=severity,
+        )
+        db.add(record)
+        created += 1
+        if not enqueue_push:
+            continue
+        db.flush([record])
+        devices = (
+            db.query(PushDevice)
+            .filter(
+                PushDevice.space_id == space_id,
+                PushDevice.user_id == membership.user_id,
+                PushDevice.enabled.is_(True),
+            )
+            .all()
+        )
+        for device in devices:
+            db.add(
+                NotificationDelivery(
+                    notification_record_id=record.id,
+                    push_device_id=device.id,
+                )
+            )
+    return created
 
 
 def acknowledge_source_notifications(

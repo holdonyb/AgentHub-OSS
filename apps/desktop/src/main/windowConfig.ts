@@ -41,13 +41,15 @@ export function isTrustedConsoleNavigation(targetUrl: string, consoleUrl: string
 export function createWindowOptions({
   kind,
   preloadPath,
+  darkMode = false,
 }: {
   kind: 'main' | 'island' | 'setup';
   preloadPath: string;
+  darkMode?: boolean;
 }): BrowserWindowConstructorOptions {
   const common: BrowserWindowConstructorOptions = {
     show: false,
-    backgroundColor: '#f5f7fa',
+    backgroundColor: darkMode ? '#10151d' : '#f5f7fa',
     autoHideMenuBar: true,
     webPreferences: {
       preload: preloadPath,

@@ -5,7 +5,9 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -21,6 +23,7 @@ for extra_path in (
 
 from agenthub_linux_worker.discovery import discover_capabilities, discover_sessions
 from agenthub_worker.client import AgentHubClient
+from agenthub_worker.codex_app_server import resolve_codex_executable
 from agenthub_worker.codex_maintenance import promote_exec_sessions_for_desktop
 from agenthub_worker.discovery import mark_session_publications, rebuild_recent_session_index
 from agenthub_worker.paths import default_agent_session_roots
@@ -93,6 +96,20 @@ def _generate_worker_token() -> str:
     return f"ahw_{secrets.token_hex(24)}"
 
 
+def _check_codex_read_only_sandbox() -> None:
+    try:
+        executable = resolve_codex_executable()
+        # Codex refuses to place its sandbox helper aliases under /tmp.
+        with TemporaryDirectory(prefix=".agenthub-sandbox-check-", dir=Path.home()) as directory:
+            subprocess.run(
+                [executable, "-c", 'sandbox_mode="read-only"', "sandbox", "--", "/bin/true"],
+                env={**os.environ, "CODEX_HOME": directory}, cwd=directory, check=True, timeout=15,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise SystemExit("Codex read-only sandbox unavailable in this environment. Inference worker was not started.") from None
+
+
 def _run_maintenance(args: argparse.Namespace) -> int:
     if args.maintenance_command == "rebuild-discovery-index":
         print(json.dumps(rebuild_recent_session_index(_session_roots()), ensure_ascii=False, indent=2))
@@ -111,15 +128,31 @@ def _run_maintenance(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_inference_only_backend(cli_value: str | None, environ: dict[str, str] | os._Environ[str] | None = None) -> str | None:
+    env = os.environ if environ is None else environ
+    if cli_value is not None:
+        raw = cli_value.strip()
+    elif "AGENTHUB_INFERENCE_ONLY_BACKEND" in env:
+        raw = env["AGENTHUB_INFERENCE_ONLY_BACKEND"].strip()
+    else:
+        return None
+    if raw not in {"codex", "claude"}:
+        raise SystemExit("AGENTHUB_INFERENCE_ONLY_BACKEND must be 'codex' or 'claude'")
+    return raw
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AgentHub Linux worker")
     parser.add_argument("--api-url", default=os.getenv("AGENTHUB_API_URL", "http://127.0.0.1:43080"))
     parser.add_argument("--connection-mode", default=os.getenv("AGENTHUB_CONNECTION_MODE", "private"))
     parser.add_argument("--worker-id", default=os.getenv("AGENTHUB_WORKER_ID", socket.gethostname()))
+    parser.add_argument("--machine-name", default=os.getenv("AGENTHUB_MACHINE_NAME"))
     parser.add_argument("--worker-token")
     parser.add_argument("--worker-token-path")
     parser.add_argument("--worker-registration-token", default=os.getenv("AGENTHUB_WORKER_REGISTRATION_TOKEN"))
     parser.add_argument("--enrollment-token", default=os.getenv("AGENTHUB_ENROLLMENT_TOKEN"))
+    parser.add_argument("--enrollment-token-file", default=os.getenv("AGENTHUB_ENROLLMENT_TOKEN_FILE"))
+    parser.add_argument("--inference-only-backend", default=None)
     parser.add_argument("--workspace-root", action="append", dest="workspace_roots")
     parser.add_argument("--interval-seconds", type=int, default=int(os.getenv("AGENTHUB_WORKER_INTERVAL_SECONDS", "30")))
     parser.add_argument(
@@ -148,15 +181,30 @@ def main() -> None:
     args = parser.parse_args()
     if args.maintenance_command:
         raise SystemExit(_run_maintenance(args))
-    workspace_roots = _workspace_roots(args.workspace_roots)
+    inference_backend = _resolve_inference_only_backend(args.inference_only_backend)
+    machine_name = (args.machine_name or "").strip() or (args.worker_id if inference_backend else socket.gethostname())
+    workspace_roots = [] if inference_backend else _workspace_roots(args.workspace_roots)
     capabilities = discover_capabilities()
-    reachable_backends = [name for name, available in capabilities.items() if available]
+    if inference_backend:
+        capabilities = {inference_backend: capabilities.get(inference_backend, False),
+                        "assistant_inference_v1": True, "assistant_inference_only_v1": True}
+        if not capabilities[inference_backend]:
+            raise SystemExit("Install the CLI configured for this inference worker")
+    if inference_backend == "codex":
+        _check_codex_read_only_sandbox()
+    reachable_backends = [inference_backend] if inference_backend else [
+        name for name, available in capabilities.items() if available
+    ]
     worker_token_path_arg = args.worker_token_path if _argv_has_flag("--worker-token-path") else None
     token_path = _worker_token_path(args.worker_id, worker_token_path_arg)
     cli_worker_token = args.worker_token if _argv_has_flag("--worker-token") else None
     env_worker_token = os.getenv("AGENTHUB_WORKER_TOKEN", "").strip() or None
     # Cached or explicit tokens must win before any inherited process-level token.
     worker_token = cli_worker_token or _load_worker_token(token_path)
+    if not worker_token and args.enrollment_token_file:
+        args.enrollment_token = _load_worker_token(Path(args.enrollment_token_file))
+        if not args.enrollment_token:
+            raise SystemExit("The enrollment token file is unavailable or empty")
     if not worker_token and not (args.enrollment_token or args.worker_registration_token):
         worker_token = env_worker_token
     if not worker_token:
@@ -164,7 +212,7 @@ def main() -> None:
         bootstrap_token = _generate_worker_token()
         registration_payload = {
             "worker_id": args.worker_id,
-            "machine_name": socket.gethostname(),
+            "machine_name": machine_name,
             "os": "linux",
             "connection_mode": args.connection_mode,
             "transport_state": "polling",
@@ -198,7 +246,7 @@ def main() -> None:
         client=client,
         worker_id=args.worker_id,
         workspace_roots=workspace_roots,
-        session_roots=_session_roots(),
+        session_roots=[] if inference_backend else _session_roots(),
         discover_capabilities=discover_capabilities,
         discover_sessions=discover_worker_sessions,
         mark_sessions_published=mark_session_publications,
@@ -206,6 +254,8 @@ def main() -> None:
         max_concurrent_jobs=args.max_concurrent_jobs,
         job_poll_interval_seconds=args.job_poll_interval_seconds,
         heartbeat_interval_seconds=args.heartbeat_interval_seconds,
+        runtime_event_state_dir=None if inference_backend else token_path.parent / f"{token_path.stem}.runtime-events-v1",
+        inference_only_backend=inference_backend,
     )
     if args.once:
         runtime.run_once()

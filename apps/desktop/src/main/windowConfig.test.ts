@@ -60,5 +60,13 @@ describe('AgentHub desktop window config', () => {
     expect(options.title).toBe('AgentHub Setup');
     expect(options.width).toBeGreaterThanOrEqual(500);
     expect(options.height).toBeGreaterThanOrEqual(400);
+    expect(options.backgroundColor).toBe('#f5f7fa');
+  });
+
+  it('uses a dark initial surface color when darkMode is enabled to prevent startup flash', () => {
+    const options = createWindowOptions({ kind: 'main', preloadPath: 'preload.cjs', darkMode: true });
+
+    expect(options.show).toBe(false);
+    expect(options.backgroundColor).toBe('#10151d');
   });
 });

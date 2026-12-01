@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from app.core.resource_access import capture_job_authorization, require_worker_access, visible_worker_ids
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.json import dumps_json, loads_json
 from app.models import Job, ProviderSnapshot, Worker, utcnow
 from app.routers.internal import _assert_worker_binding
+from app.routers.internal import _runtime_limits
+from app.runtime_compat import RuntimeCompatibilityService, run_shadow_operation
 from app.schemas import ProviderSnapshotsIn
 from app.services import provider_snapshot_out, job_out
 
@@ -21,7 +25,7 @@ def list_provider_snapshots(
 ):
     rows = (
         db.query(ProviderSnapshot)
-        .filter(ProviderSnapshot.space_id == actor.space_id)
+        .filter(ProviderSnapshot.space_id == actor.space_id, ProviderSnapshot.worker_id.in_(visible_worker_ids(db, actor)))
         .order_by(ProviderSnapshot.worker_id.asc(), ProviderSnapshot.backend.asc())
         .all()
     )
@@ -48,6 +52,7 @@ def _require_provider_worker_backend(db: DbSession, space_id: str | None, worker
 
 
 def _create_provider_job(action: str, worker_id: str, backend: str, db: DbSession, actor: Actor) -> dict[str, object]:
+    require_worker_access(db, actor, worker_id, "worker.manage")
     backend_name = backend.strip().lower()
     _require_provider_worker_backend(db, actor.space_id, worker_id, backend_name)
     job = Job(
@@ -61,6 +66,7 @@ def _create_provider_job(action: str, worker_id: str, backend: str, db: DbSessio
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     write_event(
         db,
         space_id=actor.space_id,
@@ -98,6 +104,7 @@ def logout_provider(
 @router.post("/api/internal/providers/snapshot")
 def publish_provider_snapshots(
     payload: ProviderSnapshotsIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -132,5 +139,16 @@ def publish_provider_snapshots(
         snapshot.fetched_at = item.fetched_at or now
         snapshot.updated_at = now
         saved.append(snapshot)
+    run_shadow_operation(
+        db,
+        enabled=request.app.state.settings.runtime_fabric_shadow_enabled,
+        space_id=worker.space_id,
+        worker_id=worker.worker_id,
+        operation="provider_snapshot",
+        callback=lambda: RuntimeCompatibilityService(
+            db,
+            limits=_runtime_limits(request),
+        ).observe_provider_snapshots(worker, payload.providers),
+    )
     db.commit()
     return {"items": [provider_snapshot_out(item) for item in saved]}

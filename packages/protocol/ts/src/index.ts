@@ -84,6 +84,42 @@ export interface AgentSession {
   updated_at?: string;
 }
 
+export interface RuntimeProjectionField {
+  state: string;
+  event_id?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+  request_id?: string | null;
+}
+
+export interface RuntimeCapabilityProjection {
+  capability_key: string;
+  value?: unknown;
+  availability: 'known' | 'unavailable' | 'unknown';
+  event_id?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+}
+
+export interface RuntimeProjectionV1 {
+  protocol_version: '1';
+  conversation_id: string;
+  runtime_id: string;
+  compat_session_id: string;
+  provider: string;
+  generation: number;
+  revision: number;
+  control: RuntimeProjectionField;
+  execution: RuntimeProjectionField;
+  attention_kind: RuntimeProjectionField;
+  attention_ack: RuntimeProjectionField;
+  connectivity: RuntimeProjectionField;
+  health: RuntimeProjectionField;
+  capabilities: RuntimeCapabilityProjection[];
+}
+
 export interface AgentTimelineItem {
   session_id: string;
   seq: number;
@@ -290,4 +326,588 @@ export interface AgentArtifact {
   created_by: 'agent' | 'human' | 'system';
   created_at: string;
   version: number;
+}
+
+export type WorkLifecycleState = 'active' | 'archived';
+export type WorkExecutionState =
+  | 'not_started' | 'queued' | 'running' | 'blocked'
+  | 'succeeded' | 'failed' | 'cancelled';
+export type WorkReviewState =
+  | 'not_requested' | 'pending' | 'changes_requested' | 'accepted' | 'rejected';
+export type WorkAttentionState =
+  | 'none' | 'blocked' | 'approval_required' | 'review_required';
+export type WorkRelationKind = 'parent' | 'blocks' | 'related';
+export type WorkRunState = 'draft' | 'active' | 'succeeded' | 'failed' | 'cancelled' | 'superseded';
+export type WorkStepKind = 'plan' | 'research' | 'implement' | 'test' | 'review' | 'release' | 'custom';
+
+export interface WorkGraphVersionedRef { id: string; version: number }
+
+export interface RepositoryRefV2 {
+  repository_ref_id: string;
+  project_id: string;
+  remote_fingerprint: string;
+  base_commit: string;
+  version: number;
+}
+
+export interface WorkspaceBindingV2 {
+  workspace_binding_id: string;
+  project_id: string;
+  repository_ref_id: string;
+  worker_id: string;
+  remote_fingerprint: string;
+  observed_base_commit: string;
+  state: 'active' | 'disabled';
+  version: number;
+}
+
+export interface FileRefV2 {
+  file_ref_id: string;
+  project_id: string;
+  repository_ref_id: string;
+  workspace_binding_id: string;
+  worker_id: string;
+  relative_path: string;
+  captured_base_commit: string;
+  sha256: string;
+  byte_size: number;
+  producer_kind: 'worker_capture' | 'attempt' | 'transfer';
+  producer_id: string;
+  version: number;
+}
+
+export type WorkspaceSnapshotObjectKind =
+  | 'commit_bundle' | 'patch_bundle' | 'untracked_file';
+
+export interface WorkspaceSnapshotObjectV1 {
+  object_id: string;
+  kind: WorkspaceSnapshotObjectKind;
+  sha256: string;
+  size_bytes: number;
+  relative_path?: string;
+  file_ref_id?: string;
+}
+
+export interface WorkspaceSnapshotManifestV1 {
+  schema: 'workspace-snapshot.v1';
+  repository_ref_id: string;
+  remote_fingerprint: string;
+  base_commit: string;
+  head_commit: string;
+  source_execution_link_id: string;
+  objects: WorkspaceSnapshotObjectV1[];
+  total_size_bytes: number;
+}
+
+export interface WorkspaceSnapshotV2 {
+  snapshot_id: string;
+  project_id: string;
+  repository_ref_id: string;
+  source_worker_id: string;
+  source_execution_link_id: string;
+  handoff_id: string;
+  base_commit: string;
+  head_commit: string;
+  manifest_sha256: string;
+  object_count: number;
+  total_size_bytes: number;
+  version: number;
+}
+
+export interface WorkspaceSnapshotReceiptV2 {
+  workspace_snapshot_receipt_id: string;
+  snapshot_id: string;
+  handoff_id: string;
+  receiver_worker_id: string;
+  observed_manifest_sha256: string;
+  receiver_base_commit: string;
+  decision: 'accepted' | 'rejected';
+  reason_classification: string;
+}
+
+export interface WorkspaceSnapshotPullObjectV1 {
+  object_id: string;
+  sha256: string;
+  size_bytes: number;
+  download_url: string;
+  expires_at: number;
+}
+
+export interface WorkspaceSnapshotPullV1 {
+  schema: 'workspace-graph.workspace-snapshot-pull.v1';
+  snapshot_id: string;
+  manifest_version: number;
+  canonical_manifest_json: string;
+  manifest_sha256: string;
+  objects: WorkspaceSnapshotPullObjectV1[];
+}
+
+export interface WorkProjectV2 {
+  project_id: string;
+  name: string;
+  description_markdown: string;
+  version: number;
+  graph_version: number;
+  archived: boolean;
+}
+
+export interface WorkTaskCreateV2 {
+  mutation_id: string;
+  project_id: string;
+  /** The selected project's graph_version. Creation never starts execution. */
+  expected_version: number;
+  title: string;
+  brief_markdown: string;
+  acceptance_criteria: string[];
+}
+
+export interface WorkTaskCreatedV2 {
+  schema: 'work-graph.task-created.v2';
+  task_head_id: string;
+  task_id: string;
+  task_revision_id: string;
+  version: number;
+  graph_version: number;
+}
+
+export interface WorkExecutionPlanStepV2 {
+  key: string;
+  kind: 'plan' | 'research' | 'implement' | 'test' | 'review';
+  title: string;
+  objective_markdown: string;
+  required_capabilities: string[];
+  authority_ceiling: 'read_workspace' | 'write_workspace';
+  depends_on: string[];
+}
+
+export interface WorkExecutionPlanCreateV2 {
+  mutation_id: string;
+  expected_task_version: number;
+  /** Saves and activates the graph; scheduling remains a separate action. */
+  steps: WorkExecutionPlanStepV2[];
+}
+
+export interface WorkRunMutationResultV2 {
+  schema: 'work-graph.run.v2';
+  run_id: string;
+  version: number;
+  topology_revision: number;
+  state: WorkRunState;
+  revision: number;
+  predecessor_run_id: string | null;
+  step_id: string | null;
+  dependency_id: string | null;
+}
+
+export interface WorkTaskHeadV2 {
+  task_head_id: string;
+  task_id: string;
+  project_id: string;
+  version: number;
+  projection_revision: number;
+  lifecycle_state: WorkLifecycleState;
+  execution_state: WorkExecutionState;
+  review_state: WorkReviewState;
+  attention_state: WorkAttentionState;
+  current_run_id: string | null;
+  title: string;
+}
+
+export type WorkInboxLens = 'my_work' | 'needs_attention' | 'needs_review' | 'team_queue';
+
+export interface WorkInboxItemV2 extends WorkTaskHeadV2 {
+  project_name: string;
+  brief_markdown: string;
+  updated_at: string;
+}
+
+export interface WorkInboxV2 {
+  schema: 'work-graph.inbox.v2';
+  lens: WorkInboxLens;
+  counts: Record<WorkInboxLens, number>;
+  items: WorkInboxItemV2[];
+  truncated: boolean;
+}
+
+export interface WorkTaskRelationV2 {
+  relation_id: string;
+  kind: WorkRelationKind;
+  source_task_head_id: string;
+  target_task_head_id: string;
+}
+
+export interface WorkRunV2 {
+  run_id: string;
+  revision: number;
+  version: number;
+  topology_revision: number;
+  state: WorkRunState;
+  predecessor_run_id: string | null;
+  criterion_snapshot_digest: string;
+}
+
+export interface WorkStepV2 {
+  step_id: string;
+  key: string;
+  kind: WorkStepKind;
+  title: string;
+  objective_markdown: string;
+  version: number;
+  sequence_hint: number;
+  execution_state: WorkExecutionState;
+}
+
+export interface WorkArtifactEvidenceV2 {
+  artifact_evidence_id: string;
+  artifact_id: string;
+  step_id?: string | null;
+  title: string;
+  content_kind: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  criterion_keys: string[];
+  criterion_verifications: Array<{
+    artifact_verification_id?: string;
+    criterion_key: string;
+    decision: 'criterion_verified' | 'rejected';
+    sequence: number;
+    reason_classification?: string;
+  }>;
+  verification_state: 'unverified' | 'hash_verified' | 'criterion_verified' | 'rejected';
+}
+
+export interface WorkProjectGraphV2 {
+  schema: 'work-graph.project-graph.v2';
+  project: WorkProjectV2;
+  graph_version: number;
+  items: WorkTaskHeadV2[];
+  relations: WorkTaskRelationV2[];
+  next_cursor: string | null;
+}
+
+export interface WorkTaskDetailHeadV2 extends WorkTaskHeadV2 {
+  latest_review_decision_id?: string | null;
+  brief_markdown: string;
+  acceptance_criteria: Array<Record<string, unknown>>;
+  criterion_digest: string;
+}
+
+export interface WorkStepDependencyV2 {
+  step_dependency_id: string;
+  prerequisite_step_id: string;
+  dependent_step_id: string;
+}
+
+export interface WorkExecutionLinkSummaryV2 {
+  execution_link_id: string;
+  step_id: string;
+  attempt_number: number;
+  execution_id: string | null;
+  job_id: string | null;
+  session_id: string | null;
+  runtime_id: string | null;
+  runtime_generation: number | null;
+  linked_at: string;
+  link_reason: string;
+}
+
+export interface WorkCheckpointSummaryV2 {
+  checkpoint_id: string;
+  step_id: string;
+  predecessor_checkpoint_id: string | null;
+  summary_markdown: string;
+  envelope_sha256: string;
+  created_at: string;
+}
+
+export interface WorkHandoffSummaryV2 {
+  handoff_id: string;
+  step_id: string;
+  requested_role: string;
+  envelope_sha256: string;
+  receipt_decision: 'accepted' | 'rejected' | null;
+}
+
+export interface WorkReviewDecisionV2 {
+  review_decision_id: string;
+  proposal_id: string | null;
+  decision: 'propose_completion' | 'request_changes' | 'accept' | 'reject';
+  task_version: number;
+  run_revision: number;
+  artifact_set_digest: string;
+  note_markdown: string;
+  reviewer_actor_class: string;
+  created_at: string;
+}
+
+export interface WorkTaskDetailV2 {
+  schema: 'work-graph.task-detail.v2';
+  completion_submission_available?: boolean;
+  task: WorkTaskDetailHeadV2;
+  runs: WorkRunV2[];
+  steps: WorkStepV2[];
+  dependencies: WorkStepDependencyV2[];
+  executions: WorkExecutionLinkSummaryV2[];
+  checkpoints: WorkCheckpointSummaryV2[];
+  handoffs: WorkHandoffSummaryV2[];
+  evidence: WorkArtifactEvidenceV2[];
+  reviews: WorkReviewDecisionV2[];
+  current_proposal?: WorkCurrentProposalV2 | null;
+}
+
+export interface WorkCurrentProposalV2 {
+  proposal_id: string;
+  run_id: string;
+  task_version: number;
+  run_revision: number;
+  artifact_set_digest: string;
+  artifact_evidence_ids: string[];
+  note_markdown: string;
+  is_current: boolean;
+}
+
+export interface WorkEvidenceContentV2 {
+  schema: 'work-graph.evidence-content.v2';
+  task_head_id: string;
+  run_id: string;
+  artifact_evidence_id: string;
+  artifact_id: string;
+  content_kind: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  content_markdown: string;
+}
+
+export type OrchestrationAgentProvider = 'codex' | 'claude' | 'opencode';
+export type OrchestrationAgentRole = 'planner' | 'implementer' | 'verifier' | 'reviewer';
+export type AgentProfileStatus = 'ready' | 'paused' | 'offline' | 'disabled';
+export type AgentAuthorityCeiling =
+  | 'read_workspace' | 'write_workspace' | 'elevated' | 'external_publish';
+export type ProjectGrantCapability =
+  | 'work.create' | 'work.dispatch' | 'work.review' | 'agent.use' | 'project.manage';
+
+export interface AgentProfileV1 {
+  schema: 'orchestration.agent-profile.v1';
+  profile_id: string;
+  display_name: string;
+  owner_type: 'space' | 'user';
+  owner_user_id: string | null;
+  provider: OrchestrationAgentProvider;
+  worker_selector: { worker_ids: string[] };
+  capabilities: string[];
+  allowed_roles: OrchestrationAgentRole[];
+  max_concurrency: number;
+  cost_priority: number;
+  status: AgentProfileStatus;
+  version: number;
+}
+
+export interface AgentGrantV1 {
+  schema: 'orchestration.agent-grant.v1';
+  grant_id: string;
+  profile_id: string;
+  scope_type: 'project' | 'work';
+  project_id: string;
+  task_head_id: string | null;
+  allowed_roles: OrchestrationAgentRole[];
+  authority_ceiling: AgentAuthorityCeiling;
+  expires_at: string | null;
+  state: 'active' | 'revoked';
+  version: number;
+}
+
+export interface ProjectGrantV1 {
+  schema: 'orchestration.project-grant.v1';
+  project_grant_id: string;
+  project_id: string;
+  user_id: string;
+  capabilities: ProjectGrantCapability[];
+  state: 'active' | 'revoked';
+  version: number;
+}
+
+export interface AssignmentCandidateExplanationV1 {
+  profile_id: string;
+  provider: OrchestrationAgentProvider;
+  eligible: boolean;
+  score: number | null;
+  selected_worker_id: string | null;
+  authorization_scope: 'space' | 'project' | 'work' | null;
+  reason_codes: string[];
+}
+
+export interface AssignmentExplanationV1 {
+  schema: 'orchestration.assignment-explanation.v1';
+  selected_profile_id: string | null;
+  selected_worker_id: string | null;
+  candidates: AssignmentCandidateExplanationV1[];
+}
+
+export type WorkStepLeaseState = 'active' | 'released' | 'expired' | 'revoked';
+
+export interface WorkStepLeaseV1 {
+  schema: 'orchestration.work-step-lease.v1';
+  lease_id: string;
+  run_id: string;
+  step_id: string;
+  attempt_number: number;
+  profile_id: string;
+  worker_id: string;
+  runtime_id: string;
+  runtime_generation: number;
+  role: OrchestrationAgentRole;
+  lease_epoch: number;
+  acquired_step_version: number;
+  resulting_step_version: number;
+  handoff_id: string | null;
+  budget_cost_units?: number;
+  state: WorkStepLeaseState;
+  terminal_reason: string | null;
+  version: number;
+  issued_at: string;
+  expires_at: string;
+  job_id?: string | null;
+  execution_id?: string | null;
+  execution_link_id?: string | null;
+  session_id?: string | null;
+}
+
+export interface WorkStepLeaseListV1 {
+  schema: 'orchestration.work-step-lease-list.v1';
+  items: WorkStepLeaseV1[];
+}
+
+export interface ReassignmentCandidateV1 {
+  profile_id: string;
+  display_name: string;
+  provider: OrchestrationAgentProvider;
+  eligible: boolean;
+  score: number | null;
+  worker_id: string | null;
+  runtime_id: string | null;
+  runtime_generation: number | null;
+  session_id: string | null;
+  authorization_scope: 'space' | 'project' | 'work' | null;
+  handoff_id: string | null;
+  handoff_sha256: string | null;
+  reason_codes: string[];
+}
+
+export interface ReassignmentImpactV1 {
+  cancel_source_job: boolean;
+  preserve_work_step_identity: boolean;
+  create_attempt_number: number;
+  requires_exact_handoff_ack: boolean;
+}
+
+export interface WorkStepReassignmentPreviewV1 {
+  schema: 'orchestration.reassignment-preview.v1';
+  source_lease_id: string;
+  source_lease_version: number;
+  step_id: string;
+  step_version: number;
+  next_attempt_number: number;
+  role: OrchestrationAgentRole;
+  required_capabilities: string[];
+  selected_profile_id: string | null;
+  can_reassign: boolean;
+  impact: ReassignmentImpactV1;
+  candidates: ReassignmentCandidateV1[];
+}
+
+export interface WorkStepReadinessV1 {
+  step_id: string;
+  step_version: number;
+  execution_state: WorkExecutionState;
+  status: 'ready' | 'waiting' | 'in_progress' | 'terminal' | 'blocked';
+  reason_codes: string[];
+  blocking_step_ids: string[];
+}
+
+export interface WorkRunReadinessV1 {
+  schema: 'orchestration.run-readiness.v1';
+  run_id: string;
+  run_version: number;
+  run_state: WorkRunState;
+  dispatchable: boolean;
+  reason_codes: string[];
+  ready_step_ids: string[];
+  steps: WorkStepReadinessV1[];
+}
+
+export interface WorkRunControlV1 {
+  schema: 'orchestration.run-control.v1';
+  control_id: string;
+  run_id: string;
+  state: 'running' | 'paused' | 'cancelled';
+  version: number;
+  max_attempts?: number | null;
+  max_cost_units?: number | null;
+  reserved_attempts?: number;
+  reserved_cost_units?: number;
+  budget_revision?: number;
+  last_transition_reason: string | null;
+  started_at: string;
+  paused_at: string | null;
+  resumed_at: string | null;
+  cancelled_at: string | null;
+}
+
+export interface WorkRunDispatchDecisionV1 {
+  step_id: string;
+  step_version: number;
+  role: OrchestrationAgentRole;
+  state: 'dispatched' | 'unassigned';
+  selected_profile_id: string | null;
+  selected_worker_id: string | null;
+  selected_runtime_id: string | null;
+  selected_runtime_generation: number | null;
+  lease_id: string | null;
+  reason_codes: string[];
+}
+
+export interface WorkRunDispatchV1 {
+  schema: 'orchestration.run-dispatch.v1';
+  run_id: string;
+  run_version: number;
+  control_version: number;
+  state: 'idle' | 'blocked' | 'partial' | 'dispatched';
+  ready_step_count: number;
+  evaluated_step_count: number;
+  dispatched_count: number;
+  decisions: WorkRunDispatchDecisionV1[];
+}
+export interface ObjectiveHandoff {
+  decision: {
+    id: string;
+    note: string;
+    created_by: string;
+    created_at: string;
+    kind?: string;
+    status?: string;
+    target_decision_id?: string | null;
+    replaced_by_decision_id?: string | null;
+  } | null;
+  responsibilities: {
+    id: string;
+    title: string;
+    state: string;
+    version: number;
+    assignments: { id: string; user_id: string; state: string; checkpoint: string }[];
+  }[];
+}
+
+export interface ObjectiveHandoffWork {
+  task_head_id: string;
+  responsibility_id: string;
+  title?: string | null;
+  execution_state: string;
+  review_state: string;
+  objective_version: number;
+  current_run_id: string | null;
+  superseded_by: string | null;
+  blocked_reason?: string | null;
+  evidence?: { id: string; kind: string; captured_at: string }[];
 }

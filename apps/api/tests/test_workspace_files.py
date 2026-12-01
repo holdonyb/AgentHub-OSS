@@ -89,7 +89,8 @@ def test_workspace_file_job_rejects_unknown_worker(client: TestClient) -> None:
     )
 
     assert response.status_code == 404, response.text
-    assert response.json()["detail"]["code"] == "WORKER_NOT_FOUND"
+    # Missing and inaccessible workers share the same non-disclosing response.
+    assert response.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
 
 
 def test_workspace_file_job_preserves_windows_drive_root(client: TestClient) -> None:

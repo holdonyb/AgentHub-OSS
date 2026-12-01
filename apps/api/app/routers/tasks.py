@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from app.core.resource_access import capture_job_authorization, filter_tasks_query, require_task_access
+
+import hashlib
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func
 from sqlalchemy.exc import OperationalError
 
@@ -10,10 +13,29 @@ from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.json import dumps_json, loads_json
-from app.models import AgentArtifact, AgentTask, AgentTaskExecution, Job, utcnow
+from app.models import (
+    AgentArtifact,
+    AgentTask,
+    AgentTaskExecution,
+    Job,
+    WorkReviewDecision,
+    WorkRun,
+    WorkStep,
+    WorkTaskHead,
+    utcnow,
+)
 from app.routers.sessions import _normalize_controls, _require_worker_backend_available
 from app.schemas import TaskCreateIn, TaskReviewIn
 from app.services import artifact_out, job_out, task_execution_out, task_out
+from app.work_graph_service import (
+    ActivateWorkRunCommand,
+    BindExistingExecutionCommand,
+    DecideWorkReviewCommand,
+    RequestWorkReviewChangesCommand,
+    WorkGraphActor,
+    WorkGraphService,
+    WorkGraphServiceError,
+)
 
 router = APIRouter()
 
@@ -72,6 +94,7 @@ def _require_task(db: DbSession, actor: Actor, task_id: str) -> AgentTask:
     task = db.query(AgentTask).filter(AgentTask.space_id == actor.space_id, AgentTask.task_id == task_id).one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail={"message": "Task not found", "code": "TASK_NOT_FOUND"})
+    require_task_access(db, actor, task)
     return task
 
 
@@ -150,6 +173,143 @@ def _review_state_conflict(task: AgentTask, action: str) -> HTTPException:
             "status": task.status,
         },
     )
+
+
+def _legacy_graph_error(error: WorkGraphServiceError) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "message": "The adopted Work changed; refresh before reviewing it",
+            "code": str(error),
+        },
+    )
+
+
+def _review_adopted_work(
+    db: DbSession,
+    actor: Actor,
+    task: AgentTask,
+    *,
+    action: str,
+    note: str,
+    canonical_writes_enabled: bool,
+) -> tuple[bool, Job | None]:
+    if not canonical_writes_enabled:
+        return False, None
+    head = (
+        db.query(WorkTaskHead)
+        .filter(
+            WorkTaskHead.space_id == actor.space_id,
+            WorkTaskHead.task_id == task.task_id,
+        )
+        .one_or_none()
+    )
+    if head is None:
+        return False, None
+    if action not in {"accept", "reject", "request_changes"}:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Use the Work Graph lifecycle controls for an adopted Work",
+                "code": "WORK_GRAPH_LEGACY_ACTION_UNSUPPORTED",
+            },
+        )
+    proposal = (
+        db.query(WorkReviewDecision)
+        .filter(
+            WorkReviewDecision.space_id == actor.space_id,
+            WorkReviewDecision.review_decision_id == head.latest_review_decision_id,
+            WorkReviewDecision.decision == "propose_completion",
+        )
+        .one_or_none()
+    )
+    run = (
+        db.query(WorkRun)
+        .filter(
+            WorkRun.space_id == actor.space_id,
+            WorkRun.run_id == head.current_run_id,
+        )
+        .one_or_none()
+    )
+    if proposal is None or run is None or proposal.run_id != run.run_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "The adopted Work has no current completion proposal",
+                "code": "WORK_GRAPH_REVIEW_NOT_FOUND",
+            },
+        )
+    material = (
+        f"legacy-review-v1:{actor.space_id}:{task.task_id}:{action}:"
+        f"{head.version}:{proposal.review_decision_id}:{hashlib.sha256(note.encode('utf-8')).hexdigest()}"
+    )
+    mutation_id = "compat_review_" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+    graph_actor = WorkGraphActor(str(actor.space_id), "user", actor.actor_id)
+    service = WorkGraphService(db)
+    if action in {"accept", "reject"}:
+        service.decide_review(
+            graph_actor,
+            DecideWorkReviewCommand(
+                mutation_id, proposal.review_decision_id, head.version,
+                run.revision, action, note,
+            ),
+        )
+        return True, None
+
+    result = service.request_review_changes(
+        graph_actor,
+        RequestWorkReviewChangesCommand(
+            mutation_id, proposal.review_decision_id, head.version,
+            run.revision, note,
+        ),
+    )
+    successor = (
+        db.query(WorkRun)
+        .filter(
+            WorkRun.space_id == actor.space_id,
+            WorkRun.run_id == result.successor_run_id,
+        )
+        .one()
+    )
+    steps = (
+        db.query(WorkStep)
+        .filter(
+            WorkStep.space_id == actor.space_id,
+            WorkStep.run_id == successor.run_id,
+        )
+        .order_by(WorkStep.sequence_hint.asc(), WorkStep.step_id.asc())
+        .all()
+    )
+    if len(steps) != 1:
+        raise WorkGraphServiceError("WORK_GRAPH_LEGACY_REWORK_REQUIRES_V2")
+    activated = service.activate_run(
+        graph_actor,
+        ActivateWorkRunCommand(
+            "compat_activate_" + hashlib.sha256(mutation_id.encode("utf-8")).hexdigest(),
+            successor.run_id,
+            successor.version,
+        ),
+    )
+    job = _dispatch_task(db, actor, task, _stored_task_controls(task), review_note=note)
+    db.flush()
+    execution = (
+        db.query(AgentTaskExecution)
+        .filter(
+            AgentTaskExecution.space_id == actor.space_id,
+            AgentTaskExecution.job_id == job.job_id,
+        )
+        .one()
+    )
+    service.bind_existing_execution(
+        graph_actor,
+        BindExistingExecutionCommand(
+            "compat_bind_" + hashlib.sha256(mutation_id.encode("utf-8")).hexdigest(),
+            activated.run_id, steps[0].step_id, steps[0].version,
+            execution.attempt_number, execution.execution_id, job.job_id,
+            None, None, "legacy_review_rework",
+        ),
+    )
+    return True, job
 
 
 def _claim_review_transition(
@@ -256,6 +416,7 @@ def _dispatch_task(
     )
     db.add(job)
     db.flush()
+    capture_job_authorization(db, job, actor)
     db.add(
         AgentTaskExecution(
             space_id=actor.space_id,
@@ -273,7 +434,11 @@ def _dispatch_task(
 
 
 @router.post("/api/tasks")
-def create_task(payload: TaskCreateIn, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
+def create_task(
+    payload: TaskCreateIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
     backend = payload.backend.strip().lower() if payload.backend else None
     controls = _authority_controls(payload.authority_preset, backend, payload.controls)
     task = AgentTask(
@@ -323,7 +488,7 @@ def list_tasks(
     status: str | None = None,
     archived: bool = False,
 ):
-    query = db.query(AgentTask).filter(AgentTask.space_id == actor.space_id)
+    query = filter_tasks_query(db, actor, db.query(AgentTask))
     query = query.filter(AgentTask.archived_at.is_not(None) if archived else AgentTask.archived_at.is_(None))
     if status:
         query = query.filter(AgentTask.status == status)
@@ -364,10 +529,12 @@ def get_task(task_id: str, db: DbSession, actor: Actor = Depends(require_min_rol
 def review_task(
     task_id: str,
     payload: TaskReviewIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
     task = _require_task(db, actor, task_id)
+    require_task_access(db, actor, task, write=True)
     note = payload.note_markdown.strip()
     if payload.action in {"accept", "reject"} and task.status != "ready_to_review":
         raise _review_state_conflict(task, payload.action)
@@ -384,45 +551,40 @@ def review_task(
         )
 
     now = utcnow()
-    if payload.action in {"accept", "reject"}:
+    try:
+        handled_by_graph, job = _review_adopted_work(
+            db, actor, task, action=payload.action, note=note,
+            canonical_writes_enabled=(
+                request.app.state.settings.work_graph_v2_canonical_writes_enabled
+            ),
+        )
+    except WorkGraphServiceError as error:
+        db.rollback()
+        raise _legacy_graph_error(error) from error
+    if not handled_by_graph and payload.action in {"accept", "reject"}:
         _claim_review_transition(
-            db,
-            task,
-            action=payload.action,
+            db, task, action=payload.action,
             allowed_statuses=frozenset({"ready_to_review"}),
             next_status="accepted" if payload.action == "accept" else "rejected",
             now=now,
         )
-    elif payload.action == "request_changes":
+    elif not handled_by_graph and payload.action == "request_changes":
         _claim_review_transition(
-            db,
-            task,
-            action=payload.action,
+            db, task, action=payload.action,
             allowed_statuses=REWORKABLE_TASK_STATUSES,
-            next_status="queued",
-            now=now,
+            next_status="queued", now=now,
         )
-    job: Job | None = None
-    if payload.action == "accept":
-        pass
-    elif payload.action == "reject":
-        pass
-    elif payload.action == "archive":
+        job = _dispatch_task(
+            db, actor, task, _stored_task_controls(task), review_note=note,
+        )
+    elif not handled_by_graph and payload.action == "archive":
         if task.status == "archived" and task.archived_at is not None:
             return {"task": task_out(task, artifact_count=_artifact_count(db, task))}
         task.status = "archived"
         task.archived_at = task.archived_at or now
-    elif payload.action == "restore":
+    elif not handled_by_graph and payload.action == "restore":
         task.archived_at = None
         task.status = "ready_to_review" if _has_report_artifact(db, task) else "draft"
-    elif payload.action == "request_changes":
-        job = _dispatch_task(
-            db,
-            actor,
-            task,
-            _stored_task_controls(task),
-            review_note=note,
-        )
     if note:
         db.add(
             AgentArtifact(

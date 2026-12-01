@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from app.core.resource_access import filter_schedules_query
+
+from app.core.resource_access import capture_schedule_authorization, require_worker_access, visible_worker_ids, RESERVED_JOB_KINDS
+
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,13 +19,15 @@ router = APIRouter()
 
 
 def _validate_job_kind(job_kind: str) -> None:
-    if job_kind not in ALLOWED_JOB_KINDS:
+    if job_kind in {"file_transfer_prepare", "file_transfer_apply"}:
+        raise HTTPException(status_code=400, detail={"message": "File transfers must be created through the workspace transfer endpoint", "code": "FILE_TRANSFER_ENDPOINT_REQUIRED"})
+    if job_kind in RESERVED_JOB_KINDS or job_kind not in ALLOWED_JOB_KINDS:
         raise HTTPException(status_code=400, detail={"message": "Job kind is not allowed", "code": "JOB_KIND_NOT_ALLOWED"})
 
 
 @router.get("/api/schedules")
 def list_schedules(db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
-    schedules = db.query(Schedule).filter(Schedule.space_id == actor.space_id).order_by(Schedule.created_at.desc()).all()
+    schedules = filter_schedules_query(db, actor, db.query(Schedule)).order_by(Schedule.created_at.desc()).all()
     return {"items": [schedule_out(schedule) for schedule in schedules]}
 
 
@@ -44,6 +50,7 @@ def create_schedule(payload: ScheduleCreateIn, db: DbSession, actor: Actor = Dep
     )
     db.add(schedule)
     db.flush()
+    capture_schedule_authorization(db, schedule, actor)
     write_event(
         db,
         space_id=actor.space_id,
@@ -68,6 +75,7 @@ def update_schedule(
     schedule = db.query(Schedule).filter(Schedule.space_id == actor.space_id, Schedule.schedule_id == schedule_id).one_or_none()
     if schedule is None:
         raise HTTPException(status_code=404, detail={"message": "Schedule not found", "code": "SCHEDULE_NOT_FOUND"})
+    require_worker_access(db, actor, str(schedule.target_worker_id or ""), "worker.execute")
     changes = payload.model_dump(exclude_unset=True)
     if "job_kind" in changes:
         _validate_job_kind(str(changes["job_kind"]))
@@ -76,6 +84,7 @@ def update_schedule(
             schedule.payload_json = dumps_json(value or {})
         elif hasattr(schedule, key):
             setattr(schedule, key, value)
+    capture_schedule_authorization(db, schedule, actor, replace=True)
     schedule.updated_at = utcnow()
     if schedule.enabled and schedule.next_run_at is None:
         schedule.next_run_at = utcnow() + timedelta(seconds=schedule.interval_seconds)
@@ -108,6 +117,7 @@ def delete_schedule(schedule_id: str, db: DbSession, actor: Actor = Depends(requ
         source_id=schedule.schedule_id,
         event_type="schedule.delete",
     )
+    require_worker_access(db, actor, str(schedule.target_worker_id or ""), "worker.execute")
     db.delete(schedule)
     db.commit()
     return {"ok": True}

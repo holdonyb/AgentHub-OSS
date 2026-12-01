@@ -1,0 +1,13 @@
+**
+!workers
+!workers/requirements.txt
+!workers/shared
+!workers/shared/**
+!workers/local-linux
+!workers/local-linux/agenthub_linux_worker
+!workers/local-linux/agenthub_linux_worker/**
+!packages
+!packages/protocol
+!packages/protocol/agenthub_protocol
+!packages/protocol/agenthub_protocol/**
+**/__pycache__

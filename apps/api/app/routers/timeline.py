@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from app.core.resource_access import require_session_access
+
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import and_, or_
 
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.models import AgentSession, AgentTimeline
 from app.routers.internal import _assert_worker_binding
+from app.routers.internal import _runtime_limits
+from app.runtime_compat import RuntimeCompatibilityService, run_shadow_operation
 from app.schemas import TimelinePublishIn
 from app.services import (
     ensure_codex_plan_exit_permission_from_timeline,
@@ -39,12 +43,7 @@ def get_session_timeline(
     before_created_at: datetime | None = None,
     before_seq: int | None = None,
 ):
-    session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
-    if session is None:
-        raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    plan_exit_permission, expired_permissions = ensure_missing_codex_plan_exit_permission_from_session_timeline(db, session)
-    if plan_exit_permission is not None or expired_permissions:
-        db.commit()
+    session = require_session_access(db, actor, session_id)
     query = db.query(AgentTimeline).filter(AgentTimeline.space_id == actor.space_id, AgentTimeline.session_id == session_id)
     cursor_created_at = _normalize_cursor_datetime(before_created_at)
     if cursor_created_at is not None:
@@ -63,6 +62,13 @@ def get_session_timeline(
     rows = query.order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc()).limit(page_size + 1).all()
     has_more = len(rows) > page_size
     page_rows = rows[:page_size]
+    if (session.backend or "").strip().lower() == "codex" and session.archived_at is None:
+        reconcile_rows = page_rows if (cursor_created_at is None and before is None and not has_more) else None
+        plan_exit_permission, expired_permissions = ensure_missing_codex_plan_exit_permission_from_session_timeline(
+            db, session, rows=reconcile_rows
+        )
+        if plan_exit_permission is not None or expired_permissions:
+            db.commit()
     ordered_rows = list(reversed(page_rows))
     next_after_seq = max((item.seq for item in ordered_rows), default=0)
     next_after_cursor = ""
@@ -82,6 +88,7 @@ def get_session_timeline(
 def publish_session_timeline(
     session_id: str,
     payload: TimelinePublishIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_worker),
 ):
@@ -95,5 +102,16 @@ def publish_session_timeline(
     sync_session_from_timeline(db, session)
     expire_pending_permissions_superseded_by_timeline(db, session, saved)
     ensure_codex_plan_exit_permission_from_timeline(db, session, saved)
+    run_shadow_operation(
+        db,
+        enabled=request.app.state.settings.runtime_fabric_shadow_enabled,
+        space_id=worker.space_id,
+        worker_id=worker.worker_id,
+        operation="timeline_publish",
+        callback=lambda: RuntimeCompatibilityService(
+            db,
+            limits=_runtime_limits(request),
+        ).observe_timeline(session, saved, replace=payload.replace),
+    )
     db.commit()
     return {"items": [timeline_item_out(item) for item in saved]}

@@ -1,7 +1,9 @@
 param(
-    [string]$HostName = "60.205.57.216",
+    [Parameter(Mandatory = $true)]
+    [string]$HostName,
     [string]$User = "root",
-    [string]$KeyPath = "$env:USERPROFILE/.ssh/openai_bj2.pem",
+    [Parameter(Mandatory = $true)]
+    [string]$KeyPath,
     [string]$Port = "22",
     [string]$Interface = ""
 )

@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import threading
 import time
+import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
+
+from agenthub_worker.runtime_events import RuntimeConversationIdentity
 
 
 ALLOWED_SANDBOX = {"read-only", "workspace-write", "danger-full-access"}
@@ -26,6 +34,9 @@ CODEX_APPROVAL_SOURCES = {
     "item/permissions/requestApproval": "codex_permission_approval",
 }
 APPROVAL_DECISIONS = {"approved", "approved_for_session", "denied", "abort"}
+RUNTIME_EVENT_STREAM = "codex-app-server"
+TRANSCRIPT_EVENT_STREAM = "codex-transcript-backfill"
+MAX_RUNTIME_TIMELINE_TEXT = 20_000
 
 
 class PermissionClient(Protocol):
@@ -34,6 +45,24 @@ class PermissionClient(Protocol):
     def get_permission(self, permission_id: str) -> dict[str, Any]: ...
 
     def publish_timeline(self, session_id: str, items: list[dict[str, Any]], *, replace: bool = False) -> None: ...
+
+    @property
+    def runtime_fabric_enabled(self) -> bool: ...
+
+    @property
+    def runtime_event_state_dir(self) -> Path | None: ...
+
+    @property
+    def runtime_fabric_supported_schemas(self) -> frozenset[str]: ...
+
+    def queue_runtime_event(
+        self,
+        identity: RuntimeConversationIdentity,
+        stream_id: str,
+        event: dict[str, Any],
+    ) -> None: ...
+
+    def flush_runtime_events(self, identity: RuntimeConversationIdentity) -> int: ...
 
 
 def _payload(job: dict[str, Any]) -> dict[str, Any]:
@@ -56,6 +85,437 @@ def _session_id(job: dict[str, Any]) -> str:
 def _runtime_session_ref(job: dict[str, Any]) -> str:
     payload = _payload(job)
     return str(payload.get("runtime_session_ref") or "").strip()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _runtime_identity_salt(state_root: Path) -> bytes:
+    state_root.mkdir(parents=True, exist_ok=True)
+    try:
+        state_root.chmod(0o700)
+    except OSError:
+        pass
+    salt_path = state_root / "provider-identity-salt-v1"
+    try:
+        salt = salt_path.read_bytes()
+    except FileNotFoundError:
+        candidate = secrets.token_bytes(32)
+        try:
+            descriptor = os.open(salt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            salt = salt_path.read_bytes()
+        else:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(candidate)
+                stream.flush()
+                os.fsync(stream.fileno())
+            salt = candidate
+    if len(salt) != 32:
+        raise ValueError("Codex Runtime identity salt is invalid")
+    return salt
+
+
+def _runtime_identity(
+    job: dict[str, Any],
+    *,
+    state_root: Path | None,
+) -> RuntimeConversationIdentity:
+    compat_session_id = _session_id(job)
+    local_provider_ref = _runtime_session_ref(job) or compat_session_id
+    identity_material = f"codex\0default\0{local_provider_ref}".encode("utf-8")
+    digest = (
+        hmac.new(_runtime_identity_salt(state_root), identity_material, hashlib.sha256).hexdigest()
+        if state_root is not None
+        else hashlib.sha256(identity_material).hexdigest()
+    )
+    provider_ref = f"codex_ref_{digest}"
+    conversation_key = f"codex:{digest}"
+    return RuntimeConversationIdentity(
+        conversation_key=conversation_key,
+        provider="codex",
+        provider_scope_ref="default",
+        provider_conversation_ref=provider_ref,
+        provider_runtime_ref=provider_ref,
+        compat_session_id=compat_session_id,
+        adapter_name="codex-app-server",
+        adapter_version="1",
+    )
+
+
+def _provider_event_id(message: dict[str, Any]) -> str | None:
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    item = params.get("item") if isinstance(params.get("item"), dict) else {}
+    for candidate in (
+        params.get("eventId"),
+        params.get("event_id"),
+        item.get("eventId"),
+        item.get("event_id"),
+    ):
+        value = str(candidate or "").strip()
+        if value:
+            return value[:320]
+    return None
+
+
+def _timeline_text(item: dict[str, Any]) -> str:
+    for candidate in (item.get("text"), item.get("message"), item.get("outputText")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate[:MAX_RUNTIME_TIMELINE_TEXT]
+    content = item.get("content")
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            candidate = part.get("text") or part.get("output_text")
+            if isinstance(candidate, str):
+                chunks.append(candidate)
+        return "".join(chunks)[:MAX_RUNTIME_TIMELINE_TEXT]
+    return ""
+
+
+def _turn_execution(params: dict[str, Any]) -> str:
+    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+    status = str(turn.get("status") or params.get("status") or "completed").strip().lower()
+    if status in {"cancelled", "canceled", "aborted", "interrupted"}:
+        return "cancelled"
+    if status in {"failed", "error"}:
+        return "failed"
+    return "succeeded"
+
+
+class CodexRuntimeEventAdapter:
+    """Maps Codex app-server evidence into the negotiated Runtime Fabric schemas."""
+
+    def __init__(self, job: dict[str, Any], *, client: PermissionClient | None) -> None:
+        self.job = job
+        self.client = client
+        state_root_value = getattr(client, "runtime_event_state_dir", None) if client is not None else None
+        self.identity = _runtime_identity(
+            job,
+            state_root=Path(state_root_value) if state_root_value is not None else None,
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.client is not None and getattr(self.client, "runtime_fabric_enabled", False))
+
+    def _schema_enabled(self, payload_schema: str) -> bool:
+        if not self.enabled or self.client is None:
+            return False
+        schemas = getattr(self.client, "runtime_fabric_supported_schemas", None)
+        return schemas is None or payload_schema in schemas
+
+    def _emit(
+        self,
+        *,
+        event_type: str,
+        source: str,
+        payload_schema: str,
+        payload: dict[str, Any],
+        provider_event_id: str | None = None,
+        stream_id: str = RUNTIME_EVENT_STREAM,
+        flush: bool = False,
+    ) -> None:
+        if not self._schema_enabled(payload_schema) or self.client is None:
+            return
+        event = {
+            "event_id": str(uuid4()),
+            "provider_event_id": provider_event_id,
+            "event_type": event_type,
+            "source": source,
+            "payload_schema": payload_schema,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "payload": payload,
+        }
+        self.client.queue_runtime_event(self.identity, stream_id, event)
+        if flush:
+            self._flush_deferred()
+
+    def _flush_deferred(self) -> None:
+        if not self.enabled or self.client is None:
+            return
+        try:
+            self.client.flush_runtime_events(self.identity)
+        except Exception:
+            # The durable outbox remains authoritative; the worker heartbeat retries it.
+            return
+
+    def started(self) -> None:
+        self._emit(
+            event_type="connectivity.changed",
+            source="runtime_heartbeat",
+            payload_schema="connectivity.changed.v1",
+            payload={"connectivity": "online"},
+        )
+        for capability in ("permission_events", "timeline_revisions"):
+            self._emit(
+                event_type="capability.changed",
+                source="provider_structured",
+                payload_schema="capability.changed.v1",
+                payload={"capability_key": capability, "availability": "known", "value": True},
+            )
+        self._emit(
+            event_type="execution.changed",
+            source="provider_structured",
+            payload_schema="execution.changed.v1",
+            payload={"execution": "running"},
+            flush=True,
+        )
+
+    def permission_requested(
+        self,
+        request_id: str,
+        *,
+        kind: str,
+        provider_event_id: str | None = None,
+    ) -> None:
+        attention_kind = "user_input" if kind == "user_input" else "permission"
+        self._emit(
+            event_type="attention.changed",
+            source="provider_structured",
+            payload_schema="attention.changed.v1",
+            payload={"attention_kind": attention_kind, "request_id": request_id},
+            provider_event_id=provider_event_id,
+            flush=True,
+        )
+
+    def permission_resolved(self, request_id: str, *, provider_event_id: str | None = None) -> None:
+        self._emit(
+            event_type="attention.changed",
+            source="provider_structured",
+            payload_schema="attention.changed.v1",
+            payload={"attention_kind": "none", "request_id": request_id},
+            provider_event_id=provider_event_id,
+            flush=True,
+        )
+
+    def observe(self, message: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        method = str(message.get("method") or "")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        provider_event_id = _provider_event_id(message)
+        if method in {"item/started", "item/updated", "item/completed"}:
+            item = params.get("item") if isinstance(params.get("item"), dict) else params
+            provider_item_id = str(item.get("id") or item.get("itemId") or "").strip()
+            revision = item.get("revision", item.get("version"))
+            if provider_item_id and isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0:
+                self._emit(
+                    event_type="timeline.item",
+                    source="provider_structured",
+                    payload_schema="timeline.item.v1",
+                    payload={
+                        "provider_item_id": provider_item_id[:320],
+                        "provider_revision": revision,
+                        "text": _timeline_text(item),
+                    },
+                    provider_event_id=provider_event_id,
+                )
+            return
+        if method == "turn/completed":
+            self._emit(
+                event_type="execution.changed",
+                source="provider_structured",
+                payload_schema="execution.changed.v1",
+                payload={"execution": _turn_execution(params)},
+                provider_event_id=provider_event_id,
+                flush=True,
+            )
+            return
+        if method == "error" and not _is_retryable_app_server_error(params):
+            self._emit(
+                event_type="health.changed",
+                source="adapter_diagnostic",
+                payload_schema="health.changed.v1",
+                payload={"health": "error"},
+                provider_event_id=provider_event_id,
+                flush=True,
+            )
+
+    def explicit_transcript_backfill(self) -> int:
+        if not self.enabled or self.client is None:
+            return 0
+        transcript_ref = _runtime_session_ref(self.job)
+        state_root = getattr(self.client, "runtime_event_state_dir", None)
+        if not transcript_ref or state_root is None:
+            return 0
+        rows = read_codex_transcript_backfill(Path(transcript_ref), Path(state_root) / "transcript-cursors")
+        for row in rows:
+            provider_item_id = row["provider_item_id"]
+            self._emit(
+                event_type="timeline.item",
+                source="transcript_backfill",
+                payload_schema="timeline.item.v1",
+                payload={
+                    "provider_item_id": provider_item_id,
+                    "provider_revision": None,
+                    "text": row["text"],
+                },
+                provider_event_id=None,
+                stream_id=TRANSCRIPT_EVENT_STREAM,
+            )
+        if rows:
+            self._flush_deferred()
+        return len(rows)
+
+
+def _transcript_cursor_path(transcript_path: Path, cursor_root: Path) -> Path:
+    digest = hashlib.sha256(str(transcript_path.resolve()).encode("utf-8")).hexdigest()
+    return cursor_root / f"codex-transcript-{digest}.json"
+
+
+def _transcript_file_identity(transcript_path: Path) -> dict[str, Any]:
+    stat = transcript_path.stat()
+    return {
+        "path_sha256": hashlib.sha256(str(transcript_path.resolve()).encode("utf-8")).hexdigest(),
+        "device": int(stat.st_dev),
+        "inode": int(stat.st_ino),
+    }
+
+
+def _persist_transcript_cursor(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    payload = _canonical_json(state).encode("utf-8")
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=".codex-transcript-",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            temporary.chmod(0o600)
+        except OSError:
+            pass
+        os.replace(temporary, path)
+        temporary = None
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _transcript_record(row: Any, *, identity: dict[str, Any], offset: int, raw: bytes) -> dict[str, str] | None:
+    if not isinstance(row, dict):
+        return None
+    item = row.get("item") if isinstance(row.get("item"), dict) else row
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    provider_item_id = str(
+        item.get("id")
+        or item.get("itemId")
+        or payload.get("id")
+        or payload.get("item_id")
+        or ""
+    ).strip()
+    text = _timeline_text(item)
+    if not text:
+        text = _timeline_text(payload)
+    if not text:
+        message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+        text = _timeline_text(message)
+    if not text:
+        return None
+    if not provider_item_id:
+        seed = f"{identity['path_sha256']}:{offset}:".encode("utf-8") + raw
+        provider_item_id = "transcript-" + hashlib.sha256(seed).hexdigest()
+    return {"provider_item_id": provider_item_id[:320], "text": text}
+
+
+def read_codex_transcript_backfill(
+    transcript_path: Path,
+    cursor_root: Path,
+    *,
+    max_bytes: int = 64 * 1024,
+) -> list[dict[str, str]]:
+    """Read only a bounded append window and persist a protected local cursor."""
+
+    if max_bytes < 256:
+        raise ValueError("Codex transcript backfill bound is too small")
+    transcript_path = Path(transcript_path)
+    cursor_root = Path(cursor_root)
+    if not transcript_path.is_file():
+        return []
+    identity = _transcript_file_identity(transcript_path)
+    file_size = transcript_path.stat().st_size
+    cursor_path = _transcript_cursor_path(transcript_path, cursor_root)
+    previous: dict[str, Any] = {}
+    if cursor_path.exists():
+        loaded = json.loads(cursor_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("Codex transcript cursor is invalid")
+        previous = loaded
+    same_file = previous.get("file_identity") == identity
+    previous_offset = previous.get("offset")
+    if same_file and isinstance(previous_offset, int) and 0 <= previous_offset <= file_size:
+        start = previous_offset
+        discard_prefix = False
+    else:
+        start = max(0, file_size - max_bytes)
+        discard_prefix = start > 0
+
+    with transcript_path.open("rb") as stream:
+        stream.seek(start)
+        data = stream.read(min(max_bytes, file_size - start))
+    last_newline = data.rfind(b"\n")
+    if last_newline < 0:
+        # Preserve an ordinary partial append for the next poll. A single record
+        # larger than the hard read bound is intentionally skipped in bounded
+        # chunks so it cannot stall ingestion forever.
+        consumed = len(data) if len(data) == max_bytes else 0
+        complete = b""
+    else:
+        consumed = last_newline + 1
+        complete = data[:consumed]
+    lines = complete.splitlines()
+    if discard_prefix and lines:
+        lines = lines[1:]
+
+    rows: list[dict[str, str]] = []
+    last_hash = previous.get("last_record_sha256") if same_file else None
+    running_offset = start
+    for index, raw in enumerate(complete.splitlines(keepends=True)):
+        line_offset = running_offset
+        running_offset += len(raw)
+        if discard_prefix and index == 0:
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            decoded = json.loads(stripped)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        record = _transcript_record(decoded, identity=identity, offset=line_offset, raw=stripped)
+        if record is not None:
+            rows.append(record)
+            last_hash = hashlib.sha256(stripped).hexdigest()
+
+    _persist_transcript_cursor(
+        cursor_path,
+        {
+            "version": 1,
+            "file_identity": identity,
+            "offset": start + consumed,
+            "last_record_sha256": last_hash,
+        },
+    )
+    return rows
 
 
 def _workspace_root(job: dict[str, Any]) -> str:
@@ -457,7 +917,7 @@ class CodexAppServerClient:
         return self.request(
             "initialize",
             {
-                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.0.10"},
+                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.1.0"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout_seconds=30,
@@ -541,6 +1001,8 @@ class CodexAppServerClient:
         assistant_chunks: list[str] = []
         event_items: list[dict[str, Any]] = []
         latest_plan = ""
+        runtime_events = CodexRuntimeEventAdapter(job, client=client)
+        runtime_events.started()
         while time.monotonic() < deadline:
             message = self._read_message(deadline)
             if message is None:
@@ -548,11 +1010,28 @@ class CodexAppServerClient:
             method = str(message.get("method") or "")
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
             if "id" in message and method == "item/tool/requestUserInput":
-                self._handle_user_input_request(job, message, params, client=client, worker_id=worker_id, deadline=deadline)
+                self._handle_user_input_request(
+                    job,
+                    message,
+                    params,
+                    client=client,
+                    worker_id=worker_id,
+                    deadline=deadline,
+                    runtime_events=runtime_events,
+                )
                 continue
             if "id" in message and method in CODEX_APPROVAL_SOURCES:
-                self._handle_approval_request(job, message, params, client=client, worker_id=worker_id, deadline=deadline)
+                self._handle_approval_request(
+                    job,
+                    message,
+                    params,
+                    client=client,
+                    worker_id=worker_id,
+                    deadline=deadline,
+                    runtime_events=runtime_events,
+                )
                 continue
+            runtime_events.observe(message)
             if method == "item/plan/delta":
                 plan_chunks.append(str(params.get("delta") or ""))
                 continue
@@ -582,6 +1061,8 @@ class CodexAppServerClient:
             goal_text = str(event_items[-1].get("text") or "").strip() if event_items else ""
             text = goal_text or ("Codex Plan turn completed." if collaboration_mode == "plan" else "Codex turn completed.")
         reply_mode = "plan" if collaboration_mode == "plan" else "direct"
+        if _payload(job).get("runtime_transcript_backfill") is True:
+            runtime_events.explicit_transcript_backfill()
         return CodexTurnResult(
             text=text,
             timeline_items=[
@@ -609,6 +1090,7 @@ class CodexAppServerClient:
         client: PermissionClient | None,
         worker_id: str,
         deadline: float,
+        runtime_events: CodexRuntimeEventAdapter | None = None,
     ) -> None:
         questions = [item for item in params.get("questions", []) if isinstance(item, dict)]
         request_id = request.get("id")
@@ -616,6 +1098,12 @@ class CodexAppServerClient:
             self._write_error(request_id, "AgentHub worker is not connected to the control plane")
             raise RuntimeError("Codex Plan requested user input but no AgentHub client is available")
         permission_id = _permission_id(job, request_id, params)
+        if runtime_events is not None:
+            runtime_events.permission_requested(
+                permission_id,
+                kind="user_input",
+                provider_event_id=str(params.get("itemId") or request_id),
+            )
         requested = client.request_permission(
             {
                 "permission_id": permission_id,
@@ -639,6 +1127,8 @@ class CodexAppServerClient:
         while time.monotonic() < deadline:
             if permission.get("status") != "pending":
                 self._write({"jsonrpc": "2.0", "id": request_id, "result": _tool_user_input_response(permission, questions)})
+                if runtime_events is not None:
+                    runtime_events.permission_resolved(permission_id)
                 return
             time.sleep(2)
             permission = client.get_permission(permission_id)
@@ -654,6 +1144,7 @@ class CodexAppServerClient:
         client: PermissionClient | None,
         worker_id: str,
         deadline: float,
+        runtime_events: CodexRuntimeEventAdapter | None = None,
     ) -> None:
         request_id = request.get("id")
         method = str(request.get("method") or "")
@@ -661,6 +1152,14 @@ class CodexAppServerClient:
             self._write_error(request_id, "AgentHub worker is not connected to the control plane")
             raise RuntimeError("Codex requested approval but no AgentHub client is available")
         permission_id = _approval_permission_id(job, request_id, params)
+        if runtime_events is not None:
+            runtime_events.permission_requested(
+                permission_id,
+                kind="permission",
+                provider_event_id=str(
+                    params.get("approvalId") or params.get("callId") or params.get("itemId") or request_id
+                ),
+            )
         requested = client.request_permission(
             {
                 "permission_id": permission_id,
@@ -688,6 +1187,8 @@ class CodexAppServerClient:
         while time.monotonic() < deadline:
             if permission.get("status") != "pending":
                 self._write({"jsonrpc": "2.0", "id": request_id, "result": {"decision": _approval_decision(permission)}})
+                if runtime_events is not None:
+                    runtime_events.permission_resolved(permission_id)
                 return
             time.sleep(2)
             permission = client.get_permission(permission_id)

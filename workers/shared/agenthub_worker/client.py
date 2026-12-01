@@ -3,11 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import os
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
+from agenthub_protocol.workspace_snapshot import parse_workspace_snapshot_manifest
 
 
 ConnectionMode = Literal["private", "public_relay"]
@@ -83,6 +85,29 @@ class AgentHubClient:
         response = self._post(path, json={"worker_id": self.worker_id, "result_text": result_text})
         response.raise_for_status()
 
+    def report_job_progress(self, job: dict[str, Any], stage: str) -> None:
+        """Optional bounded telemetry; old servers remain executable."""
+        from datetime import datetime
+        claimed = job.get("claimed_at")
+        if not claimed:
+            return
+        attempt = datetime.fromisoformat(str(claimed).replace("Z", "+00:00")).replace(tzinfo=None).isoformat(timespec="microseconds") + "Z"
+        path = self._worker_path(f'/api/internal/jobs/{job["job_id"]}/progress', f'/api/worker/jobs/{job["job_id"]}/progress')
+        try:
+            self._client.post(f"{self.base_url}{path}", json={"worker_id": self.worker_id,
+                "attempt": attempt, "stage": stage}, headers=self._headers(), timeout=2.0)
+        except httpx.HTTPError:
+            # Execution/terminal reporting must not depend on progress support.
+            pass
+
+    def assistant_lease(self, job_id: str, attempt: str) -> bool:
+        path = self._worker_path(f"/api/internal/jobs/{job_id}/assistant-lease", f"/api/worker/jobs/{job_id}/assistant-lease")
+        try:
+            response = self._client.get(f"{self.base_url}{path}", params={"attempt": attempt}, headers=self._headers(), timeout=2)
+            return response.status_code == 200 and response.json().get("active") is True
+        except (httpx.HTTPError, ValueError):
+            return False
+
     def fail_job(self, job_id: str, error_text: str) -> None:
         path = self._worker_path(f"/api/internal/jobs/{job_id}/fail", f"/api/worker/jobs/{job_id}/fail")
         response = self._post(path, json={"worker_id": self.worker_id, "error_text": error_text})
@@ -137,6 +162,184 @@ class AgentHubClient:
             raise ValueError("Downloaded file checksum does not match transfer metadata")
         return {"size_bytes": size_bytes, "sha256": actual_sha256}
 
+    def get_workspace_snapshot_pull_tickets(
+        self,
+        snapshot_id: str,
+        receiver_workspace_binding_id: str,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/snapshots/{quote(snapshot_id, safe='')}/pull-tickets"
+        response = self._client.get(
+            f"{self.base_url}{path}",
+            params={
+                "receiver_workspace_binding_id": receiver_workspace_binding_id,
+                "expected_version": expected_version,
+            },
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Workspace snapshot pull contract is invalid")
+        try:
+            parse_workspace_snapshot_manifest(
+                payload["canonical_manifest_json"],
+                expected_manifest_sha256=payload["manifest_sha256"],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Workspace snapshot pull contract is invalid") from exc
+        return payload
+
+    def get_workspace_snapshot_object_pull_ticket(
+        self,
+        snapshot_id: str,
+        object_id: str,
+        receiver_workspace_binding_id: str,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = (
+            f"{prefix}/snapshots/{quote(snapshot_id, safe='')}/objects/"
+            f"{quote(object_id, safe='')}/pull-ticket"
+        )
+        response = self._client.get(
+            f"{self.base_url}{path}",
+            params={
+                "receiver_workspace_binding_id": receiver_workspace_binding_id,
+                "expected_version": expected_version,
+            },
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("object"), dict):
+            raise ValueError("Workspace snapshot object pull contract is invalid")
+        return payload
+
+    def register_workspace_snapshot(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/projects/{quote(project_id, safe='')}/snapshots"
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def capture_workspace_file_ref(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/projects/{quote(project_id, safe='')}/file-refs"
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def allocate_workspace_snapshot_transfers(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = (
+            f"{prefix}/projects/{quote(project_id, safe='')}"
+            "/snapshot-transfer-allocations"
+        )
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def acknowledge_workspace_snapshot(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/projects/{quote(project_id, safe='')}/snapshot-receipts"
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def acknowledge_work_handoff(
+        self, handoff_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefix = self._worker_path(
+            "/api/internal/work-graph/v2", "/api/worker/work-graph/v2"
+        )
+        path = f"{prefix}/handoffs/{quote(handoff_id, safe='')}/ack"
+        response = self._post(path, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        return result if isinstance(result, dict) else {}
+
+    def download_workspace_snapshot_object(
+        self,
+        download_url: str,
+        destination: Path,
+        *,
+        expected_sha256: str,
+        expected_size_bytes: int,
+    ) -> dict[str, Any]:
+        parsed = urlsplit(download_url)
+        if (
+            parsed.scheme
+            or parsed.netloc
+            or not parsed.path.startswith("/api/workspaces/files/transfers/")
+            or not parsed.path.endswith("/download")
+            or len(expected_sha256) != 64
+            or any(character not in "0123456789abcdef" for character in expected_sha256)
+            or type(expected_size_bytes) is not int
+            or expected_size_bytes < 0
+        ):
+            raise ValueError("Workspace snapshot download contract is invalid")
+        digest = hashlib.sha256()
+        size_bytes = 0
+        try:
+            destination_fd = os.open(
+                destination,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError as exc:
+            raise ValueError("Workspace snapshot destination already exists") from exc
+        try:
+            with self._client.stream(
+                "GET", f"{self.base_url}{download_url}", headers=self._headers()
+            ) as response:
+                response.raise_for_status()
+                with os.fdopen(destination_fd, "wb") as stream:
+                    for chunk in response.iter_bytes():
+                        size_bytes += len(chunk)
+                        digest.update(chunk)
+                        stream.write(chunk)
+        except Exception:
+            try:
+                os.close(destination_fd)
+            except OSError:
+                pass
+            destination.unlink(missing_ok=True)
+            raise
+        actual_sha256 = digest.hexdigest()
+        if (
+            size_bytes != expected_size_bytes
+            or not hmac.compare_digest(actual_sha256, expected_sha256)
+        ):
+            destination.unlink(missing_ok=True)
+            raise ValueError("Downloaded workspace snapshot object does not match manifest")
+        return {"size_bytes": size_bytes, "sha256": actual_sha256}
+
     def publish_sessions(self, sessions: list[dict[str, Any]]) -> None:
         path = self._worker_path("/api/internal/sessions/discovered", "/api/worker/sessions/discovered")
         response = self._post(path, json={"worker_id": self.worker_id, "sessions": sessions})
@@ -154,6 +357,37 @@ class AgentHubClient:
         )
         response = self._post(path, json={"worker_id": self.worker_id, "items": items, "replace": replace})
         response.raise_for_status()
+
+    def open_runtime(
+        self,
+        payload: dict[str, Any],
+        *,
+        previous_lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        path = self._worker_path("/api/internal/runtime/v1/open", "/api/worker/runtime/v1/open")
+        headers = self._headers()
+        if previous_lease_token:
+            headers["X-AgentHub-Runtime-Lease"] = previous_lease_token
+        response = self._post(path, json=payload, headers=headers)
+        response.raise_for_status()
+        body = response.json()
+        return body if isinstance(body, dict) else {}
+
+    def publish_runtime_events(
+        self,
+        payload: dict[str, Any],
+        *,
+        lease_token: str,
+    ) -> dict[str, Any]:
+        path = self._worker_path("/api/internal/runtime/v1/events", "/api/worker/runtime/v1/events")
+        response = self._post(
+            path,
+            json=payload,
+            headers={**self._headers(), "X-AgentHub-Runtime-Lease": lease_token},
+        )
+        response.raise_for_status()
+        body = response.json()
+        return body if isinstance(body, dict) else {}
 
     def request_permission(self, permission: dict[str, Any]) -> dict[str, Any]:
         path = self._worker_path("/api/internal/permissions/requested", "/api/worker/permissions/requested")

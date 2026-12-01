@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
@@ -36,22 +37,41 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         while bucket and now - bucket[0] > window:
             bucket.popleft()
         if len(bucket) >= count:
+            retry_after = max(1, math.ceil(window - (now - bucket[0])))
+            if request.url.path.startswith(("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")):
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                    content={
+                        "detail": {
+                            "message": "Runtime Fabric rate limit exceeded",
+                            "code": "RUNTIME_RATE_LIMITED",
+                        }
+                    },
+                )
             return JSONResponse(
                 status_code=429,
+                headers={"Retry-After": str(retry_after)},
                 content={"detail": "Rate limit exceeded", "code": "RATE_LIMITED"},
             )
         bucket.append(now)
         return await call_next(request)
 
     def _client_ip(self, request: Request) -> str:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",", 1)[0].strip()
+        # The ASGI server may resolve a trusted proxy chain into request.client.
+        # Never trust a caller-supplied forwarding header in application code.
         return request.client.host if request.client else "unknown"
 
     def _limit_for(self, request: Request) -> tuple[int, int] | None:
         path = request.url.path
-        if request.method == "POST" and path == "/api/auth/login":
+        if request.method == "POST" and path.startswith(
+            ("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")
+        ):
+            return (
+                self.settings.runtime_fabric_rate_limit_count,
+                self.settings.runtime_fabric_rate_limit_window_seconds,
+            )
+        if request.method == "POST" and path in {"/api/auth/login", "/api/invites/accept"}:
             return (
                 self.settings.login_rate_limit_count,
                 self.settings.login_rate_limit_window_seconds,

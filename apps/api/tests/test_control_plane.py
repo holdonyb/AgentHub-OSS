@@ -1408,6 +1408,13 @@ def test_settings_default_and_updates_round_trip(client: TestClient) -> None:
         "job_poll_interval_seconds": 5.0,
         "heartbeat_interval_seconds": 30.0,
     }
+    assert baseline_payload["features"] == {
+        "organization_enabled": False,
+        "work_graph_v2_api_enabled": False,
+        "work_graph_v2_canonical_writes_enabled": False,
+        "orchestration_v1_api_enabled": False,
+        "orchestration_v1_writes_enabled": False,
+    }
 
     pref_patch = client.patch(
         "/api/settings/preferences",
@@ -3806,6 +3813,7 @@ def test_claude_controls_patch_normalizes_legacy_approval_mode(client: TestClien
 
 def test_legacy_machine_session_titles_are_not_exposed(client: TestClient) -> None:
     bootstrap_owner(client)
+    create_worker(client)
     owner_login = login(client)
     headers = auth_headers(owner_login)
     raw_id = "rollout-2026-04-20T10-11-12-019d1234-1b02-7d10-a610-22093589458b"
@@ -3847,6 +3855,7 @@ def test_legacy_machine_session_titles_are_not_exposed(client: TestClient) -> No
 def test_short_ack_session_title_falls_back_to_runtime_identity(client: TestClient) -> None:
     bootstrap_owner(client)
     owner_login = login(client)
+    create_worker(client, "win-main")
     headers = auth_headers(owner_login)
 
     response = client.post(
@@ -3875,6 +3884,7 @@ def test_short_ack_session_title_falls_back_to_runtime_identity(client: TestClie
 def test_schedules_crud_creates_only_whitelisted_jobs(client: TestClient) -> None:
     bootstrap_owner(client)
     owner_login = login(client)
+    create_worker(client, "win-main")
     headers = auth_headers(owner_login)
 
     created = client.post(

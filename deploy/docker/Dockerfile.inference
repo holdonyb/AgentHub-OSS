@@ -1,0 +1,36 @@
+FROM node:22-bookworm-slim AS runtime-cli
+
+ARG INFERENCE_BACKEND
+ARG CLI_VERSION
+RUN case "$INFERENCE_BACKEND" in \
+        codex) package=@openai/codex ;; \
+        claude) package=@anthropic-ai/claude-code ;; \
+        *) exit 1 ;; \
+    esac && \
+    printf '%s\n' "$CLI_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' && \
+    npm install --prefix /opt/agenthub-cli --omit=dev --no-audit --no-fund "$package@$CLI_VERSION"
+
+FROM python:3.12-slim-bookworm
+
+WORKDIR /opt/agenthub
+COPY --from=runtime-cli /usr/local/bin/node /usr/local/bin/node
+COPY --from=runtime-cli /opt/agenthub-cli /opt/agenthub-cli
+COPY workers/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && \
+    groupadd --gid 10001 inference && \
+    useradd --uid 10001 --gid 10001 --no-create-home --home-dir /var/lib/agenthub/identity inference && \
+    install -d -m 0700 -o inference -g inference /var/lib/agenthub/identity /var/lib/agenthub/worker \
+        /var/lib/agenthub/identity/.codex /var/lib/agenthub/identity/.claude
+
+COPY workers/shared /opt/agenthub/workers/shared
+COPY workers/local-linux/agenthub_linux_worker /opt/agenthub/workers/local-linux/agenthub_linux_worker
+COPY packages/protocol/agenthub_protocol /opt/agenthub/packages/protocol/agenthub_protocol
+
+ENV HOME=/var/lib/agenthub/identity \
+    CODEX_HOME=/var/lib/agenthub/identity/.codex \
+    CLAUDE_CONFIG_DIR=/var/lib/agenthub/identity/.claude \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/agenthub-cli/node_modules/.bin:$PATH
+USER 10001:10001
+ENTRYPOINT ["python", "workers/local-linux/agenthub_linux_worker/main.py", "--worker-token-path", "/var/lib/agenthub/worker/worker-token"]

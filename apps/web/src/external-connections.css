@@ -1,0 +1,92 @@
+.external-connections-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--ah-overlay);
+  backdrop-filter: blur(6px);
+}
+.external-connections-panel {
+  width: min(52rem, 100%);
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-panel);
+  background: var(--ah-surface);
+  color: var(--ah-text);
+  box-shadow: var(--ah-shadow-float);
+}
+.external-connections-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--ah-border-soft);
+}
+.external-connections-panel label {
+  display: grid;
+  gap: 6px;
+  margin-block: 12px;
+  font-size: 13px;
+  color: var(--ah-muted-strong);
+}
+.external-connections-panel input:not([type=checkbox]),
+.external-connections-panel textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-control);
+  padding: 9px 11px;
+  background: var(--ah-bg);
+  color: var(--ah-text);
+  font-size: 13.5px;
+}
+.external-connections-panel .external-checkbox {
+  display: flex;
+  align-items: start;
+  gap: 8px;
+}
+.external-connections-panel button {
+  padding: 8px 13px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-control);
+  background: var(--ah-surface-soft);
+  color: var(--ah-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ah-ease-out), border-color 140ms var(--ah-ease-out), transform 120ms var(--ah-ease-out);
+}
+.external-connections-panel button:hover:not(:disabled) {
+  background: var(--ah-surface-hover);
+}
+.external-connections-panel button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+.external-connections-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.external-connection-card,
+.external-revoke-confirm {
+  margin-block: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: var(--ah-radius-card);
+  background: var(--ah-bg-elevated);
+}
+.external-connection-card code {
+  overflow-wrap: anywhere;
+  font-family: var(--ah-font-mono);
+  font-size: 12.5px;
+}
+.external-connections-panel fieldset {
+  margin-block: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--ah-border-soft);
+  border-radius: var(--ah-radius-card);
+}

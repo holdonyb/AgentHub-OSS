@@ -1,0 +1,47 @@
+.work-delivery { display: grid; gap: 18px; max-width: 960px; margin: 0 auto; color: var(--ah-text); }
+.work-delivery__heading { display: flex; gap: 12px; align-items: center; }
+.work-delivery__heading > svg { color: var(--ah-accent); width: 24px; height: 24px; flex-shrink: 0; }
+.work-delivery h2 { margin: 0; font-size: 18px; }
+.work-delivery h3 { margin: 0; font-size: 15px; line-height: 1.6; }
+.work-delivery h4 { margin: 0; font-size: 13px; }
+.work-delivery p { margin: 0; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+.work-delivery__heading p, .work-delivery__hint, .work-delivery__metadata { color: var(--ah-muted-strong); }
+.work-delivery__criteria { display: grid; gap: 0; }
+.work-delivery__criteria article { padding: 18px 0; border-top: 1px solid var(--ah-border-soft); }
+.work-delivery__criteria article > header { display: flex; gap: 16px; justify-content: space-between; align-items: baseline; }
+.work-delivery__criteria h3 { overflow-wrap: anywhere; }
+.work-delivery__state { font-size: 12px; color: var(--ah-muted-strong); flex-shrink: 0; }
+.work-delivery__state.is-verified { color: var(--ah-status-succeeded, #70dca2); }
+.work-delivery__state.is-rejected { color: var(--ah-status-failed); }
+.work-delivery__criteria ul { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+.work-delivery button { min-height: 44px; padding: 10px 14px; border: 1px solid var(--ah-border); border-radius: 8px; color: var(--ah-text); background: var(--ah-surface-soft); cursor: pointer; font: inherit; font-size: 13px; text-align: center; }
+.work-delivery button:hover:not(:disabled) { border-color: var(--ah-accent); }
+.work-delivery button:disabled, .work-delivery input:disabled, .work-delivery textarea:disabled { opacity: .55; cursor: not-allowed; }
+.work-delivery :focus-visible { outline: 2px solid var(--ah-accent); outline-offset: 3px; }
+.work-delivery__criteria button { display: flex; justify-content: space-between; gap: 12px; align-items: center; width: 100%; text-align: left; }
+.work-delivery__criteria button > span { overflow-wrap: anywhere; }
+.work-delivery__criteria button > small { color: var(--ah-muted-strong); flex-shrink: 0; }
+.work-delivery__criteria button[aria-pressed="true"] { border-color: var(--ah-accent); }
+.work-delivery__preview, .work-delivery__review { display: grid; gap: 12px; padding: 20px; border: 1px solid var(--ah-border); border-radius: 12px; min-width: 0; }
+.work-delivery__content { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 440px; margin: 0; padding: 16px; background: var(--ah-surface-soft); border: 1px solid var(--ah-border-soft); border-radius: 8px; font-size: 13px; line-height: 1.7; }
+.work-delivery__verification { display: grid; gap: 10px; }
+.work-delivery label { font-size: 13px; font-weight: 650; }
+.work-delivery input, .work-delivery textarea { width: 100%; box-sizing: border-box; min-height: 44px; padding: 10px 12px; color: var(--ah-text); background: var(--ah-surface-soft); border: 1px solid var(--ah-border); border-radius: 8px; font: inherit; font-size: 14px; line-height: 1.6; }
+.work-delivery textarea { resize: vertical; }
+.work-delivery__actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.work-delivery button.work-delivery__accept { color: #071322; background: var(--ah-accent); border-color: transparent; font-weight: 700; }
+.work-delivery__error { color: var(--ah-status-failed); background: var(--ah-status-failed-bg); padding: 12px 14px; border-radius: 8px; }
+.work-delivery__error button { margin-top: 8px; }
+.work-delivery__status { color: var(--ah-status-succeeded, #70dca2); }
+.work-delivery__proposal-note, .work-delivery__history p { white-space: pre-wrap; }
+.work-delivery__history { border-top: 1px solid var(--ah-border-soft); padding-top: 16px; }
+.work-delivery__history summary { cursor: pointer; min-height: 44px; display: list-item; line-height: 44px; font-size: 13px; }
+.work-delivery__history ol { display: grid; gap: 12px; padding-left: 22px; }
+.work-delivery__history strong { font-size: 13px; }
+@media (max-width: 600px) {
+  .work-delivery__preview, .work-delivery__review { padding: 16px; }
+  .work-delivery__criteria article > header { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .work-delivery__actions { display: grid; grid-template-columns: 1fr; }
+  .work-delivery input, .work-delivery textarea { font-size: 16px; }
+  .work-delivery__criteria button { flex-wrap: wrap; }
+}

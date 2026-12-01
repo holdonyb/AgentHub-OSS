@@ -1,4 +1,4 @@
-import { LabASR } from 'byted-ailab-speech-sdk';
+import type { LabASR as LabASRFn } from 'byted-ailab-speech-sdk';
 
 // Android WebView can leave stopRecord hanging without firing SDK close/error callbacks.
 const STOP_FALLBACK_MS = 1500;
@@ -45,7 +45,7 @@ export interface StreamingVoiceController {
   stop: () => void;
 }
 
-type LabAsrClient = ReturnType<typeof LabASR> & {
+type LabAsrClient = ReturnType<typeof LabASRFn> & {
   startRecord: (
     options?: Record<string, unknown>,
     onRecord?: (recordResult: Blob) => void | Promise<void>,
@@ -186,6 +186,8 @@ export async function startStreamingVoice(options: StartStreamingVoiceOptions): 
   };
 
   async function startClient() {
+    if (finished || stopping) return;
+    const { LabASR } = await import('byted-ailab-speech-sdk');
     if (finished || stopping) return;
     client = LabASR({
       onMessage: (text: string, fullData: unknown) => options.onPartialText?.(text, fullData),

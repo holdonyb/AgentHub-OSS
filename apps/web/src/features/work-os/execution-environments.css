@@ -1,0 +1,5 @@
+.execution-environments { max-width: 1100px; }
+.execution-environments .agent-pool-header > div { max-width: 760px; }
+.execution-environments .agent-pool-form { margin-top: 24px; }
+.execution-environments .agent-pool-card { margin-top: 18px; }
+.execution-environments .execution-environment-ready { display: flex; align-items: center; gap: 8px; color: var(--ah-status-success); font-weight: 700; }

@@ -1,0 +1,58 @@
+.agent-pool-panel { min-width: 0; width: 100%; height: 100%; box-sizing: border-box; overflow: auto; padding: 24px 28px; color: var(--ah-text); background: var(--ah-bg); }
+.agent-pool-header, .agent-pool-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.agent-pool-header { margin-bottom: 24px; }
+.agent-pool-panel h2, .agent-pool-panel h3, .agent-pool-panel h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.agent-pool-panel h2 { font-size: 26px; letter-spacing: -.03em; }
+.agent-pool-panel h3 { font-size: 18px; }
+.agent-pool-panel h4 { font-size: 14px; }
+.agent-pool-panel svg { width: 18px; height: 18px; flex-shrink: 0; }
+.agent-pool-panel p { color: var(--ah-muted-strong); font-size: 13px; line-height: 1.7; margin: 8px 0 16px; }
+.agent-pool-panel button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--ah-border); border-radius: 8px; background: var(--ah-surface-soft); color: var(--ah-text); font: inherit; font-size: 13px; cursor: pointer; }
+.agent-pool-panel button:hover:not(:disabled) { background: var(--ah-surface); border-color: var(--ah-accent); }
+.agent-pool-panel button.is-primary { background: var(--ah-accent); border-color: transparent; color: #071322; font-weight: 700; }
+.agent-pool-panel :disabled { cursor: not-allowed; opacity: .55; }
+.agent-pool-panel :focus-visible { outline: 2px solid var(--ah-accent); outline-offset: 3px; }
+.agent-pool-panel .agent-pool-back { margin: 0 0 16px; background: transparent; border: 0; padding-left: 0; }
+.agent-pool-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agent-pool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 18px; align-items: start; }
+.agent-pool-card { min-width: 0; padding: 22px; background: var(--ah-bg-elevated); border: 1px solid var(--ah-border); border-radius: 14px; }
+.agent-pool-owner { display: block; color: var(--ah-muted-strong); font-size: 11px; margin-bottom: 8px; }
+.agent-pool-status { display: inline-flex; flex-shrink: 0; padding: 5px 8px; border: 1px solid var(--ah-border); border-radius: 20px; color: var(--ah-muted-strong); font-size: 11px; }
+.agent-pool-status.is-ready { color: var(--ah-status-success); border-color: currentColor; }
+.agent-pool-card dl { display: grid; gap: 10px; margin: 14px 0; font-size: 12px; }
+.agent-pool-card dl > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; }
+.agent-pool-card dt { color: var(--ah-muted-strong); }
+.agent-pool-card dd { margin: 0; overflow-wrap: anywhere; }
+.agent-pool-panel .agent-pool-help { font-size: 12px; }
+.agent-pool-form { border: 1px solid var(--ah-border); border-radius: 12px; padding: 20px; margin: 12px 0 20px; background: var(--ah-surface-soft); }
+.agent-pool-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 0 0 18px; border: 0; padding: 0; min-width: 0; }
+.agent-pool-fields label { display: grid; gap: 7px; min-width: 0; font-size: 12px; line-height: 1.6; }
+.agent-pool-fields input:not([type=checkbox]), .agent-pool-fields select, .agent-pool-fields textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 9px 10px; background: var(--ah-bg-elevated); border: 1px solid var(--ah-border); color: var(--ah-text); border-radius: 7px; font: inherit; font-size: 14px; }
+.agent-pool-fields textarea { resize: vertical; }
+.agent-pool-roles { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0; padding: 0; border: 0; }
+.agent-pool-roles legend { margin-bottom: 6px; color: var(--ah-muted-strong); font-size: 12px; }
+.agent-pool-roles label, .agent-pool-fields label.agent-pool-confirm { display: flex; align-items: center; min-height: 44px; gap: 8px; }
+.agent-pool-fields label.agent-pool-confirm { grid-column: 1 / -1; }
+.agent-pool-panel input[type=checkbox] { width: 18px; height: 18px; flex-shrink: 0; accent-color: var(--ah-accent); }
+.agent-pool-grants { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--ah-border); }
+.agent-pool-grants ul { list-style: none; padding: 0; margin: 12px 0; }
+.agent-pool-grants li { display: grid; gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--ah-border); font-size: 12px; overflow-wrap: anywhere; }
+.agent-pool-grants li > span { color: var(--ah-muted-strong); line-height: 1.6; }
+.agent-pool-grants li > button { justify-self: start; }
+.agent-pool-revoke { padding: 12px; background: var(--ah-surface-soft); border-radius: 8px; }
+.agent-pool-revoke button { margin: 0 8px 6px 0; }
+.agent-pool-panel .agent-pool-error { margin: 12px 0 18px; padding: 14px; color: var(--ah-status-failed); background: var(--ah-status-failed-bg); border-radius: 9px; font-size: 13px; line-height: 1.7; }
+.agent-pool-error button { display: flex; margin-top: 10px; }
+.agent-pool-notice { padding: 12px 14px; border: 1px solid var(--ah-border); border-radius: 8px; }
+.agent-pool-empty { text-align: center; padding: 44px 16px; }
+.agent-pool-empty > svg { width: 32px; height: 32px; color: var(--ah-muted-strong); }
+.agent-pool-empty h3 { justify-content: center; margin-top: 16px; }
+@media (max-width: 600px) {
+  .agent-pool-panel { padding: 18px 14px; }
+  .agent-pool-header { flex-direction: column; gap: 12px; }
+  .agent-pool-card { padding: 17px; }
+  .agent-pool-form { padding: 15px; }
+  .agent-pool-fields { grid-template-columns: minmax(0, 1fr); }
+  .agent-pool-fields input:not([type=checkbox]), .agent-pool-fields select, .agent-pool-fields textarea { font-size: 16px; }
+  .agent-pool-card dl > div { grid-template-columns: 90px minmax(0, 1fr); }
+}

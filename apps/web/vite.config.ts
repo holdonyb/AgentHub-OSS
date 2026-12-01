@@ -8,6 +8,34 @@ export default defineConfig({
   plugins: [react()],
   build: {
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (!normalized.includes('/node_modules/')) return undefined;
+          if (normalized.includes('/node_modules/@xyflow/') || normalized.includes('/node_modules/d3-')) {
+            return 'vendor-xyflow';
+          }
+          if (normalized.includes('/node_modules/byted-ailab-speech-sdk/')) {
+            return 'vendor-voice-sdk';
+          }
+          if (
+            normalized.includes('/node_modules/react-dom/')
+            || normalized.includes('/node_modules/react/')
+            || normalized.includes('/node_modules/scheduler/')
+          ) {
+            return 'vendor-react';
+          }
+          if (normalized.includes('/node_modules/marked/') || normalized.includes('/node_modules/dompurify/')) {
+            return 'vendor-markdown';
+          }
+          if (normalized.includes('/node_modules/lucide-react/')) {
+            return 'vendor-icons';
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: webPort,

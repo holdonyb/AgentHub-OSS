@@ -62,6 +62,7 @@ def discover_capabilities() -> dict[str, bool]:
         "opencode": _command_available("opencode"),
         "psmux": _command_available("psmux"),
         "file_transfer_v2": True,
+        "workspace_snapshot_v1": True,
     }
 
 

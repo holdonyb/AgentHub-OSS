@@ -2,7 +2,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNavigationContainerRef, DarkTheme, DefaultTheme, NavigationContainer } from '@react-navigation/native';
 import Constants from 'expo-constants';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -27,8 +28,9 @@ import { FilesScreen } from '../screens/FilesScreen';
 import { SessionsScreen } from '../screens/SessionsScreen';
 import { TasksScreen } from '../screens/TasksScreen';
 import { WorkersScreen } from '../screens/WorkersScreen';
-import { colors } from '../ui/theme';
-import { applyThemePreference } from '../ui/themePreference';
+import { TeamScreen } from '../screens/TeamScreen';
+import { palette, createThemedStyles, useThemeColors } from '../ui/theme';
+import { applyThemePreference, readThemePreference, saveThemePreference, type NativeThemeMode } from '../ui/themePreference';
 import { presentReleaseStatus } from './releasePresentation';
 import { parseQuickReplies, quickRepliesText, workerDefaultsText } from './settingsPresentation';
 import { nativeTabs, type NativeTabKey } from './tabDefinitions';
@@ -52,6 +54,7 @@ export function ProfileScreen({
   onRefreshNotifications,
   onOpenSession,
   onOpenTask,
+  onOpenTeam,
 }: {
   api: Pick<
     MobileApi,
@@ -59,6 +62,7 @@ export function ProfileScreen({
   >;
   csrfToken: string;
   user: NativeUser;
+  onOpenTeam?(): void;
   serverUrl: string;
   busy: boolean;
   error: string | null;
@@ -72,7 +76,10 @@ export function ProfileScreen({
   onOpenSession(sessionId: string, permissionId?: string | null): void;
   onOpenTask(taskId: string): void;
 }) {
+  const styles = useStyles();
+  const colors = useThemeColors();
   const [settings, setSettings] = useState<NativeSettings | null>(null);
+  const [appearance, setAppearance] = useState<NativeThemeMode>('system');
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [quickReplyDraft, setQuickReplyDraft] = useState('');
@@ -94,7 +101,9 @@ export function ProfileScreen({
       const loaded = await api.getSettings();
       setSettings(loaded);
       setQuickReplyDraft(quickRepliesText(loaded.preferences.quick_replies));
-      applyThemePreference(loaded.preferences.theme_mode);
+      const preferred = await readThemePreference(loaded.preferences.theme_mode);
+      setAppearance(preferred);
+      applyThemePreference(preferred);
     } catch (requestError) {
       setSettingsError(requestError instanceof Error ? requestError.message : '设置加载失败');
     } finally {
@@ -153,14 +162,17 @@ export function ProfileScreen({
     }
   }
 
-  async function setThemeMode(themeMode: 'dark' | 'light') {
-    if (!settings || settingsBusy || settings.preferences.theme_mode === themeMode) return;
+  async function setThemeMode(themeMode: NativeThemeMode) {
+    if (!settings || settingsBusy || appearance === themeMode) return;
     setSettingsBusy(true);
     setSettingsError(null);
     try {
-      const result = await api.patchPreferences({ theme_mode: themeMode }, csrfToken);
-      setSettings((current) => current ? { ...current, preferences: result.preferences } : current);
-      applyThemePreference(result.preferences.theme_mode);
+      if (themeMode !== 'system') {
+        const result = await api.patchPreferences({ theme_mode: themeMode }, csrfToken);
+        setSettings((current) => current ? { ...current, preferences: result.preferences } : current);
+      }
+      await saveThemePreference(themeMode);
+      setAppearance(themeMode);
     } catch (requestError) {
       setSettingsError(requestError instanceof Error ? requestError.message : '外观偏好保存失败');
     } finally {
@@ -237,6 +249,8 @@ export function ProfileScreen({
           notification.session_id,
           notification.source_type === 'permission' ? notification.source_id : null,
         );
+      } else if (notification.source_type?.startsWith('organization_')) {
+        onOpenTeam?.();
       }
     } catch (requestError) {
       setInboxError(requestError instanceof Error ? requestError.message : '通知状态更新失败');
@@ -277,6 +291,13 @@ export function ProfileScreen({
         <Text style={styles.eyebrow}>账户</Text>
         <Text selectable style={styles.title}>{user.email}</Text>
         <Text style={styles.role}>{user.role.toUpperCase()}</Text>
+        {onOpenTeam ? <View style={styles.profileDetails}>
+          <Text style={styles.settingValue}>团队</Text>
+          <Text style={styles.settingHint}>查看共同目标、共享会话与职责交接。</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="打开团队" onPress={onOpenTeam} style={styles.secondaryButton}>
+            <Text style={styles.secondaryButtonText}>进入团队</Text>
+          </Pressable>
+        </View> : null}
         <View style={styles.profileDetails}>
           <Text style={styles.detailLabel}>服务器</Text>
           <Text selectable style={styles.serverUrl}>{serverUrl}</Text>
@@ -304,17 +325,17 @@ export function ProfileScreen({
         <View style={styles.profileDetails}>
           <Text style={styles.detailLabel}>外观</Text>
           <View style={styles.preferenceRow}>
-            {(['light', 'dark'] as const).map((mode) => {
-              const selected = settings?.preferences.theme_mode === mode;
+            {(['light', 'dark', 'system'] as const).map((mode) => {
+              const selected = appearance === mode;
               return (
-                <Pressable accessibilityLabel={`使用${mode === 'light' ? '浅色' : '深色'}外观`} accessibilityRole="button" accessibilityState={{ selected }} disabled={settingsBusy || !settings} key={mode} onPress={() => void setThemeMode(mode)} style={({ pressed }) => [styles.preferenceButton, selected && styles.preferenceButtonSelected, pressed && styles.buttonPressed]}>
-                  <Ionicons color={selected ? colors.accent : colors.muted} name={mode === 'light' ? 'sunny-outline' : 'moon-outline'} size={16} />
-                  <Text style={[styles.preferenceButtonText, selected && styles.preferenceButtonTextSelected]}>{mode === 'light' ? '浅色' : '深色'}</Text>
+                <Pressable accessibilityLabel={`使用${mode === 'system' ? '系统' : mode === 'light' ? '浅色' : '深色'}外观`} accessibilityRole="button" accessibilityState={{ selected }} disabled={settingsBusy || !settings} key={mode} onPress={() => void setThemeMode(mode)} style={({ pressed }) => [styles.preferenceButton, selected && styles.preferenceButtonSelected, pressed && styles.buttonPressed]}>
+                  <Ionicons color={selected ? colors.accent : colors.muted} name={mode === 'system' ? 'phone-portrait-outline' : mode === 'light' ? 'sunny-outline' : 'moon-outline'} size={16} />
+                  <Text style={[styles.preferenceButtonText, selected && styles.preferenceButtonTextSelected]}>{mode === 'system' ? '跟随系统' : mode === 'light' ? '浅色' : '深色'}</Text>
                 </Pressable>
               );
             })}
           </View>
-          <Text style={styles.settingHint}>外观偏好会同步到同一账户。</Text>
+          <Text style={styles.settingHint}>浅色和深色同步到账户，跟随系统使用本机外观。</Text>
         </View>
         <View style={styles.profileDetails}>
           <Text style={styles.detailLabel}>语音输入</Text>
@@ -465,33 +486,42 @@ export function MainTabs({
   onLogout,
   onChangeServer,
 }: MainTabsProps) {
+  const colors = useThemeColors();
+  const insets = useSafeAreaInsets();
+  const bottomPadding = Math.max(insets.bottom, 8);
   const colorScheme = useColorScheme();
   const dark = colorScheme === 'dark';
-  const navigationTheme = dark
-    ? {
-        ...DarkTheme,
-        colors: {
-          ...DarkTheme.colors,
-          background: '#101722',
-          border: '#334258',
-          card: '#172131',
-          primary: '#4EA1FF',
-          text: '#E7EDF5',
-        },
-      }
-    : {
-        ...DefaultTheme,
-        colors: {
-          ...DefaultTheme.colors,
-          background: '#F4F7FA',
-          border: '#D4DCE6',
-          card: '#FFFFFF',
-          primary: '#1473E6',
-          text: '#111827',
-        },
-      };
+  const navigationTheme = useMemo(
+    () => (
+      dark
+        ? {
+            ...DarkTheme,
+            colors: {
+              ...DarkTheme.colors,
+              background: palette.dark.canvas,
+              border: palette.dark.border,
+              card: palette.dark.surface,
+              primary: palette.dark.accent,
+              text: palette.dark.text,
+            },
+          }
+        : {
+            ...DefaultTheme,
+            colors: {
+              ...DefaultTheme.colors,
+              background: palette.light.canvas,
+              border: palette.light.border,
+              card: palette.light.surface,
+              primary: palette.light.accent,
+              text: palette.light.text,
+            },
+          }
+    ),
+    [dark],
+  );
   const navigationRef = useRef(createNavigationContainerRef<RootTabParamList>()).current;
   const [requestedSessionId, setRequestedSessionId] = useState<string | null>(null);
+  const [teamOpen, setTeamOpen] = useState(false);
   const [requestedPermissionId, setRequestedPermissionId] = useState<string | null>(null);
   const [requestedTaskId, setRequestedTaskId] = useState<string | null>(null);
   const [requestedFileTarget, setRequestedFileTarget] = useState<{ sessionId: string; path: string } | null>(null);
@@ -530,19 +560,21 @@ export function MainTabs({
     openNotificationTask,
   );
   return (
-    <NavigationContainer key={dark ? 'dark' : 'light'} ref={navigationRef} theme={navigationTheme}>
+    <NavigationContainer ref={navigationRef} theme={navigationTheme}>
       <Tab.Navigator
         screenOptions={({ route }) => {
           const definition = nativeTabs.find((tab) => tab.key === route.name)!;
           return {
+            freezeOnBlur: true,
             headerShown: !definition.ownsHeader,
             headerShadowVisible: false,
             headerStyle: { backgroundColor: colors.canvas },
             headerTitleStyle: { color: colors.text, fontSize: 18, fontWeight: '700' },
-            tabBarActiveTintColor: dark ? '#4EA1FF' : '#1473E6',
-            tabBarInactiveTintColor: dark ? '#A7B3C4' : '#667085',
-            tabBarLabelStyle: { fontSize: 12, fontWeight: '600' },
-            tabBarStyle: { borderTopColor: colors.border, height: 70, paddingBottom: 9, paddingTop: 7 },
+            tabBarActiveTintColor: dark ? palette.dark.accent : palette.light.accent,
+            tabBarInactiveTintColor: dark ? palette.dark.muted : palette.light.muted,
+            tabBarLabelStyle: { fontSize: 11, fontWeight: '500' },
+            tabBarHideOnKeyboard: true,
+            tabBarStyle: { backgroundColor: colors.surface, borderTopColor: colors.borderSoft, elevation: 0, height: 60 + bottomPadding, paddingTop: 8, paddingBottom: bottomPadding },
             tabBarIcon: ({ color, size }) => (
               <Ionicons color={color} name={definition.icon as never} size={size} />
             ),
@@ -619,6 +651,7 @@ export function MainTabs({
                     onLogout={onLogout}
                     onOpenSession={openNotificationSession}
                     onOpenTask={openNotificationTask}
+                    onOpenTeam={() => setTeamOpen(true)}
                     onRefreshNotifications={notificationGuard.refresh}
                     serverUrl={serverUrl}
                     user={user}
@@ -630,11 +663,19 @@ export function MainTabs({
           </Tab.Screen>
         ))}
       </Tab.Navigator>
+      <Modal animationType="slide" visible={teamOpen} onRequestClose={() => setTeamOpen(false)}>
+        {teamOpen ? <SafeAreaView style={{ flex: 1, backgroundColor: colors.canvas }}>
+          <Pressable accessibilityRole="button" accessibilityLabel="关闭团队" onPress={() => setTeamOpen(false)} style={{ minHeight: 44, paddingHorizontal: 20, justifyContent: 'center' }}>
+            <Text style={{ color: colors.accent, fontSize: 15 }}>关闭团队</Text>
+          </Pressable>
+          <TeamScreen key={user.id} api={api} user={user} csrfToken={csrfToken} onRequestError={onRequestError} />
+        </SafeAreaView> : null}
+      </Modal>
     </NavigationContainer>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = createThemedStyles((colors) => StyleSheet.create({
   screen: {
     backgroundColor: colors.canvas,
     gap: 12,
@@ -643,16 +684,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     paddingTop: 34,
   },
-  eyebrow: { color: colors.accent, fontSize: 12, fontWeight: '800' },
-  title: { color: colors.text, fontSize: 22, fontWeight: '800', lineHeight: 28 },
+  eyebrow: { color: colors.accent, fontSize: 12, fontWeight: '600' },
+  title: { color: colors.text, fontSize: 22, fontWeight: '600', lineHeight: 28 },
   detailLabel: { color: colors.muted, fontSize: 12 },
   serverUrl: { color: colors.text, fontSize: 13, lineHeight: 18 },
-  role: { color: colors.success, fontSize: 12, fontWeight: '800' },
+  role: { color: colors.success, fontSize: 12, fontWeight: '600' },
   error: { color: colors.danger, fontSize: 14, lineHeight: 20 },
   profileDetails: {
-    borderBottomColor: colors.border,
+    borderBottomColor: colors.borderSoft,
     borderBottomWidth: 1,
-    borderTopColor: colors.border,
+    borderTopColor: colors.borderSoft,
     borderTopWidth: 1,
     gap: 5,
     marginBottom: 10,
@@ -661,28 +702,28 @@ const styles = StyleSheet.create({
   },
   settingHeader: { alignItems: 'center', flexDirection: 'row', gap: 12 },
   settingCopy: { flex: 1, gap: 4 },
-  settingValue: { color: colors.text, fontSize: 14, fontWeight: '700' },
+  settingValue: { color: colors.text, fontSize: 14, fontWeight: '600' },
   settingHint: { color: colors.muted, fontSize: 12, lineHeight: 18 },
   notificationActions: { alignItems: 'flex-start', gap: 8 },
   inlineAction: { alignItems: 'center', flexDirection: 'row', gap: 6, minHeight: 32 },
-  inlineActionText: { color: colors.accent, fontSize: 12, fontWeight: '700' },
+  inlineActionText: { color: colors.accent, fontSize: 12.5, fontWeight: '600' },
   settingButton: {
     alignItems: 'center',
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 10,
     borderWidth: 1,
     justifyContent: 'center',
     minHeight: 38,
     minWidth: 68,
     paddingHorizontal: 12,
   },
-  settingButtonText: { color: colors.accent, fontSize: 13, fontWeight: '700' },
+  settingButtonText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   preferenceRow: { flexDirection: 'row', gap: 8 },
   preferenceButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 10,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 6,
@@ -691,13 +732,13 @@ const styles = StyleSheet.create({
     minWidth: 76,
     paddingHorizontal: 12,
   },
-  preferenceButtonSelected: { backgroundColor: colors.surfaceMuted, borderColor: colors.accent },
-  preferenceButtonText: { color: colors.muted, fontSize: 13, fontWeight: '700' },
-  preferenceButtonTextSelected: { color: colors.accent },
+  preferenceButtonSelected: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+  preferenceButtonText: { color: colors.muted, fontSize: 13, fontWeight: '500' },
+  preferenceButtonTextSelected: { color: colors.accent, fontWeight: '600' },
   quickReplyInput: {
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 12,
     borderWidth: 1,
     color: colors.text,
     fontSize: 14,
@@ -711,22 +752,22 @@ const styles = StyleSheet.create({
   secondaryButton: {
     alignItems: 'center',
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderRadius: 7,
+    borderColor: colors.borderSoft,
+    borderRadius: 12,
     borderWidth: 1,
     justifyContent: 'center',
     minHeight: 48,
   },
-  secondaryButtonText: { color: colors.text, fontSize: 15, fontWeight: '700' },
+  secondaryButtonText: { color: colors.text, fontSize: 15, fontWeight: '600' },
   dangerButton: {
     alignItems: 'center',
-    borderColor: '#F3C9C4',
-    borderRadius: 7,
+    borderColor: colors.dangerSoft,
+    borderRadius: 12,
     borderWidth: 1,
     justifyContent: 'center',
     minHeight: 48,
   },
-  dangerButtonText: { color: colors.danger, fontSize: 15, fontWeight: '700' },
+  dangerButtonText: { color: colors.danger, fontSize: 15, fontWeight: '600' },
   inboxScreen: { backgroundColor: colors.canvas, flex: 1 },
   inboxHeader: {
     alignItems: 'center',
@@ -743,13 +784,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 10,
     borderWidth: 1,
     height: 42,
     justifyContent: 'center',
     width: 42,
   },
-  inboxTitle: { color: colors.text, fontSize: 26, fontWeight: '800', marginTop: 2 },
+  inboxTitle: { color: colors.text, fontSize: 26, fontWeight: '600', marginTop: 2 },
   inboxError: { color: colors.danger, fontSize: 13, paddingHorizontal: 18, paddingTop: 12 },
   inboxList: { gap: 10, padding: 16 },
   emptyInbox: { color: colors.muted, fontSize: 14, paddingTop: 40, textAlign: 'center' },
@@ -757,7 +798,7 @@ const styles = StyleSheet.create({
     alignItems: 'stretch',
     backgroundColor: colors.surface,
     borderColor: colors.border,
-    borderRadius: 7,
+    borderRadius: 14,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 10,
@@ -765,7 +806,7 @@ const styles = StyleSheet.create({
   },
   notificationCopy: { flex: 1, gap: 6 },
   notificationHeading: { alignItems: 'center', flexDirection: 'row', gap: 8 },
-  notificationTitle: { color: colors.text, flex: 1, fontSize: 14, fontWeight: '800' },
+  notificationTitle: { color: colors.text, flex: 1, fontSize: 14, fontWeight: '600' },
   notificationStatus: { color: colors.accent, fontSize: 11, fontWeight: '700' },
   notificationStatusRead: { color: colors.muted },
   notificationBody: { color: colors.muted, fontSize: 12, lineHeight: 18 },
@@ -773,4 +814,4 @@ const styles = StyleSheet.create({
   dismissButtonText: { color: colors.muted, fontSize: 12, fontWeight: '700' },
   buttonPressed: { opacity: 0.65 },
   disabled: { opacity: 0.45 },
-});
+}));

@@ -140,4 +140,110 @@ describe('client-core HTTP transport', () => {
     });
     await expect(client.get('/api/empty')).resolves.toBeUndefined();
   });
+
+  it('reads Runtime Fabric projection and falls back on old or disabled servers', async () => {
+    const responses = [
+      new Response(JSON.stringify({ projection: { protocol_version: '1', revision: 7 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(JSON.stringify({ detail: { code: 'RUNTIME_PROJECTION_UNAVAILABLE' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(null, { status: 426 }),
+    ];
+    const fetcher = vi.fn(async () => responses.shift()!);
+    const client = createAgentHubClient({ fetcher });
+
+    await expect(client.getRuntimeProjection('session/with spaces')).resolves.toMatchObject({
+      protocol_version: '1',
+      revision: 7,
+    });
+    await expect(client.getRuntimeProjection('legacy-session')).resolves.toBeNull();
+    await expect(client.getRuntimeProjection('legacy-session')).resolves.toBeNull();
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      '/api/sessions/session%2Fwith%20spaces/runtime-projection/v1',
+      { credentials: 'include' },
+    );
+  });
+
+  it('does not hide projection authorization or server failures', async () => {
+    const responses = [
+      new Response(JSON.stringify({ detail: { code: 'FORBIDDEN', message: 'Forbidden' } }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(JSON.stringify({ detail: { code: 'RUNTIME_READ_FAILED', message: 'failed' } }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ];
+    const client = createAgentHubClient({ fetcher: vi.fn(async () => responses.shift()!) });
+
+    await expect(client.getRuntimeProjection('session')).rejects.toMatchObject({ status: 403 });
+    await expect(client.getRuntimeProjection('session')).rejects.toMatchObject({ status: 500 });
+  });
+
+  it('reads Work Graph snapshots and falls back only on capability absence', async () => {
+    const graph = {
+      schema: 'work-graph.project-graph.v2' as const,
+      project: {
+        project_id: 'prj-1', name: 'AgentHub', description_markdown: '',
+        version: 1, graph_version: 4, archived: false,
+      },
+      graph_version: 4,
+      items: [], relations: [], next_cursor: null,
+    };
+    const responses = [
+      new Response(JSON.stringify(graph), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(JSON.stringify({ detail: { code: 'WORK_GRAPH_DISABLED' } }), {
+        status: 404, headers: { 'Content-Type': 'application/json' },
+      }),
+      new Response(null, { status: 426 }),
+      new Response(JSON.stringify({ detail: { code: 'FORBIDDEN' } }), {
+        status: 403, headers: { 'Content-Type': 'application/json' },
+      }),
+    ];
+    const fetcher = vi.fn(async () => responses.shift()!);
+    const client = createAgentHubClient({ fetcher });
+
+    await expect(client.getWorkProjectGraph('project/with spaces')).resolves.toEqual(graph);
+    await expect(client.getWorkProjectGraph('legacy')).resolves.toBeNull();
+    await expect(client.getWorkProjectGraph('legacy')).resolves.toBeNull();
+    await expect(client.getWorkProjectGraph('private')).rejects.toMatchObject({ status: 403 });
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      '/api/work-graph/v2/projects/project%2Fwith%20spaces/graph',
+      { credentials: 'include' },
+    );
+  });
+
+  it('reads a Work detail using an encoded task-head identity', async () => {
+    const detail = {
+      schema: 'work-graph.task-detail.v2' as const,
+      task: {
+        task_head_id: 'wth-1', task_id: 'tsk-1', project_id: 'prj-1',
+        version: 1, projection_revision: 0, lifecycle_state: 'active' as const,
+        execution_state: 'not_started' as const, review_state: 'not_requested' as const,
+        attention_state: 'none' as const, current_run_id: null, title: 'Work',
+        brief_markdown: '', acceptance_criteria: [], criterion_digest: 'a'.repeat(64),
+      },
+      runs: [], steps: [], dependencies: [], checkpoints: [], handoffs: [],
+      evidence: [], reviews: [],
+    };
+    const fetcher = vi.fn(async () => new Response(JSON.stringify(detail), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }));
+    const client = createAgentHubClient({ fetcher });
+
+    await expect(client.getWorkTaskDetail('head/one')).resolves.toEqual(detail);
+    expect(fetcher).toHaveBeenCalledWith(
+      '/api/work-graph/v2/tasks/head%2Fone',
+      { credentials: 'include' },
+    );
+  });
 });
