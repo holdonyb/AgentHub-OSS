@@ -1,5 +1,5 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { useDialogFocus } from './useDialogFocus';
 
 afterEach(() => { cleanup(); document.body.replaceChildren(); });
@@ -109,5 +109,26 @@ it('degrades safely without throwing when MutationObserver observe fails in an i
     hook.unmount();
   } finally {
     globalThis.MutationObserver = originalObserver;
+  }
+});
+
+it('avoids getComputedStyle reflows on unrelated DOM mutations and typing keystrokes', async () => {
+  const { host, opener } = fixture();
+  const unrelated = document.createElement('div');
+  unrelated.className = 'session-row';
+  host.append(unrelated);
+  renderHook(useDialogFocus);
+  const styleSpy = vi.spyOn(window, 'getComputedStyle');
+  try {
+    for (let i = 0; i < 50; i += 1) {
+      await mutate(() => {
+        unrelated.className = `session-row step-${i}`;
+        unrelated.style.opacity = String((i % 10) / 10);
+      });
+      opener.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+    }
+    expect(styleSpy).not.toHaveBeenCalled();
+  } finally {
+    styleSpy.mockRestore();
   }
 });

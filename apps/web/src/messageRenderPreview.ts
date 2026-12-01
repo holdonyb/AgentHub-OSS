@@ -57,15 +57,40 @@ function filterStyleAttributes(html: string) {
   });
 }
 
+const MAX_CACHE_ENTRIES = 256;
+const MAX_CACHE_INPUT_LENGTH = 200_000;
+const markdownPreviewCache = new Map<string, string>();
+const inlineMarkdownCache = new Map<string, string>();
+const htmlPreviewCache = new Map<string, string>();
+
+function cachedLru(cache: Map<string, string>, maxSize: number, key: string, compute: () => string): string {
+  if (key.length > MAX_CACHE_INPUT_LENGTH) return compute();
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
+  }
+  const value = compute();
+  if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
 export function sanitizeHtmlPreview(html: string) {
-  const preStripped = stripBlockedContainers(html);
-  const sanitized = DOMPurify.sanitize(preStripped, {
-    FORBID_TAGS: ['script', 'iframe', 'form'],
-    FORBID_ATTR: ['onerror', 'onclick', 'onload', 'onsubmit', 'srcset'],
-    ALLOW_UNKNOWN_PROTOCOLS: false,
+  return cachedLru(htmlPreviewCache, MAX_CACHE_ENTRIES, html, () => {
+    const preStripped = stripBlockedContainers(html);
+    const sanitized = DOMPurify.sanitize(preStripped, {
+      FORBID_TAGS: ['script', 'iframe', 'form'],
+      FORBID_ATTR: ['onerror', 'onclick', 'onload', 'onsubmit', 'srcset'],
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+    });
+    const strippedLinks = stripUnsafeLinks(stripBlockedContainers(sanitized));
+    return filterStyleAttributes(strippedLinks);
   });
-  const strippedLinks = stripUnsafeLinks(stripBlockedContainers(sanitized));
-  return filterStyleAttributes(strippedLinks);
 }
 
 export function sanitizeRunnableHtml(html: string) {
@@ -74,15 +99,19 @@ export function sanitizeRunnableHtml(html: string) {
 }
 
 export function renderMarkdownPreview(text: string) {
-  return sanitizeHtmlPreview(marked.parse(text) as string);
+  return cachedLru(markdownPreviewCache, MAX_CACHE_ENTRIES, text, () =>
+    sanitizeHtmlPreview(marked.parse(text) as string),
+  );
 }
 
 export function renderInlineMarkdown(text: string) {
-  return DOMPurify.sanitize(marked.parse(text) as string, {
-    FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input', 'button', 'img', 'video', 'audio'],
-    FORBID_ATTR: ['style', 'class', 'id', 'srcset'],
-    ALLOW_UNKNOWN_PROTOCOLS: false,
-  });
+  return cachedLru(inlineMarkdownCache, MAX_CACHE_ENTRIES, text, () =>
+    DOMPurify.sanitize(marked.parse(text) as string, {
+      FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input', 'button', 'img', 'video', 'audio'],
+      FORBID_ATTR: ['style', 'class', 'id', 'srcset'],
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+    }),
+  );
 }
 
 export function buildSandboxedSrcDoc(html: string, options?: { allowScripts?: boolean }) {

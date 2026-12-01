@@ -90,8 +90,17 @@ export function OrganizationPanel({ userId, spaceId, csrfToken, locale, canManag
     return () => controller.abort();
   }, [selected, options, refresh]);
   useEffect(() => {
-    const timer = window.setInterval(() => { if (!busyRef.current) setRefresh((value) => value + 1); }, 10000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => {
+      if (!busyRef.current && document.visibilityState !== 'hidden') setRefresh((value) => value + 1);
+    }, 10000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !busyRef.current) setRefresh((value) => value + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
   useEffect(() => {
     if (!detail?.id) return;

@@ -2,33 +2,23 @@ import { useEffect, useRef, useState } from 'react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { apiGet, apiPut } from './api';
 import { pickLocale, type LocaleCode } from './i18n';
+import {
+  clearPrivacyRecoveryForUser,
+  rememberPrivacyRecovery as remember,
+  storedPrivacyRecovery as stored,
+  type PrivacyRecoveryPending as Pending,
+  type PrivacyRecoveryTarget as Target,
+} from './privacyRecovery';
 import { SessionContentDeletion } from './SessionContentDeletion';
 import './privacy-settings.css';
 
+export { clearPrivacyRecoveryForUser };
+
 interface Policy { allow_model_send: boolean; version: number }
 interface Policies { user: Policy; projects: (Policy & { project_id: string; name: string; can_manage: boolean })[]; sessions: (Policy & { session_id: string; title: string })[] }
-type Target = { kind: 'user' | 'projects' | 'sessions'; id: string };
-interface Pending extends Target { userId: string; spaceId: string; expectedVersion: number }
 interface Props { spaceId: string; userId: string; csrfToken: string; locale: LocaleCode; canManage: boolean; session?: { session_id: string; title?: string | null; updated_at?: string } | null; onSessionDeleted: (sessionId: string) => void; onClose: () => void }
-const storageKey = 'agenthub.privacy-pending.v1';
 const base = '/api/privacy/v1/model-context';
 const pathOf = ({ kind, id }: Target) => `${base}/${kind}${kind === 'user' ? '' : `/${encodeURIComponent(id)}`}`;
-function stored(): Pending[] {
-  try {
-    const records: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? '[]');
-    return Array.isArray(records) ? records.filter((item): item is Pending => item && typeof item === 'object'
-      && typeof item.userId === 'string' && typeof item.spaceId === 'string' && typeof item.id === 'string'
-      && ['user', 'projects', 'sessions'].includes(item.kind) && Number.isInteger(item.expectedVersion) && item.expectedVersion >= 0)
-      .map(({ userId, spaceId, kind, id, expectedVersion }) => ({ userId, spaceId, kind, id, expectedVersion })) : [];
-  } catch { return []; }
-}
-function remember(userId: string, spaceId: string, next: Pending | null) {
-  const records = stored().filter((item) => item.userId !== userId || item.spaceId !== spaceId);
-  try { sessionStorage.setItem(storageKey, JSON.stringify(next ? [...records, next] : records)); } catch { /* Live recovery remains available without storage. */ }
-}
-export function clearPrivacyRecoveryForUser(userId: string) {
-  try { sessionStorage.setItem(storageKey, JSON.stringify(stored().filter((item) => item.userId !== userId))); } catch { /* Optional browser storage. */ }
-}
 function policyFor(data: Policies, target: Target): Policy | undefined {
   return target.kind === 'user' ? data.user : target.kind === 'projects'
     ? data.projects.find((item) => item.project_id === target.id) : data.sessions.find((item) => item.session_id === target.id);

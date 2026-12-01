@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ReassignmentCandidateV1,
   WorkInboxLens,
@@ -37,7 +37,6 @@ import {
 } from 'lucide-react';
 
 import { pickLocale, type LocaleCode } from '../../i18n';
-import { WorkCanvas } from './WorkCanvas';
 import { CreateWorkDialog } from './CreateWorkDialog';
 import { WorkContractSummary } from './WorkContractSummary';
 import { ExecutionPlanDialog } from './ExecutionPlanDialog';
@@ -58,6 +57,8 @@ import {
 } from './useRunOrchestration';
 
 import './work-os.css';
+
+const WorkCanvas = lazy(() => import('./WorkCanvas').then((module) => ({ default: module.WorkCanvas })));
 
 type WorkView = 'overview' | 'canvas' | 'evidence';
 
@@ -935,7 +936,11 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
             <div className={`work-os-workspace${contractOnly ? ' is-contract-only' : ''}`}>
               <section className="work-os-stage">
                 {view === 'overview' ? contractOnly ? <WorkContractSummary detail={data.detail} locale={locale} /> : <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
-                {view === 'canvas' ? <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} /> : null}
+                {view === 'canvas' ? (
+                  <Suspense fallback={<div className="work-os-detail-state"><span>{pickLocale(locale, '正在载入画布…', 'Loading canvas…', '正在載入畫布…')}</span></div>}>
+                    <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} />
+                  </Suspense>
+                ) : null}
                 <div hidden={view !== 'evidence'}><WorkDeliveryPanel key={`${spaceId}:${data.detail.task.task_head_id}`} detail={data.detail} spaceId={spaceId} locale={locale} csrfToken={csrfToken} writable={workGraphWritable && !accessUnavailable && !runBusy && !planBusy && !data.detailLoading && !data.detailError} onChanged={handleRunChanged} onBusyChange={setDeliveryBusy} /></div>
               </section>
               {!contractOnly ? <Inspector detail={data.detail} step={selectedStep} locale={locale} orchestration={orchestration} readiness={runOrchestration.readiness} showAssignment={orchestrationEnabled} assignmentWritable={orchestrationWritable && !navigationLocked && !data.detailLoading && !data.detailError} /> : null}

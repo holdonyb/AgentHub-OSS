@@ -6999,7 +6999,7 @@ describe('AgentHub console', () => {
     expect(counters.sessions).toBe(1);
     expect(counters.timeline).toBe(1);
     expect(counters.providers).toBe(1);
-    expect(screen.getByText('增量同步到了新回复')).toBeInTheDocument();
+    expect(await screen.findByText('增量同步到了新回复')).toBeInTheDocument();
   });
 
   it('falls back to a full timeline refresh when session summary changes but delta items stay empty', async () => {

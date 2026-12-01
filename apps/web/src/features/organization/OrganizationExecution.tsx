@@ -42,7 +42,7 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
   const selectedProfiles = runtime?.profiles.filter((item) => profiles.includes(item.profile_id)) ?? [];
   const readySelected = selectedProfiles.filter((item) => item.status === 'ready');
   const execRoles = authority === 'write_workspace' ? ['implementer'] : ['planner'];
-  const activeReviewer = profiles.includes(reviewer) ? reviewer : '';
+  const activeReviewer = readySelected.some((item) => item.profile_id === reviewer) ? reviewer : '';
   const canSatisfyReview = (() => {
     if (readySelected.length < 2) return false;
     const hasRoleData = readySelected.every((item) => Array.isArray(item.roles));

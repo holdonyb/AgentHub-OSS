@@ -1,5 +1,15 @@
 import { useEffect } from 'react';
 
+const DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex="0"]';
+
+function nodeContainsDialog(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const element = node as Element;
+  return element.matches(DIALOG_SELECTOR) || Boolean(element.querySelector(DIALOG_SELECTOR));
+}
+
 /** Focus containment and restoration for console dialogs, including portals. */
 export function useDialogFocus() {
   useEffect(() => {
@@ -20,10 +30,12 @@ export function useDialogFocus() {
       }
       return true;
     };
-    const focusable = (dialog: HTMLElement) => [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex="0"]')]
-      .filter(visible);
+    const focusable = (dialog: HTMLElement) =>
+      [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(visible);
     const update = () => {
-      const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')].filter(visible);
+      const candidates = document.querySelectorAll<HTMLElement>(DIALOG_SELECTOR);
+      if (candidates.length === 0 && !current) return;
+      const dialogs = [...candidates].filter(visible);
       const next = dialogs[dialogs.length - 1] ?? null;
       if (next === current) return;
       const previous = current;
@@ -39,10 +51,37 @@ export function useDialogFocus() {
         returnTo = null;
       }
     };
+    const affectsDialog = (record: MutationRecord): boolean => {
+      if (record.type === 'childList') {
+        for (const node of record.addedNodes) {
+          if (nodeContainsDialog(node)) return true;
+        }
+        for (const node of record.removedNodes) {
+          if (node.nodeType === 1) {
+            const element = node as Element;
+            if (current && (element === current || element.contains(current))) return true;
+            if (nodeContainsDialog(element)) return true;
+          }
+        }
+        return false;
+      }
+      if (record.type === 'attributes') {
+        const target = record.target;
+        if (!(target instanceof Element)) return false;
+        return target.matches(DIALOG_SELECTOR) || Boolean(target.querySelector(DIALOG_SELECTOR));
+      }
+      return false;
+    };
+    const handleMutations = (records: MutationRecord[]) => {
+      if (!records.some(affectsDialog)) return;
+      update();
+    };
     const keydown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' && event.key !== 'Tab') return;
+      if (event.defaultPrevented) return;
       // Read current visibility synchronously too: a key event may precede the observer.
       update();
-      if (!current || current.dataset.dialogFocus === 'local' || event.defaultPrevented) return;
+      if (!current || current.dataset.dialogFocus === 'local') return;
       if (event.key === 'Escape') {
         const close = [...current.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')].find(button => visible(button) && /关闭|Close|取消|Cancel/i.test(button.getAttribute('aria-label') || button.textContent || ''));
         if (close) { event.preventDefault(); close.click(); }
@@ -70,7 +109,7 @@ export function useDialogFocus() {
       const target = document.body ?? document.documentElement;
       if (!target || typeof target.nodeType !== 'number') return;
       try {
-        const instance = new MutationObserver(update);
+        const instance = new MutationObserver(handleMutations);
         instance.observe(target, observeOptions);
         observer = instance;
       } catch {

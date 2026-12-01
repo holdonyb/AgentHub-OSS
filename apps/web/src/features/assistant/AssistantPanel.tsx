@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { BookOpen, Bot, Check, ChevronLeft, Plus, Send, X } from 'lucide-react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { apiGet, apiPost } from '../../api';
 import { subscribeAccessLoss } from '../../accessRecovery';
 import { pickLocale, type LocaleCode } from '../../i18n';
 import { renderAssistantMarkdown } from './assistantMarkdown';
-import { assistantRequestKey, assistantStorageKey, type AssistantDetail, type AssistantThread, type AssistantTurnInput, type ReadingContext } from './assistantTypes';
+import { assistantRequestKey, assistantStorageKey, type AssistantDetail, type AssistantThread, type AssistantTurn, type AssistantTurnInput, type ReadingContext } from './assistantTypes';
 import './assistant.css';
 import { ReceiptView } from './JobProgress';
 import { CompanionSettings } from './CompanionSettings';
@@ -43,6 +43,60 @@ function stored(key: string): { threadId: string; pending?: Pending } | null {
     return value;
   } catch { return null; }
 }
+
+function assistantJobLabel(status: string, locale: LocaleCode): string {
+  const t = (zh: string, en: string) => pickLocale(locale, zh, en);
+  return ({
+    queued: t('已排队', 'Queued'),
+    pending: t('等待执行', 'Pending'),
+    leased: t('已领取', 'Claimed'),
+    delivered: t('已送达，等待结果', 'Delivered, awaiting result'),
+    running: t('执行中', 'Running'),
+    succeeded: t('执行完成', 'Completed'),
+    completed: t('执行完成', 'Completed'),
+    failed: t('执行失败', 'Failed'),
+    canceled: t('已取消', 'Canceled'),
+    cancelled: t('已取消', 'Canceled'),
+  }[status] ?? t('状态待确认', 'Status unavailable'));
+}
+
+interface AssistantTurnItemProps {
+  turn: AssistantTurn;
+  locked: boolean;
+  locale: LocaleCode;
+  onShowSource: (source: ReadingContext) => void;
+  onCancelTurn: (turnId: string) => void;
+  onOpenSession: (sessionId: string) => void;
+  onOpenWork?: (taskHeadId: string) => void;
+}
+
+const AssistantTurnItem = memo(function AssistantTurnItem({
+  turn,
+  locked,
+  locale,
+  onShowSource,
+  onCancelTurn,
+  onOpenSession,
+  onOpenWork,
+}: AssistantTurnItemProps) {
+  const t = (zh: string, en: string) => pickLocale(locale, zh, en);
+  const renderedAnswer = useMemo(
+    () => (turn.context_available === false || !turn.answer ? '' : renderAssistantMarkdown(turn.answer)),
+    [turn.answer, turn.context_available],
+  );
+  return <article className="assistant-turn">
+    <div className="assistant-user-message"><strong>{t('你', 'You')}</strong><p>{turn.text}</p>{turn.reading ? <button type="button" className="assistant-source" disabled={locked} onClick={() => onShowSource(turn.reading!)}><BookOpen size={13} />{turn.reading.title}{turn.reading.selection ? ` · ${turn.reading.selection.slice(0, 60)}` : ''}</button> : null}</div>
+    <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : renderedAnswer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderedAnswer }} /> : turn.status !== 'processing' ? <p>{t('这次回答未完成。', 'This response did not complete.')}</p> : !turn.inference ? <p role="status">{turn.api_progress?.stage === 'calling' ? t('模型正在回答…', 'The model is responding…') : t('已收到，等待开始推理。', 'Received. Waiting to start inference.')}</p> : null}
+      {turn.api_progress ? <small>{t('API 服务', 'API service')} · {turn.api_progress.model} · {t('费用未知', 'Cost unknown')} · {t('第', 'Round')} {turn.api_progress.round} {t('轮', '')}</small> : null}
+      {turn.status === 'failed' ? <p className="assistant-turn-error">{t('回答失败', 'Response failed')}{turn.error ? ` · ${turn.error}` : ''}</p> : null}
+      {turn.status === 'cancelled' ? <p>{t('已停止本轮推理。', 'This response was stopped.')}</p> : null}
+      {turn.status === 'processing' ? <button type="button" onClick={() => onCancelTurn(turn.turn_id)}>{t('停止本轮推理', 'Stop this response')}</button> : null}
+      {turn.inference ? <><ReceiptView receipt={turn.inference.receipt} locale={locale} /><small>{t('已有订阅', 'Existing subscription')} · {turn.inference.source.model || t('原生默认模型', 'Native default model')} · {t('具体账号与费用未知', 'Account and cost unknown')}</small></> : null}
+      {turn.dispatches.map((job) => <div className={`assistant-dispatch status-${job.status}`} key={job.job_id}><div><span><Check size={14} />{assistantJobLabel(job.status, locale)}</span><button type="button" onClick={() => onOpenSession(job.session_id)}>{job.session_title || t('打开目标任务', 'Open target task')}</button></div>{job.receipt ? <ReceiptView receipt={job.receipt} locale={locale} /> : null}{job.result ? <p>{job.result}</p> : null}<small>{t('回执', 'Receipt')} · {job.job_id}</small></div>)}
+      {turn.work_items?.map((item) => <ProjectWorkCard key={item.task_head_id} item={item} locale={locale} onOpenWork={onOpenWork} onOpenSession={onOpenSession} />)}
+    </div>
+  </article>;
+});
 
 export function AssistantPanel(props: Props) {
   return <AssistantConversation key={`${props.userId}:${props.spaceId}:${assistantScopeKey(props.workRequest)}`} {...props} />;
@@ -130,7 +184,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
 
   const showDetail = useCallback((next: AssistantDetail) => {
     if (!mounted.current || next.thread_id !== activeId.current) return;
-    setDetail(next);
+    setDetail((current) => (current && JSON.stringify(current) === JSON.stringify(next) ? current : next));
     setProviderReady(next.provider_ready);
     const newlyWithheld = next.turns.filter((turn) => turn.context_available === false && !withheldTurns.current.has(turn.turn_id));
     if (newlyWithheld.length) {
@@ -232,6 +286,10 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
+      if (!active && document.visibilityState === 'hidden') {
+        if (!stopped) timer = setTimeout(poll, interval);
+        return;
+      }
       const readEpoch = mutationEpoch.current;
       try {
         const next = await apiGet<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}`, options);
@@ -239,8 +297,15 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       } catch (failure) { if (!stopped) fail(failure); }
       if (!stopped) timer = setTimeout(poll, interval);
     };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !stopped) {
+        clearTimeout(timer);
+        void poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     timer = setTimeout(poll, interval);
-    return () => { stopped = true; clearTimeout(timer); };
+    return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisibility); };
   }, [threadId, denied, processing, detail, options, showDetail, fail, open]);
 
   useEffect(() => {
@@ -354,8 +419,20 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     return () => document.removeEventListener('selectionchange', captureSelection);
   }, [open, reading, locked]);
 
-  const showSource = (source: ReadingContext) => {
-    if (locked) return;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const onOpenSessionRef = useRef(onOpenSession);
+  onOpenSessionRef.current = onOpenSession;
+  const onOpenWorkRef = useRef(onOpenWork);
+  onOpenWorkRef.current = onOpenWork;
+  const stableOpenSession = useCallback((sessionId: string) => onOpenSessionRef.current(sessionId), []);
+  const stableOpenWork = useMemo(
+    () => (onOpenWork ? (taskHeadId: string) => onOpenWorkRef.current?.(taskHeadId) : undefined),
+    [Boolean(onOpenWork)],
+  );
+
+  const showSource = useCallback((source: ReadingContext) => {
+    if (lockedRef.current) return;
     setDraft((current) => ({ ...current, reading: source })); setMobileView('reading');
     requestAnimationFrame(() => {
       const needle = source.selection?.trim();
@@ -363,7 +440,13 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       const block = [...article.current.querySelectorAll('p, li, pre, h1, h2, h3, blockquote')].find((node) => node.textContent?.includes(needle));
       block?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
     });
-  };
+  }, []);
+
+  const cancelTurn = useCallback((turnId: string) => {
+    const id = activeId.current;
+    if (!id) return;
+    void apiPost<AssistantDetail>(`${base}/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/cancel`, {}, csrfToken, options).then(showDetail).catch(fail);
+  }, [csrfToken, fail, options, showDetail]);
 
   const handleKey = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key === 'Escape') { event.stopPropagation(); onClose(); }
@@ -374,7 +457,6 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     else if (!event.shiftKey && document.activeElement === nodes.at(-1)) { event.preventDefault(); nodes[0].focus(); }
   };
 
-  const jobLabel = (status: string) => ({ queued: t('已排队', 'Queued'), pending: t('等待执行', 'Pending'), leased: t('已领取', 'Claimed'), delivered: t('已送达，等待结果', 'Delivered, awaiting result'), running: t('执行中', 'Running'), succeeded: t('执行完成', 'Completed'), completed: t('执行完成', 'Completed'), failed: t('执行失败', 'Failed'), canceled: t('已取消', 'Canceled'), cancelled: t('已取消', 'Canceled') }[status] ?? t('状态待确认', 'Status unavailable'));
   const recoverableFailed = Boolean(pending && detail?.turns.some((turn) => turn.request_key === pending.input.request_key && turn.status === 'failed'));
   const fileReading = workRequest?.file_read_only === true;
 
@@ -435,20 +517,18 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
                 <button type="button" disabled={locked} onClick={() => setDraft((current) => ({ ...current, text: t('帮我看看当前有哪些任务在进行。', 'Which tasks are in progress?') }))}>{t('看看任务进展', 'Check task progress')}</button>
               </>}
             </div> : null}
-            {detail?.turns.map((turn) => <article className="assistant-turn" key={turn.turn_id}>
-              <div className="assistant-user-message"><strong>{t('你', 'You')}</strong><p>{turn.text}</p>{turn.reading ? <button type="button" className="assistant-source" disabled={locked} onClick={() => showSource(turn.reading!)}><BookOpen size={13} />{turn.reading.title}{turn.reading.selection ? ` · ${turn.reading.selection.slice(0, 60)}` : ''}</button> : null}</div>
-              <div className="assistant-answer"><strong><Bot size={15} />{t('管家', 'Assistant')}</strong>{turn.context_available === false ? <p>{t('来源权限已变更，原引用及回答已隐藏。', 'Source access changed. The reference and answer are hidden.')}</p> : turn.answer ? <div className="rich-preview" dangerouslySetInnerHTML={{ __html: renderAssistantMarkdown(turn.answer) }} /> : turn.status !== 'processing' ? <p>{t('这次回答未完成。', 'This response did not complete.')}</p> : !turn.inference ? <p role="status">{turn.api_progress?.stage === 'calling' ? t('模型正在回答…', 'The model is responding…') : t('已收到，等待开始推理。', 'Received. Waiting to start inference.')}</p> : null}
-                {turn.api_progress ? <small>{t('API 服务', 'API service')} · {turn.api_progress.model} · {t('费用未知', 'Cost unknown')} · {t('第', 'Round')} {turn.api_progress.round} {t('轮', '')}</small> : null}
-                {turn.status === 'failed' ? <p className="assistant-turn-error">{t('回答失败', 'Response failed')}{turn.error ? ` · ${turn.error}` : ''}</p> : null}
-                {turn.status === 'cancelled' ? <p>{t('已停止本轮推理。', 'This response was stopped.')}</p> : null}
-                {turn.status === 'processing' ? <button type="button" onClick={() => {
-                  void apiPost<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turn.turn_id)}/cancel`, {}, csrfToken, options).then(showDetail).catch(fail);
-                }}>{t('停止本轮推理', 'Stop this response')}</button> : null}
-                {turn.inference ? <><ReceiptView receipt={turn.inference.receipt} locale={locale} /><small>{t('已有订阅', 'Existing subscription')} · {turn.inference.source.model || t('原生默认模型', 'Native default model')} · {t('具体账号与费用未知', 'Account and cost unknown')}</small></> : null}
-                {turn.dispatches.map((job) => <div className={`assistant-dispatch status-${job.status}`} key={job.job_id}><div><span><Check size={14} />{jobLabel(job.status)}</span><button type="button" onClick={() => onOpenSession(job.session_id)}>{job.session_title || t('打开目标任务', 'Open target task')}</button></div>{job.receipt ? <ReceiptView receipt={job.receipt} locale={locale} /> : null}{job.result ? <p>{job.result}</p> : null}<small>{t('回执', 'Receipt')} · {job.job_id}</small></div>)}
-                {turn.work_items?.map((item) => <ProjectWorkCard key={item.task_head_id} item={item} locale={locale} onOpenWork={onOpenWork} onOpenSession={onOpenSession} />)}
-              </div>
-            </article>)}
+            {detail?.turns.map((turn) => (
+              <AssistantTurnItem
+                key={turn.turn_id}
+                turn={turn}
+                locked={locked}
+                locale={locale}
+                onShowSource={showSource}
+                onCancelTurn={cancelTurn}
+                onOpenSession={stableOpenSession}
+                onOpenWork={stableOpenWork}
+              />
+            ))}
             {sending && !detail?.turns.some((turn) => turn.request_key === pending?.input.request_key) ? <p role="status">{t('正在发送…', 'Sending…')}</p> : null}
           </div>
         </section>

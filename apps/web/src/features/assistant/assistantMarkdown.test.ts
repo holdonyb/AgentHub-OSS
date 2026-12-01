@@ -17,4 +17,17 @@ describe('assistant reading and model markdown boundary', () => {
     expect(links[1].textContent).toBe('File'); expect(links[1].hasAttribute('href')).toBe(false);
     expect(links[2].hasAttribute('href')).toBe(false);
   });
+  it('strips unsafe image protocols and serves repeated renders from bounded LRU cache', () => {
+    const sample = '# Plan\n\n- Step 1\n- Step 2\n\n<img src="javascript:alert(1)" alt="bad" /><img src="data:text/html,boom" alt="data" />[Doc](https://example.com/doc)';
+    const first = renderAssistantMarkdown(sample);
+    expect(first).not.toMatch(/javascript:|data:/i);
+    expect(first).toContain('https://example.com/doc');
+    const second = renderAssistantMarkdown(sample);
+    expect(second).toBe(first);
+    const start = performance.now();
+    for (let i = 0; i < 200; i += 1) {
+      expect(renderAssistantMarkdown(sample)).toBe(first);
+    }
+    expect(performance.now() - start).toBeLessThan(150);
+  });
 });

@@ -340,7 +340,7 @@ describe('WorkOsShell', () => {
     expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work', freezeSelection: false });
   });
 
-  it('shares Step selection and command impact between Canvas and Inspector', () => {
+  it('shares Step selection and command impact between Canvas and Inspector', async () => {
     const detail = workDetail();
     detail.steps.splice(1, 0, {
       step_id: 'step-implement', key: 'implement', kind: 'implement', title: 'Implement release',
@@ -358,7 +358,7 @@ describe('WorkOsShell', () => {
     fireEvent.change(command, { target: { value: 'Reassign test to OpenCode' } });
     expect(screen.getByText('1 Step will be highlighted. No changes have been made.')).toBeInTheDocument();
 
-    const outline = screen.getByRole('navigation', { name: 'Work graph outline' });
+    const outline = await screen.findByRole('navigation', { name: 'Work graph outline' });
     const testStep = within(outline).getByRole('button', { name: /Run release verification/ });
     expect(testStep.closest('li')).toHaveClass('is-command-preview');
     fireEvent.click(testStep);
@@ -517,7 +517,7 @@ describe('WorkOsShell', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Dispatch 1 ready' }));
     await waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
-    const outline = screen.getByRole('navigation', { name: 'Work graph outline' });
+    const outline = await screen.findByRole('navigation', { name: 'Work graph outline' });
     expect(within(outline).getByRole('button', { name: /Run release verification · Ready/ }).closest('li')).toHaveClass('is-ready');
     fireEvent.click(within(outline).getByRole('button', { name: /Run release verification · Ready/ }));
     expect(screen.getAllByText('Ready').length).toBeGreaterThan(0);

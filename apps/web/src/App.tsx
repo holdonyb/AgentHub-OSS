@@ -43,7 +43,7 @@ import {
   Users,
   UsersRound,
 } from 'lucide-react';
-import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -68,8 +68,7 @@ import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignO
 import { invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
 import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
-import { ExternalConnectionsPanel } from './ExternalConnectionsPanel';
-import { clearPrivacyRecoveryForUser, PrivacySettingsPanel } from './PrivacySettingsPanel';
+import { clearPrivacyRecoveryForUser } from './privacyRecovery';
 import { clearAssistantRecovery, type ReadingContext, type AssistantWorkScope } from './features/assistant/assistantTypes';
 import { JobProgress } from './features/assistant/JobProgress';
 import { oauthAuthorizationResume } from './externalOAuth';
@@ -112,6 +111,8 @@ const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((mo
 const OrganizationPanel = lazy(() => import('./features/organization/OrganizationPanel').then((module) => ({ default: module.OrganizationPanel })));
 const AssistantPanel = lazy(() => import('./features/assistant/AssistantPanel').then((module) => ({ default: module.AssistantPanel })));
 const SessionHandoff = lazy(() => import('./features/assistant/SessionHandoff').then((module) => ({ default: module.SessionHandoff })));
+const ExternalConnectionsPanel = lazy(() => import('./ExternalConnectionsPanel').then((module) => ({ default: module.ExternalConnectionsPanel })));
+const PrivacySettingsPanel = lazy(() => import('./PrivacySettingsPanel').then((module) => ({ default: module.PrivacySettingsPanel })));
 
 type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
@@ -386,6 +387,8 @@ interface NotificationInboxItem {
   createdAt?: string | null;
   sessionId?: string | null;
   permissionId?: string | null;
+  sourceType?: string | null;
+  sourceId?: string | null;
   serverStatus?: NotificationRecord['status'];
 }
 
@@ -429,6 +432,7 @@ interface SessionSyncPayload {
   next_after_seq: number;
   next_after_cursor?: string;
   has_more: boolean;
+  timeline_digest?: string;
 }
 
 interface PermissionSyncPayload {
@@ -2603,16 +2607,20 @@ function workspaceFilePathFromLink(href: string, workspaceRoot?: string | null) 
   return normalizeRelativeWorkspaceFilePath(candidate);
 }
 
-function TimelineText({
+const TimelineText = memo(function TimelineText({
   text,
   allowRenderPreview = false,
   onOpenWorkspaceFile,
   onReadWithAssistant,
+  messageSeq,
+  onReadMessage,
 }: {
   text?: string | null;
   allowRenderPreview?: boolean;
   onOpenWorkspaceFile?: (href: string) => boolean;
   onReadWithAssistant?: () => void;
+  messageSeq?: number;
+  onReadMessage?: (seq: number, text: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -2664,7 +2672,12 @@ function TimelineText({
     event.stopPropagation();
     setViewerOpen(false);
   };
-  const viewer = (
+  const handleReadWithAssistant = onReadWithAssistant
+    ? onReadWithAssistant
+    : onReadMessage && typeof messageSeq === 'number' && hasText
+      ? () => onReadMessage(messageSeq, value)
+      : undefined;
+  const viewer = viewerOpen ? (
     <div className="fulltext-backdrop" role="presentation">
       <section className="fulltext-dialog" role="dialog" aria-modal="true" aria-label="全文阅读">
         <header>
@@ -2737,7 +2750,7 @@ function TimelineText({
           </>
         ) : null}
         <footer>
-          {onReadWithAssistant ? <button className="message-action-button" type="button" onClick={() => { setViewerOpen(false); onReadWithAssistant(); }}><Bot size={13} />与管家一起读</button> : null}
+          {handleReadWithAssistant ? <button className="message-action-button" type="button" onClick={() => { setViewerOpen(false); handleReadWithAssistant(); }}><Bot size={13} />与管家一起读</button> : null}
           <button className="message-action-button" type="button" onClick={copyText}>
             <Copy size={13} />
             {copied ? '已复制' : '复制全文'}
@@ -2745,7 +2758,7 @@ function TimelineText({
         </footer>
       </section>
     </div>
-  );
+  ) : null;
 
   return (
     <div className="message-text">
@@ -2753,7 +2766,7 @@ function TimelineText({
       {wasTruncated && <span className="message-truncation-warning">内容已截断</span>}
       {hasText && (
         <div className="message-actions" aria-label="消息操作">
-          {onReadWithAssistant ? <button className="message-action-button" type="button" onClick={onReadWithAssistant}><Bot size={13} /><span className="message-action-label">与管家一起读</span></button> : null}
+          {handleReadWithAssistant ? <button className="message-action-button" type="button" onClick={handleReadWithAssistant}><Bot size={13} /><span className="message-action-label">与管家一起读</span></button> : null}
           {shouldCollapse && !inlineMarkdown && (
             <button
               className="message-action-button"
@@ -2788,10 +2801,10 @@ function TimelineText({
           </button>
         </div>
       )}
-      {viewerOpen && createPortal(viewer, document.body)}
+      {viewer && createPortal(viewer, document.body)}
     </div>
   );
-}
+});
 
 function QuestionAnswerForm({
   questions,
@@ -3047,6 +3060,8 @@ function notificationItemsFromRecords(records: NotificationRecord[] = []): Notif
       createdAt: record.created_at,
       sessionId: record.session_id,
       permissionId: record.source_type === 'permission' ? record.source_id : null,
+      sourceType: record.source_type,
+      sourceId: record.source_id,
       serverStatus: record.status,
     }))
     .sort((left, right) => {
@@ -3054,6 +3069,43 @@ function notificationItemsFromRecords(records: NotificationRecord[] = []): Notif
       const rightTime = parseApiDate(right.createdAt)?.getTime() ?? 0;
       return rightTime - leftTime;
     });
+}
+
+function sameNotificationRecords(current: NotificationRecord[] | null, incoming: NotificationRecord[]): boolean {
+  if (!current || current.length !== incoming.length) return false;
+  for (let i = 0; i < current.length; i += 1) {
+    const left = current[i];
+    const right = incoming[i];
+    if (
+      left.notification_id !== right.notification_id
+      || left.status !== right.status
+      || left.read_at !== right.read_at
+      || left.delivered_at !== right.delivered_at
+      || left.title !== right.title
+      || left.body !== right.body
+      || left.session_id !== right.session_id
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameJobList(left: Job[], right: Job[]): boolean {
+  if (left.length !== right.length) return false;
+  const byId = new Map(left.map((job) => [job.job_id, job]));
+  for (const job of right) {
+    const existing = byId.get(job.job_id);
+    if (!existing) return false;
+    if (
+      existing.status !== job.status
+      || existing.updated_at !== job.updated_at
+      || JSON.stringify(existing) !== JSON.stringify(job)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function mergeRevisionedSession(current: AgentSession, incoming: AgentSession): AgentSession {
@@ -3434,6 +3486,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [voiceInputMode, setVoiceInputMode] = useState<VoiceInputMode>(() => initialVoiceInputMode());
   const [voiceInteractionMode, setVoiceInteractionMode] = useState<VoiceInteractionMode>(() => initialVoiceInteractionMode());
   const [lastSyncedAt, setLastSyncedAt] = useState('');
+  const lastSyncedAtStateUpdatedRef = useRef(0);
+  const statusDetailsOpenRef = useRef(false);
+  statusDetailsOpenRef.current = statusDetailsOpen;
   const [notificationPermission, setNotificationPermission] = useState<NotificationState>(() => notificationState());
   const [nativeVersion] = useState<NativeAppVersion | null>(() => nativeAppVersion());
   const [apkUpdates, setApkUpdates] = useState<ApkUpdateStates>({
@@ -3657,9 +3712,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         : undefined,
     [providers, selectedSession],
   );
-  const selectedTimeline = selectedSession
-    ? sessionTimeline(selectedSession, timelineBySession[selectedSession.session_id])
-    : [];
+  const selectedRawTimeline = selectedSession ? timelineBySession[selectedSession.session_id] : undefined;
+  const selectedTimeline = useMemo(
+    () => (selectedSession ? sessionTimeline(selectedSession, selectedRawTimeline) : []),
+    [selectedRawTimeline, selectedSession],
+  );
   const pendingPermissions = useMemo(
     () => permissions.filter((permission) => permission.status === 'pending'),
     [permissions],
@@ -3671,9 +3728,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const firstPendingPermission = pendingPermissions[0];
   const visiblePendingPermission =
     pendingPermissions.find((permission) => !dismissedPermissionToastIds.has(permission.permission_id)) ?? null;
-  const selectedPermissions = selectedSession
-    ? pendingPermissions.filter((permission) => permission.session_id === selectedSession.session_id)
-    : [];
+  const selectedPermissions = useMemo(
+    () => (selectedSession ? pendingPermissions.filter((permission) => permission.session_id === selectedSession.session_id) : []),
+    [pendingPermissions, selectedSession],
+  );
   const selectedWorker = selectedSession
     ? workers.find((worker) => worker.worker_id === selectedSession.worker_id)
     : undefined;
@@ -3707,16 +3765,24 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     !isPreparingAttachment;
   const composerFocusedState = !composerExpanded && !composerCompact;
   const threadPaneClassName = `thread-pane ${isTranscriptScrolled && !statusDetailsOpen ? 'is-reading' : ''}`.trim();
-  const selectedJobs = selectedSession
-    ? jobs
-        .filter((job) => job.target_session_id === selectedSession.session_id)
-        .sort((left, right) => jobTime(right) - jobTime(left))
-    : [];
-  const fileJobs = fileWorker && fileWorkspaceRoot
-    ? workspaceJobs.filter((job) =>
-        workspaceJobMatchesTarget(job, fileWorker.worker_id, fileWorkspaceRoot, fileWorker.os),
-      )
-    : selectedJobs;
+  const selectedJobs = useMemo(
+    () =>
+      selectedSession
+        ? jobs
+            .filter((job) => job.target_session_id === selectedSession.session_id)
+            .sort((left, right) => jobTime(right) - jobTime(left))
+        : [],
+    [jobs, selectedSession],
+  );
+  const fileJobs = useMemo(
+    () =>
+      fileWorker && fileWorkspaceRoot
+        ? workspaceJobs.filter((job) =>
+            workspaceJobMatchesTarget(job, fileWorker.worker_id, fileWorkspaceRoot, fileWorker.os),
+          )
+        : selectedJobs,
+    [fileWorker, fileWorkspaceRoot, selectedJobs, workspaceJobs],
+  );
   const selectedCancelableJob = selectedSession ? cancellableSessionInputJob(selectedJobs) : null;
   const selectedTimelineWithJobs = useMemo(
     () => mergeTimelineItems(selectedTimeline, jobTimelineItems(selectedSession, selectedJobs, selectedTimeline)),
@@ -4195,8 +4261,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         setServerNotifications(null);
         return null;
       }
-      setServerNotifications(payload.items);
-      return payload.items;
+      const incoming = payload.items;
+      setServerNotifications((current) => (sameNotificationRecords(current, incoming) ? current : incoming));
+      return incoming;
     } catch (error) {
       if ((error as { status?: number }).status === 404) {
         setServerNotifications(null);
@@ -4271,13 +4338,21 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   function mergeSessionList(current: AgentSession[], incoming: AgentSession[], removedSessionIds: string[]) {
+    if (incoming.length === 0 && removedSessionIds.length === 0) return current;
     const next = new Map(current.map((session) => [session.session_id, session]));
-    removedSessionIds.forEach((sessionId) => next.delete(sessionId));
+    let changed = false;
+    removedSessionIds.forEach((sessionId) => {
+      if (next.delete(sessionId)) changed = true;
+    });
     incoming.forEach((session) => {
       const existing = next.get(session.session_id);
-      next.set(session.session_id, existing ? mergeRevisionedSession(existing, session) : session);
+      const merged = existing ? mergeRevisionedSession(existing, session) : session;
+      if (!existing || JSON.stringify(existing) !== JSON.stringify(merged)) {
+        changed = true;
+        next.set(session.session_id, merged);
+      }
     });
-    return Array.from(next.values());
+    return changed ? Array.from(next.values()) : current;
   }
 
   function mergePermissions(current: AgentPermission[], incoming: AgentPermission[]) {
@@ -4313,6 +4388,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   function replaceSessionJobs(current: Job[], sessionId: string, incoming: Job[]) {
+    const previousForSession = current.filter((job) => job.target_session_id === sessionId);
+    if (sameJobList(previousForSession, incoming)) return current;
     const next = new Map(
       current.filter((job) => job.target_session_id !== sessionId).map((job) => [job.job_id, job]),
     );
@@ -4725,14 +4802,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     return () => window.removeEventListener('popstate', handlePopState);
   }, [loadState, isIslandView]);
 
+  const handleAndroidNativeBackRef = useRef(handleAndroidNativeBack);
+  handleAndroidNativeBackRef.current = handleAndroidNativeBack;
+
   useEffect(() => {
-    window.AgentHubHandleAndroidBack = handleAndroidNativeBack;
+    const handler = () => handleAndroidNativeBackRef.current();
+    window.AgentHubHandleAndroidBack = handler;
     return () => {
-      if (window.AgentHubHandleAndroidBack === handleAndroidNativeBack) {
+      if (window.AgentHubHandleAndroidBack === handler) {
         delete window.AgentHubHandleAndroidBack;
       }
     };
-  });
+  }, []);
 
   useEffect(() => {
     if (loadState !== 'ready' || isIslandView) return undefined;
@@ -4970,16 +5051,21 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       inFlight = true;
       try {
         const selectedSessionId = selectedIdRef.current;
+        const sessionsBeforeSync = sessionsRef.current;
         const selectedBeforeSync =
           selectedSessionId
-            ? sessionsRef.current.find((session) => session.session_id === selectedSessionId) ?? null
+            ? sessionsBeforeSync.find((session) => session.session_id === selectedSessionId) ?? null
             : null;
-        const inboxDelta = await loadInboxDelta(sessionArchiveView);
-        await loadPermissionDelta();
-        await loadNotificationLedger();
-        if (selectedSessionId) {
-          const timelineBeforeDelta = timelineBySessionRef.current[selectedSessionId] ?? [];
-          const sessionDelta = await loadSessionDelta(selectedSessionId);
+        const timelineBeforeDelta = selectedSessionId ? (timelineBySessionRef.current[selectedSessionId] ?? []) : [];
+        const [inboxDelta, , , sessionDelta] = await Promise.all([
+          loadInboxDelta(sessionArchiveView),
+          loadPermissionDelta(),
+          loadNotificationLedger(),
+          selectedSessionId ? loadSessionDelta(selectedSessionId) : Promise.resolve(null),
+        ]);
+        let sessionChanged = false;
+        if (selectedSessionId && sessionDelta) {
+          sessionChanged = sessionDelta.items.length > 0;
           const selectedInboxSession =
             inboxDelta?.items.find((session) => session.session_id === selectedSessionId) ?? null;
           const selectedSyncedSession = selectedInboxSession ?? sessionDelta.session;
@@ -5002,24 +5088,57 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             (summaryChanged && (sessionDelta.items.length === 0 || timelineStillMissingSummary)) ||
             timelineStillBehindSession
           ) {
+            sessionChanged = true;
             await loadTimelineForSession(selectedSessionId, { force: true });
           }
           const deltaHasConversationItem = sessionDelta.items.some((item) =>
             ['user_message', 'assistant_message', 'reasoning'].includes(item.item_type),
           );
-          await refreshSelectedTimelineIfDigestChanged(selectedSessionId, {
-            allowFullReload: sessionDelta.items.length === 0 || !deltaHasConversationItem,
-          });
+          const allowFullReload = sessionDelta.items.length === 0 || !deltaHasConversationItem;
+          if (sessionDelta.timeline_digest) {
+            const nextDigest = sessionDelta.timeline_digest;
+            const previousDigest = selectedTimelineDigestRef.current[selectedSessionId];
+            const hasLoadedTimeline = Boolean(timelineBySessionRef.current[selectedSessionId]);
+            if (
+              allowFullReload &&
+              ((previousDigest && previousDigest !== nextDigest) || (!previousDigest && hasLoadedTimeline))
+            ) {
+              sessionChanged = true;
+              await loadTimelineForSession(selectedSessionId, { force: true });
+            }
+            selectedTimelineDigestRef.current[selectedSessionId] = nextDigest;
+          } else {
+            await refreshSelectedTimelineIfDigestChanged(selectedSessionId, {
+              allowFullReload,
+            });
+          }
         }
-        setLastSyncedAt(new Date().toISOString());
-      } catch {
+        const now = Date.now();
+        const dataChanged =
+          sessionChanged
+          || sessionsRef.current !== sessionsBeforeSync
+          || (inboxDelta?.items.length ?? 0) > 0
+          || (inboxDelta?.removed_session_ids.length ?? 0) > 0;
+        if (
+          dataChanged
+          || statusDetailsOpenRef.current
+          || mobilePaneRef.current === 'me'
+          || now - lastSyncedAtStateUpdatedRef.current >= 55_000
+        ) {
+          lastSyncedAtStateUpdatedRef.current = now;
+          setLastSyncedAt(new Date(now).toISOString());
+        }
+      } catch (error) {
+        if ((error as { name?: string })?.name === 'AbortError') return;
         if (!stopped) setNotice('同步失败，稍后重试');
       } finally {
         inFlight = false;
       }
     };
 
-    const intervalId = window.setInterval(() => void syncNow(), 15000);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') void syncNow();
+    }, 15000);
     const handleFocus = () => void syncNow();
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') void syncNow();
@@ -5664,6 +5783,15 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
     if (item.sessionId) {
       openSession(item.sessionId, 'thread');
+      return;
+    }
+    if (
+      item.sourceType?.startsWith('organization_')
+      && settings.features?.organization_enabled
+      && user?.id
+      && activeSpace
+    ) {
+      setOrganizationOpen(true);
     }
   }
 
@@ -7168,6 +7296,44 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     window.location.href = url.toString();
   }
 
+  const handleOpenWorkspaceFileLinkRef = useRef(handleOpenWorkspaceFileLink);
+  handleOpenWorkspaceFileLinkRef.current = handleOpenWorkspaceFileLink;
+  const stableOpenWorkspaceFileLink = useCallback((href: string) => handleOpenWorkspaceFileLinkRef.current(href), []);
+
+  const readMessageWithAssistantRef = useRef((seq: number, messageText: string) => {
+    if (!selectedSession) return;
+    openAssistant({
+      source_type: 'session_message',
+      source_id: String(seq),
+      session_id: selectedSession.session_id,
+      title: `${(selectedSession.display_title || selectedSession.title || '会话文章').slice(0, 210)}${messageText.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : ''}`,
+      content: messageText.slice(0, 32000),
+    });
+  });
+  readMessageWithAssistantRef.current = (seq: number, messageText: string) => {
+    if (!selectedSession) return;
+    openAssistant({
+      source_type: 'session_message',
+      source_id: String(seq),
+      session_id: selectedSession.session_id,
+      title: `${(selectedSession.display_title || selectedSession.title || '会话文章').slice(0, 210)}${messageText.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : ''}`,
+      content: messageText.slice(0, 32000),
+    });
+  };
+  const stableReadMessageWithAssistant = useCallback(
+    (seq: number, messageText: string) => readMessageWithAssistantRef.current(seq, messageText),
+    [],
+  );
+
+  const latestCommandJob = useMemo(
+    () =>
+      selectedJobs.reduce<Job | undefined>((latest, job) => {
+        if (!['session_input', 'session_start'].includes(job.kind)) return latest;
+        return !latest || (job.created_at ?? '') > (latest.created_at ?? '') ? job : latest;
+      }, undefined),
+    [selectedJobs],
+  );
+
   if (loadState === 'loading') {
     return <main className="center-shell" role="status"><div className="loading-state"><AgentHubBrandMark size={36} /><strong>AgentHub</strong><span>{pickLocale(locale, '正在连接你的工作区…', 'Connecting to your workspace…')}</span><span className="loading-line" /></div></main>;
   }
@@ -7254,11 +7420,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     );
   }
 
-  const latestCommandJob = jobs.reduce<Job | undefined>((latest, job) => {
-    if (job.target_session_id !== selectedSession?.session_id || !['session_input', 'session_start'].includes(job.kind)) return latest;
-    return !latest || (job.created_at ?? '') > (latest.created_at ?? '') ? job : latest;
-  }, undefined);
-
   const workOsAvailable = Boolean(
     settings.features?.work_graph_v2_api_enabled && activeSpace?.space_id,
   );
@@ -7288,8 +7449,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         onClose={() => setSessionHandoffOpen(false)} onOpenSession={(sessionId) => { setAppMode('session'); openSession(sessionId); }}
         onOpenWork={(taskHeadId) => { setAssistantWorkTarget(taskHeadId); setAppMode('workbench'); }}
       /></Suspense> : null}
-      {externalConnectionsOpen && activeSpace && user?.id ? <ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /> : null}
-      {privacySettingsOpen && activeSpace && user?.id ? <PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
+      {externalConnectionsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开外部连接…', 'Opening external connections…')}</p>}><ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /></Suspense> : null}
+      {privacySettingsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开隐私设置…', 'Opening privacy settings…')}</p>}><PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
         setSessions((current) => current.filter((item) => item.session_id !== sessionId));
         setSelectedId(null); selectedIdRef.current = null; setReply('');
         setSelectedSessionIds((current) => { const next = new Set(current); next.delete(sessionId); return next; });
@@ -7301,7 +7462,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         setServerNotifications((current) => current?.filter((item) => item.session_id !== sessionId) ?? null);
         setNotice(pickLocale(locale, '服务器会话内容已删除。', 'Server session content deleted.', '伺服器會話內容已刪除。'));
         void loadInboxDelta(sessionArchiveView);
-      }} /> : null}
+      }} /></Suspense> : null}
       <VoiceActionPreviewDialog voice={voiceActions} locale={locale} />
       {voiceRecovery.pending && !(appMode === 'workbench' && workOsAvailable) ? <div className="voice-action-backdrop"><div className="voice-action-dialog" role="dialog" aria-modal="true" aria-label={pickLocale(locale, '确认上次操作结果', 'Confirm the previous operation')}><MutationRecoveryNotice recovery={voiceRecovery} locale={locale} /></div></div> : null}
       <WorkspaceNavigation disabled={workOsBusy}
@@ -7978,15 +8139,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                                   ? failureSummary(message.text)
                                   : compactText(message.tool_name || message.text, 90) || '工具调用'}
                               </summary>
-                              <TimelineText text={message.text} onOpenWorkspaceFile={handleOpenWorkspaceFileLink} />
+                              <TimelineText text={message.text} onOpenWorkspaceFile={stableOpenWorkspaceFileLink} />
                             </details>
                           ) : (
                             <>
                               <TimelineText
                                 text={message.text}
                                 allowRenderPreview={message.item_type === 'assistant_message'}
-                                onOpenWorkspaceFile={handleOpenWorkspaceFileLink}
-                                onReadWithAssistant={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? () => openAssistant({ source_type: 'session_message', source_id: String(message.seq), session_id: selectedSession.session_id, title: `${(selectedSession.display_title || selectedSession.title || '会话文章').slice(0, 210)}${message.text.length > 32000 ? pickLocale(locale, '（前 32000 字）', ' (first 32,000 characters)') : ''}`, content: message.text.slice(0, 32000) }) : undefined}
+                                onOpenWorkspaceFile={stableOpenWorkspaceFileLink}
+                                messageSeq={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? message.seq : undefined}
+                                onReadMessage={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? stableReadMessageWithAssistant : undefined}
                               />
                               {attachments.length > 0 && (
                                 <div className="timeline-attachments" aria-label="消息附件">
