@@ -377,6 +377,8 @@ def ensure_codex_plan_exit_permission(
     existing = _matching_plan_exit_permission(db, session, plan_text)
     if existing is not None:
         if existing.status == "pending":
+            from app.privacy_deletion import guard_session_content
+            guard_session_content(db, session.space_id, session.session_id, lock=True)
             set_session_status(session, "needs_reply", source="permission")
             session.last_activity_at = utcnow()
             session.updated_at = session.last_activity_at
@@ -384,6 +386,9 @@ def ensure_codex_plan_exit_permission(
             session.last_role = "assistant"
             session.activity_summary = "等待你处理计划审批"
         return existing
+
+    from app.privacy_deletion import guard_session_content
+    guard_session_content(db, session.space_id, session.session_id, lock=True)
 
     detail: dict[str, Any] = {
         "source": CODEX_PLAN_EXIT_SOURCE,
@@ -612,12 +617,17 @@ def expire_pending_plan_exit_permissions_no_longer_waiting_on_timeline(
         return 0
     now = utcnow()
     expired = 0
+    guarded = False
     for permission in permissions:
         plan_item = _plan_exit_permission_plan_item(session, permission, items)
         if plan_item is None:
             continue
         if not any(_timeline_item_supersedes_plan(session, item, plan_item) for item in items):
             continue
+        if not guarded:
+            from app.privacy_deletion import guard_session_content
+            guard_session_content(db, session.space_id, session.session_id, lock=True)
+            guarded = True
         permission.status = "expired"
         permission.response_json = dumps_json({"action": "expired", "reason": "timeline_no_longer_waiting"})
         permission.resolved_at = now

@@ -585,14 +585,18 @@ def filter_jobs_query(
     ids: list[str] = []
     # Stream bounded batches; stop early once `limit` authorized jobs are gathered.
     batch_size = max(16, min((limit or 64) * 2, 200))
-    for job in db.scalars(stmt.execution_options(yield_per=batch_size)):
-        try:
-            require_job_access(db, actor, job, _listing=listing)
-            ids.append(job.job_id)
-            if limit is not None and len(ids) >= limit:
-                break
-        except HTTPException:
-            pass
+    stream = db.scalars(stmt.execution_options(yield_per=batch_size))
+    try:
+        for job in stream:
+            try:
+                require_job_access(db, actor, job, _listing=listing)
+                ids.append(job.job_id)
+                if limit is not None and len(ids) >= limit:
+                    break
+            except HTTPException:
+                pass
+    finally:
+        stream.close()
     return query.filter(Job.space_id == actor.space_id, Job.job_id.in_(ids))
 
 

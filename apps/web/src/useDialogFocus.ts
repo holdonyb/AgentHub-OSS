@@ -66,8 +66,9 @@ export function useDialogFocus() {
         return false;
       }
       if (record.type === 'attributes') {
-        const target = record.target;
-        if (!(target instanceof Element)) return false;
+        if (record.target.nodeType !== 1) return false;
+        const target = record.target as Element;
+        if (current && (target === current || target.contains(current))) return true;
         return target.matches(DIALOG_SELECTOR) || Boolean(target.querySelector(DIALOG_SELECTOR));
       }
       return false;

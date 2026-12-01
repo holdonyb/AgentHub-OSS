@@ -55,7 +55,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .session-filter-toggle > svg:last-child { margin-left: auto; }
 .session-filter-drawer:not(.is-open) { display: none; }
 .session-row-shell { margin: 4px 0; content-visibility: auto; contain-intrinsic-size: auto 96px; contain: layout style; }
-.app-shell .session-row { border: 1px solid transparent; border-radius: 10px; background: transparent; padding: 12px 11px; box-shadow: none; transition: background-color 140ms var(--ah-ease-out), border-color 140ms var(--ah-ease-out); }
+.app-shell .session-row { border: 1px solid transparent; border-radius: 10px; background: transparent; padding: 12px 11px; box-shadow: none; transition: transform 160ms var(--ah-ease-out), background-color 140ms var(--ah-ease-out), border-color 140ms var(--ah-ease-out); }
 .app-shell .session-row:hover { background: var(--ah-surface-soft); }
 .app-shell .session-row.selected { border-color: var(--ah-border-soft); background: var(--ah-accent-soft); box-shadow: inset 3px 0 0 var(--ah-accent); }
 .session-row-top strong { font-size: 13.5px; font-weight: 600; line-height: 1.45; }

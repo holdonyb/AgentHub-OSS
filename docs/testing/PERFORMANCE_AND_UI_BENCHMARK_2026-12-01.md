@@ -20,7 +20,7 @@ Seeded workspace: 40 sessions across 20 workspace roots, 300 timeline entries on
 | `GET /api/organization/objectives/{id}` | 27q / 98.44 ms | **25q / 54.41 ms** | **O(1) vs O(N) · 1.8x faster** | Batched per-objective member/work lookups |
 | `GET /api/sync/status` | 405q / 416.55 ms | **29q / 91.56 ms** | **14.0x fewer SQL · 4.5x faster** | Replaced full `AgentTimeline.text` load with `func.length` digest + skipped from Web 15s poll |
 
-Also added 9 idempotent composite indexes (`database.py`) and tuned SQLite connection pragmas (`WAL`, `synchronous=NORMAL`, `cache_size=-64000`, `temp_store=MEMORY`, `mmap_size=268435456`) with zero schema migration changes (`0029_job_progress_index` preserved).
+Also added 10 idempotent SQLite composite indexes (`database.py`; PostgreSQL deployments should apply them via a follow-up Alembic migration) and tuned SQLite connection pragmas (`WAL`, `synchronous=NORMAL`, `cache_size=-32000`, `temp_store=MEMORY`, `mmap_size=268435456`) with zero schema migration changes (`0029_job_progress_index` preserved).
 
 ## 2. Web Production Bundle Splitting (`apps/web/dist`)
 

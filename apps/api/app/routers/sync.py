@@ -200,18 +200,8 @@ def _timeline_rows(db: DbSession, space_id: str | None, session_id: str | None) 
     )
 
 
-def _timeline_summary_digest(db: DbSession, space_id: str | None, session_id: str) -> str:
-    row = (
-        db.query(
-            func.count(AgentTimeline.id),
-            func.max(AgentTimeline.seq),
-            func.max(AgentTimeline.updated_at),
-            func.coalesce(func.sum(func.length(AgentTimeline.text)), 0),
-        )
-        .filter(AgentTimeline.space_id == space_id, AgentTimeline.session_id == session_id)
-        .one()
-    )
-    return _digest_rows([(session_id, row[0] or 0, row[1] or 0, row[2], row[3] or 0)])
+def _timeline_digest_for_session(db: DbSession, space_id: str | None, session_id: str | None) -> str:
+    return _digest_rows(_timeline_rows(db, space_id, session_id))
 
 
 def _cursor_datetime(value: datetime | None) -> datetime:
@@ -597,7 +587,7 @@ def get_session_sync(
         next_after_seq=next_after_seq,
         next_after_cursor=next_after_cursor,
         has_more=has_more,
-        timeline_digest=_timeline_summary_digest(db, actor.space_id, session_id),
+        timeline_digest=_timeline_digest_for_session(db, actor.space_id, session_id),
     )
 
 

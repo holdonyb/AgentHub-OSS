@@ -262,3 +262,29 @@ def test_hot_read_paths_stay_within_sql_and_write_lock_budgets(client):
         q, w, ms = report[name]
         assert w <= max_writes, f"{name} executed {w} write queries on GET (max {max_writes}) [{summary}]"
         assert q <= max_queries, f"{name} executed {q} SQL queries (max {max_queries}) [{summary}]"
+
+
+def test_session_sync_and_sync_status_share_identical_timeline_digest(client):
+    headers, active_sid, _ = _seed_realistic_workspace(client)
+    sync_sess = client.get(f"/api/sync/session/{active_sid}", headers=headers)
+    sync_stat = client.get(f"/api/sync/status?selected_session_id={active_sid}", headers=headers)
+    assert sync_sess.status_code == 200
+    assert sync_stat.status_code == 200
+    digest_before = sync_sess.json()["timeline_digest"]
+    assert digest_before
+    assert digest_before == sync_stat.json()["selected_timeline_digest"]
+
+    # Mutating an older row's status without changing text length must update both digests identically.
+    with client.app.state.SessionLocal() as db:
+        row = db.query(AgentTimeline).filter(
+            AgentTimeline.session_id == active_sid,
+            AgentTimeline.seq == 1,
+        ).one()
+        row.status = "edited"
+        db.commit()
+
+    sync_sess_after = client.get(f"/api/sync/session/{active_sid}", headers=headers)
+    sync_stat_after = client.get(f"/api/sync/status?selected_session_id={active_sid}", headers=headers)
+    digest_after = sync_sess_after.json()["timeline_digest"]
+    assert digest_after != digest_before
+    assert digest_after == sync_stat_after.json()["selected_timeline_digest"]

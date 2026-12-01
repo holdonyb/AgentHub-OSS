@@ -463,12 +463,16 @@ const TimelineItemRow = memo(function TimelineItemRow({
   && prev.sessionId === next.sessionId
   && prev.item.session_id === next.item.session_id
   && prev.item.seq === next.item.seq
+  && prev.item.role === next.item.role
   && prev.item.text === next.item.text
   && prev.item.status === next.item.status
   && prev.item.created_at === next.item.created_at
   && prev.item.item_type === next.item.item_type
   && prev.item.tool_name === next.item.tool_name
-  && prev.item.payload === next.item.payload
+  && (
+    prev.item.payload === next.item.payload
+    || JSON.stringify(prev.item.payload ?? null) === JSON.stringify(next.item.payload ?? null)
+  )
 ));
 
 const timelineKeyExtractor = (item: NativeTimelineItem) => `${item.session_id}:${item.seq}`;

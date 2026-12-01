@@ -62,8 +62,8 @@ def get_session_timeline(
     rows = query.order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc()).limit(page_size + 1).all()
     has_more = len(rows) > page_size
     page_rows = rows[:page_size]
-    if session.backend == "codex" and session.archived_at is None:
-        reconcile_rows = page_rows if (cursor_created_at is None and before is None) else None
+    if (session.backend or "").strip().lower() == "codex" and session.archived_at is None:
+        reconcile_rows = page_rows if (cursor_created_at is None and before is None and not has_more) else None
         plan_exit_permission, expired_permissions = ensure_missing_codex_plan_exit_permission_from_session_timeline(
             db, session, rows=reconcile_rows
         )

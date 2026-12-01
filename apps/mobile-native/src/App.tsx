@@ -55,9 +55,15 @@ export default function App() {
 
   useEffect(() => {
     if (!api || runtime.route !== 'main') return;
-    void loadAndApplyThemePreference(async () => (
-      await api.getSettings()
-    ).preferences.theme_mode);
+    let active = true;
+    void loadAndApplyThemePreference(async () => {
+      const mode = (await api.getSettings()).preferences.theme_mode;
+      if (!active) throw new Error('Theme load cancelled');
+      return mode;
+    });
+    return () => {
+      active = false;
+    };
   }, [api, runtime.route]);
 
   async function handleServerSave(config: ServerConfig) {
@@ -144,6 +150,7 @@ export default function App() {
   } else if (runtime.route === 'main' && runtime.config && runtime.auth && api) {
     content = (
       <MainTabs
+        key={`${runtime.config.serverUrl}:${runtime.auth.user.id}:${runtime.auth.space?.space_id ?? ''}`}
         api={api}
         busy={busy}
         csrfToken={runtime.auth.csrf_token}

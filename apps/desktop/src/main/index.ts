@@ -20,48 +20,49 @@ let islandWindow: BrowserWindow | null = null;
 let setupWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 const readyWindows = new WeakSet<BrowserWindow>();
-const pendingRevealTimers = new WeakMap<BrowserWindow, ReturnType<typeof setTimeout>>();
+const pendingReveals = new WeakMap<BrowserWindow, { timer: ReturnType<typeof setTimeout>; listener: () => void }>();
+
+function cancelPendingReveal(window: BrowserWindow): void {
+  const entry = pendingReveals.get(window);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  if (!window.isDestroyed()) {
+    window.removeListener('ready-to-show', entry.listener);
+  }
+  pendingReveals.delete(window);
+}
 
 function trackWindowReadiness(window: BrowserWindow): void {
   window.once('ready-to-show', () => {
     readyWindows.add(window);
-    const timer = pendingRevealTimers.get(window);
-    if (timer) {
-      clearTimeout(timer);
-      pendingRevealTimers.delete(window);
-    }
+  });
+  window.on('hide', () => {
+    cancelPendingReveal(window);
   });
   window.on('closed', () => {
-    const timer = pendingRevealTimers.get(window);
-    if (timer) {
-      clearTimeout(timer);
-      pendingRevealTimers.delete(window);
-    }
+    cancelPendingReveal(window);
   });
 }
 
 function revealWindow(window: BrowserWindow): void {
   if (window.isDestroyed()) return;
   if (readyWindows.has(window) || window.isVisible()) {
+    cancelPendingReveal(window);
     window.show();
     window.focus();
     return;
   }
+  if (pendingReveals.has(window)) return;
   const revealNow = () => {
-    const timer = pendingRevealTimers.get(window);
-    if (timer) {
-      clearTimeout(timer);
-      pendingRevealTimers.delete(window);
-    }
+    cancelPendingReveal(window);
     if (!window.isDestroyed()) {
       window.show();
       window.focus();
     }
   };
+  const timer = setTimeout(revealNow, 1200);
+  pendingReveals.set(window, { timer, listener: revealNow });
   window.once('ready-to-show', revealNow);
-  if (!pendingRevealTimers.has(window)) {
-    pendingRevealTimers.set(window, setTimeout(revealNow, 1200));
-  }
 }
 
 let consoleUrl: string | null = resolveConsoleUrl();

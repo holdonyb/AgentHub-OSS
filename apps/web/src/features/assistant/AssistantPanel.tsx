@@ -284,21 +284,27 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     if (!open && !active) return;
     const interval = active ? 2500 : 10000;
     let stopped = false;
+    let pollInFlight = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
+      if (pollInFlight) return;
       if (!active && document.visibilityState === 'hidden') {
         if (!stopped) timer = setTimeout(poll, interval);
         return;
       }
+      pollInFlight = true;
       const readEpoch = mutationEpoch.current;
       try {
         const next = await apiGet<AssistantDetail>(`${base}/${encodeURIComponent(threadId)}`, options);
         if (!stopped && readEpoch === mutationEpoch.current) showDetail(next);
       } catch (failure) { if (!stopped) fail(failure); }
-      if (!stopped) timer = setTimeout(poll, interval);
+      finally {
+        pollInFlight = false;
+        if (!stopped) timer = setTimeout(poll, interval);
+      }
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && !stopped) {
+      if (document.visibilityState === 'visible' && !stopped && !pollInFlight) {
         clearTimeout(timer);
         void poll();
       }

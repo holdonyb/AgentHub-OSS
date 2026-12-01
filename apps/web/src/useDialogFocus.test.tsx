@@ -132,3 +132,13 @@ it('avoids getComputedStyle reflows on unrelated DOM mutations and typing keystr
     styleSpy.mockRestore();
   }
 });
+
+it('restores focus when aria-modal changes from true to false on an active dialog', async () => {
+  const { host, opener, backdrop, draft } = fixture();
+  const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+  renderHook(useDialogFocus);
+  await mutate(() => { backdrop.hidden = false; });
+  expect(document.activeElement).toBe(draft);
+  await mutate(() => { dialog.setAttribute('aria-modal', 'false'); });
+  expect(document.activeElement).toBe(opener);
+});
