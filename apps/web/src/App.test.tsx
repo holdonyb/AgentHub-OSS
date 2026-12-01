@@ -1641,7 +1641,7 @@ describe('AgentHub console', () => {
       expect(counters.inboxDelta).toBeGreaterThanOrEqual(2);
       expect(counters.sessionDelta).toBeGreaterThanOrEqual(2);
     });
-    expect(screen.getByText('底部保持跟随的新回复')).toBeInTheDocument();
+    expect(await screen.findByText('底部保持跟随的新回复')).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText('Transcript').scrollTop).toBe(780));
   });
 

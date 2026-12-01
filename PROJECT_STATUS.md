@@ -1,3 +1,14 @@
+# Release v1.1.0 Preparation & CI Parity — 2026-12-01
+
+Aligned all release assets, shared design tokens, public-export guardrails, and CI test suites ahead of `main` fast-forward merge and signed `v1.1.0` cross-platform release:
+
+- **Public-export hardening**: Parameterized `scripts/install-vm-traffic-monitor.ps1` and `scripts/report-vm-traffic.ps1` to require explicit `-HostName` and `-KeyPath`, and added host/key-filename checks to `scripts/audit-public-export.py` (`0` findings).
+- **Cross-surface design token parity**: Synced the Track D refined Light/Dark neutral palette into `packages/design-tokens/palette.json` and `apps/web/src/tokens.css`, keeping Web, Mobile Native, and Android resource themes aligned at >= 4.5:1 WCAG AA contrast (`designTokens.test.ts` 4/4, native theme plugin tests 5/5).
+- **CI test alignment**: Updated `apps/mobile/android-ci.test.ts` to `versionCode 26` / `versionName "1.1.0"`, aligned 14 Alembic migration & legacy-rehearsal test suites to current schema head `0029_job_progress_index` (`105 passed`), and stabilized async delta/lazy-canvas assertions in `App.test.tsx` (184/184) and `WorkOsShell.test.tsx` (17/17).
+- **Pre-release verification**: `release:version:check` (`1.1.0`), `audit-public-export.py` (`0` blockers), `mobile:test` (16/16), `desktop:test` (35/35), `mobile:native:test` (260/260 + 5 Node tests), `client:core:test` (11/11), `worker:cli:test` (21/21), `web:test` (546/546), mapped `tsc --noEmit` for Web & Mobile Native (`0` errors), and `scripts/build-worker-bundle.py` all passed.
+
+---
+
 # Full-Stack Performance & Modern UI Elevation (Track D / Gate G1.5) — 2026-12-01
 
 Completed Track D (D1a–D3) on `integration/team-design-20261109` on top of Gate G1 (`2ec4b52`), delivering measured 7x–27x SQL reductions, 50%+ Web chunk cuts, sub-5 ms live browser typing latency, non-blocking Mobile Native startup, lazy Desktop Island windowing, and unified Light/Dark visual polish across Web, Desktop, and Mobile Native:

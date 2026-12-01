@@ -58,7 +58,7 @@ def test_exact_legacy_snapshot_rehearses_twice_preserves_rows_and_restores(legac
     original_hash = rehearsal.sha256(legacy_snapshot)
     report = rehearsal.rehearse(legacy_snapshot, original_hash, tmp_path / "rehearsal")
     assert report["status"] == "schema_rehearsal_passed_pending_isolated_api_and_old_binary_rollback"
-    assert report["target_revision"] == "0026_assistant_work"
+    assert report["target_revision"] == rehearsal.TARGET
     assert len(report["rounds"]) == 2
     assert rehearsal.sha256(legacy_snapshot) == original_hash
     assert report["rollback_copy"]["sha256"] == original_hash
