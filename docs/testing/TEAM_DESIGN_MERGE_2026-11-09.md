@@ -24,6 +24,6 @@ This validates two independent test identities on a real phone and desktop, not 
 
 ## Publication result
 
-Web source `fdc3e6b` is live at https://agenthub.ifix.xin/. Independent debug-signed preview: https://agenthub.ifix.xin/previews/team-design-20261109/. Official https://agenthub.ifix.xin/updates/ and APK/Worker downloads are unchanged. All 17 public files match expected SHA256; health is 200 and the production page loaded without console errors. API/Worker PIDs and start times are unchanged. An initial SSH disconnect occurred before cutover; the unchanged old index was inspected before retrying successfully. Web-only rollback: `/opt/agenthub-team-design-20261109/apply-20261109-085206-e9d652`.
+Web source `fdc3e6b` was published to the configured production HTTPS console alongside an isolated debug-signed preview path. Official updates and APK/Worker downloads remained unchanged. All 17 public files matched expected SHA256; health returned 200 and the production page loaded without console errors. API/Worker PIDs and start times were unchanged. An initial SSH disconnect occurred before cutover; the unchanged old index was inspected before retrying successfully. Exact private host URLs and rollback paths are stored in the private deployment overlay.
 
 The phone test account was signed out, the original keyboard restored, and the preview now points to the production HTTPS login screen. The production Android application and its login were preserved.

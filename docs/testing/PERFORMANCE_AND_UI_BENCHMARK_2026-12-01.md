@@ -12,7 +12,7 @@ Seeded workspace: 40 sessions across 20 workspace roots, 300 timeline entries on
 |---|---:|---:|---:|---|
 | `GET /api/sessions` | 136q / 297.73 ms | **17q / 67.34 ms** | **8.0x fewer SQL · 4.4x faster** | Batched `visible_session_ids()` + project/grant prefetch |
 | `GET /api/sync/inbox` | 375q / 544.89 ms | **14q / 36.20 ms** | **26.8x fewer SQL · 15.1x faster** | Fixed 8 missing columns in `SESSION_SYNC_LOAD_ONLY` (eliminated 240 lazy loads) |
-| `GET /api/sync/session/{id}` | 268q / 348.03 ms | **27q / 74.03 ms** | **9.9x fewer SQL · 4.7x faster** | Batched authorization + added O(1) `timeline_digest` to `SessionSyncOut` |
+| `GET /api/sync/session/{id}` | 268q / 348.03 ms | **27q / 74.03 ms** | **9.9x fewer SQL · 4.7x faster** | Batched authorization + unified indexed `timeline_digest` on `SessionSyncOut` |
 | `GET /api/sessions/{id}/timeline` | 21q (**1 write lock**) / 77.58 ms | **16q (0 writes) / 47.98 ms** | **0 write locks on GET** | Removed `UPDATE`/`COMMIT` and 300-row scan from read endpoint |
 | `GET /api/jobs?session_id=...` | 263q / 325.17 ms | **22q / 52.60 ms** | **12.0x fewer SQL · 6.2x faster** | Added `?session_id=` SQL pushdown + composite index |
 | `GET /api/notifications` | 139q / 177.82 ms | **19q / 39.26 ms** | **7.3x fewer SQL · 4.5x faster** | Batched org/session/permission live authorization checks |

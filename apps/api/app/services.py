@@ -729,7 +729,7 @@ def ensure_missing_codex_plan_exit_permission_from_session_timeline(
     limit: int = 300,
     rows: list[AgentTimeline] | None = None,
 ) -> tuple[AgentPermission | None, int]:
-    if session.backend != "codex" or session.archived_at is not None:
+    if (session.backend or "").strip().lower() != "codex" or session.archived_at is not None:
         return None, 0
     if rows is None:
         rows = (
