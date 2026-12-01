@@ -217,6 +217,40 @@ describe('organization collaboration', () => {
     ));
   });
 
+  it('supports superseding and withdrawing active decisions with audit status badges', async () => {
+    const load = get.getMockImplementation()!;
+    get.mockImplementation(async (path, options) => path.endsWith('/objectives/goal') ? {
+      ...goal,
+      work: [],
+      available_work: [],
+      decisions: [
+        { id: 'd2', kind: 'supersede', status: 'active', objective_version: 1, note: '改为先跑回归再发版', created_by: 'member-b', target_decision_id: 'd1', replaced_by_decision_id: null },
+        { id: 'd1', kind: 'principle', status: 'superseded', objective_version: 1, note: '周五直接发版', created_by: 'member-b', target_decision_id: null, replaced_by_decision_id: 'd2' },
+      ],
+      handoff: {
+        decision: { id: 'd2', kind: 'supersede', status: 'active', note: '改为先跑回归再发版', created_by: 'member-b', created_at: '2026-11-19T03:00:00' },
+        responsibilities: overview.responsibilities,
+      },
+    } : load(path, options));
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    expect(await screen.findByText('已被新决定替代')).toBeInTheDocument();
+    expect(screen.getByText('已替代原决定')).toBeInTheDocument();
+    const d1Card = document.getElementById('organization-decision-d1')!;
+    expect(within(d1Card).queryByRole('button', { name: '替代此决定' })).toBeNull();
+
+    const d2Card = document.getElementById('organization-decision-d2')!;
+    fireEvent.click(within(d2Card).getByRole('button', { name: '撤回此决定' }));
+    fireEvent.change(within(d2Card).getByLabelText('撤回原因'), { target: { value: '发布窗口后移' } });
+    fireEvent.click(within(d2Card).getByRole('button', { name: '确认撤回' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith(
+      '/api/organization/objectives/goal/decisions',
+      expect.objectContaining({ expected_version: 3, kind: 'withdraw', target_decision_id: 'd2', note: '发布窗口后移' }),
+      'csrf',
+      expect.anything(),
+    ));
+  });
+
   it('persists only opaque identity, isolates accounts and spaces, and clears completed requests', async () => {
     const first = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });
     const retry = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });

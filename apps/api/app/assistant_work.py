@@ -326,8 +326,8 @@ def list_objective(db, actor, turn_id, args):
         return {"status": "not_sent", "reason": "仅在组织目标对话中可读取共同目标下的关联工作。"}
     if not policy(db, actor, "user", actor.actor_id)["allow_model_send"]:
         service.fail("ASSISTANT_CONTEXT_NOT_ALLOWED", "请先允许将组织目标内容交给模型。", 403)
-    from app.organization import entity
-    from app.organization_models import OrganizationDecision, OrganizationWorkLink
+    from app.organization import active_decisions_for_context, entity
+    from app.organization_models import OrganizationWorkLink
     selected = context["organization"]
     objective = entity(db, actor, "objective", selected["objective_id"])
     project_ids = set(loads_json(objective.project_ids_json, []))
@@ -373,15 +373,7 @@ def list_objective(db, actor, turn_id, args):
             "projection_revision": head.projection_revision,
             "evidence_count": evidence_count,
         })
-    decisions = [{
-        "id": row.id, "kind": row.kind, "note": row.note[:1500],
-        "created_by": row.created_by, "sources": loads_json(row.sources_json, []),
-    } for row in db.scalars(select(OrganizationDecision).where(
-        OrganizationDecision.space_id == actor.space_id,
-        OrganizationDecision.objective_id == objective.id,
-        OrganizationDecision.objective_version == objective.content_version,
-        OrganizationDecision.kind != "conflict",
-    ).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc()).limit(10))]
+    decisions = active_decisions_for_context(db, actor.space_id, objective.id, objective.content_version, limit=10)
     return {
         "objective_id": objective.id,
         "objective_version": objective.content_version,

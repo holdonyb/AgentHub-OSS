@@ -5,11 +5,18 @@ export function useDialogFocus() {
   useEffect(() => {
     let current: HTMLElement | null = null;
     let returnTo: HTMLElement | null = null;
-    const visible = (element: HTMLElement) => {
+    const visible = (element: HTMLElement | null) => {
+      if (!element || !element.isConnected) return false;
       if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
       for (let node: HTMLElement | null = element; node; node = node.parentElement) {
-        const style = getComputedStyle(node);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        const view = node.ownerDocument?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+        if (!view || typeof view.getComputedStyle !== 'function') continue;
+        try {
+          const style = view.getComputedStyle(node);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        } catch {
+          return false;
+        }
       }
       return true;
     };
@@ -51,10 +58,35 @@ export function useDialogFocus() {
         }
       }
     };
-    const observer = new MutationObserver(update);
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'inert', 'aria-hidden', 'class', 'style', 'aria-modal'] });
+    let observer: MutationObserver | null = null;
+    const observeOptions: MutationObserverInit = {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden', 'inert', 'aria-hidden', 'class', 'style', 'aria-modal'],
+    };
+    const attachObserver = () => {
+      if (observer || typeof MutationObserver === 'undefined') return;
+      const target = document.body ?? document.documentElement;
+      if (!target || typeof target.nodeType !== 'number') return;
+      try {
+        const instance = new MutationObserver(update);
+        instance.observe(target, observeOptions);
+        observer = instance;
+      } catch {
+        observer = null;
+      }
+    };
+    attachObserver();
+    if (!observer && document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
+    }
     update();
     document.addEventListener('keydown', keydown);
-    return () => { observer.disconnect(); document.removeEventListener('keydown', keydown); };
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener('DOMContentLoaded', attachObserver);
+      document.removeEventListener('keydown', keydown);
+    };
   }, []);
 }

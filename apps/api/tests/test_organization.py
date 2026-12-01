@@ -202,3 +202,117 @@ def test_regrant_does_not_revive_pending_assignment(team):
         grant.version += 2; db.commit()
     result = call(team[1], "POST", f'/assignments/{item["id"]}/accept', {"request_key": "accept-regrant", "expected_version": 2})
     assert result.status_code == 403
+
+
+def test_decision_supersede_and_withdraw_preserve_audit_chain_and_update_handoff(team):
+    row = call(team[0], "POST", "/objectives", objective()).json()
+    d1 = call(team[0], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "d1", "expected_version": 1, "kind": "principle", "note": "第一版发布决策：周五前发版"})
+    assert d1.status_code == 200, d1.text
+    d1_id = d1.json()["id"]
+
+    # Supersede without target_decision_id fails cleanly.
+    missing_target = call(team[1], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "bad-sup", "expected_version": 2, "kind": "supersede", "note": "缺少目标"})
+    assert missing_target.status_code == 422
+
+    # Supersede d1 with d2: d2 becomes active handoff.decision, d1 remains immutable as superseded.
+    d2 = call(team[1], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "d2", "expected_version": 2, "kind": "supersede",
+        "target_decision_id": d1_id, "note": "第二版发布决策：先过支付回归再发版"})
+    assert d2.status_code == 200, d2.text
+    d2_id = d2.json()["id"]
+
+    # Trying to supersede an already-superseded decision fails with 409.
+    dup_sup = call(team[2], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "dup-sup", "expected_version": 3, "kind": "supersede",
+        "target_decision_id": d1_id, "note": "不能再次替代旧决定"})
+    assert dup_sup.status_code == 409
+
+    detail_after_sup = call(team[0], "GET", "/objectives/" + row["id"]).json()
+    assert detail_after_sup["handoff"]["decision"]["id"] == d2_id
+    assert detail_after_sup["handoff"]["decision"]["kind"] == "supersede"
+    assert detail_after_sup["handoff"]["decision"]["status"] == "active"
+    by_id = {item["id"]: item for item in detail_after_sup["decisions"]}
+    assert by_id[d1_id]["status"] == "superseded" and by_id[d1_id]["replaced_by_decision_id"] == d2_id
+    assert by_id[d2_id]["status"] == "active" and by_id[d2_id]["target_decision_id"] == d1_id
+
+    # Withdraw d2: all three decisions stay in audit trail, handoff.decision becomes None.
+    d3 = call(team[2], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "d3", "expected_version": 3, "kind": "withdraw",
+        "target_decision_id": d2_id, "note": "暂缓原发布方案，等待新排期"})
+    assert d3.status_code == 200, d3.text
+    d3_id = d3.json()["id"]
+
+    detail_after_withdraw = call(team[0], "GET", "/objectives/" + row["id"]).json()
+    assert detail_after_withdraw["handoff"]["decision"] is None
+    by_id = {item["id"]: item for item in detail_after_withdraw["decisions"]}
+    assert len(by_id) == 3
+    assert by_id[d2_id]["status"] == "withdrawn" and by_id[d2_id]["replaced_by_decision_id"] == d3_id
+    assert by_id[d3_id]["status"] == "withdraw" and by_id[d3_id]["target_decision_id"] == d2_id
+
+
+def test_organization_notifications_filter_by_project_access_and_prevent_leaks(team):
+    row = call(team[0], "POST", "/objectives", objective()).json()
+    role = responsibility(team)
+
+    # 1. Propose handoff to member[1] with sensitive checkpoint text: only member[1] gets notified, checkpoint not leaked.
+    proposed = call(team[0], "POST", f'/responsibilities/{role["id"]}/assignments', {
+        "request_key": "notif-handoff", "expected_version": 1, "user_id": team[1][2]["user"]["id"],
+        "checkpoint": "PRIVATE_CHECKPOINT_SECRET_8821"})
+    assert proposed.status_code == 200, proposed.text
+    # Replay same request_key does not create duplicate notification.
+    assert call(team[0], "POST", f'/responsibilities/{role["id"]}/assignments', {
+        "request_key": "notif-handoff", "expected_version": 1, "user_id": team[1][2]["user"]["id"],
+        "checkpoint": "PRIVATE_CHECKPOINT_SECRET_8821"}).status_code == 200
+
+    b_notifs = team[1][0].get("/api/notifications", headers=team[1][1]).json()["items"]
+    c_notifs = team[2][0].get("/api/notifications", headers=team[2][1]).json()["items"]
+    assert len(b_notifs) == 1
+    assert b_notifs[0]["source_type"] == "organization_responsibility"
+    assert b_notifs[0]["source_id"] == role["id"]
+    assert "PRIVATE_CHECKPOINT_SECRET_8821" not in (b_notifs[0]["title"] + b_notifs[0]["body"])
+    assert c_notifs == []
+
+    # 2. Accept handoff notifies teammates (owner + member[2]), not self.
+    accepted = call(team[1], "POST", f'/assignments/{proposed.json()["id"]}/accept', {
+        "request_key": "notif-accept", "expected_version": 2})
+    assert accepted.status_code == 200, accepted.text
+    owner_notifs = team[0][0].get("/api/notifications", headers=team[0][1]).json()["items"]
+    c_notifs = team[2][0].get("/api/notifications", headers=team[2][1]).json()["items"]
+    assert any(item["notification_type"] == "organization_handoff" and item["source_id"] == role["id"] for item in owner_notifs)
+    assert any(item["notification_type"] == "organization_handoff" and item["source_id"] == role["id"] for item in c_notifs)
+
+    # 3. Record formal decision & supersede notify teammates without leaking private note text.
+    d1 = call(team[0], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "notif-d1", "expected_version": 1, "kind": "principle",
+        "note": "PRIVATE_DECISION_BODY_9912"}).json()
+    d2 = call(team[0], "POST", f'/objectives/{row["id"]}/decisions', {
+        "request_key": "notif-d2", "expected_version": 2, "kind": "supersede",
+        "target_decision_id": d1["id"], "note": "PRIVATE_SUPERSEDE_BODY_9913"}).json()
+    assert d2["id"]
+    b_notifs = team[1][0].get("/api/notifications", headers=team[1][1]).json()["items"]
+    obj_notifs = [item for item in b_notifs if item["source_type"] == "organization_objective" and item["source_id"] == row["id"]]
+    assert len(obj_notifs) == 2
+    for item in obj_notifs:
+        assert "PRIVATE_DECISION_BODY_9912" not in (item["title"] + item["body"])
+        assert "PRIVATE_SUPERSEDE_BODY_9913" not in (item["title"] + item["body"])
+
+    # Mark one read and read-all works for organization notifications.
+    read_one = team[1][0].post(f"/api/notifications/{obj_notifs[0]['notification_id']}/read", headers=team[1][1])
+    assert read_one.status_code == 200 and read_one.json()["notification"]["status"] == "read"
+    read_all = team[1][0].post("/api/notifications/read-all", headers=team[1][1])
+    assert read_all.status_code == 200 and read_all.json()["updated"] >= 1
+
+    # 4. Revoking project.read on one project immediately hides organization notifications (list & transition 404).
+    with team[0][0].app.state.SessionLocal() as db:
+        grant = db.scalar(select(ProjectGrant).where(
+            ProjectGrant.project_id == "org-backend",
+            ProjectGrant.user_id == team[1][2]["user"]["id"]))
+        grant.state = "revoked"
+        db.commit()
+    assert team[1][0].get("/api/notifications", headers=team[1][1]).json()["items"] == []
+    assert team[1][0].post(
+        f"/api/notifications/{obj_notifs[0]['notification_id']}/acknowledge",
+        headers=team[1][1],
+    ).status_code == 404

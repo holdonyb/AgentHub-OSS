@@ -727,8 +727,30 @@ def filter_schedules_query(db: Session, actor: Actor, query):
     return query.filter(Schedule.space_id == actor.space_id, Schedule.schedule_id.in_(ids))
 
 
-def require_source_access(db: Session, actor: Actor, source_type: str, source_id: str):
+def require_source_access(
+    db: Session,
+    actor: Actor,
+    source_type: str,
+    source_id: str,
+    *,
+    organization_enabled: bool | None = None,
+):
     from app.models import AgentPermission, FileTransfer, Schedule
+    if source_type in {"organization_objective", "organization_responsibility"}:
+        enabled = get_settings().organization_enabled if organization_enabled is None else organization_enabled
+        if not enabled:
+            _deny(status=404)
+        from app.organization_models import OrganizationObjective, OrganizationResponsibility
+        model = OrganizationObjective if source_type == "organization_objective" else OrganizationResponsibility
+        row = db.scalar(select(model).where(model.space_id == actor.space_id, model.id == source_id))
+        if row is None:
+            _deny(status=404)
+        project_ids = sorted(set(loads_json(row.project_ids_json, [])))
+        if not project_ids:
+            _deny(status=404)
+        for pid in project_ids:
+            require_project_access(db, actor, pid, "project.read")
+        return row
     if source_type == "session":
         return require_session_access(db, actor, source_id)
     if source_type == "worker":
@@ -817,13 +839,50 @@ def filter_events_query(db: Session, actor: Actor, query):
     return query.filter(Event.space_id == actor.space_id, or_(*visible))
 
 
-def notification_access_allowed(db: Session, record) -> bool:
+def visible_organization_source_ids(
+    db: Session,
+    actor: Actor,
+    *,
+    organization_enabled: bool | None = None,
+) -> tuple[list[str], list[str]]:
+    enabled = get_settings().organization_enabled if organization_enabled is None else organization_enabled
+    if not enabled or not actor.space_id:
+        return [], []
+    from app.organization_models import OrganizationObjective, OrganizationResponsibility
+    allowed_projects = set(visible_project_ids(db, actor))
+    if not allowed_projects:
+        return [], []
+    objectives = [
+        row.id
+        for row in db.scalars(select(OrganizationObjective).where(OrganizationObjective.space_id == actor.space_id))
+        if (pids := loads_json(row.project_ids_json, [])) and set(pids) <= allowed_projects
+    ]
+    responsibilities = [
+        row.id
+        for row in db.scalars(select(OrganizationResponsibility).where(OrganizationResponsibility.space_id == actor.space_id))
+        if (pids := loads_json(row.project_ids_json, [])) and set(pids) <= allowed_projects
+    ]
+    return objectives, responsibilities
+
+
+def notification_access_allowed(
+    db: Session,
+    record,
+    *,
+    organization_enabled: bool | None = None,
+) -> bool:
     try:
         actor = load_delegated_actor(db, record.space_id, record.recipient_user_id)
         if record.session_id:
             require_session_access(db, actor, record.session_id)
         else:
-            require_source_access(db, actor, record.source_type, record.source_id)
+            require_source_access(
+                db,
+                actor,
+                record.source_type,
+                record.source_id,
+                organization_enabled=organization_enabled,
+            )
         return True
     except HTTPException:
         return False

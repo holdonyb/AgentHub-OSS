@@ -10,11 +10,13 @@ from app.core.config import get_settings
 
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.json import dumps_json, loads_json
+from app.core.notifications import emit_organization_notifications
 from app.core.privacy_controls import policy
 from app.core.resource_access import _epoch, load_delegated_actor, require_project_access
 from app.models import (AgentGrant, AgentProfile, Space, WorkProject, WorkRun, WorkRunControl, WorkStep, WorkStepLease,
     WorkTaskHead, WorkTaskRelation, WorkTaskRevision, WorkExecutionLink, WorkArtifactEvidence, utcnow)
-from app.organization import Mutation, WorkObservation, current, enabled, entity, fail, mutation, output, projects
+from app.organization import (Mutation, WorkObservation, active_decisions_for_context, current, enabled, entity, fail,
+    mutation, output, projects)
 from app.organization_models import (OrganizationAssignment, OrganizationAttempt, OrganizationDecision, OrganizationMandate, OrganizationObjective,
     OrganizationResponsibility, OrganizationSettings, OrganizationSignal, OrganizationWorkDependency, OrganizationWorkLink)
 
@@ -551,11 +553,7 @@ def execution_context(db, space_id, task_head_id):
     context = {"objective": {"title": objective.title, "description": objective.description[:2000],
         "criteria": loads_json(objective.criteria_json, []), "version": objective.content_version},
         "responsibility": {"title": responsibility.title, "description": responsibility.description[:1000]}, "evidence": [],
-        "decisions": [{"id": row.id, "kind": row.kind, "note": row.note[:1500], "created_by": row.created_by,
-            "sources": loads_json(row.sources_json, [])} for row in db.scalars(select(OrganizationDecision).where(
-                OrganizationDecision.space_id == space_id, OrganizationDecision.objective_id == objective.id,
-                OrganizationDecision.objective_version == objective.content_version, OrganizationDecision.kind != "conflict")
-                .order_by(OrganizationDecision.created_at.desc()).limit(10))]}
+        "decisions": active_decisions_for_context(db, space_id, objective.id, objective.content_version, limit=10)}
     current_head = db.get(WorkTaskHead, task_head_id, populate_existing=True)
     if current_head is None or current_head.space_id != space_id:
         fail("ORGANIZATION_WORK_UNAVAILABLE", "关联工作已不可用。", 404)
@@ -710,6 +708,17 @@ def run_organization_tick(app):
                         db.add(OrganizationSignal(space_id=link.space_id, objective_id=objective.id, source_key=signal_key,
                             source_version=head.version, task_head_id=head.task_head_id, state="attention",
                             note="execution_needs_reconciliation", created_by=actor.actor_id))
+                        emit_organization_notifications(
+                            db,
+                            space_id=link.space_id,
+                            source_type="organization_objective",
+                            source_id=objective.id,
+                            transition_key=f"org:attention:reconcile:{signal_key}:v{head.version}",
+                            notification_type="organization_attention",
+                            title=f"组织执行需要核实：{objective.title}",
+                            body="关联执行被中断，结果需要人工核实后再决定是否返工。",
+                            severity="warning",
+                        )
                         db.commit()
                     continue
                 repairs = db.scalar(select(func.count(func.distinct(OrganizationSignal.result_link_id))).where(OrganizationSignal.space_id == link.space_id,
@@ -718,6 +727,17 @@ def run_organization_tick(app):
                     if not existing:
                         db.add(OrganizationSignal(space_id=link.space_id, objective_id=objective.id, source_key=signal_key,
                             source_version=head.version, task_head_id=head.task_head_id, state="attention", note="repair_limit", created_by=actor.actor_id))
+                        emit_organization_notifications(
+                            db,
+                            space_id=link.space_id,
+                            source_type="organization_objective",
+                            source_id=objective.id,
+                            transition_key=f"org:attention:repair_limit:{signal_key}:v{head.version}",
+                            notification_type="organization_attention",
+                            title=f"自动修复已达上限：{objective.title}",
+                            body="关联工作的自动修复次数已用完，需要负责人查看并决定下一步。",
+                            severity="warning",
+                        )
                         db.commit()
                     continue
                 authority = repair_authority(db, link, head)
@@ -734,6 +754,17 @@ def run_organization_tick(app):
                             source_key="repair-authority:" + head.task_head_id,
                             source_version=head.version, task_head_id=head.task_head_id, state="attention",
                             note="repair_authority_needs_reconciliation", created_by=actor.actor_id))
+                        emit_organization_notifications(
+                            db,
+                            space_id=link.space_id,
+                            source_type="organization_objective",
+                            source_id=objective.id,
+                            transition_key=f"org:attention:repair_auth:{head.task_head_id}:v{head.version}",
+                            notification_type="organization_attention",
+                            title=f"运行授权需要核实：{objective.title}",
+                            body="返工请求已保留，原运行授权需要负责人核实后才能继续。",
+                            severity="warning",
+                        )
                     db.commit()
                     continue
                 source = db.get(WorkTaskRevision, head.current_task_revision_id)

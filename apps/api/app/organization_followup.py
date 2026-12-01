@@ -312,6 +312,20 @@ def queue(
                 note="followup_limit",
                 created_by=link.created_by,
             ))
+            from app.core.notifications import emit_organization_notifications
+            from app.organization_models import OrganizationObjective
+            objective = db.get(OrganizationObjective, link.objective_id)
+            emit_organization_notifications(
+                db,
+                space_id=link.space_id,
+                source_type="organization_objective",
+                source_id=link.objective_id,
+                transition_key="org:attention:" + limit_key,
+                notification_type="organization_attention",
+                title=f"自动推进已达上限：{objective.title if objective else '共同目标'}",
+                body="自动跟进次数已用完，请打开组织协作查看进展并决定下一步。",
+                severity="warning",
+            )
             db.commit()
         return False
 

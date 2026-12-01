@@ -880,7 +880,16 @@ export interface WorkRunDispatchV1 {
   decisions: WorkRunDispatchDecisionV1[];
 }
 export interface ObjectiveHandoff {
-  decision: { id: string; note: string; created_by: string; created_at: string } | null;
+  decision: {
+    id: string;
+    note: string;
+    created_by: string;
+    created_at: string;
+    kind?: string;
+    status?: string;
+    target_decision_id?: string | null;
+    replaced_by_decision_id?: string | null;
+  } | null;
   responsibilities: {
     id: string;
     title: string;

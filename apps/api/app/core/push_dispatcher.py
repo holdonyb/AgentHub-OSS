@@ -212,7 +212,7 @@ def dispatch_pending_pushes(
             continue
         record = db.query(NotificationRecord).filter(NotificationRecord.id == delivery.notification_record_id).one()
         device = db.query(PushDevice).filter(PushDevice.id == delivery.push_device_id).one()
-        if not notification_access_allowed(db, record):
+        if not notification_access_allowed(db, record, organization_enabled=settings.organization_enabled):
             delivery.status = "disabled"
             delivery.last_error = "Recipient resource access was revoked"
             delivery.next_attempt_at = None

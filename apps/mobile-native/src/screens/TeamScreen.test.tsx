@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { AppState, type AppStateStatus } from 'react-native';
-import type { MobileApi, NativeTeamOverview, NativeUser } from '../api/mobileApi';
+import type { MobileApi, NativeTeamObjectiveDetail, NativeTeamOverview, NativeUser } from '../api/mobileApi';
 import { TeamScreen } from './TeamScreen';
 
 interface Renderer {
@@ -38,7 +38,7 @@ function makeApi() {
   return {
     getSettings: jest.fn(async () => ({ features: { organization_enabled: true } })),
     getTeamOverview: jest.fn(async () => overview),
-    getTeamObjective: jest.fn(async () => ({
+    getTeamObjective: jest.fn(async (): Promise<NativeTeamObjectiveDetail> => ({
       ...overview.objectives[0]!,
       content_version: 1,
       handoff: { decision: { id: 'decision', note: '支付回归通过后再定发布日期', created_by: 'owner', created_at: '2026-11-19T03:00:00' },
@@ -106,7 +106,7 @@ it('lets the recipient read originals and accept from the objective, then clears
   expect(api.getTeamEvidence).toHaveBeenCalledWith('work', 'report', expect.anything());
   expect(renderedText(renderer)).toContain('支付回归报告原文');
   const detail = await api.getTeamObjective();
-  api.getTeamObjective.mockResolvedValue({ ...detail, handoff: { ...detail.handoff,
+  api.getTeamObjective.mockResolvedValue({ ...detail, handoff: { ...detail.handoff!,
     responsibilities: [{ ...overview.responsibilities[0]!, version: 5, assignments: [
       { id: 'assignment', user_id: 'recipient', state: 'active', checkpoint: '继续复验' },
     ] }],
@@ -189,13 +189,44 @@ it('ignores an in-flight shared page after leaving its goal', async () => {
 
 it('clears shared content when the app enters the background', async () => {
   const handlers: ((state: AppStateStatus) => void)[] = [];
-  const spy = jest.spyOn(AppState, 'addEventListener').mockImplementation((_type, handler) => {
+  const original = AppState.addEventListener;
+  AppState.addEventListener = jest.fn((_type, handler) => {
     handlers.push(handler); return { remove: jest.fn() };
-  });
+  }) as typeof AppState.addEventListener;
   try {
     const renderer = await render(makeApi()); await read(renderer);
     expect(renderedText(renderer)).toContain('完整输出');
     await act(async () => { handlers.forEach((handler) => handler('background')); });
     expect(renderedText(renderer)).not.toContain('完整输出');
-  } finally { spy.mockRestore(); }
+  } finally { AppState.addEventListener = original; }
+});
+
+it('shows updated label for superseded decisions', async () => {
+  const api = makeApi();
+  api.getTeamObjective.mockResolvedValue({
+    ...overview.objectives[0]!,
+    content_version: 1,
+    handoff: {
+      decision: { id: 'd2', kind: 'supersede', status: 'active', note: '新正式决定', created_by: 'recipient', created_at: '2026-11-19T05:00:00' },
+      responsibilities: overview.responsibilities,
+    },
+    work: [],
+  });
+  const renderer = await render(api);
+  await press(renderer, '查看目标 共同发布');
+  expect(renderedText(renderer)).toContain('最近正式决定（已更新）');
+  expect(renderedText(renderer)).toContain('新正式决定');
+});
+
+it('shows empty notice when formal decision has been withdrawn', async () => {
+  const api = makeApi();
+  api.getTeamObjective.mockResolvedValue({
+    ...overview.objectives[0]!,
+    content_version: 1,
+    handoff: { decision: null, responsibilities: overview.responsibilities },
+    work: [],
+  });
+  const renderer = await render(api);
+  await press(renderer, '查看目标 共同发布');
+  expect(renderedText(renderer)).toContain('当前目标版本尚无正式决定。');
 });

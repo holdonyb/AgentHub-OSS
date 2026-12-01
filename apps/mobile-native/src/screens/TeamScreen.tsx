@@ -207,7 +207,7 @@ function ObjectiveHandoff({ api, objectiveId, members, user, accepting, mutation
   const work = detail.work.filter((item) => !item.superseded_by && item.objective_version === detail.content_version);
   return <View style={styles.card}>
     <Text style={styles.subtitle}>任务接手</Text>
-    <Text style={styles.hint}>最近正式决定</Text>
+    <Text style={styles.hint}>{decision?.kind === 'supersede' ? '最近正式决定（已更新）' : '最近正式决定'}</Text>
     {decision ? <>
       <Text selectable numberOfLines={openDecision === decision.id ? undefined : 3} style={styles.body}>{decision.note}</Text>
       {openDecision === decision.id ? <Text style={styles.hint}>{member(decision.created_by)} · {parseApiDate(decision.created_at)?.toLocaleString() ?? ''}</Text> : null}

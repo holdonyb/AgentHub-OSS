@@ -88,3 +88,26 @@ it('does not choose hidden dialogs above a visible modal and handles immediate c
   expect(tab.defaultPrevented).toBe(false);
   expect(document.activeElement).toBe(opener);
 });
+
+it('degrades safely without throwing when MutationObserver observe fails in an iframe or body is unavailable', () => {
+  const originalObserver = globalThis.MutationObserver;
+  class ThrowingObserver {
+    observe() {
+      throw new TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.");
+    }
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  globalThis.MutationObserver = ThrowingObserver as unknown as typeof MutationObserver;
+  try {
+    const { opener, backdrop, draft } = fixture();
+    const hook = renderHook(useDialogFocus);
+    backdrop.hidden = false;
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    opener.dispatchEvent(tab);
+    expect(document.activeElement).toBe(draft);
+    hook.unmount();
+  } finally {
+    globalThis.MutationObserver = originalObserver;
+  }
+});

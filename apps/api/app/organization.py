@@ -10,6 +10,7 @@ from sqlalchemy import func, select, update
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, ROLE_RANK, require_min_role
 from app.core.json import dumps_json, loads_json
+from app.core.notifications import emit_organization_notifications
 from app.core.resource_access import _epoch, load_delegated_actor, require_project_access
 from app.models import (AgentProfile, Space, SpaceMembership, User, WorkArtifactEvidence, WorkMutationReceipt,
     WorkProject, WorkRun, WorkTaskHead, WorkTaskRevision)
@@ -100,10 +101,97 @@ class WorkObservation(BaseModel):
 
 
 class DecisionIn(Mutation):
-    kind: Literal["principle", "accept", "rework", "adopt"]
+    kind: Literal["principle", "accept", "rework", "adopt", "supersede", "withdraw"]
     note: str = Field(min_length=1, max_length=4000)
+    target_decision_id: str | None = Field(default=None, max_length=64)
     task_head_ids: list[str] = Field(default_factory=list, max_length=40)
     observed_work: list[WorkObservation] = Field(default_factory=list, max_length=40)
+
+
+def _target_decision_id(sources) -> str | None:
+    if not isinstance(sources, list):
+        return None
+    for item in sources:
+        if isinstance(item, dict) and isinstance(item.get("target_decision_id"), str) and item["target_decision_id"]:
+            return item["target_decision_id"]
+    return None
+
+
+def replaced_decision_map(db, space_id: str, objective_id: str) -> dict[str, tuple[str, str]]:
+    replaced: dict[str, tuple[str, str]] = {}
+    rows = db.scalars(select(OrganizationDecision).where(
+        OrganizationDecision.space_id == space_id,
+        OrganizationDecision.objective_id == objective_id,
+        OrganizationDecision.kind.in_(["supersede", "withdraw"]),
+    ).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc()))
+    for item in rows:
+        target_id = _target_decision_id(loads_json(item.sources_json, []))
+        if target_id and target_id not in replaced:
+            replaced[target_id] = (item.kind, item.id)
+    return replaced
+
+
+def decision_output(item: OrganizationDecision, replaced_by: dict[str, tuple[str, str]]) -> dict:
+    data = output(item)
+    target_id = _target_decision_id(data.get("sources"))
+    replacement = replaced_by.get(item.id)
+    if item.kind in {"principle", "supersede"}:
+        if replacement is not None:
+            rep_kind, rep_id = replacement
+            status = "withdrawn" if rep_kind == "withdraw" else "superseded"
+            replaced_by_id = rep_id
+        else:
+            status = "active"
+            replaced_by_id = None
+    else:
+        status = item.kind
+        replaced_by_id = None
+    return {
+        **data,
+        "status": status,
+        "target_decision_id": target_id,
+        "replaced_by_decision_id": replaced_by_id,
+    }
+
+
+def active_formal_decision(db, space_id: str, objective_id: str, objective_version: int, replaced_by: dict[str, tuple[str, str]] | None = None):
+    if replaced_by is None:
+        replaced_by = replaced_decision_map(db, space_id, objective_id)
+    rows = db.scalars(select(OrganizationDecision).where(
+        OrganizationDecision.space_id == space_id,
+        OrganizationDecision.objective_id == objective_id,
+        OrganizationDecision.objective_version == objective_version,
+        OrganizationDecision.kind.in_(["principle", "supersede"]),
+    ).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc()))
+    for item in rows:
+        if item.id not in replaced_by:
+            return decision_output(item, replaced_by)
+    return None
+
+
+def active_decisions_for_context(db, space_id: str, objective_id: str, objective_version: int, *, limit: int = 10) -> list[dict]:
+    replaced_by = replaced_decision_map(db, space_id, objective_id)
+    rows = db.scalars(select(OrganizationDecision).where(
+        OrganizationDecision.space_id == space_id,
+        OrganizationDecision.objective_id == objective_id,
+        OrganizationDecision.objective_version == objective_version,
+        OrganizationDecision.kind.notin_(["conflict", "withdraw"]),
+    ).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc()))
+    result = []
+    for item in rows:
+        if item.kind in {"principle", "supersede"} and item.id in replaced_by:
+            continue
+        result.append({
+            "id": item.id,
+            "kind": item.kind,
+            "status": "active" if item.kind in {"principle", "supersede"} else item.kind,
+            "note": item.note[:1500],
+            "created_by": item.created_by,
+            "sources": loads_json(item.sources_json, []),
+        })
+        if len(result) >= limit:
+            break
+    return result
 
 
 def current(db, actor, minimum="viewer"):
@@ -372,6 +460,18 @@ def assign(identifier: str, payload: AssignmentIn, db: DbSession, actor: Actor =
             profile_id=payload.profile_id, checkpoint=payload.checkpoint, responsibility_version=row.version,
             authorization_json=dumps_json(authorization), state="pending", created_by=actor.actor_id)
         db.add(item); db.flush(); snapshot(db, actor, "responsibility", row)
+        emit_organization_notifications(
+            db,
+            space_id=actor.space_id,
+            source_type="organization_responsibility",
+            source_id=row.id,
+            transition_key="org:handoff:proposed:" + item.id,
+            notification_type="organization_handoff",
+            title=f"职责交接待确认：{row.title}",
+            body="有新的职责交接等待你的确认，请打开组织协作查看交接说明。",
+            severity="warning",
+            recipient_user_ids=[payload.user_id],
+        )
         return {**output(item), "version": row.version}
     return mutation(db, actor, payload, "organization.assign:" + identifier, execute)
 
@@ -392,6 +492,18 @@ def accept_assignment(identifier: str, payload: AcceptAssignmentIn, db: DbSessio
             OrganizationAssignment.responsibility_id == row.id, OrganizationAssignment.state == "active").values(state="ended"))
         item.state = "active"
         snapshot(db, actor, "responsibility", row)
+        emit_organization_notifications(
+            db,
+            space_id=actor.space_id,
+            source_type="organization_responsibility",
+            source_id=row.id,
+            transition_key="org:handoff:accepted:" + item.id,
+            notification_type="organization_handoff",
+            title=f"职责已完成接手：{row.title}",
+            body="成员已确认接手这项职责，请打开组织协作查看最新负责人。",
+            severity="info",
+            exclude_user_id=actor.actor_id,
+        )
         return {**output(item), "version": row.version}
     return mutation(db, actor, payload, "organization.assignment.accept:" + identifier, execute)
 
@@ -452,12 +564,12 @@ def detail(identifier: str, db: DbSession, actor: Actor = Depends(require_min_ro
         OrganizationSignal.state == "attention", OrganizationSignal.task_head_id.in_([link["task_head_id"] for link in links])).limit(100))]
     decision_query = select(OrganizationDecision).where(OrganizationDecision.space_id == actor.space_id,
         OrganizationDecision.objective_id == identifier).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc())
-    # Query the current formal decision independently from the recent activity window.
-    decision = db.scalar(decision_query.where(OrganizationDecision.objective_version == row.content_version,
-        OrganizationDecision.kind == "principle").limit(1))
+    replaced_by = replaced_decision_map(db, actor.space_id, identifier)
+    # Query the current active formal decision independently from the recent activity window.
+    decision = active_formal_decision(db, actor.space_id, identifier, row.content_version, replaced_by)
     return {**objective_output(db, row), "work": links, "available_work": candidates, "attention": attention,
-        "decisions": [output(item) for item in db.scalars(decision_query.limit(100))],
-        "handoff": {"decision": output(decision) if decision else None,
+        "decisions": [decision_output(item, replaced_by) for item in db.scalars(decision_query.limit(100))],
+        "handoff": {"decision": decision,
             "responsibilities": [item for item in responsibilities.values() if item is not None]}}
 
 
@@ -522,6 +634,25 @@ def decide(identifier: str, payload: DecisionIn, db: DbSession, actor: Actor = D
                 head = heads[link.task_head_id]
                 if head.review_state != "accepted" or link.objective_version != row.content_version:
                     fail("ORGANIZATION_ACCEPTANCE_STALE", "部分工作尚未验收，或依据的目标已经改变。")
+        if payload.kind in {"supersede", "withdraw"}:
+            if not payload.target_decision_id:
+                fail("ORGANIZATION_DECISION_TARGET", "请选择需要替代或撤回的正式决定。", 422)
+            target = db.scalar(select(OrganizationDecision).where(
+                OrganizationDecision.space_id == actor.space_id,
+                OrganizationDecision.objective_id == row.id,
+                OrganizationDecision.id == payload.target_decision_id,
+            ))
+            if target is None:
+                fail("ORGANIZATION_DECISION_TARGET", "未找到目标正式决定。", 404)
+            if target.kind not in {"principle", "supersede"}:
+                fail("ORGANIZATION_DECISION_TARGET", "只能替代或撤回正式决定。", 409)
+            if target.objective_version != row.content_version:
+                fail("ORGANIZATION_DECISION_STALE", "只能替代或撤回当前目标版本下的正式决定。", 409)
+            if target.id in replaced_decision_map(db, actor.space_id, row.id):
+                fail("ORGANIZATION_DECISION_ALREADY_REPLACED", "这条正式决定已被替代或撤回，请刷新后查看最新决定。", 409)
+            sources = [{"target_decision_id": target.id, "relation": payload.kind}, *sources]
+        elif payload.target_decision_id is not None:
+            fail("ORGANIZATION_DECISION_TARGET", "只有替代或撤回操作可以指定目标决定。", 422)
         based_on = row.content_version
         cas(db, row, payload.expected_version)
         if payload.kind in {"accept", "rework"}:
@@ -538,5 +669,27 @@ def decide(identifier: str, payload: DecisionIn, db: DbSession, actor: Actor = D
                     db.add(OrganizationSignal(space_id=actor.space_id, objective_id=identifier,
                         source_key="feedback:" + decision.id + ":" + head_id, source_version=heads[head_id].version,
                         task_head_id=head_id, state="feedback", note=payload.note, created_by=actor.actor_id))
-        return {**output(decision), "version": row.version, "state": row.state}
+        notification_specs = {
+            "principle": ("organization_decision", f"共同目标记录了新正式决定：{row.title}", "请打开组织协作查看最新正式决定。", "info"),
+            "supersede": ("organization_decision", f"共同目标的正式决定已替代：{row.title}", "原正式决定已被替代，请打开组织协作核对最新决定。", "warning"),
+            "withdraw": ("organization_decision", f"共同目标的正式决定已撤回：{row.title}", "一条正式决定已被撤回，请打开组织协作查看当前状态。", "warning"),
+            "rework": ("organization_attention", f"共同目标需要返工：{row.title}", "成员提交了返工要求，请打开组织协作跟进处理。", "warning"),
+            "accept": ("organization_decision", f"共同目标已验收达成：{row.title}", "共同目标已完成验收确认，请打开组织协作查看结果。", "info"),
+        }
+        if payload.kind in notification_specs:
+            notif_type, notif_title, notif_body, notif_severity = notification_specs[payload.kind]
+            emit_organization_notifications(
+                db,
+                space_id=actor.space_id,
+                source_type="organization_objective",
+                source_id=row.id,
+                transition_key=f"org:decision:{payload.kind}:{decision.id}",
+                notification_type=notif_type,
+                title=notif_title,
+                body=notif_body,
+                severity=notif_severity,
+                exclude_user_id=actor.actor_id,
+            )
+        replaced_by = replaced_decision_map(db, actor.space_id, row.id)
+        return {**decision_output(decision, replaced_by), "version": row.version, "state": row.state}
     return mutation(db, actor, payload, "organization.decision:" + identifier, execute)

@@ -14,7 +14,16 @@ interface Assignment { id: string; user_id: string; state: string; checkpoint: s
 interface Responsibility { id: string; title: string; description: string; project_ids: string[]; state: string; version: number; assignments: Assignment[] }
 interface Objective { id: string; title: string; description: string; project_ids: string[]; criteria: string[]; state: string; version: number; content_version: number; priority: number; max_attempts: number; max_repairs: number }
 interface Work extends ObjectiveHandoffWork { task_version: number; projection_revision: number; project_id?: string }
-interface Decision { id: string; kind: string; note: string; created_by: string }
+interface Decision {
+  id: string;
+  kind: string;
+  note: string;
+  created_by: string;
+  objective_version?: number;
+  status?: string;
+  target_decision_id?: string | null;
+  replaced_by_decision_id?: string | null;
+}
 interface Detail extends Objective { work: Work[]; available_work: { task_head_id: string; title: string; project_id: string }[]; decisions: Decision[]; handoff?: ObjectiveHandoff }
 interface Overview {
   settings: { version: number; state: string; purpose: string; max_attempts: number; max_concurrency: number };
@@ -39,6 +48,8 @@ export function OrganizationPanel({ userId, spaceId, csrfToken, locale, canManag
   const [task, setTask] = useState('');
   const [role, setRole] = useState('');
   const [note, setNote] = useState('');
+  const [decisionAction, setDecisionAction] = useState<{ kind: 'supersede' | 'withdraw'; targetId: string } | null>(null);
+  const [decisionReason, setDecisionReason] = useState('');
   const requests = useRef(new Map<string, string>());
   const dialog = useRef<HTMLDivElement>(null);
   const objectiveHeading = useRef<HTMLHeadingElement>(null);
@@ -112,8 +123,16 @@ export function OrganizationPanel({ userId, spaceId, csrfToken, locale, canManag
   const member = (id: string) => data?.members.find((item) => item.user_id === id)?.label ?? t('成员已离开', 'Former member');
   const decision = detail?.handoff?.decision;
   const decisions = detail && decision && !detail.decisions.some((item) => item.id === decision.id)
-    ? [...detail.decisions, { ...decision, kind: 'principle' }]
+    ? [...detail.decisions, { ...decision, kind: decision.kind ?? 'principle', status: decision.status ?? 'active' }]
     : detail?.decisions ?? [];
+  const decisionStatusText = (item: Decision) => {
+    if (item.kind === 'conflict') return t('意见已保留，版本冲突未生效。', 'Opinion retained; the version conflict prevented it from taking effect.');
+    if (item.status === 'superseded') return t('已被新决定替代', 'Superseded by a newer decision');
+    if (item.status === 'withdrawn') return t('已撤回', 'Withdrawn');
+    if (item.kind === 'supersede') return t('已替代原决定', 'Supersedes previous decision');
+    if (item.kind === 'withdraw') return t('撤回记录', 'Withdrawal record');
+    return '';
+  };
 
   function openDecision(id: string) {
     const source = document.getElementById(`organization-decision-${id}`);
@@ -129,7 +148,7 @@ export function OrganizationPanel({ userId, spaceId, csrfToken, locale, canManag
         {canManage ? <button disabled={busy} onClick={() => void mutate('', { purpose: data.settings.purpose, max_attempts: data.settings.max_attempts, max_concurrency: data.settings.max_concurrency, state: data.settings.state === 'running' ? 'paused' : 'running', expected_version: data.settings.version }, 'PUT')}>{data.settings.state === 'running' ? t('暂停组织', 'Pause organization') : t('启用组织', 'Enable organization')}</button> : null}
       </section>
       <div className="organization-columns"><section aria-label={t('共同目标', 'Objectives')}><div className="organization-section-head"><h3>{t('共同目标', 'Objectives')}</h3>{canOperate ? <button disabled={busy} onClick={() => { setForm('objective'); setDraft(blank()); }}>{t('创建目标', 'New objective')}</button> : null}</div>
-        {!data.objectives.length ? <p>{t('建立一个共同目标，关联项目并约定验收结果。', 'Create a shared objective, connect projects and define acceptance.')}</p> : data.objectives.map((item) => <button key={item.id} className={`organization-objective ${selected === item.id ? 'selected' : ''}`} onClick={() => { setSelected(item.id); setError(''); setTask(''); setRole(''); setNote(''); }}><strong>{item.title}</strong><span>{stateText(item.state)} · {t('优先级', 'Priority')} {item.priority}</span></button>)}
+        {!data.objectives.length ? <p>{t('建立一个共同目标，关联项目并约定验收结果。', 'Create a shared objective, connect projects and define acceptance.')}</p> : data.objectives.map((item) => <button key={item.id} className={`organization-objective ${selected === item.id ? 'selected' : ''}`} onClick={() => { setSelected(item.id); setError(''); setTask(''); setRole(''); setNote(''); setDecisionAction(null); setDecisionReason(''); }}><strong>{item.title}</strong><span>{stateText(item.state)} · {t('优先级', 'Priority')} {item.priority}</span></button>)}
       </section><section aria-label={t('职责与负责人', 'Responsibilities')}><div className="organization-section-head"><h3>{t('职责与负责人', 'Responsibilities')}</h3>{canManage ? <button disabled={busy} onClick={() => { setForm('responsibility'); setDraft(blank()); }}>{t('创建职责', 'New responsibility')}</button> : null}</div>
         {!data.responsibilities.length ? <p>{t('明确哪些结果由谁持续负责。', 'Define who remains responsible for each result.')}</p> : data.responsibilities.map((item) => <article key={item.id} className="organization-card"><strong>{item.title}</strong><p>{item.description}</p>
           {item.assignments.filter((a) => a.state === 'active').map((a) => <p key={a.id}>{t('当前负责人', 'Owner')}：{member(a.user_id)}</p>)}
@@ -165,7 +184,36 @@ export function OrganizationPanel({ userId, spaceId, csrfToken, locale, canManag
         <p>{detail.description}</p><ul>{detail.criteria.map((criterion) => <li key={criterion}>{criterion}</li>)}</ul>
         <h4>{t('关联工作', 'Linked work')}</h4>{detail.work.length ? detail.work.map((work) => <div className="organization-work" key={work.task_head_id}><button onClick={() => onOpenWork(work.task_head_id)}>{work.title ?? detail.available_work.find((v) => v.task_head_id === work.task_head_id)?.title ?? t('打开工作', 'Open work')}</button><span>{stateText(work.execution_state)} · {stateText(work.review_state)}</span>{work.evidence?.length ? <span>{t('本轮证据', 'Current run evidence')} · {work.evidence.length}</span> : null}{work.blocked_reason ? <small>{work.blocked_reason === 'ORGANIZATION_DEPENDENCY_WAIT' ? t('等待依赖工作完成验收。', 'Waiting for dependency acceptance.') : work.blocked_reason === 'ORGANIZATION_WORK_SUPERSEDED' ? t('已转入后继修复，保留原记录。', 'Superseded by repair; original evidence retained.') : t('执行条件已改变，请检查目标、职责和运行授权。', 'Operating conditions changed. Check the objective, responsibility and authorization.')}</small> : null}{work.objective_version !== detail.content_version ? <small>{t('目标已更新，结果需要重新确认。', 'Objective changed; revalidate this result.')}</small> : null}</div>) : <p>{t('尚未关联工作。', 'No linked work yet.')}</p>}
         {canOperate ? <div className="organization-actions"><label>{t('选择已有工作', 'Choose existing work')}<select value={task} onChange={(e) => setTask(e.target.value)}><option value="">{t('请选择工作', 'Choose work')}</option>{detail.available_work.filter((candidate) => !detail.work.some((work) => work.task_head_id === candidate.task_head_id)).map((candidate) => <option key={candidate.task_head_id} value={candidate.task_head_id}>{candidate.title}</option>)}</select></label><label>{t('负责职责', 'Responsibility')}<select value={role} onChange={(e) => setRole(e.target.value)}><option value="">{t('请选择职责', 'Choose responsibility')}</option>{data.responsibilities.map((r) => <option key={r.id} value={r.id}>{r.title}</option>)}</select></label><button disabled={busy || !task || !role} onClick={() => void mutate(`/objectives/${detail.id}/work`, { expected_version: detail.version, responsibility_id: role, task_head_id: task }, 'POST', () => { setTask(''); })}>{t('关联工作', 'Link work')}</button></div> : null}
-        {canOperate ? <OrganizationExecution key={detail.id} objective={detail} onDiscuss={onDiscuss} work={detail.work.map((w) => ({ ...w, title: w.title ?? detail.available_work.find((v) => v.task_head_id === w.task_head_id)?.title }))} responsibilities={data.responsibilities} projects={data.projects} userId={userId} spaceId={spaceId} csrfToken={csrfToken} locale={locale} refresh={refresh} onChanged={() => setRefresh((v) => v + 1)} /> : null}<h4>{t('决定与反馈', 'Decisions and feedback')}</h4>{decisions.map((decision) => <article key={decision.id} id={`organization-decision-${decision.id}`} tabIndex={-1}><strong>{member(decision.created_by)}</strong>{decision.kind === 'conflict' ? <small>{t('意见已保留，版本冲突未生效。', 'Opinion retained; the version conflict prevented it from taking effect.')}</small> : null}<p>{decision.note}</p></article>)}
+        {canOperate ? <OrganizationExecution key={detail.id} objective={detail} onDiscuss={onDiscuss} work={detail.work.map((w) => ({ ...w, title: w.title ?? detail.available_work.find((v) => v.task_head_id === w.task_head_id)?.title }))} responsibilities={data.responsibilities} projects={data.projects} userId={userId} spaceId={spaceId} csrfToken={csrfToken} locale={locale} refresh={refresh} onChanged={() => setRefresh((v) => v + 1)} /> : null}<h4>{t('决定与反馈', 'Decisions and feedback')}</h4>{decisions.map((item) => {
+          const badge = decisionStatusText(item);
+          const canReplace = canOperate
+            && (item.kind === 'principle' || item.kind === 'supersede')
+            && (item.status === undefined || item.status === 'active')
+            && (item.objective_version === undefined || item.objective_version === detail.content_version);
+          return <article key={item.id} id={`organization-decision-${item.id}`} tabIndex={-1}>
+            <strong>{member(item.created_by)}</strong>
+            {badge ? <small>{badge}</small> : null}
+            <p>{item.note}</p>
+            {canReplace ? <div className="organization-actions">
+              <button type="button" disabled={busy} onClick={() => { setDecisionAction({ kind: 'supersede', targetId: item.id }); setDecisionReason(''); }}>{t('替代此决定', 'Supersede')}</button>
+              <button type="button" disabled={busy} onClick={() => { setDecisionAction({ kind: 'withdraw', targetId: item.id }); setDecisionReason(''); }}>{t('撤回此决定', 'Withdraw')}</button>
+            </div> : null}
+            {decisionAction?.targetId === item.id ? <div className="organization-card">
+              <label>{decisionAction.kind === 'supersede' ? t('替代后的新决定说明', 'Replacement decision notes') : t('撤回原因', 'Withdrawal reason')}
+                <textarea maxLength={4000} value={decisionReason} onChange={(e) => setDecisionReason(e.target.value)} />
+              </label>
+              <div className="organization-actions">
+                <button type="button" disabled={busy || !decisionReason.trim()} onClick={() => void mutate(
+                  `/objectives/${detail.id}/decisions`,
+                  { expected_version: detail.version, kind: decisionAction.kind, target_decision_id: item.id, note: decisionReason },
+                  'POST',
+                  () => { setDecisionAction(null); setDecisionReason(''); },
+                )}>{decisionAction.kind === 'supersede' ? t('确认替代', 'Confirm supersede') : t('确认撤回', 'Confirm withdraw')}</button>
+                <button type="button" disabled={busy} onClick={() => { setDecisionAction(null); setDecisionReason(''); }}>{t('取消', 'Cancel')}</button>
+              </div>
+            </div> : null}
+          </article>;
+        })}
         {canOperate ? <><label>{t('决定说明', 'Decision notes')}<textarea maxLength={4000} value={note} onChange={(e) => setNote(e.target.value)} /></label><div className="organization-actions">{(['principle', 'rework', 'adopt', 'accept'] as const).map((kind) => <button disabled={busy || !note.trim()} key={kind} onClick={() => void mutate(`/objectives/${detail.id}/decisions`, { expected_version: detail.version, kind, note, task_head_ids: detail.work.filter((w) => !w.superseded_by).map((w) => w.task_head_id), observed_work: detail.work.filter((w) => !w.superseded_by).map((w) => ({ task_head_id: w.task_head_id, version: w.task_version, projection_revision: w.projection_revision, run_id: w.current_run_id })) }, 'POST', () => setNote(''))}>{kind === 'accept' ? t('验收目标', 'Accept objective') : kind === 'adopt' ? t('确认成果适用', 'Revalidate results') : kind === 'rework' ? t('要求返工', 'Request rework') : t('记录决定', 'Record decision')}</button>)}</div></> : null}
       </section> : null}
       {detail && canManage ? <AcceptedSkillForm key={'skill:' + detail.id} work={detail.work.filter((item) =>

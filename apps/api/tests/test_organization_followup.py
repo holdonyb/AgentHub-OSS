@@ -202,6 +202,8 @@ def test_durable_completion_inbox_bounded_replan_enforces_mode_tools_budget_and_
     assert {item["event_kind"] for item in body["items"]} == {"accepted", "blocked"}
     with app.state.SessionLocal() as db:
         assert db.query(OrganizationSignal).filter_by(state="attention", note="followup_limit").count() == 1
+    owner_notifs = client.get("/api/notifications", headers=people[0][1]).json()["items"]
+    assert any(item["notification_type"] == "organization_attention" and item["source_id"] == goal["id"] for item in owner_notifs)
 
 
 def test_followup_dependency_ready_cursor_recovery_and_tool_guards(runtime, monkeypatch):
