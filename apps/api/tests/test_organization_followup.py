@@ -336,3 +336,123 @@ def test_followup_dependency_ready_cursor_recovery_and_tool_guards(runtime, monk
             res = assistant_service._tool(db, actor, adv_thread.thread_id, adv_turn_id, adv_token, blocked_tool, {})
             assert res["status"] == "not_sent"
         db.rollback()
+
+
+def test_followup_audit_hardening_inbox_revocation_mandate_revoke_and_stale_evidence(runtime, monkeypatch):
+    from app.assistant_work_models import AssistantWorkScope
+    from app.core.resource_access import load_delegated_actor
+    from app.models import NotificationRecord, ProjectGrant, WorkRun
+    from app.organization_followup import validate_source
+    from app.organization_models import OrganizationWorkDependency
+
+    people, goal, role, mandate = runtime
+    client, _, owner = people[0]
+    app = client.app
+    app.state.settings.orchestration_v1_scheduler_enabled = True
+    monkeypatch.setattr("app.assistant_work.get_settings", lambda: app.state.settings)
+    with app.state.SessionLocal() as db:
+        worker = Worker(worker_id="audit-cloud", space_id=owner["space"]["space_id"],
+            machine_name="Audit compute", os="linux", token_hash="test-audit",
+            reachable_backends_json='["codex"]', capabilities_json='{"assistant_inference_v1":true}',
+            status="online", last_heartbeat_at=utcnow())
+        db.add(worker)
+        db.flush()
+        grant_worker_creator(db, worker, owner["user"]["id"])
+        db.commit()
+
+    path = f'/mandates/{mandate["id"]}/followup'
+    assert call(people[0], "PUT", path, {
+        "request_key": "audit-on", "expected_version": 0, "enabled": True,
+        "worker_id": "audit-cloud", "backend": "codex", "mode": "bounded_replan",
+        "replan_authority": "read_workspace", "max_auto_turns": 3,
+        "events": ["accepted", "blocked", "dependency_ready"]}).status_code == 200
+
+    upstream = dispatched(runtime, key="audit-up", project="org-backend")
+    downstream = dispatched(runtime, key="audit-down", project="org-frontend")
+    with app.state.SessionLocal() as db:
+        up_head = db.get(WorkTaskHead, upstream["task_head_id"])
+        up_ver, up_run = up_head.version, up_head.current_run_id
+    assert call(people[0], "POST", f'/objectives/{goal["id"]}/dependencies', {
+        "request_key": "audit-dep", "expected_version": 1,
+        "upstream_id": upstream["task_head_id"], "upstream_version": up_ver,
+        "upstream_run_id": up_run, "downstream_id": downstream["task_head_id"]}).status_code == 200
+    with app.state.SessionLocal() as db:
+        up_head = db.get(WorkTaskHead, upstream["task_head_id"])
+        up_head.review_state = "accepted"
+        up_head.updated_at = utcnow()
+        db.add(OrganizationSignal(
+            space_id=owner["space"]["space_id"], objective_id=goal["id"], mandate_id=mandate["id"],
+            source_key="audit-blocked:" + downstream["task_head_id"], source_version=1,
+            task_head_id=downstream["task_head_id"], state="attention", note="repair_limit",
+            created_by=owner["user"]["id"]))
+        db.commit()
+
+    # Mandate concurrency cap (default 2) queues 2 turns first; completing them lets the 3rd event queue.
+    assert tick(app) == 2
+    with app.state.SessionLocal() as db:
+        for turn in db.scalars(select(AssistantTurn)):
+            turn.status = "completed"
+        db.commit()
+    assert tick(app) == 1
+
+    # Defect #3: stale evidence in dependency_ready and blocked turns invalidates validate_source.
+    with app.state.SessionLocal() as db:
+        actor = load_delegated_actor(db, owner["space"]["space_id"], owner["user"]["id"])
+        dep_sig = db.scalar(select(OrganizationSignal).where(
+            OrganizationSignal.state == "followup", OrganizationSignal.source_key.like("dependency_ready:%")))
+        blk_sig = db.scalar(select(OrganizationSignal).where(
+            OrganizationSignal.state == "followup", OrganizationSignal.source_key.like("blocked:%")))
+        assert dep_sig is not None and blk_sig is not None
+        dep_ctx = loads_json(db.get(AssistantWorkScope, dep_sig.note).context_json, {})["followup"]
+        validate_source(db, actor, dep_ctx)
+        up_head = db.get(WorkTaskHead, upstream["task_head_id"])
+        up_head.projection_revision += 1
+        db.flush()
+        with pytest.raises(HTTPException) as caught:
+            validate_source(db, actor, dep_ctx)
+        assert caught.value.detail["code"] == "ORGANIZATION_FOLLOWUP_CHANGED"
+        up_head.projection_revision -= 1
+        db.flush()
+
+        blk_ctx = loads_json(db.get(AssistantWorkScope, blk_sig.note).context_json, {})["followup"]
+        validate_source(db, actor, blk_ctx)
+        down_head = db.get(WorkTaskHead, downstream["task_head_id"])
+        down_head.review_state = "accepted"
+        down_head.projection_revision += 1
+        db.flush()
+        with pytest.raises(HTTPException) as caught:
+            validate_source(db, actor, blk_ctx)
+        assert caught.value.detail["code"] == "ORGANIZATION_FOLLOWUP_CHANGED"
+        down_head.review_state = "pending"
+        down_head.projection_revision -= 1
+        db.flush()
+        db.rollback()
+
+    # Defect #2: Revoking the mandate BEFORE a third event prevents followup_limit signal & team notification.
+    assert call(people[0], "POST", f'/mandates/{mandate["id"]}/revoke', {
+        "request_key": "audit-revoke-mandate", "expected_version": 1}).status_code == 200
+    with app.state.SessionLocal() as db:
+        down_head = db.get(WorkTaskHead, downstream["task_head_id"])
+        down_head.review_state = "accepted"
+        db.commit()
+    assert tick(app) == 0
+    with app.state.SessionLocal() as db:
+        assert db.query(OrganizationSignal).filter_by(state="attention", note="followup_limit").count() == 0
+        assert db.query(NotificationRecord).filter(
+            NotificationRecord.transition_key.like("org:attention:followup-limit:%")).count() == 0
+
+    # Defect #1a: unavailable inbox items do not leak task_head_id / turn_id when mandate revoked (scope fails).
+    inbox_revoked_mandate = call(people[0], "GET", f'/mandates/{mandate["id"]}/followup/inbox')
+    assert inbox_revoked_mandate.status_code == 200, inbox_revoked_mandate.text
+    for item in inbox_revoked_mandate.json()["items"]:
+        assert item["state"] == "unavailable"
+        assert "task_head_id" not in item and "turn_id" not in item
+
+    # Defect #1b: revoking project.read on any project of the objective returns 404 on /followup/inbox.
+    with app.state.SessionLocal() as db:
+        grant = db.scalar(select(ProjectGrant).where(
+            ProjectGrant.project_id == "org-backend",
+            ProjectGrant.user_id == owner["user"]["id"]))
+        grant.state = "revoked"
+        db.commit()
+    assert call(people[0], "GET", f'/mandates/{mandate["id"]}/followup/inbox').status_code == 404

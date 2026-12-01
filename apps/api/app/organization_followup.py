@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import Depends, HTTPException
 from pydantic import Field
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app import assistant_execution, assistant_service
 from app.assistant_models import AssistantThread, AssistantTurn
@@ -121,12 +122,25 @@ def configure(identifier: str, payload: FollowupIn, db: DbSession, actor: Actor 
     return mutation(db, actor, payload, "organization.followup:" + identifier, save)
 
 
+def _sanitized_rule(db, actor, rule: dict) -> dict:
+    sanitized = dict(rule)
+    route = sanitized.get("route")
+    if isinstance(route, dict) and route:
+        try:
+            assistant_execution.validate_route(db, actor, route)
+        except HTTPException:
+            sanitized.pop("route", None)
+    return sanitized
+
+
 @router.get("/mandates/{identifier}/followup/inbox")
 def inbox(identifier: str, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
     row = db.get(OrganizationMandate, identifier)
     if row is None or row.space_id != actor.space_id or row.created_by != actor.actor_id:
         fail("ORGANIZATION_MANDATE_UNAVAILABLE", "这份运行授权不可访问。", 404)
-    rule = setting(db, identifier)
+    from app.organization import entity
+    entity(db, actor, "objective", row.objective_id)
+    rule = _sanitized_rule(db, actor, setting(db, identifier))
     used = _auto_turns_used(db, actor.space_id, identifier)
     max_auto_turns = int(rule.get("max_auto_turns", 3))
     signals = list(db.scalars(select(OrganizationSignal).where(
@@ -143,8 +157,6 @@ def inbox(identifier: str, db: DbSession, actor: Actor = Depends(require_min_rol
         entry = {
             "id": sig.id,
             "event_kind": event_kind,
-            "task_head_id": sig.task_head_id,
-            "turn_id": sig.note,
             "created_at": sig.created_at.isoformat() if sig.created_at else None,
             "state": "unavailable",
         }
@@ -153,7 +165,13 @@ def inbox(identifier: str, db: DbSession, actor: Actor = Depends(require_min_rol
                 from app.assistant_work import scope
                 scope(db, actor, turn.turn_id)
                 if assistant_service.references_accessible(db, actor, turn.turn_id):
-                    entry.update(state=turn.status, answer=turn.answer, error=turn.error)
+                    entry.update(
+                        task_head_id=sig.task_head_id,
+                        turn_id=sig.note,
+                        state=turn.status,
+                        answer=turn.answer,
+                        error=turn.error,
+                    )
             except HTTPException:
                 pass
         items.append(entry)
@@ -178,16 +196,25 @@ def validate_source(db, actor, source):
     if event_kind == "blocked":
         attention = db.get(OrganizationSignal, source.get("attention_signal_id") or "", populate_existing=True)
         if (attention is None or attention.space_id != actor.space_id or attention.state != "attention"
-                or attention.task_head_id != head.task_head_id or head.current_run_id != source["run_id"]):
+                or attention.task_head_id != head.task_head_id
+                or head.review_state == "accepted"
+                or (head.current_run_id, head.current_task_revision_id, head.projection_revision) != (
+                    source["run_id"], source["task_revision_id"], source["projection_revision"])):
             fail("ORGANIZATION_FOLLOWUP_CHANGED", "阻塞事件已解除或依据已改变，自动推进已停止。", 403)
     elif event_kind == "dependency_ready":
         dependency = db.get(OrganizationWorkDependency, source.get("dependency_id") or "", populate_existing=True)
         upstream = db.get(WorkTaskHead, dependency.upstream_id, populate_existing=True) if dependency else None
         if (dependency is None or dependency.space_id != actor.space_id or dependency.state != "active"
-                or dependency.downstream_id != head.task_head_id or head.current_run_id != source["run_id"]
-                or upstream is None or upstream.review_state != "accepted"
+                or dependency.downstream_id != head.task_head_id
+                or dependency.upstream_run_id is None
+                or head.current_run_id != source["run_id"]
+                or head.current_task_revision_id != source["task_revision_id"]
+                or upstream is None or upstream.space_id != actor.space_id or upstream.review_state != "accepted"
                 or upstream.current_run_id != dependency.upstream_run_id
-                or upstream.current_task_revision_id != dependency.upstream_revision_id):
+                or upstream.current_task_revision_id != dependency.upstream_revision_id
+                or (dependency.upstream_run_id, dependency.upstream_revision_id, upstream.projection_revision) != (
+                    source.get("upstream_run_id"), source.get("upstream_revision_id"),
+                    source.get("upstream_projection_revision"))):
             fail("ORGANIZATION_FOLLOWUP_CHANGED", "依赖就绪依据已改变，自动推进已停止。", 403)
     else:
         if (head.review_state != "accepted"
@@ -198,7 +225,7 @@ def validate_source(db, actor, source):
 
 
 def result_for(db, actor, mandate_id):
-    rule = setting(db, mandate_id)
+    rule = _sanitized_rule(db, actor, setting(db, mandate_id))
     used = _auto_turns_used(db, actor.space_id, mandate_id)
     max_auto_turns = int(rule.get("max_auto_turns", 3))
     base = {
@@ -259,8 +286,9 @@ def queue(
 
     attention = None
     dependency = None
+    upstream = None
     if event_kind == "blocked":
-        if not attention_signal_id:
+        if not attention_signal_id or head.review_state == "accepted":
             return False
         attention = db.get(OrganizationSignal, attention_signal_id, populate_existing=True)
         if (attention is None or attention.space_id != link.space_id or attention.state != "attention"
@@ -275,6 +303,7 @@ def queue(
         upstream = db.get(WorkTaskHead, dependency.upstream_id, populate_existing=True) if dependency else None
         if (dependency is None or dependency.space_id != link.space_id or dependency.state != "active"
                 or dependency.downstream_id != head.task_head_id
+                or dependency.upstream_run_id is None
                 or upstream is None or upstream.space_id != link.space_id or upstream.review_state != "accepted"
                 or upstream.current_run_id != dependency.upstream_run_id
                 or upstream.current_task_revision_id != dependency.upstream_revision_id):
@@ -292,6 +321,17 @@ def queue(
             OrganizationSignal.space_id == link.space_id,
             OrganizationSignal.objective_id == link.objective_id,
             OrganizationSignal.source_key == event)):
+        return False
+
+    # Validate live actor, mandate, objective, and dependency authorization BEFORE writing any
+    # followup_limit attention signals or emitting team notifications.
+    actor = load_delegated_actor(db, link.space_id, link.created_by)
+    authorization = work_guard(db, link.space_id, link.task_head_id)
+    if authorization is None:
+        return False
+    mode = rule.get("mode", "advisory")
+    replan_authority = rule.get("replan_authority", "read_workspace") if mode == "bounded_replan" else "read_workspace"
+    if mode == "bounded_replan" and replan_authority == "write_workspace" and authorization.authority != "write_workspace":
         return False
 
     max_auto_turns = int(rule.get("max_auto_turns", 3))
@@ -329,20 +369,11 @@ def queue(
             db.commit()
         return False
 
-    actor = load_delegated_actor(db, link.space_id, link.created_by)
-    authorization = work_guard(db, link.space_id, link.task_head_id)
-    if authorization is None:
-        return False
     check_attempt_budget(db, link.space_id, authorization)
     check_concurrency(db, link.space_id, authorization)
     route = rule["route"]
     worker = assistant_execution.validate_route(db, actor, route)
     if worker.status != "online" or not worker.last_heartbeat_at or worker.last_heartbeat_at < utcnow() - timedelta(minutes=3):
-        return False
-
-    mode = rule.get("mode", "advisory")
-    replan_authority = rule.get("replan_authority", "read_workspace") if mode == "bounded_replan" else "read_workspace"
-    if mode == "bounded_replan" and replan_authority == "write_workspace" and authorization.authority != "write_workspace":
         return False
 
     if event_kind == "blocked":
@@ -397,7 +428,12 @@ def queue(
         "task_revision_id": head.current_task_revision_id,
         "projection_revision": head.projection_revision,
         **({"attention_signal_id": attention.id} if attention else {}),
-        **({"dependency_id": dependency.id} if dependency else {}),
+        **({
+            "dependency_id": dependency.id,
+            "upstream_run_id": dependency.upstream_run_id,
+            "upstream_revision_id": dependency.upstream_revision_id,
+            "upstream_projection_revision": upstream.projection_revision,
+        } if dependency and upstream else {}),
     }
     selected.context_json = dumps_json(context)
     db.add(OrganizationSignal(
@@ -558,6 +594,8 @@ def tick(app):
     with app.state.SessionLocal() as db:
         try:
             _save_cursors(app, db, initial_cursors)
+        except IntegrityError:
+            db.rollback()
         except Exception:
             db.rollback()
             logger.exception("Could not persist organization follow-up cursors")

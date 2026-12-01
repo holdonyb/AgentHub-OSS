@@ -142,7 +142,7 @@ def advance(db, turn_id):
     message = loads_json(job.result_text, {}).get("message", {}) if job and job.status == "succeeded" else {}
     remote_calls = isinstance(message, dict) and any(
         isinstance(call, dict) and (call.get("function") or {}).get("name") in {"read_remote_file", "apply_remote_patch"}
-        for call in message.get("tool_calls", []))
+        for call in (message.get("tool_calls") or []))
     remote_token = None
     try:
         if remote_calls:

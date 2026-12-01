@@ -21,7 +21,7 @@ from app.work_graph_service import CreateWorkExecutionPlanCommand, CreateWorkTas
 
 class WorkScopeIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    project_ids: list[str] = Field(min_length=1, max_length=5)
+    project_ids: list[str] = Field(min_length=1, max_length=10)
     authority: Literal["read_workspace", "write_workspace"] = "read_workspace"
     file_read_only: bool = False
     objective_id: str | None = Field(default=None, max_length=64)
