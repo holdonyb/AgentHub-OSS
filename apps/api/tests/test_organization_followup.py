@@ -341,9 +341,8 @@ def test_followup_dependency_ready_cursor_recovery_and_tool_guards(runtime, monk
 def test_followup_audit_hardening_inbox_revocation_mandate_revoke_and_stale_evidence(runtime, monkeypatch):
     from app.assistant_work_models import AssistantWorkScope
     from app.core.resource_access import load_delegated_actor
-    from app.models import NotificationRecord, ProjectGrant, WorkRun
+    from app.models import NotificationRecord, ProjectGrant
     from app.organization_followup import validate_source
-    from app.organization_models import OrganizationWorkDependency
 
     people, goal, role, mandate = runtime
     client, _, owner = people[0]

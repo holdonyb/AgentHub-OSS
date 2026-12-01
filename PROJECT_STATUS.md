@@ -1,3 +1,17 @@
+# Autonomous project manager loop & organization completeness (Track B / Gate G1) — 2026-12-01
+
+Completed Track B (B1–B5) on `integration/team-design-20261109` on top of hardened `worker.infer` baseline `853fe23`, with zero schema migrations (`0029_job_progress_index` preserved):
+
+- **B1 (`b54ec92`, hardened in `d99b8f2`)**: Pre-dispatch independent reviewer availability validation in `organization_runtime.py` and `OrganizationExecution.tsx`, aligning executor/verifier/reviewer role maps with `orchestration_service`, requiring `profile.status == "ready"`, and preventing single-reviewer deadlock in `work_guard`.
+- **B2 (`723c28c`, hardened in `d99b8f2`)**: Added objective-wide read-only manager tools (`list_objective_work` and extended `read_project_work`) with per-project `project.read` + `allow_model_send` checks, `AssistantReference` registration for revocation hiding, stripped peer session/receipt metadata, and strict run pinning (`_pinned_run`) so superseded or mismatched runs are never served as current evidence.
+- **B3 (`b03cae6`, hardened in `291069f`)**: Upgraded `organization_followup.py` to a durable completion/blocked/dependency-ready event inbox (`GET /mandates/{id}/followup/inbox`) with `advisory` vs `bounded_replan` modes, strict tool whitelisting (`FOLLOWUP_REPLAN_TOOLS`) across `assistant_execution` and `assistant_service`, authority ceilings, concurrency/attempt/turn caps, persisted restart cursors, live objective access checks on inbox reads, and snapshot-pinned `validate_source`.
+- **B4 (`01586b4`)**: Added immutable `supersede` and `withdraw` actions on `OrganizationDecision` (updating `handoff.decision`, `execution_context`, `list_objective`, Web `OrganizationPanel`, and React Native `TeamScreen`); added permission-filtered organization-scoped notifications (`organization_objective`, `organization_responsibility`) with live revocation hiding across listing, transitions, and Expo push dispatch; hardened `useDialogFocus.ts` against narrow-screen iframe `MutationObserver` and `getComputedStyle` errors.
+- **B5**: Added `test_organization_two_project_e2e.py` exercising two real isolated Git repositories, 3 accounts, rejection -> bounded repair -> coordinator restart recovery -> cross-member read -> responsibility handoff -> decision supersede -> evidence-bound acceptance; fixed `test_organization_migration.py` against `0029_job_progress_index`; added `test_organization_postgres.py` (gated on `AGENTHUB_TEST_POSTGRES_URL`, blocked locally because Docker Desktop resides on a 0.07 GB free `D:` drive and no local PostgreSQL binary is installed); refreshed [multi-member acceptance ledger](docs/testing/ORGANIZATION_MULTI_MEMBER_ACCEPTANCE.md).
+
+Two independent read-only security audits (Audit #1 after B1–B2, Audit #2 after B3–B4) caught and resolved 6 blocking defects in total and closed with **PASS (0 blocking)**. Full Gate G1 verification and Track D (full-stack performance & modern UI elevation) follow next.
+
+---
+
 # Dedicated team inference workers hardened and committed — 2026-12-01
 
 Audited, hardened, and committed the 2026-11-20 `worker.infer` dedicated inference worker work on `integration/team-design-20261109`. An independent read-only security audit and broader regression run caught and closed three issues before commit:

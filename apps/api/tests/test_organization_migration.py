@@ -27,10 +27,11 @@ def test_migration_accepts_fresh_and_already_bootstrapped_database(migration, bo
     config, engine = migration
     if bootstrap:
         init_database(engine)
-    command.upgrade(config, "head")
+    command.upgrade(config, "0028_organization")
     assert "organization_mandates" in inspect(engine).get_table_names()
     with engine.connect() as db:
         assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0028_organization"
+    command.upgrade(config, "head")
     if not bootstrap:
         command.downgrade(config, "0027_shared_skills")
         assert "organization_objectives" not in inspect(engine).get_table_names()
