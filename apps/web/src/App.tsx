@@ -2629,7 +2629,7 @@ const TimelineText = memo(function TimelineText({
   const shouldCollapse = value.length > 640 || value.split('\n').length > 8;
   const displayText = shouldCollapse && !expanded ? `${value.slice(0, 640)}…` : value;
   const hasText = Boolean(value.trim());
-  const inlineMarkdown = useMemo(() => allowRenderPreview && value.length <= 1200 && /(^|\n)\s*(#{1,6}\s|[-*] |```)/m.test(value) ? renderInlineMarkdown(value) : '', [allowRenderPreview, value]);
+  const inlineMarkdown = useMemo(() => allowRenderPreview && value.length <= 1200 && (/(^|\n)\s*(#{1,6}\s|[-*] |```|\|.+?\|)/m.test(value) || /\*\*[^*\n]+\*\*|`[^`\n]+`/.test(value)) ? renderInlineMarkdown(value) : '', [allowRenderPreview, value]);
   const detectedKind = useMemo(
     () => (viewerOpen && allowRenderPreview ? detectMessageRenderKind(value) : 'plain'),
     [allowRenderPreview, value, viewerOpen],

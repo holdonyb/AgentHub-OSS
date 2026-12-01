@@ -245,7 +245,7 @@ textarea:disabled {
 .app-mode-switch button.selected {
   background: var(--ah-surface);
   color: var(--ah-text);
-  box-shadow: 0 1px 4px var(--ah-focus);
+  box-shadow: var(--ah-shadow-xs);
 }
 
 .role-chip,
@@ -343,7 +343,7 @@ textarea:disabled {
   border-radius: 8px;
   background: var(--ah-status-running-bg);
   color: var(--ah-text);
-  box-shadow: 0 18px 34px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: start;
@@ -409,7 +409,7 @@ textarea:disabled {
   border-radius: 10px;
   background: var(--ah-surface);
   color: var(--ah-text);
-  box-shadow: 0 24px 70px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 12px;
   animation: message-enter 150ms ease-out both;
 }
@@ -514,7 +514,7 @@ textarea:disabled {
   border-radius: 8px;
   background: var(--ah-accent-soft);
   color: var(--ah-accent);
-  box-shadow: 0 18px 34px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 10px 12px;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -980,7 +980,7 @@ textarea:disabled {
   border: 1px solid var(--ah-border);
   border-radius: 12px;
   background: var(--ah-surface);
-  box-shadow: 0 20px 50px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 6px;
 }
 
@@ -1095,7 +1095,7 @@ textarea:disabled {
 .session-view-tabs button.selected {
   background: var(--ah-surface);
   color: var(--ah-accent);
-  box-shadow: 0 6px 16px var(--ah-focus);
+  box-shadow: var(--ah-shadow-card);
 }
 
 .provider-filter button,
@@ -1166,7 +1166,7 @@ textarea:disabled {
   border: 1px solid var(--ah-border);
   border-radius: 8px;
   background: var(--ah-surface);
-  box-shadow: 0 24px 70px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 18px;
   display: grid;
   gap: 14px;
@@ -1204,7 +1204,7 @@ textarea:disabled {
   border-color: var(--ah-border);
   background: var(--ah-surface);
   color: var(--ah-text);
-  box-shadow: 0 28px 80px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
 }
 
 .task-composer .dialog-head {
@@ -2099,7 +2099,7 @@ textarea:disabled {
   border: 1px solid var(--ah-border);
   border-radius: 10px;
   background: var(--ah-surface);
-  box-shadow: 0 24px 70px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 14px;
 }
 
@@ -2133,7 +2133,7 @@ textarea:disabled {
   border: 1px solid var(--ah-border);
   border-radius: 12px;
   background: var(--ah-surface);
-  box-shadow: 0 24px 70px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 14px;
 }
 
@@ -2831,7 +2831,7 @@ textarea:disabled {
 .me-native-download-card {
   border-color: var(--ah-accent);
   background: var(--ah-accent-soft);
-  box-shadow: 0 10px 24px var(--ah-focus);
+  box-shadow: var(--ah-shadow-card);
 }
 
 .me-native-download-card .me-download-card-head span {
@@ -3230,7 +3230,7 @@ textarea:disabled {
   border: 1px solid var(--ah-border);
   border-radius: 14px;
   background: var(--ah-surface);
-  box-shadow: 0 24px 70px var(--ah-focus);
+  box-shadow: var(--ah-shadow-float);
   padding: 14px;
 }
 
@@ -3344,7 +3344,7 @@ textarea:disabled {
   background: var(--ah-surface);
   color: var(--ah-accent);
   padding: 0;
-  box-shadow: 0 12px 30px var(--ah-focus);
+  box-shadow: var(--ah-shadow-card);
 }
 
 .timeline-order {
@@ -3476,12 +3476,12 @@ textarea:disabled {
   border-radius: 8px;
   background: var(--ah-surface);
   padding: 9px 10px;
-  box-shadow: 0 12px 30px var(--ah-focus);
+  box-shadow: var(--ah-shadow-card);
 }
 
 .reply-box.is-transcribing {
   border-color: var(--ah-accent);
-  box-shadow: 0 0 0 3px var(--ah-focus), 0 12px 30px var(--ah-focus);
+  box-shadow: 0 0 0 3px var(--ah-focus), var(--ah-shadow-card);
 }
 
 .reply-box.is-expanded textarea {
@@ -3552,7 +3552,7 @@ textarea:disabled {
   border-radius: 8px;
   background: var(--ah-surface);
   padding: 6px;
-  box-shadow: 0 14px 30px var(--ah-focus);
+  box-shadow: var(--ah-shadow-card);
 }
 
 .slash-command-palette button {
@@ -4715,7 +4715,7 @@ textarea:disabled {
     color: var(--ah-text);
     background: var(--ah-surface);
     border-bottom: 1px solid var(--ah-border);
-    box-shadow: 0 12px 28px var(--ah-focus);
+    box-shadow: var(--ah-shadow-card);
   }
 
   .topbar .brand-row {
@@ -4824,7 +4824,7 @@ textarea:disabled {
     border: 1px solid var(--ah-border);
     border-radius: 8px;
     background: var(--ah-surface);
-    box-shadow: 0 18px 48px var(--ah-focus);
+    box-shadow: var(--ah-shadow-float);
     padding: 8px;
   }
 
@@ -5227,7 +5227,7 @@ textarea:disabled {
     border-color: var(--ah-border);
     background: var(--ah-surface);
     color: var(--ah-text);
-    box-shadow: 0 24px 70px var(--ah-focus);
+    box-shadow: var(--ah-shadow-float);
   }
 
   .mobile-session-menu-popover button {
@@ -5327,7 +5327,7 @@ textarea:disabled {
   .session-view-tabs button.selected {
     background: var(--ah-accent-soft);
     color: var(--ah-accent);
-    box-shadow: 0 8px 18px var(--ah-focus);
+    box-shadow: var(--ah-shadow-card);
   }
 
   .search-clear-button {
@@ -5361,7 +5361,7 @@ textarea:disabled {
     border-color: var(--ah-border);
     background: var(--ah-surface);
     color: var(--ah-text);
-    box-shadow: 0 10px 26px var(--ah-focus);
+    box-shadow: var(--ah-shadow-card);
   }
 
   .session-row.selected {
@@ -5453,7 +5453,7 @@ textarea:disabled {
   .slash-command-palette {
     border-color: var(--ah-border);
     background: var(--ah-surface-soft);
-    box-shadow: 0 18px 45px var(--ah-focus);
+    box-shadow: var(--ah-shadow-float);
   }
 
   .slash-command-palette button {
@@ -5524,7 +5524,7 @@ textarea:disabled {
     border-color: var(--ah-border);
     background: var(--ah-surface);
     color: var(--ah-text);
-    box-shadow: 0 24px 70px var(--ah-focus);
+    box-shadow: var(--ah-shadow-float);
   }
 
   .notification-inbox p,
@@ -5717,7 +5717,7 @@ textarea:disabled {
     border-radius: 9px;
     background: var(--ah-surface);
     padding: 10px;
-    box-shadow: 0 18px 46px var(--ah-focus);
+    box-shadow: var(--ah-shadow-float);
   }
 
   .composer-options:not(.is-open) {
@@ -5901,7 +5901,7 @@ textarea:disabled {
     border-top: 1px solid var(--ah-border);
     background: var(--ah-surface);
     backdrop-filter: blur(20px);
-    box-shadow: 0 -16px 30px var(--ah-focus);
+    box-shadow: var(--ah-shadow-composer);
   }
 
   .mobile-nav button {
@@ -6249,7 +6249,7 @@ textarea:disabled {
     margin: 9px auto 13px;
     border-radius: 10px;
     padding: 9px 11px;
-    box-shadow: 0 8px 26px var(--ah-focus);
+    box-shadow: var(--ah-shadow-card);
   }
 
   .reply-box .reply-title {
@@ -6272,7 +6272,7 @@ textarea:disabled {
     border-radius: 8px;
     background: var(--ah-surface);
     padding: 10px;
-    box-shadow: 0 16px 42px var(--ah-focus);
+    box-shadow: var(--ah-shadow-float);
   }
 
   .composer-options:not(.is-open) {
@@ -6345,7 +6345,7 @@ textarea:disabled {
   .inspector-tabs button.selected {
     background: var(--ah-surface);
     color: var(--ah-text);
-    box-shadow: 0 1px 4px var(--ah-focus);
+    box-shadow: var(--ah-shadow-xs);
   }
 
   .inspector-files-button {

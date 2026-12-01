@@ -74,13 +74,14 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .timeline-tabs { padding: 12px 0; border: 0; background: var(--ah-bg-elevated); }
 .timeline-tabs button { color: var(--ah-muted); background: transparent; border: 0; font-weight: 500; font-size: 12.5px; border-radius: 7px; }
 .timeline-tabs button.selected { color: var(--ah-accent); background: var(--ah-accent-soft); font-weight: 600; }
-.timeline-tabs button span { background: transparent; color: inherit; font-variant-numeric: tabular-nums; }
+.timeline-tabs button span, .timeline-tabs button.selected span { background: transparent; color: inherit; font-variant-numeric: tabular-nums; }
 .timeline-order { font-size: 11.5px; font-weight: 450; color: var(--ah-muted); }
 .message-line { padding: 20px 0; gap: 14px; border-bottom: 1px solid var(--ah-border-soft); content-visibility: auto; contain-intrinsic-size: auto 120px; contain: layout style; }
 .message-avatar { width: 30px; height: 30px; border-radius: 9px; background: var(--ah-surface-soft); color: var(--ah-muted-strong); border: 1px solid var(--ah-border-soft); }
 .item-user_message .message-avatar { background: var(--ah-accent-soft); color: var(--ah-accent); border-color: transparent; }
 .message-line strong { font-size: 13px; font-weight: 600; }
 .message-line strong small { color: var(--ah-muted); font-size: 11.5px; font-weight: 450; font-variant-numeric: tabular-nums; }
+.message-line .rich-preview strong { display: inline; font-size: inherit; font-weight: 650; text-transform: none; letter-spacing: normal; color: inherit; gap: 0; margin: 0; }
 .message-line .timeline-text, .message-line pre, .message-line .message-text > p { color: var(--ah-text); font-size: 14.5px; line-height: 1.78; max-width: 72ch; }
 .rich-preview { font-size: 14.5px; line-height: 1.78; max-width: 72ch; }
 .rich-preview pre, .timeline-detail { background: var(--ah-code-bg); border: 1px solid var(--ah-border-soft); border-radius: 10px; max-width: 100%; }
