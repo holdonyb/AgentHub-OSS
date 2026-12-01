@@ -3,7 +3,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNavigationContainerRef, DarkTheme, DefaultTheme, NavigationContainer } from '@react-navigation/native';
 import Constants from 'expo-constants';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -249,6 +249,8 @@ export function ProfileScreen({
           notification.session_id,
           notification.source_type === 'permission' ? notification.source_id : null,
         );
+      } else if (notification.source_type?.startsWith('organization_')) {
+        onOpenTeam?.();
       }
     } catch (requestError) {
       setInboxError(requestError instanceof Error ? requestError.message : '通知状态更新失败');
@@ -489,29 +491,34 @@ export function MainTabs({
   const bottomPadding = Math.max(insets.bottom, 8);
   const colorScheme = useColorScheme();
   const dark = colorScheme === 'dark';
-  const navigationTheme = dark
-    ? {
-        ...DarkTheme,
-        colors: {
-          ...DarkTheme.colors,
-          background: palette.dark.canvas,
-          border: palette.dark.border,
-          card: palette.dark.surface,
-          primary: palette.dark.accent,
-          text: palette.dark.text,
-        },
-      }
-    : {
-        ...DefaultTheme,
-        colors: {
-          ...DefaultTheme.colors,
-          background: palette.light.canvas,
-          border: palette.light.border,
-          card: palette.light.surface,
-          primary: palette.light.accent,
-          text: palette.light.text,
-        },
-      };
+  const navigationTheme = useMemo(
+    () => (
+      dark
+        ? {
+            ...DarkTheme,
+            colors: {
+              ...DarkTheme.colors,
+              background: palette.dark.canvas,
+              border: palette.dark.border,
+              card: palette.dark.surface,
+              primary: palette.dark.accent,
+              text: palette.dark.text,
+            },
+          }
+        : {
+            ...DefaultTheme,
+            colors: {
+              ...DefaultTheme.colors,
+              background: palette.light.canvas,
+              border: palette.light.border,
+              card: palette.light.surface,
+              primary: palette.light.accent,
+              text: palette.light.text,
+            },
+          }
+    ),
+    [dark],
+  );
   const navigationRef = useRef(createNavigationContainerRef<RootTabParamList>()).current;
   const [requestedSessionId, setRequestedSessionId] = useState<string | null>(null);
   const [teamOpen, setTeamOpen] = useState(false);
@@ -558,6 +565,7 @@ export function MainTabs({
         screenOptions={({ route }) => {
           const definition = nativeTabs.find((tab) => tab.key === route.name)!;
           return {
+            freezeOnBlur: true,
             headerShown: !definition.ownsHeader,
             headerShadowVisible: false,
             headerStyle: { backgroundColor: colors.canvas },

@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ActivityIndicator, AppState, FlatList, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ActivityIndicator, AppState, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import type {
   MobileApi,
@@ -89,6 +89,48 @@ const defaultComposerPreferences: Pick<NativeUserPreferences, 'quick_replies' | 
   quick_replies: ['继续', '不对，重新来', '等等', '收到，继续', '先停一下'],
   voice_language: 'zh-CN',
 };
+
+interface SessionRowProps {
+  item: NativeSessionSummary;
+  batchSelecting: boolean;
+  selected: boolean;
+  onPress(item: NativeSessionSummary): void;
+}
+
+const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, onPress }: SessionRowProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
+  const summary = item.activity_summary || item.last_message || item.project_name || item.workspace_root || '';
+  return (
+    <Pressable
+      accessibilityLabel={batchSelecting ? `选择会话 ${item.title}` : `打开会话 ${item.title}`}
+      accessibilityRole="button"
+      accessibilityState={batchSelecting ? { selected } : undefined}
+      onPress={() => onPress(item)}
+      style={({ pressed }) => [
+        styles.card,
+        selected && styles.cardSelected,
+        pressed && styles.cardPressed,
+      ]}
+    >
+      <View style={styles.cardTitleRow}>
+        <Text numberOfLines={2} style={styles.cardTitle}>{item.title}</Text>
+        <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={20} />
+      </View>
+      <View style={styles.metadataRow}>
+        <View style={styles.badge}><Text style={styles.badgeText}>{item.backend}</Text></View>
+        <Text numberOfLines={1} style={styles.workerText}>{item.worker_id}</Text>
+      </View>
+      {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
+      <View style={styles.footerRow}>
+        <Text style={styles.statusText}>{sessionStatusLabel(item.status)}</Text>
+        <Text style={styles.activityText}>{formatLastActivity(sessionActivityAt(item))}</Text>
+      </View>
+    </Pressable>
+  );
+});
+
+const sessionKeyExtractor = (item: NativeSessionSummary) => item.session_id;
 
 export function SessionsScreen({
   api,
@@ -250,22 +292,23 @@ export function SessionsScreen({
     let previousState = AppState.currentState;
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (previousState !== 'active' && nextState === 'active') {
-        void resource.reload();
+        void resource.reloadSilently();
         void loadComposerPreferences();
-        if (viewMode === 'overview') void overviewResource.reload();
+        if (viewMode === 'overview') void overviewResource.reloadSilently();
       }
       previousState = nextState;
     });
     const timer = setInterval(() => {
-      void resource.reload();
-      if (viewMode === 'overview') void overviewResource.reload();
+      if (previousState === 'background' || previousState === 'inactive') return;
+      void resource.reloadSilently();
+      if (viewMode === 'overview') void overviewResource.reloadSilently();
     }, 15_000);
 
     return () => {
       clearInterval(timer);
       subscription?.remove?.();
     };
-  }, [loadComposerPreferences, overviewResource.reload, resource.reload, viewMode]);
+  }, [loadComposerPreferences, overviewResource.reloadSilently, resource.reloadSilently, viewMode]);
 
   useEffect(() => {
     if (!requestedSessionId) return;
@@ -438,6 +481,32 @@ export function SessionsScreen({
     }
   }
 
+  const batchSelectingRef = useRef(batchSelecting);
+  batchSelectingRef.current = batchSelecting;
+  const handleSessionPress = useCallback((item: NativeSessionSummary) => {
+    if (batchSelectingRef.current) {
+      setSelectedSessionIds((current) => {
+        const next = new Set(current);
+        if (next.has(item.session_id)) next.delete(item.session_id);
+        else next.add(item.session_id);
+        return next;
+      });
+    } else {
+      setSelectedSession(item);
+    }
+  }, []);
+  const renderSession = useCallback(
+    ({ item }: { item: NativeSessionSummary }) => (
+      <SessionRow
+        batchSelecting={batchSelecting}
+        item={item}
+        onPress={handleSessionPress}
+        selected={selectedSessionIds.has(item.session_id)}
+      />
+    ),
+    [batchSelecting, handleSessionPress, selectedSessionIds],
+  );
+
   if (selectedSession) {
     return (
       <SessionDetailScreen
@@ -447,7 +516,7 @@ export function SessionsScreen({
         csrfToken={csrfToken}
         onBack={() => {
           setSelectedSession(null);
-          void resource.reload();
+          void resource.reloadSilently();
         }}
         onRequestError={onRequestError}
         focusedPermissionId={requestedPermissionId}
@@ -457,38 +526,6 @@ export function SessionsScreen({
         session={selectedSession}
         voiceLanguage={composerPreferences.voice_language}
       />
-    );
-  }
-
-  function renderSession({ item }: { item: NativeSessionSummary }) {
-    const summary = item.activity_summary || item.last_message || item.project_name || item.workspace_root || '';
-    const selected = selectedSessionIds.has(item.session_id);
-    return (
-      <Pressable
-        accessibilityLabel={batchSelecting ? `选择会话 ${item.title}` : `打开会话 ${item.title}`}
-        accessibilityRole="button"
-        accessibilityState={batchSelecting ? { selected } : undefined}
-        onPress={() => batchSelecting ? toggleBatchSession(item.session_id) : setSelectedSession(item)}
-        style={({ pressed }) => [
-          styles.card,
-          selected && styles.cardSelected,
-          pressed && styles.cardPressed,
-        ]}
-      >
-        <View style={styles.cardTitleRow}>
-          <Text numberOfLines={2} style={styles.cardTitle}>{item.title}</Text>
-          <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={20} />
-        </View>
-        <View style={styles.metadataRow}>
-          <View style={styles.badge}><Text style={styles.badgeText}>{item.backend}</Text></View>
-          <Text numberOfLines={1} style={styles.workerText}>{item.worker_id}</Text>
-        </View>
-        {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
-        <View style={styles.footerRow}>
-          <Text style={styles.statusText}>{sessionStatusLabel(item.status)}</Text>
-          <Text style={styles.activityText}>{formatLastActivity(sessionActivityAt(item))}</Text>
-        </View>
-      </Pressable>
     );
   }
 
@@ -695,7 +732,11 @@ export function SessionsScreen({
         <FlatList
           contentContainerStyle={styles.list}
           data={filteredSessions}
-          keyExtractor={(item) => item.session_id}
+          initialNumToRender={12}
+          keyExtractor={sessionKeyExtractor}
+          maxToRenderPerBatch={10}
+          removeClippedSubviews={Platform.OS === 'android'}
+          windowSize={7}
           ListEmptyComponent={showEmptyMatches ? (
             <View style={styles.emptyMatch}>
               <Ionicons color={colors.muted} name="search-outline" size={22} />

@@ -4,11 +4,15 @@ import { expoSecureStore } from '../storage/expoSecureStore';
 export type NativeThemeMode = 'dark' | 'light' | 'system';
 const preferenceKey = 'agenthub.appearance';
 
-export async function readThemePreference(fallback: NativeThemeMode): Promise<NativeThemeMode> {
+async function readSavedThemePreference(): Promise<NativeThemeMode | null> {
   try {
     const saved = await expoSecureStore.getItem(preferenceKey);
-    return saved === 'system' || saved === 'dark' || saved === 'light' ? saved : fallback;
-  } catch { return fallback; }
+    return saved === 'system' || saved === 'dark' || saved === 'light' ? saved : null;
+  } catch { return null; }
+}
+
+export async function readThemePreference(fallback: NativeThemeMode): Promise<NativeThemeMode> {
+  return (await readSavedThemePreference()) ?? fallback;
 }
 
 export async function saveThemePreference(mode: NativeThemeMode): Promise<void> {
@@ -31,7 +35,12 @@ export async function loadAndApplyThemePreference(
   load: () => Promise<NativeThemeMode>,
 ): Promise<boolean> {
   try {
-    applyThemePreference(await readThemePreference(await load()));
+    const saved = await readSavedThemePreference();
+    if (saved) {
+      applyThemePreference(saved);
+      return true;
+    }
+    applyThemePreference(await load());
     return true;
   } catch {
     return false;

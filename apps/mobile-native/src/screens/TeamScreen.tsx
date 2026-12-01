@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, AppState, FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { MobileApi, NativeSharedSession, NativeSharedSessionItem, NativeSharedSessionPage, NativeSharedSessions, NativeTeamObjective, NativeTeamOverview, NativeUser } from '../api/mobileApi';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { parseApiDate } from './resourcePresentation';
@@ -177,7 +177,7 @@ function ObjectiveSessions({ api, objective, members, user, accepting, mutationE
     </> : null}
     {page && selected ? <Text style={styles.subtitle}>{selected.title} · 第 {cursors.length} 页</Text> : null}
   </View>;
-  return <FlatList ref={list} style={styles.screen} data={page?.items || []} keyExtractor={(item) => String(item.seq)} renderItem={({ item }) => <SessionRecord item={item} />} ListHeaderComponent={header} ListFooterComponent={page ? <View style={styles.content}>
+  return <FlatList ref={list} style={styles.screen} data={page?.items || []} initialNumToRender={12} maxToRenderPerBatch={10} removeClippedSubviews={Platform.OS === 'android'} windowSize={7} keyExtractor={(item) => String(item.seq)} renderItem={({ item }) => <SessionRecord item={item} />} ListHeaderComponent={header} ListFooterComponent={page ? <View style={styles.content}>
     {!page.items.length ? <Text style={styles.hint}>暂时没有记录。</Text> : null}
     {cursors.length > 1 ? <Action title="上一页记录" disabled={resource.busy} onPress={() => setCursors((old) => old.slice(0, -1))} /> : null}
     {page.has_more ? <Action title="下一页记录" disabled={resource.busy} onPress={() => setCursors((old) => [...old, page.next_after])} /> : <Text style={styles.hint}>已到当前记录末尾。</Text>}

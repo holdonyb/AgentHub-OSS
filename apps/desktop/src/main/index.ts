@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, nativeTheme, shell } from 'electron';
 import {
   clearStoredServerUrl,
   normalizeServerUrl,
@@ -19,6 +19,50 @@ let mainWindow: BrowserWindow | null = null;
 let islandWindow: BrowserWindow | null = null;
 let setupWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+const readyWindows = new WeakSet<BrowserWindow>();
+const pendingRevealTimers = new WeakMap<BrowserWindow, ReturnType<typeof setTimeout>>();
+
+function trackWindowReadiness(window: BrowserWindow): void {
+  window.once('ready-to-show', () => {
+    readyWindows.add(window);
+    const timer = pendingRevealTimers.get(window);
+    if (timer) {
+      clearTimeout(timer);
+      pendingRevealTimers.delete(window);
+    }
+  });
+  window.on('closed', () => {
+    const timer = pendingRevealTimers.get(window);
+    if (timer) {
+      clearTimeout(timer);
+      pendingRevealTimers.delete(window);
+    }
+  });
+}
+
+function revealWindow(window: BrowserWindow): void {
+  if (window.isDestroyed()) return;
+  if (readyWindows.has(window) || window.isVisible()) {
+    window.show();
+    window.focus();
+    return;
+  }
+  const revealNow = () => {
+    const timer = pendingRevealTimers.get(window);
+    if (timer) {
+      clearTimeout(timer);
+      pendingRevealTimers.delete(window);
+    }
+    if (!window.isDestroyed()) {
+      window.show();
+      window.focus();
+    }
+  };
+  window.once('ready-to-show', revealNow);
+  if (!pendingRevealTimers.has(window)) {
+    pendingRevealTimers.set(window, setTimeout(revealNow, 1200));
+  }
+}
 
 let consoleUrl: string | null = resolveConsoleUrl();
 let configLocked = false;
@@ -92,21 +136,54 @@ function setupHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AgentHub Server</title>
   <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f172a; color: #e5edf7; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    main { width: min(420px, calc(100vw - 48px)); }
-    h1 { margin: 0 0 10px; font-size: 24px; }
-    p { margin: 0 0 22px; color: #94a3b8; line-height: 1.5; }
-    label { display: block; margin-bottom: 8px; color: #cbd5e1; font-size: 13px; }
-    input { box-sizing: border-box; width: 100%; padding: 13px 14px; border-radius: 8px; border: 1px solid #334155; background: #111827; color: #f8fafc; font-size: 15px; outline: none; }
-    input:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18); }
-    button { margin-top: 14px; width: 100%; border: 0; border-radius: 8px; padding: 12px 14px; background: #2563eb; color: white; font-size: 15px; font-weight: 650; cursor: pointer; }
-    .error { min-height: 20px; margin-top: 10px; color: #fca5a5; font-size: 13px; }
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --ink: #111827;
+      --muted: #526071;
+      --border: rgba(15, 23, 42, 0.12);
+      --input-bg: #f8fafc;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --focus: rgba(37, 99, 235, 0.22);
+      --danger: #b91c1c;
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10151d;
+        --surface: #171f2b;
+        --ink: #ecf2fa;
+        --muted: #93a3b8;
+        --border: rgba(148, 163, 184, 0.16);
+        --input-bg: #0f151e;
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+        --focus: rgba(96, 165, 250, 0.24);
+        --danger: #fca5a5;
+        --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 18px 40px rgba(0, 0, 0, 0.4);
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--ink); font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    main { width: min(420px, calc(100vw - 40px)); background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 28px; box-shadow: var(--shadow); }
+    h1 { margin: 0 0 8px; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
+    p { margin: 0 0 22px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+    label { display: block; margin-bottom: 8px; color: var(--muted); font-size: 13px; font-weight: 500; }
+    input { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border); background: var(--input-bg); color: var(--ink); font-size: 14px; outline: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
+    input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
+    button { margin-top: 14px; width: 100%; border: 0; border-radius: 10px; padding: 11px 14px; background: var(--accent); color: #ffffff; font-size: 14px; font-weight: 600; cursor: pointer; transition: background-color 140ms ease, transform 120ms ease; }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:active:not(:disabled) { transform: scale(0.99); }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .error { min-height: 20px; margin-top: 10px; color: var(--danger); font-size: 13px; line-height: 1.45; }
   </style>
 </head>
 <body>
   <main>
     <h1>AgentHub</h1>
-    <p>连接到你的 self-host AgentHub 服务器。</p>
+    <p>连接到你的自托管 AgentHub 服务器。</p>
     <form id="form">
       <label for="server">服务器地址</label>
       <input id="server" type="url" placeholder="https://agenthub.example.com" autocomplete="url" autofocus />
@@ -138,7 +215,10 @@ function setupHtml(): string {
 }
 
 function createMainWindow(): BrowserWindow {
-  const window = new BrowserWindow(createWindowOptions({ kind: 'main', preloadPath: preloadPath() }));
+  const window = new BrowserWindow(
+    createWindowOptions({ kind: 'main', preloadPath: preloadPath(), darkMode: nativeTheme.shouldUseDarkColors }),
+  );
+  trackWindowReadiness(window);
   protectConsoleNavigation(window);
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
@@ -154,7 +234,10 @@ function createMainWindow(): BrowserWindow {
 }
 
 function createIslandWindow(): BrowserWindow {
-  const window = new BrowserWindow(createWindowOptions({ kind: 'island', preloadPath: preloadPath() }));
+  const window = new BrowserWindow(
+    createWindowOptions({ kind: 'island', preloadPath: preloadPath(), darkMode: nativeTheme.shouldUseDarkColors }),
+  );
+  trackWindowReadiness(window);
   protectConsoleNavigation(window);
   window.on('closed', () => {
     if (islandWindow === window) islandWindow = null;
@@ -185,7 +268,10 @@ function ensureIslandWindow(): BrowserWindow {
 
 function ensureSetupWindow(): BrowserWindow {
   if (!setupWindow || setupWindow.isDestroyed()) {
-    const window = new BrowserWindow(createWindowOptions({ kind: 'setup', preloadPath: preloadPath() }));
+    const window = new BrowserWindow(
+      createWindowOptions({ kind: 'setup', preloadPath: preloadPath(), darkMode: nativeTheme.shouldUseDarkColors }),
+    );
+    trackWindowReadiness(window);
     setupWindow = window;
     window.on('closed', () => {
       if (setupWindow === window) setupWindow = null;
@@ -197,8 +283,7 @@ function ensureSetupWindow(): BrowserWindow {
 
 function showSetup(): void {
   const window = ensureSetupWindow();
-  window.show();
-  window.focus();
+  revealWindow(window);
 }
 
 function showMain(): void {
@@ -207,8 +292,7 @@ function showMain(): void {
     return;
   }
   const window = ensureMainWindow();
-  window.show();
-  window.focus();
+  revealWindow(window);
 }
 
 function showIsland(): void {
@@ -217,8 +301,7 @@ function showIsland(): void {
     return;
   }
   const window = ensureIslandWindow();
-  window.show();
-  window.focus();
+  revealWindow(window);
 }
 
 function updateMenu(): void {
@@ -290,8 +373,7 @@ async function boot(): Promise<void> {
   tray.on('click', showIsland);
   updateTray();
   if (consoleUrl) {
-    ensureMainWindow();
-    ensureIslandWindow();
+    // Island window is created lazily on demand via tray/menu/IPC to halve startup memory.
     showMain();
   } else {
     showSetup();

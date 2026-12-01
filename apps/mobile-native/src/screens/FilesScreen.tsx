@@ -6,6 +6,7 @@ import {
   FlatList,
   Image,
   Linking,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -819,7 +820,11 @@ export function FilesScreen({
             <FlatList
               contentContainerStyle={styles.fileList}
               data={searchResults ?? filteredEntries}
+              initialNumToRender={12}
               keyExtractor={(entry) => entry.path}
+              maxToRenderPerBatch={10}
+              removeClippedSubviews={Platform.OS === 'android'}
+              windowSize={7}
               ListEmptyComponent={<Text style={styles.emptyText}>{searchResults !== null ? '工作区内没有匹配的文件' : normalizedFileQuery ? '当前目录没有匹配的文件' : '当前目录为空'}</Text>}
               ListHeaderComponent={fileResource.error ? (
                 <ResourceErrorBanner

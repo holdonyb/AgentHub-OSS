@@ -386,7 +386,11 @@ export function TasksScreen({
         <FlatList
           contentContainerStyle={styles.list}
           data={filteredTasks}
+          initialNumToRender={12}
           keyExtractor={(item) => item.task_id}
+          maxToRenderPerBatch={10}
+          removeClippedSubviews={Platform.OS === 'android'}
+          windowSize={7}
           ListHeaderComponent={resource.error ? (
             <ResourceErrorBanner
               error={resource.error}

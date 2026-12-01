@@ -1,8 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   BackHandler,
   FlatList,
   Image,
@@ -275,6 +276,202 @@ function buildControlsPayload(draft: SessionControlsDraft, backend: string): Nat
   if (draft.thinking === 'false') payload.thinking = false;
   return payload;
 }
+
+interface TimelineItemRowProps {
+  item: NativeTimelineItem;
+  sessionId: string;
+  expanded: boolean;
+  toolExpanded: boolean;
+  onOpenMarkdownLink(url: string): void;
+  onOpenAttachment(path: string | null | undefined, url: string | null | undefined): void;
+  onOpenFile?(sessionId: string, path: string): void;
+  onToggleExpand(key: string): void;
+  onToggleToolExpand(key: string): void;
+  onCopyText(text: string): void;
+  onOpenReader(item: NativeTimelineItem): void;
+  onOpenToolReader(output: string): void;
+}
+
+const TimelineItemRow = memo(function TimelineItemRow({
+  item,
+  sessionId,
+  expanded,
+  toolExpanded,
+  onOpenMarkdownLink,
+  onOpenAttachment,
+  onOpenFile,
+  onToggleExpand,
+  onToggleToolExpand,
+  onCopyText,
+  onOpenReader,
+  onOpenToolReader,
+}: TimelineItemRowProps) {
+  const styles = useStyles();
+  const colors = useThemeColors();
+  const isTool = item.item_type === 'tool_call';
+  const text = item.text || '';
+  const supportsMarkdown = !isTool && isMarkdownText(text);
+  const canOpenReader = Boolean(text.trim()) && (text.length > 120 || supportsMarkdown);
+  const canExpandInline = !isTool && text.trim().length > 120;
+  const output = isTool ? toolOutput(item) : '';
+  const canOpenToolReader = isTool && output.length > 120;
+  const fileLinks = useMemo(() => (!isTool ? extractLocalPaths(text) : []), [isTool, text]);
+  const persistedAttachments = useMemo(() => timelineAttachments(item), [item]);
+  const inlineMarkdown = canExpandInline && !expanded && text.length > 1_200
+    ? `${text.slice(0, 1_200)}…`
+    : text;
+  const key = itemKey(item);
+  return (
+    <View style={[
+      styles.timelineItem,
+      item.role === 'user' && styles.timelineItemUser,
+      item.item_type === 'error' && styles.timelineItemError,
+    ]}>
+      <View style={styles.timelineMeta}>
+        <Text style={styles.timelineRole}>{timelineLabel(item)}</Text>
+        <Text style={styles.timelineTime}>{timelineTime(item.created_at)}</Text>
+      </View>
+      {isTool ? (
+        <View style={styles.toolCard}>
+          <Text style={styles.toolName}>{item.tool_name || 'tool_call'}</Text>
+          <Text numberOfLines={toolExpanded ? undefined : 2} selectable style={styles.timelineText}>{toolSummary(item)}</Text>
+          {toolExpanded && output ? (
+            <Text selectable style={styles.toolOutput}>{output}</Text>
+          ) : null}
+        </View>
+      ) : supportsMarkdown ? (
+        <RichMarkdown onLinkPress={onOpenMarkdownLink} value={inlineMarkdown || '暂无内容'} />
+      ) : (
+        <Text numberOfLines={canExpandInline && !expanded ? 6 : undefined} selectable style={styles.timelineText}>
+          {text || '暂无内容'}
+        </Text>
+      )}
+      {persistedAttachments.length > 0 ? (
+        <View accessibilityLabel={`附件 ${persistedAttachments.length}`} style={styles.persistedAttachmentGroup}>
+          <Text style={styles.persistedAttachmentTitle}>附件 {persistedAttachments.length}</Text>
+          <View style={styles.persistedAttachmentRow}>
+            {persistedAttachments.map((attachment, index) => (
+              <Pressable
+                accessibilityLabel={`附件 ${attachment.filename}`}
+                accessibilityRole={attachment.path || attachment.url ? 'button' : undefined}
+                disabled={!attachment.path && !attachment.url}
+                key={`${attachment.filename}-${index}`}
+                onPress={() => onOpenAttachment(attachment.path, attachment.url)}
+                style={({ pressed }) => [
+                  styles.persistedAttachmentChip,
+                  pressed && (attachment.path || attachment.url) ? styles.pressed : null,
+                ]}
+              >
+                <Ionicons color={colors.accent} name={attachment.content_type.startsWith('image/') ? 'image-outline' : 'document-text-outline'} size={15} />
+                <View style={styles.persistedAttachmentCopy}>
+                  <Text numberOfLines={1} style={styles.persistedAttachmentName}>{attachment.filename}</Text>
+                  <Text numberOfLines={1} style={styles.persistedAttachmentMeta}>
+                    {[attachment.content_type, attachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')}
+                  </Text>
+                </View>
+                {attachment.path || attachment.url ? (
+                  <Ionicons color={colors.muted} name="chevron-forward" size={14} />
+                ) : null}
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
+      {fileLinks.length > 0 ? (
+        <View style={styles.fileLinkRow}>
+          {fileLinks.slice(0, 3).map((path) => (
+            <Pressable
+              accessibilityLabel={`打开文件 ${path.split('/').pop() || path}`}
+              accessibilityRole="button"
+              key={path}
+              onPress={() => onOpenFile?.(sessionId, path)}
+              style={({ pressed }) => [styles.fileLinkButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={colors.accent} name="document-text-outline" size={15} />
+              <Text numberOfLines={1} style={styles.fileLinkText}>{path.split('/').pop() || path}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+      <View style={styles.timelineActions}>
+        {isTool && output ? (
+          <Pressable
+            accessibilityLabel={toolExpanded ? '收起工具输出' : '查看工具输出'}
+            accessibilityRole="button"
+            onPress={() => onToggleToolExpand(key)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name={toolExpanded ? 'chevron-up-outline' : 'code-slash-outline'} size={15} />
+            <Text style={styles.readerButtonText}>{toolExpanded ? '收起工具输出' : '查看工具输出'}</Text>
+          </Pressable>
+        ) : null}
+        {canOpenToolReader ? (
+          <Pressable
+            accessibilityLabel="全文阅读工具输出"
+            accessibilityRole="button"
+            onPress={() => onOpenToolReader(output)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name="expand-outline" size={15} />
+            <Text style={styles.readerButtonText}>全文阅读</Text>
+          </Pressable>
+        ) : null}
+        {canExpandInline ? (
+          <Pressable
+            accessibilityLabel={expanded ? '收起全文' : '展开全文'}
+            accessibilityRole="button"
+            onPress={() => onToggleExpand(key)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name={expanded ? 'chevron-up-outline' : 'chevron-down-outline'} size={15} />
+            <Text style={styles.readerButtonText}>{expanded ? '收起' : '展开全文'}</Text>
+          </Pressable>
+        ) : null}
+        {!isTool && text.trim() ? (
+          <Pressable
+            accessibilityLabel="复制全文"
+            accessibilityRole="button"
+            onPress={() => onCopyText(text)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name="copy-outline" size={15} />
+            <Text style={styles.readerButtonText}>复制全文</Text>
+          </Pressable>
+        ) : null}
+        {canOpenReader ? (
+          <Pressable
+            accessibilityLabel="全文阅读"
+            accessibilityRole="button"
+            onPress={() => onOpenReader(item)}
+            style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={colors.accent} name="expand-outline" size={15} />
+            <Text style={styles.readerButtonText}>全文阅读</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      {timelineItemStatusLabel(item.status) ? (
+        <View style={styles.timelineFooter}>
+          <Text style={styles.timelineStatus}>{timelineItemStatusLabel(item.status)}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}, (prev, next) => (
+  prev.expanded === next.expanded
+  && prev.toolExpanded === next.toolExpanded
+  && prev.sessionId === next.sessionId
+  && prev.item.session_id === next.item.session_id
+  && prev.item.seq === next.item.seq
+  && prev.item.text === next.item.text
+  && prev.item.status === next.item.status
+  && prev.item.created_at === next.item.created_at
+  && prev.item.item_type === next.item.item_type
+  && prev.item.tool_name === next.item.tool_name
+  && prev.item.payload === next.item.payload
+));
+
+const timelineKeyExtractor = (item: NativeTimelineItem) => `${item.session_id}:${item.seq}`;
 
 function PermissionCard({
   permission,
@@ -579,7 +776,7 @@ export function SessionDetailScreen({
       api.getSession(session.session_id),
       api.getSessionTimeline(session.session_id),
       api.listPermissions(session.session_id, 'pending'),
-      api.listJobs(),
+      api.listJobs(session.session_id),
     ]);
     return {
       session: sessionPayload.session,
@@ -698,8 +895,21 @@ export function SessionDetailScreen({
   useEffect(() => {
     const active = ['queued', 'running'].includes(currentSession.status) ||
       (currentJob ? ['queued', 'running'].includes(currentJob.status) : false);
-    const timer = setInterval(() => void resource.reloadSilently(), active ? 3_000 : 15_000);
-    return () => clearInterval(timer);
+    let previousState = AppState.currentState;
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (previousState !== 'active' && nextState === 'active') {
+        void resource.reloadSilently();
+      }
+      previousState = nextState;
+    });
+    const timer = setInterval(() => {
+      if (previousState === 'background' || previousState === 'inactive') return;
+      void resource.reloadSilently();
+    }, active ? 3_000 : 15_000);
+    return () => {
+      clearInterval(timer);
+      subscription?.remove?.();
+    };
   }, [currentJob?.status, currentSession.status, resource.reloadSilently]);
 
   useEffect(() => {
@@ -1157,168 +1367,88 @@ export function SessionDetailScreen({
     }
   }
 
-  function renderTimelineItem(item: NativeTimelineItem) {
-    const isTool = item.item_type === 'tool_call';
-    const text = item.text || '';
-    const supportsMarkdown = !isTool && isMarkdownText(text);
-    const canOpenReader = Boolean(text.trim()) && (text.length > 120 || supportsMarkdown);
-    const canExpandInline = !isTool && text.trim().length > 120;
-    const expanded = expandedItems.has(itemKey(item));
-    const toolExpanded = expandedToolItems.has(itemKey(item));
-    const output = isTool ? toolOutput(item) : '';
-    const canOpenToolReader = isTool && output.length > 120;
-    const fileLinks = !isTool ? extractLocalPaths(text) : [];
-    const persistedAttachments = timelineAttachments(item);
-    const inlineMarkdown = canExpandInline && !expanded && text.length > 1_200
-      ? `${text.slice(0, 1_200)}…`
-      : text;
-    return (
-      <View style={[
-        styles.timelineItem,
-        item.role === 'user' && styles.timelineItemUser,
-        item.item_type === 'error' && styles.timelineItemError,
-      ]}>
-        <View style={styles.timelineMeta}>
-          <Text style={styles.timelineRole}>{timelineLabel(item)}</Text>
-          <Text style={styles.timelineTime}>{timelineTime(item.created_at)}</Text>
-        </View>
-        {isTool ? (
-          <View style={styles.toolCard}>
-            <Text style={styles.toolName}>{item.tool_name || 'tool_call'}</Text>
-            <Text numberOfLines={toolExpanded ? undefined : 2} selectable style={styles.timelineText}>{toolSummary(item)}</Text>
-            {toolExpanded && output ? (
-              <Text selectable style={styles.toolOutput}>{output}</Text>
-            ) : null}
-          </View>
-        ) : supportsMarkdown ? (
-          <RichMarkdown onLinkPress={(url) => void openMarkdownLink(url)} value={inlineMarkdown || '暂无内容'} />
-        ) : (
-          <Text numberOfLines={canExpandInline && !expanded ? 6 : undefined} selectable style={styles.timelineText}>
-            {text || '暂无内容'}
-          </Text>
-        )}
-        {persistedAttachments.length > 0 ? (
-          <View accessibilityLabel={`附件 ${persistedAttachments.length}`} style={styles.persistedAttachmentGroup}>
-            <Text style={styles.persistedAttachmentTitle}>附件 {persistedAttachments.length}</Text>
-            <View style={styles.persistedAttachmentRow}>
-              {persistedAttachments.map((attachment, index) => (
-                <Pressable
-                  accessibilityLabel={`附件 ${attachment.filename}`}
-                  accessibilityRole={attachment.path || attachment.url ? 'button' : undefined}
-                  disabled={!attachment.path && !attachment.url}
-                  key={`${attachment.filename}-${index}`}
-                  onPress={() => void openTimelineAttachment(attachment.path, attachment.url)}
-                  style={({ pressed }) => [
-                    styles.persistedAttachmentChip,
-                    pressed && (attachment.path || attachment.url) ? styles.pressed : null,
-                  ]}
-                >
-                  <Ionicons color={colors.accent} name={attachment.content_type.startsWith('image/') ? 'image-outline' : 'document-text-outline'} size={15} />
-                  <View style={styles.persistedAttachmentCopy}>
-                    <Text numberOfLines={1} style={styles.persistedAttachmentName}>{attachment.filename}</Text>
-                    <Text numberOfLines={1} style={styles.persistedAttachmentMeta}>
-                      {[attachment.content_type, attachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')}
-                    </Text>
-                  </View>
-                  {attachment.path || attachment.url ? (
-                    <Ionicons color={colors.muted} name="chevron-forward" size={14} />
-                  ) : null}
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        ) : null}
-        {fileLinks.length > 0 ? (
-          <View style={styles.fileLinkRow}>
-            {fileLinks.slice(0, 3).map((path) => (
-              <Pressable
-                accessibilityLabel={`打开文件 ${path.split('/').pop() || path}`}
-                accessibilityRole="button"
-                key={path}
-                onPress={() => onOpenFile?.(session.session_id, path)}
-                style={({ pressed }) => [styles.fileLinkButton, pressed && styles.pressed]}
-              >
-                <Ionicons color={colors.accent} name="document-text-outline" size={15} />
-                <Text numberOfLines={1} style={styles.fileLinkText}>{path.split('/').pop() || path}</Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
-        <View style={styles.timelineActions}>
-          {isTool && output ? (
-            <Pressable
-              accessibilityLabel={toolExpanded ? '收起工具输出' : '查看工具输出'}
-              accessibilityRole="button"
-              onPress={() => setExpandedToolItems((current) => {
-                const next = new Set(current);
-                if (toolExpanded) next.delete(itemKey(item));
-                else next.add(itemKey(item));
-                return next;
-              })}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name={toolExpanded ? 'chevron-up-outline' : 'code-slash-outline'} size={15} />
-              <Text style={styles.readerButtonText}>{toolExpanded ? '收起工具输出' : '查看工具输出'}</Text>
-            </Pressable>
-          ) : null}
-          {canOpenToolReader ? (
-            <Pressable
-              accessibilityLabel="全文阅读工具输出"
-              accessibilityRole="button"
-              onPress={() => openToolReader(output)}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name="expand-outline" size={15} />
-              <Text style={styles.readerButtonText}>全文阅读</Text>
-            </Pressable>
-          ) : null}
-          {canExpandInline ? (
-            <Pressable
-              accessibilityLabel={expanded ? '收起全文' : '展开全文'}
-              accessibilityRole="button"
-              onPress={() => setExpandedItems((current) => {
-                const next = new Set(current);
-                if (expanded) next.delete(itemKey(item));
-                else next.add(itemKey(item));
-                return next;
-              })}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name={expanded ? 'chevron-up-outline' : 'chevron-down-outline'} size={15} />
-              <Text style={styles.readerButtonText}>{expanded ? '收起' : '展开全文'}</Text>
-            </Pressable>
-          ) : null}
-          {!isTool && text.trim() ? (
-            <Pressable
-              accessibilityLabel="复制全文"
-              accessibilityRole="button"
-              onPress={() => void copyTimelineText(text)}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name="copy-outline" size={15} />
-              <Text style={styles.readerButtonText}>复制全文</Text>
-            </Pressable>
-          ) : null}
-          {canOpenReader ? (
-            <Pressable
-              accessibilityLabel="全文阅读"
-              accessibilityRole="button"
-              onPress={() => openReader(item)}
-              style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={colors.accent} name="expand-outline" size={15} />
-              <Text style={styles.readerButtonText}>全文阅读</Text>
-            </Pressable>
-          ) : null}
-        </View>
-        {timelineItemStatusLabel(item.status) ? (
-          <View style={styles.timelineFooter}>
-            <Text style={styles.timelineStatus}>{timelineItemStatusLabel(item.status)}</Text>
-          </View>
-        ) : null}
-      </View>
-    );
-  }
+  const openMarkdownLinkRef = useRef(openMarkdownLink);
+  openMarkdownLinkRef.current = openMarkdownLink;
+  const openTimelineAttachmentRef = useRef(openTimelineAttachment);
+  openTimelineAttachmentRef.current = openTimelineAttachment;
+  const onOpenFileRef = useRef(onOpenFile);
+  onOpenFileRef.current = onOpenFile;
+  const copyTimelineTextRef = useRef(copyTimelineText);
+  copyTimelineTextRef.current = copyTimelineText;
+  const openReaderRef = useRef(openReader);
+  openReaderRef.current = openReader;
+  const openToolReaderRef = useRef(openToolReader);
+  openToolReaderRef.current = openToolReader;
+
+  const stableOpenMarkdownLink = useCallback((url: string) => {
+    void openMarkdownLinkRef.current(url);
+  }, []);
+  const stableOpenAttachment = useCallback((path: string | null | undefined, url: string | null | undefined) => {
+    void openTimelineAttachmentRef.current(path, url);
+  }, []);
+  const stableOpenFile = useCallback((sessionId: string, path: string) => {
+    onOpenFileRef.current?.(sessionId, path);
+  }, []);
+  const stableCopyText = useCallback((text: string) => {
+    void copyTimelineTextRef.current(text);
+  }, []);
+  const stableOpenReader = useCallback((item: NativeTimelineItem) => {
+    openReaderRef.current(item);
+  }, []);
+  const stableOpenToolReader = useCallback((output: string) => {
+    openToolReaderRef.current(output);
+  }, []);
+  const toggleExpandItem = useCallback((key: string) => {
+    setExpandedItems((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+  const toggleExpandToolItem = useCallback((key: string) => {
+    setExpandedToolItems((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const renderTimelineItem = useCallback(
+    ({ item }: { item: NativeTimelineItem }) => {
+      const key = itemKey(item);
+      return (
+        <TimelineItemRow
+          expanded={expandedItems.has(key)}
+          item={item}
+          onCopyText={stableCopyText}
+          onOpenAttachment={stableOpenAttachment}
+          onOpenFile={stableOpenFile}
+          onOpenMarkdownLink={stableOpenMarkdownLink}
+          onOpenReader={stableOpenReader}
+          onOpenToolReader={stableOpenToolReader}
+          onToggleExpand={toggleExpandItem}
+          onToggleToolExpand={toggleExpandToolItem}
+          sessionId={session.session_id}
+          toolExpanded={expandedToolItems.has(key)}
+        />
+      );
+    },
+    [
+      expandedItems,
+      expandedToolItems,
+      session.session_id,
+      stableCopyText,
+      stableOpenAttachment,
+      stableOpenFile,
+      stableOpenMarkdownLink,
+      stableOpenReader,
+      stableOpenToolReader,
+      toggleExpandItem,
+      toggleExpandToolItem,
+    ],
+  );
 
   const detailHeader = data ? (
     <View style={styles.detailHeaderContent}>
@@ -1563,7 +1693,11 @@ export function SessionDetailScreen({
             accessibilityLabel="会话消息列表"
             contentContainerStyle={styles.timelineList}
             data={visibleTimelineItems}
-            keyExtractor={(item) => `${item.session_id}:${item.seq}`}
+            initialNumToRender={12}
+            keyExtractor={timelineKeyExtractor}
+            maxToRenderPerBatch={8}
+            removeClippedSubviews={Platform.OS === 'android'}
+            windowSize={7}
             ListEmptyComponent={(
               <View style={styles.emptyTimeline}>
                 <Ionicons color={colors.muted} name="chatbubble-ellipses-outline" size={25} />
@@ -1584,8 +1718,8 @@ export function SessionDetailScreen({
                 tintColor={colors.accent}
               />
             )}
-            scrollEventThrottle={16}
-            renderItem={({ item }) => renderTimelineItem(item)}
+            scrollEventThrottle={64}
+            renderItem={renderTimelineItem}
           />
         )}
 

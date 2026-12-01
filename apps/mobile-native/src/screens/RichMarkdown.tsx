@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { createThemedStyles } from '../ui/theme';
 import { parseMarkdownBlocks, type MarkdownSpan } from './richMarkdownPresentation';
@@ -34,9 +35,9 @@ function InlineMarkdown({ spans, onLinkPress }: { spans: MarkdownSpan[]; onLinkP
   );
 }
 
-export function RichMarkdown({ value, onLinkPress }: RichMarkdownProps) {
+export const RichMarkdown = memo(function RichMarkdown({ value, onLinkPress }: RichMarkdownProps) {
   const styles = useStyles();
-  const blocks = parseMarkdownBlocks(value);
+  const blocks = useMemo(() => parseMarkdownBlocks(value), [value]);
   return (
     <View accessibilityLabel="Markdown 内容" style={styles.container}>
       {blocks.map((block, index) => {
@@ -69,7 +70,7 @@ export function RichMarkdown({ value, onLinkPress }: RichMarkdownProps) {
       })}
     </View>
   );
-}
+});
 
 const useStyles = createThemedStyles((colors) => StyleSheet.create({
   container: { gap: 10 },

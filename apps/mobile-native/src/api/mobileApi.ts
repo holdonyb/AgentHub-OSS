@@ -604,7 +604,7 @@ export interface MobileApi {
     sessionId?: string,
     status?: NativePermission['status'],
   ): Promise<NativeListPayload<NativePermission>>;
-  listJobs(): Promise<NativeListPayload<NativeJob>>;
+  listJobs(sessionId?: string): Promise<NativeListPayload<NativeJob>>;
   getJob(jobId: string): Promise<{ job: NativeJob }>;
   listNotifications(): Promise<NativeListPayload<NativeNotificationRecord>>;
   markNotificationDelivered(
@@ -872,7 +872,10 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       client.get<NativeListPayload<NativePermission>>(
         `/api/permissions?status=${encodeURIComponent(status)}${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`,
       ),
-    listJobs: () => client.get<NativeListPayload<NativeJob>>('/api/jobs?limit=200'),
+    listJobs: (sessionId) =>
+      client.get<NativeListPayload<NativeJob>>(
+        `/api/jobs?limit=200${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`,
+      ),
     getJob: (jobId) => client.get<{ job: NativeJob }>(`/api/jobs/${encodeURIComponent(jobId)}`),
     listNotifications: () =>
       client.get<NativeListPayload<NativeNotificationRecord>>('/api/notifications?limit=200'),

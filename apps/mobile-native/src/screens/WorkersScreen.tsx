@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useState, type ReactNode } from 'react';
-import { FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { MobileApi, NativeProviderSnapshot, NativeWorkerSummary } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
@@ -115,7 +115,11 @@ export function WorkersScreen({
         <FlatList
           contentContainerStyle={styles.list}
           data={workers}
+          initialNumToRender={12}
           keyExtractor={(item) => item.worker_id}
+          maxToRenderPerBatch={10}
+          removeClippedSubviews={Platform.OS === 'android'}
+          windowSize={7}
           ListHeaderComponent={resource.error ? (
             <ResourceErrorBanner
               error={resource.error}
