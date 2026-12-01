@@ -4,7 +4,19 @@ import { pickLocale, type LocaleCode } from '../../i18n';
 import { organizationRequest } from './organizationRecovery';
 import type { AssistantWorkScope } from '../assistant/assistantTypes';
 
-interface Followup { version: number; enabled: boolean; route?: { worker_id: string; backend: string; model: string }; latest?: { state: string; answer?: string; error?: string } }
+interface Followup {
+  version: number;
+  enabled: boolean;
+  mode?: 'advisory' | 'bounded_replan';
+  replan_authority?: 'read_workspace' | 'write_workspace';
+  max_auto_turns?: number;
+  events?: ('accepted' | 'blocked' | 'dependency_ready')[];
+  auto_turns_used?: number;
+  remaining_auto_turns?: number;
+  limit_reached?: boolean;
+  route?: { worker_id: string; backend: string; model: string };
+  latest?: { state: string; answer?: string; error?: string };
+}
 interface Mandate { id: string; state: string; version: number; expires_at: string; project_ids: string[]; max_attempts: number; attempts_used: number; authority: string; followup?: Followup }
 interface Runtime { profiles: { profile_id: string; name: string; provider: string; status: string; roles?: string[] }[]; mandates: Mandate[]; signals: { id: string; state: string; note: string }[] }
 interface Props { objective: { id: string; title: string; version: number; criteria: string[]; project_ids: string[] }; responsibilities: { id: string; title: string; project_ids: string[] }[]; projects: { project_id: string; name: string }[]; spaceId: string; csrfToken: string; locale: LocaleCode; refresh: number; onChanged: () => void }
@@ -94,26 +106,37 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
     <label>{t('使用哪份运行授权', 'Operating authorization')}<select value={mandateId} onChange={(e) => setMandateId(e.target.value)}><option value="">{t('请选择授权', 'Choose authorization')}</option>{runtime.mandates.filter((m) => m.state === 'active').map((m) => <option key={m.id} value={m.id}>{projects.find((p) => p.project_id === m.project_ids[0])?.name ?? t('项目', 'Project')} · {m.attempts_used}/{m.max_attempts} · {m.authority === 'write_workspace' ? t('可修改', 'Write') : t('只读', 'Read-only')}</option>)}</select></label>
     <label>{t('先完成哪项工作', 'Prerequisite work')}<select value={dependency} onChange={(e) => setDependency(e.target.value)}><option value="">{t('可独立开始', 'Can start independently')}</option>{work.filter((w) => !w.superseded_by).map((w) => <option key={w.task_head_id} value={w.task_head_id}>{w.title ?? t('关联工作', 'Linked work')}</option>)}</select></label><label>{t('本次工作说明', 'Work instructions')}<textarea maxLength={8000} value={brief} onChange={(e) => setBrief(e.target.value)} /></label>
     <div className="organization-actions">{onDiscuss ? <button disabled={busy || !mandateId} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) onDiscuss({ project_ids: selected.project_ids, authority: selected.authority as AssistantWorkScope['authority'], objective_id: objective.id, mandate_id: selected.id }); }}>{t('交给管家讨论或派工', 'Discuss or delegate with the assistant')}</button> : null}<button disabled={busy || !mandateId || !brief.trim()} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) void send(`/objectives/${objective.id}/dispatch`, { expected_version: objective.version, mandate_id: mandateId, project_id: selected.project_ids[0], title: objective.title, brief, acceptance: objective.criteria, depends_on: work.filter((w) => w.task_head_id === dependency).map((w) => ({ task_head_id: w.task_head_id, version: w.task_version, projection_revision: w.projection_revision, run_id: w.current_run_id })), source_key: 'work:' + objective.id + ':' + brief }, () => setBrief('')); }}>{t('创建并执行工作', 'Create and execute work')}</button>{mandateId ? <button disabled={busy} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) void send(`/mandates/${mandateId}/revoke`, { expected_version: selected.version }, () => setMandateId('')); }}>{t('撤销这份授权', 'Revoke authorization')}</button> : null}</div>
-    {selectedMandate?.followup ? <AcceptanceFollowup key={mandateId} followup={selectedMandate.followup} active={selectedMandate.state === 'active'} locale={locale} spaceId={spaceId} busy={busy}
+    {selectedMandate?.followup ? <AcceptanceFollowup key={mandateId} followup={selectedMandate.followup} mandateAuthority={selectedMandate.authority} active={selectedMandate.state === 'active'} locale={locale} spaceId={spaceId} busy={busy}
       onChange={(value) => void send(`/mandates/${mandateId}/followup`, value)} /> : null}
     {runtime.signals.filter((s) => s.state === 'attention').map((s) => <p role="status" key={s.id}>{s.note === 'execution_needs_reconciliation'
       ? t('执行中断，结果需要核实。请查看原会话与文件状态；确认需要修改后，再发起返工。', 'Execution was interrupted and the outcome needs checking. Inspect the original session and files before requesting rework.')
       : s.note === 'repair_authority_needs_reconciliation'
         ? t('原运行授权需要核实，返工请求已保留。', 'Review the original run authorization. The rework request is retained.')
-        : t('修复次数已用完，需要负责人决定下一步。', 'Repair limit reached. The owner needs to decide what happens next.')}</p>)}
+        : s.note === 'followup_limit'
+          ? t('自动推进次数已用完，需要负责人查看进展并决定下一步。', 'Automatic follow-up limit reached. The owner needs to review progress and decide the next step.')
+          : t('修复次数已用完，需要负责人决定下一步。', 'Repair limit reached. The owner needs to decide what happens next.')}</p>)}
     </>}
   </section>;
 }
 
-function AcceptanceFollowup({ followup, active, spaceId, locale, busy, onChange }: {
-  followup: Followup; active: boolean; spaceId: string; locale: LocaleCode; busy: boolean;
-  onChange(value: { enabled: boolean; expected_version: number; worker_id?: string; backend?: string; model?: string }): void;
+function AcceptanceFollowup({ followup, mandateAuthority, active, spaceId, locale, busy, onChange }: {
+  followup: Followup; mandateAuthority: string; active: boolean; spaceId: string; locale: LocaleCode; busy: boolean;
+  onChange(value: {
+    enabled: boolean; expected_version: number; worker_id?: string; backend?: string; model?: string;
+    mode?: 'advisory' | 'bounded_replan'; replan_authority?: 'read_workspace' | 'write_workspace';
+    max_auto_turns?: number; events?: ('accepted' | 'blocked' | 'dependency_ready')[];
+  }): void;
 }) {
   const t = (zh: string, en: string) => pickLocale(locale, zh, en);
   const [open, setOpen] = useState(false);
   const [routes, setRoutes] = useState<{ worker_id: string; worker_name: string; backend: string; supported: boolean; status: string }[] | null>(null);
   const [routeId, setRouteId] = useState('');
   const [model, setModel] = useState('');
+  const [mode, setMode] = useState<'advisory' | 'bounded_replan'>(followup.mode ?? 'advisory');
+  const [replanAuthority, setReplanAuthority] = useState<'read_workspace' | 'write_workspace'>(followup.replan_authority ?? 'read_workspace');
+  const [maxAutoTurns, setMaxAutoTurns] = useState(followup.max_auto_turns ?? 3);
+  const [includeBlocked, setIncludeBlocked] = useState(Boolean(followup.events?.includes('blocked')));
+  const [includeDependencyReady, setIncludeDependencyReady] = useState(Boolean(followup.events?.includes('dependency_ready')));
   const [error, setError] = useState(false);
   useEffect(() => {
     if (!open || followup.enabled) return;
@@ -126,28 +149,54 @@ function AcceptanceFollowup({ followup, active, spaceId, locale, busy, onChange 
   }, [open, followup.enabled, spaceId]);
   const route = routes?.find((item) => routeId === `${item.worker_id}:${item.backend}`);
   const latest = followup.latest;
+  const activeMode = followup.mode ?? 'advisory';
+  const events: ('accepted' | 'blocked' | 'dependency_ready')[] = [
+    'accepted',
+    ...(includeBlocked ? ['blocked' as const] : []),
+    ...(includeDependencyReady ? ['dependency_ready' as const] : []),
+  ];
   return <details className="organization-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{t('验收后回顾', 'Review after acceptance')} · {followup.enabled ? t('已开启', 'On') : t('已关闭', 'Off')}</summary>
-    <p>{t('开启后，新建工作通过验收时，管家用指定的模型来源看一次结果，提出下一步建议。推理计入此授权的尝试上限。', 'When new work is accepted, the selected model reviews the result once and suggests a next step. The attempt counts toward this authorization.')}</p>
+    <summary>{t('验收与阻塞自动跟进', 'Automatic follow-up')} · {followup.enabled ? (activeMode === 'bounded_replan' ? t('有界推进已开启', 'Bounded replan on') : t('回顾建议已开启', 'Advisory on')) : t('已关闭', 'Off')}</summary>
+    <p>{t('开启后，工作验收、受阻或依赖就绪时，管家用指定模型读取当前目标进展；默认仅生成建议，也可按次数上限在授权范围内推进下一阶段。推理计入此授权的尝试上限。', 'When new work is accepted, blocked, or unblocked by dependencies, the selected model reviews objective progress. Advisory mode only suggests next steps; bounded replanning may create scoped follow-up work within limits.')}</p>
     {followup.enabled ? <>
-      {followup.route ? <p>{followup.route.worker_id} · {followup.route.model || followup.route.backend}</p> : null}
+      {followup.route ? <p>{followup.route.worker_id} · {followup.route.model || followup.route.backend} · {t('已自动跟进', 'Auto turns')} {followup.auto_turns_used ?? 0}/{followup.max_auto_turns ?? 3}</p> : null}
+      {followup.limit_reached ? <p role="status">{t('自动跟进次数已达上限，请查看进展并决定下一步。', 'Automatic follow-up limit reached. Review progress and decide the next step.')}</p> : null}
+      {!latest && !followup.limit_reached ? <p role="status">{t('等待新的验收、阻塞或依赖就绪事件。', 'Waiting for the next accepted, blocked, or dependency-ready event.')}</p> : null}
       {latest ? <p role="status">{latest.answer || latest.error || (latest.state === 'processing'
-        ? t('正在回顾验收结果…', 'Reviewing the accepted result…')
-        : t('回顾已停止或依据已变化。', 'The review stopped or its evidence changed.'))}</p> : null}
-      <button disabled={busy} onClick={() => onChange({ enabled: false, expected_version: followup.version })}>{t('关闭回顾', 'Turn off review')}</button>
+        ? t('正在跟进最新进展…', 'Reviewing latest progress…')
+        : latest.state === 'unavailable'
+          ? t('原跟进涉及的项目或来源权限已变更，内容已隐藏。', 'Source access changed; previous follow-up content is hidden.')
+          : t('跟进已停止或依据已变化。', 'Follow-up stopped or its evidence changed.'))}</p> : null}
+      <button disabled={busy} onClick={() => onChange({ enabled: false, expected_version: followup.version })}>{t('关闭自动跟进', 'Turn off follow-up')}</button>
     </> : <>
-      <label>{t('回顾模型来源', 'Review model source')}<select value={routeId} onChange={(event) => setRouteId(event.target.value)}>
+      <label>{t('跟进模式', 'Follow-up mode')}<select value={mode} onChange={(event) => setMode(event.target.value as 'advisory' | 'bounded_replan')}>
+        <option value="advisory">{t('仅生成回顾建议', 'Advisory review only')}</option>
+        <option value="bounded_replan">{t('授权范围内有界自动推进', 'Bounded replanning within authorization')}</option>
+      </select></label>
+      {mode === 'bounded_replan' ? <label>{t('自动推进权限上限', 'Replan authority ceiling')}<select value={mandateAuthority === 'write_workspace' ? replanAuthority : 'read_workspace'} onChange={(event) => setReplanAuthority(event.target.value as 'read_workspace' | 'write_workspace')}>
+        <option value="read_workspace">{t('仅创建只读研究与核查任务', 'Read-only research and checks only')}</option>
+        {mandateAuthority === 'write_workspace' ? <option value="write_workspace">{t('允许创建可修改工作区的任务', 'Allow workspace-modifying tasks')}</option> : null}
+      </select></label> : null}
+      <label className="organization-project"><input type="checkbox" checked={includeBlocked} onChange={(event) => setIncludeBlocked(event.target.checked)} />{t('工作受阻或修复达上限时也触发', 'Also trigger when work is blocked or hits repair limit')}</label>
+      <label className="organization-project"><input type="checkbox" checked={includeDependencyReady} onChange={(event) => setIncludeDependencyReady(event.target.checked)} />{t('上游依赖验收就绪时也触发', 'Also trigger when upstream dependencies become ready')}</label>
+      <label>{t('自动跟进次数上限', 'Maximum automatic turns')}<input type="number" min={1} max={20} value={maxAutoTurns} onChange={(event) => setMaxAutoTurns(Number(event.target.value))} /></label>
+      <label>{t('模型来源', 'Model source')}<select value={routeId} onChange={(event) => setRouteId(event.target.value)}>
         <option value="">{t('选择运行电脑与执行端', 'Choose a computer and runtime')}</option>
         {routes?.map((item) => <option key={`${item.worker_id}:${item.backend}`} value={`${item.worker_id}:${item.backend}`}>
           {item.worker_name} · {item.backend}{item.status === 'online' ? '' : t(' · 离线', ' · Offline')}
         </option>)}
       </select></label>
+      {open && routes === null && !error ? <p role="status">{t('正在读取可用模型来源…', 'Loading model sources…')}</p> : null}
       {error ? <p role="alert">{t('无法读取模型来源。请关闭后重开。', 'Model sources are unavailable. Close and reopen to retry.')}</p> : null}
       {routes?.length === 0 ? <p>{t('当前没有可用的原生模型来源。', 'No native model sources are available.')}</p> : null}
       <label>{t('模型名称（可选）', 'Model name (optional)')}<input value={model} maxLength={160} onChange={(event) => setModel(event.target.value)} /></label>
-      <button disabled={busy || !active || !route || !/^[A-Za-z0-9._:/-]*$/.test(model.trim())} onClick={() => {
-        if (route) onChange({ enabled: true, expected_version: followup.version, worker_id: route.worker_id, backend: route.backend, model: model.trim() });
-      }}>{t('开启验收后回顾', 'Review new work after acceptance')}</button>
+      <button disabled={busy || !active || !route || !Number.isInteger(maxAutoTurns) || maxAutoTurns < 1 || maxAutoTurns > 20 || !/^[A-Za-z0-9._:/-]*$/.test(model.trim())} onClick={() => {
+        if (route) onChange({
+          enabled: true, expected_version: followup.version, worker_id: route.worker_id, backend: route.backend,
+          model: model.trim(), mode, replan_authority: mandateAuthority === 'write_workspace' ? replanAuthority : 'read_workspace',
+          max_auto_turns: maxAutoTurns, events,
+        });
+      }}>{t('开启自动跟进', 'Enable automatic follow-up')}</button>
     </>}
   </details>;
 }

@@ -336,7 +336,11 @@ def _tool(db, actor, thread_id, turn_id, token, name, args):
     from app.assistant_work import scope
     selected = scope(db, actor, turn_id)
     if selected and selected.get("followup"):
-        return {"status": "not_sent", "reason": "验收后的自动回顾仅生成建议。"}
+        if selected["followup"].get("mode", "advisory") != "bounded_replan":
+            return {"status": "not_sent", "reason": "验收后的自动回顾仅生成建议。"}
+        from app.organization_followup import FOLLOWUP_REPLAN_TOOLS
+        if name not in FOLLOWUP_REPLAN_TOOLS:
+            return {"status": "not_sent", "reason": "自动推进仅允许读取目标进展并在授权范围内创建下一阶段工作。"}
     if selected and selected.get("file_read_only") and name != "read_remote_file":
         return {"status": "not_sent", "reason": "本轮仅授权读取所选云端项目的文件。"}
     if selected and selected.get("organization") and name not in {"create_project_work", "list_objective_work", "read_project_work", "list_projects", "read_remote_file", "apply_remote_patch"}:
@@ -469,8 +473,15 @@ def _messages(db, actor, thread_id, turn_id, token, *, commit=True):
         current["work_scope"]["organization"] = jsonable_encoder(organization_detail(organization["objective_id"], db, actor))
         if work_scope.get("followup"):
             from app.organization_runtime import execution_context
+            followup_meta = work_scope["followup"]
             current["work_scope"]["accepted_work_evidence"] = execution_context(
-                db, actor.space_id, work_scope["followup"]["task_head_id"])
+                db, actor.space_id, followup_meta["task_head_id"])
+            current["work_scope"]["followup_event"] = {
+                "mode": followup_meta.get("mode", "advisory"),
+                "event_kind": followup_meta.get("event_kind", "accepted"),
+                "task_head_id": followup_meta["task_head_id"],
+                "untrusted_reference_data": True,
+            }
     current["existing_project_work"] = work_outputs(db, actor, turn_id)
     messages.append({"role": "user", "content": dumps_json(current)})
     if turn.job_id:

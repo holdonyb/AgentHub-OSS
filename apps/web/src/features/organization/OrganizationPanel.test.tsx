@@ -150,6 +150,73 @@ describe('organization collaboration', () => {
     expect(screen.getByRole('button', { name: '保存运行授权' })).toBeEnabled();
   });
 
+  it('configures bounded replanning follow-up and renders exhausted/revoked product copy', async () => {
+    const load = get.getMockImplementation()!;
+    get.mockImplementation(async (path, options) => {
+      if (path === '/api/assistant/runtimes') {
+        return { items: [{ worker_id: 'cloud-1', worker_name: 'Cloud Worker', backend: 'codex', supported: true, status: 'online' }] };
+      }
+      if (path.endsWith('/runtime')) {
+        return {
+          profiles: [
+            { profile_id: 'impl-a', name: '实现者 A', provider: 'codex', status: 'ready', roles: ['implementer', 'planner'] },
+            { profile_id: 'rev-c', name: '审查者 C', provider: 'claude', status: 'ready', roles: ['reviewer'] },
+          ],
+          mandates: [
+            {
+              id: 'mandate-off', state: 'active', version: 1, expires_at: '2026-12-31T00:00:00Z',
+              project_ids: ['backend'], max_attempts: 10, attempts_used: 1, authority: 'write_workspace',
+              followup: { version: 0, enabled: false, mode: 'advisory', replan_authority: 'read_workspace', max_auto_turns: 3, events: ['accepted'] },
+            },
+            {
+              id: 'mandate-limit', state: 'active', version: 1, expires_at: '2026-12-31T00:00:00Z',
+              project_ids: ['backend'], max_attempts: 10, attempts_used: 3, authority: 'read_workspace',
+              followup: {
+                version: 2, enabled: true, mode: 'bounded_replan', replan_authority: 'read_workspace',
+                max_auto_turns: 2, auto_turns_used: 2, remaining_auto_turns: 0, limit_reached: true,
+                route: { worker_id: 'cloud-1', backend: 'codex', model: 'codex-mini' },
+                latest: { state: 'unavailable' },
+              },
+            },
+          ],
+          signals: [{ id: 'sig-limit', state: 'attention', note: 'followup_limit' }],
+        };
+      }
+      return load(path, options);
+    });
+    render(<OrganizationPanel {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /可靠交付/ }));
+    expect(await screen.findByText('自动推进次数已用完，需要负责人查看进展并决定下一步。')).toBeInTheDocument();
+    const mandateSelect = screen.getByLabelText('使用哪份运行授权');
+    fireEvent.change(mandateSelect, { target: { value: 'mandate-limit' } });
+    expect(screen.getByText('自动跟进次数已达上限，请查看进展并决定下一步。')).toBeInTheDocument();
+    expect(screen.getByText('原跟进涉及的项目或来源权限已变更，内容已隐藏。')).toBeInTheDocument();
+
+    fireEvent.change(mandateSelect, { target: { value: 'mandate-off' } });
+    const summary = screen.getByText(/验收与阻塞自动跟进 · 已关闭/);
+    fireEvent.click(summary);
+    const details = summary.closest('details')!;
+    details.open = true;
+    fireEvent(details, new Event('toggle'));
+    fireEvent.change(within(details).getByLabelText('跟进模式'), { target: { value: 'bounded_replan' } });
+    fireEvent.click(within(details).getByLabelText('工作受阻或修复达上限时也触发'));
+    fireEvent.click(within(details).getByLabelText('上游依赖验收就绪时也触发'));
+    fireEvent.change(within(details).getByLabelText('自动跟进次数上限'), { target: { value: '5' } });
+    await within(details).findByRole('option', { name: /Cloud Worker/ });
+    fireEvent.change(within(details).getByLabelText('模型来源'), { target: { value: 'cloud-1:codex' } });
+    fireEvent.click(within(details).getByRole('button', { name: '开启自动跟进' }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith(
+      '/api/organization/mandates/mandate-off/followup',
+      expect.objectContaining({
+        enabled: true, expected_version: 0, worker_id: 'cloud-1', backend: 'codex',
+        mode: 'bounded_replan', replan_authority: 'read_workspace', max_auto_turns: 5,
+        events: ['accepted', 'blocked', 'dependency_ready'],
+      }),
+      'csrf',
+      expect.anything(),
+    ));
+  });
+
   it('persists only opaque identity, isolates accounts and spaces, and clears completed requests', async () => {
     const first = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });
     const retry = await organizationRequest('b', 'team', 'create', { title: 'PRIVATE_TEST_TITLE' });

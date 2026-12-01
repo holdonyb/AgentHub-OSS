@@ -68,6 +68,15 @@ def validate_job(db, job):
     return actor
 
 
+def _round_tools(route, round_number, tool_count):
+    if route.get("followup_only") or round_number >= 4 or tool_count >= 8:
+        return []
+    if route.get("followup_mode") == "bounded_replan":
+        from app.organization_followup import FOLLOWUP_REPLAN_TOOLS
+        return [t for t in assistant_provider.TOOLS if t["function"]["name"] in FOLLOWUP_REPLAN_TOOLS]
+    return assistant_provider.TOOLS
+
+
 def queue_round(db, actor, turn, run):
     from app.organization_runtime import reserve_manager_round
     reserve_manager_round(db, actor, turn.turn_id, run.round_number)
@@ -77,7 +86,7 @@ def queue_round(db, actor, turn, run):
         backend=route["backend"], created_by=actor.actor_id, namespace=turn.turn_id, payload_json=dumps_json({
             "schema": "assistant-inference.v1", "turn_id": turn.turn_id, "round": run.round_number,
             "messages": loads_json(run.messages_json, []), "model": route.get("model", ""),
-            "tools": assistant_provider.TOOLS if not route.get("followup_only") and run.round_number < 4 and run.tool_count < 8 else [],
+            "tools": _round_tools(route, run.round_number, run.tool_count),
             "timeout_seconds": 180, "billing_source": "existing_subscription"}))
     db.add(job)
     db.flush()
@@ -201,8 +210,13 @@ def consume_result(db, turn, run):
         turn.answer, turn.status, turn.error = message["content"], "completed", None
         turn.updated_at = run.updated_at = utcnow()
         return
-    if loads_json(run.route_json, {}).get("followup_only") or run.round_number >= 4 or run.tool_count + len(calls) > 8:
+    route_state = loads_json(run.route_json, {})
+    if route_state.get("followup_only") or run.round_number >= 4 or run.tool_count + len(calls) > 8:
         service.fail("ASSISTANT_TOOL_LIMIT", "本轮步骤较多，请根据已返回的结果继续提问。")
+    if route_state.get("followup_mode") == "bounded_replan":
+        from app.organization_followup import FOLLOWUP_REPLAN_TOOLS
+        if any(call["function"]["name"] not in FOLLOWUP_REPLAN_TOOLS for call in calls):
+            service.fail("ASSISTANT_TOOL_LIMIT", "自动推进仅允许读取目标进展并在授权范围内创建下一阶段工作。")
     messages = loads_json(run.messages_json, [])
     messages.append(message)
     for call in calls:
