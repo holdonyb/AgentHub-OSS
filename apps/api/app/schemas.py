@@ -1189,6 +1189,7 @@ class SessionSyncOut(BaseModel):
     next_after_seq: int = 0
     next_after_cursor: str = ""
     has_more: bool = False
+    timeline_digest: str = ""
 
 
 class PermissionSyncOut(BaseModel):

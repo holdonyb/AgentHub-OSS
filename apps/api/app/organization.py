@@ -11,7 +11,7 @@ from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, ROLE_RANK, require_min_role
 from app.core.json import dumps_json, loads_json
 from app.core.notifications import emit_organization_notifications
-from app.core.resource_access import _epoch, load_delegated_actor, require_project_access
+from app.core.resource_access import _epoch, load_delegated_actor, require_project_access, visible_project_ids
 from app.models import (AgentProfile, Space, SpaceMembership, User, WorkArtifactEvidence, WorkMutationReceipt,
     WorkProject, WorkRun, WorkTaskHead, WorkTaskRevision)
 from app.organization_models import (OrganizationAssignment, OrganizationDecision, OrganizationObjective,
@@ -339,27 +339,99 @@ def overview(db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
     config = db.get(OrganizationSettings, actor.space_id)
     result = {"settings": output(config) if config else {"space_id": actor.space_id, "version": 0, "state": "paused",
         "purpose": "", "max_attempts": 100, "max_concurrency": 4}, "objectives": [], "responsibilities": []}
-    for kind, key in (("objective", "objectives"), ("responsibility", "responsibilities")):
-        for row in db.scalars(select(ENTITIES[kind]).where(ENTITIES[kind].space_id == actor.space_id)
-                .order_by(ENTITIES[kind].created_at.desc(), ENTITIES[kind].id).limit(200)):
-            try:
-                entity(db, actor, kind, row.id)
-                value = objective_output(db, row) if kind == "objective" else responsibility_output(db, row)
-                result[key].append(value)
-            except HTTPException:
-                continue
+    # Compute actor's readable project IDs once per request (live grant + expiry check).
+    existing_projects = {
+        row.project_id: row
+        for row in db.scalars(select(WorkProject).where(WorkProject.space_id == actor.space_id))
+    }
+    allowed_projects = set(visible_project_ids(db, actor, "project.read")) & set(existing_projects.keys())
+
+    objective_rows = [
+        row for row in db.scalars(select(OrganizationObjective).where(
+            OrganizationObjective.space_id == actor.space_id
+        ).order_by(OrganizationObjective.created_at.desc(), OrganizationObjective.id).limit(200))
+        if (pids := loads_json(row.project_ids_json, [])) and set(pids) <= allowed_projects
+    ]
+    # Batch-check achieved objectives' latest accept decisions & referenced task heads.
+    achieved_ids = [row.id for row in objective_rows if row.state == "achieved"]
+    latest_accept_by_obj: dict[str, OrganizationDecision] = {}
+    referenced_heads: dict[str, WorkTaskHead] = {}
+    if achieved_ids:
+        for dec in db.scalars(select(OrganizationDecision).where(
+            OrganizationDecision.space_id == actor.space_id,
+            OrganizationDecision.objective_id.in_(achieved_ids),
+            OrganizationDecision.kind == "accept",
+        ).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc())):
+            if dec.objective_id not in latest_accept_by_obj:
+                latest_accept_by_obj[dec.objective_id] = dec
+        head_ids = {
+            src["task_head_id"]
+            for dec in latest_accept_by_obj.values()
+            for src in loads_json(dec.sources_json, [])
+            if isinstance(src, dict) and src.get("task_head_id")
+        }
+        if head_ids:
+            referenced_heads = {
+                head.task_head_id: head
+                for head in db.scalars(select(WorkTaskHead).where(
+                    WorkTaskHead.space_id == actor.space_id,
+                    WorkTaskHead.task_head_id.in_(head_ids),
+                ))
+            }
+    for row in objective_rows:
+        value = output(row)
+        if row.state == "achieved":
+            dec = latest_accept_by_obj.get(row.id)
+            valid = bool(dec and dec.objective_version == row.content_version)
+            for source in loads_json(dec.sources_json, []) if dec else []:
+                head = referenced_heads.get(source["task_head_id"])
+                valid = (
+                    valid
+                    and head is not None
+                    and head.review_state == "accepted"
+                    and head.version == source["version"]
+                    and head.projection_revision == source["projection_revision"]
+                    and head.current_run_id == source["run_id"]
+                )
+            if not valid:
+                value["state"], value["evidence_changed"] = "needs_review", True
+        result["objectives"].append(value)
+
+    resp_rows = [
+        row for row in db.scalars(select(OrganizationResponsibility).where(
+            OrganizationResponsibility.space_id == actor.space_id
+        ).order_by(OrganizationResponsibility.created_at.desc(), OrganizationResponsibility.id).limit(200))
+        if (pids := loads_json(row.project_ids_json, [])) and set(pids) <= allowed_projects
+    ]
+    assignments_by_resp: dict[str, list[OrganizationAssignment]] = {}
+    if resp_rows:
+        resp_ids = [row.id for row in resp_rows]
+        for assignment in db.scalars(select(OrganizationAssignment).where(
+            OrganizationAssignment.space_id == actor.space_id,
+            OrganizationAssignment.responsibility_id.in_(resp_ids),
+            OrganizationAssignment.state.in_(["active", "pending"]),
+        ).order_by(OrganizationAssignment.created_at.desc(), OrganizationAssignment.id.desc())):
+            assignments_by_resp.setdefault(assignment.responsibility_id, []).append(assignment)
+    for row in resp_rows:
+        value = output(row)
+        value["assignments"] = [
+            output(item)
+            for item in assignments_by_resp.get(row.id, ())
+            if item.state == "active" or (row.state == "active" and item.responsibility_version == row.version)
+        ]
+        result["responsibilities"].append(value)
+
     # Membership is team metadata; no private companion or session material is read.
     result["members"] = [{"user_id": user.id, "label": user.email, "role": membership.role} for membership, user in db.execute(
         select(SpaceMembership, User).join(User, User.id == SpaceMembership.user_id).where(
             SpaceMembership.space_id == actor.space_id, User.is_active.is_(True)).limit(200))]
-    result["projects"] = []
-    for project in db.scalars(select(WorkProject).where(WorkProject.space_id == actor.space_id,
-            WorkProject.archived_at.is_(None)).order_by(WorkProject.name).limit(500)):
-        try:
-            require_project_access(db, actor, project.project_id, "project.read")
-            result["projects"].append({"project_id": project.project_id, "name": project.name})
-        except HTTPException:
-            continue
+    result["projects"] = [
+        {"project_id": proj.project_id, "name": proj.name}
+        for proj in sorted(
+            (existing_projects[pid] for pid in allowed_projects if existing_projects[pid].archived_at is None),
+            key=lambda p: p.name,
+        )[:500]
+    ]
     return result
 
 
@@ -514,26 +586,64 @@ def detail(identifier: str, db: DbSession, actor: Actor = Depends(require_min_ro
     links = []
     responsibilities = {}
     project_ids = loads_json(row.project_ids_json, [])
-    for link in db.scalars(select(OrganizationWorkLink).where(OrganizationWorkLink.space_id == actor.space_id,
-            OrganizationWorkLink.objective_id == identifier).order_by(OrganizationWorkLink.created_at, OrganizationWorkLink.id).limit(200)):
-        head = db.scalar(select(WorkTaskHead).where(WorkTaskHead.space_id == actor.space_id, WorkTaskHead.task_head_id == link.task_head_id))
+    work_links = list(db.scalars(select(OrganizationWorkLink).where(
+        OrganizationWorkLink.space_id == actor.space_id,
+        OrganizationWorkLink.objective_id == identifier,
+    ).order_by(OrganizationWorkLink.created_at, OrganizationWorkLink.id).limit(200)))
+
+    heads_by_id: dict[str, WorkTaskHead] = {}
+    revisions_by_id: dict[str, WorkTaskRevision] = {}
+    runs_by_id: dict[str, WorkRun] = {}
+    evidence_by_head_run: dict[tuple[str, str], list[dict]] = {}
+    if work_links:
+        link_head_ids = [item.task_head_id for item in work_links]
+        heads_by_id = {
+            h.task_head_id: h
+            for h in db.scalars(select(WorkTaskHead).where(
+                WorkTaskHead.space_id == actor.space_id,
+                WorkTaskHead.task_head_id.in_(link_head_ids),
+            ))
+        }
+        rev_ids = [h.current_task_revision_id for h in heads_by_id.values() if h.current_task_revision_id]
+        if rev_ids:
+            revisions_by_id = {
+                r.task_revision_id: r
+                for r in db.scalars(select(WorkTaskRevision).where(WorkTaskRevision.task_revision_id.in_(rev_ids)))
+            }
+        run_ids = [h.current_run_id for h in heads_by_id.values() if h.current_run_id]
+        if run_ids:
+            runs_by_id = {
+                r.run_id: r
+                for r in db.scalars(select(WorkRun).where(
+                    WorkRun.space_id == actor.space_id,
+                    WorkRun.run_id.in_(run_ids),
+                ))
+            }
+            for ev in db.scalars(select(WorkArtifactEvidence).where(
+                WorkArtifactEvidence.space_id == actor.space_id,
+                WorkArtifactEvidence.task_head_id.in_(link_head_ids),
+                WorkArtifactEvidence.run_id.in_(run_ids),
+            ).order_by(WorkArtifactEvidence.created_at.desc(), WorkArtifactEvidence.artifact_evidence_id.desc())):
+                bucket = evidence_by_head_run.setdefault((ev.task_head_id, ev.run_id), [])
+                if len(bucket) < 6:
+                    bucket.append({"id": ev.artifact_evidence_id, "kind": ev.content_kind, "captured_at": ev.captured_at})
+
+    from app.organization_runtime import work_guard
+    for link in work_links:
+        head = heads_by_id.get(link.task_head_id)
         if head is None or head.project_id not in project_ids:
             continue
+        # project_ids were already verified for project.read by entity(db, actor, "objective", identifier).
+        blocked_reason = None
         try:
-            require_project_access(db, actor, head.project_id, "project.read")
-            from app.organization_runtime import work_guard
-            blocked_reason = None
-            try:
-                work_guard(db, actor.space_id, head.task_head_id)
-            except HTTPException as error:
-                blocked_reason = error.detail.get("code", "ORGANIZATION_UNAVAILABLE") if isinstance(error.detail, dict) else "ORGANIZATION_UNAVAILABLE"
-            revision = db.get(WorkTaskRevision, head.current_task_revision_id)
-            links.append({**output(link), "title": revision.canonical_title if revision else None,
-                "execution_state": head.execution_state, "review_state": head.review_state,
-                "project_id": head.project_id, "current_run_id": head.current_run_id, "task_version": head.version,
-                "projection_revision": head.projection_revision, "blocked_reason": blocked_reason})
-        except HTTPException:
-            continue
+            work_guard(db, actor.space_id, head.task_head_id)
+        except HTTPException as error:
+            blocked_reason = error.detail.get("code", "ORGANIZATION_UNAVAILABLE") if isinstance(error.detail, dict) else "ORGANIZATION_UNAVAILABLE"
+        revision = revisions_by_id.get(head.current_task_revision_id) if head.current_task_revision_id else None
+        links.append({**output(link), "title": revision.canonical_title if revision else None,
+            "execution_state": head.execution_state, "review_state": head.review_state,
+            "project_id": head.project_id, "current_run_id": head.current_run_id, "task_version": head.version,
+            "projection_revision": head.projection_revision, "blocked_reason": blocked_reason})
         if link.superseded_by is not None or link.objective_version != row.content_version:
             continue
         if link.responsibility_id not in responsibilities:
@@ -542,26 +652,20 @@ def detail(identifier: str, db: DbSession, actor: Actor = Depends(require_min_ro
                 responsibilities[link.responsibility_id] = responsibility_output(db, responsibility)
             except HTTPException:
                 responsibilities[link.responsibility_id] = None
-        run = db.get(WorkRun, head.current_run_id) if head.current_run_id else None
+        run = runs_by_id.get(head.current_run_id) if head.current_run_id else None
         if run and (run.space_id, run.task_head_id, run.task_revision_id) == (
                 actor.space_id, head.task_head_id, head.current_task_revision_id):
-            evidence = db.scalars(select(WorkArtifactEvidence).where(
-                WorkArtifactEvidence.space_id == actor.space_id,
-                WorkArtifactEvidence.task_head_id == head.task_head_id,
-                WorkArtifactEvidence.run_id == run.run_id,
-            ).order_by(WorkArtifactEvidence.created_at.desc(), WorkArtifactEvidence.artifact_evidence_id.desc()).limit(6))
-            links[-1]["evidence"] = [{"id": item.artifact_evidence_id, "kind": item.content_kind,
-                "captured_at": item.captured_at} for item in evidence]
-    candidates = []
-    for head, revision in db.execute(select(WorkTaskHead, WorkTaskRevision).join(WorkTaskRevision,
+            links[-1]["evidence"] = evidence_by_head_run.get((head.task_head_id, run.run_id), [])
+    candidates = [
+        {"task_head_id": head.task_head_id, "title": revision.canonical_title, "project_id": head.project_id}
+        for head, revision in db.execute(select(WorkTaskHead, WorkTaskRevision).join(WorkTaskRevision,
             WorkTaskRevision.task_revision_id == WorkTaskHead.current_task_revision_id).where(
             WorkTaskHead.space_id == actor.space_id, WorkTaskHead.project_id.in_(project_ids),
-            WorkTaskHead.lifecycle_state == "active").order_by(WorkTaskHead.updated_at.desc()).limit(100)):
-        require_project_access(db, actor, head.project_id, "project.read")
-        candidates.append({"task_head_id": head.task_head_id, "title": revision.canonical_title, "project_id": head.project_id})
+            WorkTaskHead.lifecycle_state == "active").order_by(WorkTaskHead.updated_at.desc()).limit(100))
+    ]
     attention = [{"task_head_id": signal.task_head_id, "reason": signal.note} for signal in db.scalars(select(OrganizationSignal).where(
         OrganizationSignal.space_id == actor.space_id, OrganizationSignal.objective_id == identifier,
-        OrganizationSignal.state == "attention", OrganizationSignal.task_head_id.in_([link["task_head_id"] for link in links])).limit(100))]
+        OrganizationSignal.state == "attention", OrganizationSignal.task_head_id.in_([link["task_head_id"] for link in links])).limit(100))] if links else []
     decision_query = select(OrganizationDecision).where(OrganizationDecision.space_id == actor.space_id,
         OrganizationDecision.objective_id == identifier).order_by(OrganizationDecision.created_at.desc(), OrganizationDecision.id.desc())
     replaced_by = replaced_decision_map(db, actor.space_id, identifier)

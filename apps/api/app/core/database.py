@@ -28,6 +28,9 @@ def create_db_engine(database_url: str) -> Engine:
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=30000")
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            cursor.execute("PRAGMA cache_size=-32000")
+            cursor.execute("PRAGMA mmap_size=268435456")
             cursor.close()
 
         return engine
@@ -238,6 +241,28 @@ def _ensure_compatible_indexes(engine: Engine) -> None:
         "jobs": [
             ("CREATE INDEX IF NOT EXISTS ix_jobs_space_created_at ON jobs (space_id, created_at DESC)", {"space_id", "created_at"}),
             ("CREATE INDEX IF NOT EXISTS ix_jobs_space_target_updated_at ON jobs (space_id, target_session_id, updated_at DESC)", {"space_id", "target_session_id", "updated_at"}),
+            ("CREATE INDEX IF NOT EXISTS ix_jobs_space_status_claimed_at ON jobs (space_id, status, claimed_at)", {"space_id", "status", "claimed_at"}),
+            ("CREATE INDEX IF NOT EXISTS ix_jobs_space_worker_created ON jobs (space_id, worker_id, created_at DESC)", {"space_id", "worker_id", "created_at"}),
+        ],
+        "agent_sessions": [
+            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_archived_activity ON agent_sessions (space_id, archived_at, last_activity_at DESC)", {"space_id", "archived_at", "last_activity_at"}),
+            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_updated_session ON agent_sessions (space_id, updated_at ASC, session_id ASC)", {"space_id", "updated_at", "session_id"}),
+        ],
+        "agent_permissions": [
+            ("CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_session_status ON agent_permissions (space_id, session_id, status)", {"space_id", "session_id", "status"}),
+            ("CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_resolved_created ON agent_permissions (space_id, resolved_at, created_at, permission_id)", {"space_id", "resolved_at", "created_at", "permission_id"}),
+        ],
+        "organization_assignments": [
+            ("CREATE INDEX IF NOT EXISTS ix_org_assignments_space_resp_state ON organization_assignments (space_id, responsibility_id, state)", {"space_id", "responsibility_id", "state"}),
+        ],
+        "organization_decisions": [
+            ("CREATE INDEX IF NOT EXISTS ix_org_decisions_space_obj_kind_created ON organization_decisions (space_id, objective_id, kind, created_at DESC)", {"space_id", "objective_id", "kind", "created_at"}),
+        ],
+        "organization_work_links": [
+            ("CREATE INDEX IF NOT EXISTS ix_org_work_links_space_obj_created ON organization_work_links (space_id, objective_id, created_at ASC)", {"space_id", "objective_id", "created_at"}),
+        ],
+        "organization_signals": [
+            ("CREATE INDEX IF NOT EXISTS ix_org_signals_space_obj_state ON organization_signals (space_id, objective_id, state)", {"space_id", "objective_id", "state"}),
         ],
         "agent_timeline": [
             ("CREATE INDEX IF NOT EXISTS ix_agent_timeline_space_session_created_seq ON agent_timeline (space_id, session_id, created_at DESC, seq DESC)", {"space_id", "session_id", "created_at", "seq"}),

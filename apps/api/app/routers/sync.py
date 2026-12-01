@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from app.core.resource_access import filter_jobs_query, filter_schedules_query, require_session_access, visible_session_ids, visible_worker_ids
+from app.core.resource_access import (
+    _ListingAccessSnapshot,
+    filter_jobs_query,
+    filter_schedules_query,
+    require_session_access,
+    visible_session_ids,
+    visible_worker_ids,
+)
 
 import hashlib
 from datetime import datetime, timezone
@@ -30,6 +37,14 @@ SESSION_SYNC_LOAD_ONLY = (
     AgentSession.mode,
     AgentSession.runtime_session_ref,
     AgentSession.status,
+    AgentSession.execution_status,
+    AgentSession.execution_status_source,
+    AgentSession.execution_status_seq,
+    AgentSession.execution_status_observed_at,
+    AgentSession.attention_status,
+    AgentSession.attention_reason,
+    AgentSession.attention_revision,
+    AgentSession.attention_changed_at,
     AgentSession.title,
     AgentSession.display_title,
     AgentSession.custom_title,
@@ -175,7 +190,7 @@ def _timeline_rows(db: DbSession, space_id: str | None, session_id: str | None) 
             AgentTimeline.item_type,
             AgentTimeline.role,
             AgentTimeline.status,
-            AgentTimeline.text,
+            func.length(AgentTimeline.text),
             AgentTimeline.created_at,
             AgentTimeline.updated_at,
         )
@@ -183,6 +198,20 @@ def _timeline_rows(db: DbSession, space_id: str | None, session_id: str | None) 
         .order_by(AgentTimeline.seq.asc())
         .all()
     )
+
+
+def _timeline_summary_digest(db: DbSession, space_id: str | None, session_id: str) -> str:
+    row = (
+        db.query(
+            func.count(AgentTimeline.id),
+            func.max(AgentTimeline.seq),
+            func.max(AgentTimeline.updated_at),
+            func.coalesce(func.sum(func.length(AgentTimeline.text)), 0),
+        )
+        .filter(AgentTimeline.space_id == space_id, AgentTimeline.session_id == session_id)
+        .one()
+    )
+    return _digest_rows([(session_id, row[0] or 0, row[1] or 0, row[2], row[3] or 0)])
 
 
 def _cursor_datetime(value: datetime | None) -> datetime:
@@ -429,11 +458,12 @@ def get_sync_status(
     selected_session_id: str | None = Query(default=None),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> SyncStatusOut:
-    session_ids = set(visible_session_ids(db, actor))
-    worker_ids = set(visible_worker_ids(db, actor))
-    job_ids = {row[0] for row in filter_jobs_query(db, actor, db.query(Job.job_id))}
+    snapshot = _ListingAccessSnapshot(db, actor, "worker.read")
+    session_ids = set(visible_session_ids(db, actor, _snapshot=snapshot))
+    worker_ids = set(snapshot.visible_worker_ids("worker.read"))
+    job_ids = {row[0] for row in filter_jobs_query(db, actor, db.query(Job.job_id), _session_ids=session_ids, _snapshot=snapshot)}
     schedule_ids = {row[0] for row in filter_schedules_query(db, actor, db.query(Schedule.schedule_id))}
-    if selected_session_id:
+    if selected_session_id and selected_session_id not in session_ids:
         require_session_access(db, actor, selected_session_id)
     session_rows = [row for row in _session_rows(db, actor.space_id, archived) if row[0] in session_ids]
     worker_rows = [row for row in _worker_rows(db, actor.space_id) if row[0] in worker_ids]
@@ -509,14 +539,7 @@ def get_session_sync(
     limit: int = Query(default=200, ge=1, le=1000),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> SessionSyncOut:
-    session = (
-        db.query(AgentSession)
-        .filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id)
-        .one_or_none()
-    )
-    if session is None:
-        raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    require_session_access(db, actor, session_id)
+    session = require_session_access(db, actor, session_id)
     legacy_updated_since = session.last_activity_at or session.updated_at
     timeline_rows = _timeline_delta_query(
         db,
@@ -546,7 +569,15 @@ def get_session_sync(
     has_more = len(timeline_rows) > limit
     page_rows = timeline_rows[:limit]
     job_rows = (
-        filter_jobs_query(db, actor, db.query(Job))
+        filter_jobs_query(
+            db,
+            actor,
+            db.query(Job),
+            _session_ids={session_id},
+            target_session_id=session_id,
+            limit=20,
+            order_by=(Job.updated_at.desc(), Job.created_at.desc()),
+        )
         .filter(Job.space_id == actor.space_id, Job.target_session_id == session_id)
         .order_by(Job.updated_at.desc(), Job.created_at.desc())
         .limit(20)
@@ -566,6 +597,7 @@ def get_session_sync(
         next_after_seq=next_after_seq,
         next_after_cursor=next_after_cursor,
         has_more=has_more,
+        timeline_digest=_timeline_summary_digest(db, actor.space_id, session_id),
     )
 
 

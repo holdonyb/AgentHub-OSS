@@ -43,15 +43,7 @@ def get_session_timeline(
     before_created_at: datetime | None = None,
     before_seq: int | None = None,
 ):
-    require_session_access(db, actor, session_id)
-    from app.privacy_deletion import guard_session_content
-    guard_session_content(db, actor.space_id, session_id, lock=True)
-    session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
-    if session is None:
-        raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    plan_exit_permission, expired_permissions = ensure_missing_codex_plan_exit_permission_from_session_timeline(db, session)
-    if plan_exit_permission is not None or expired_permissions:
-        db.commit()
+    session = require_session_access(db, actor, session_id)
     query = db.query(AgentTimeline).filter(AgentTimeline.space_id == actor.space_id, AgentTimeline.session_id == session_id)
     cursor_created_at = _normalize_cursor_datetime(before_created_at)
     if cursor_created_at is not None:
@@ -70,6 +62,13 @@ def get_session_timeline(
     rows = query.order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc()).limit(page_size + 1).all()
     has_more = len(rows) > page_size
     page_rows = rows[:page_size]
+    if session.backend == "codex" and session.archived_at is None:
+        reconcile_rows = page_rows if (cursor_created_at is None and before is None) else None
+        plan_exit_permission, expired_permissions = ensure_missing_codex_plan_exit_permission_from_session_timeline(
+            db, session, rows=reconcile_rows
+        )
+        if plan_exit_permission is not None or expired_permissions:
+            db.commit()
     ordered_rows = list(reversed(page_rows))
     next_after_seq = max((item.seq for item in ordered_rows), default=0)
     next_after_cursor = ""

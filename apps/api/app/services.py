@@ -717,15 +717,19 @@ def ensure_missing_codex_plan_exit_permission_from_session_timeline(
     *,
     source_type: str = "timeline_open",
     limit: int = 300,
+    rows: list[AgentTimeline] | None = None,
 ) -> tuple[AgentPermission | None, int]:
-    rows = (
-        db.query(AgentTimeline)
-        .filter(AgentTimeline.space_id == session.space_id)
-        .filter(AgentTimeline.session_id == session.session_id)
-        .order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc())
-        .limit(max(1, min(limit, 500)))
-        .all()
-    )
+    if session.backend != "codex" or session.archived_at is not None:
+        return None, 0
+    if rows is None:
+        rows = (
+            db.query(AgentTimeline)
+            .filter(AgentTimeline.space_id == session.space_id)
+            .filter(AgentTimeline.session_id == session.session_id)
+            .order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc())
+            .limit(max(1, min(limit, 500)))
+            .all()
+        )
     latest = _latest_live_codex_plan_item(session, rows)
     if latest is None:
         expired = expire_pending_plan_exit_permissions_no_longer_waiting_on_timeline(db, session, rows)

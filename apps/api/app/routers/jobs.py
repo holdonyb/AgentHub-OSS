@@ -114,7 +114,13 @@ def create_job(payload: JobCreateIn, db: DbSession, actor: Actor = Depends(requi
 
 
 @router.get("/api/jobs")
-def list_jobs(request: Request, db: DbSession, actor: Actor = Depends(require_min_role("viewer")), limit: int = 120):
+def list_jobs(
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+    limit: int = 120,
+    session_id: str | None = None,
+):
     if prune_expired_file_job_bodies(
         db,
         ttl_seconds=request.app.state.settings.legacy_file_job_body_ttl_seconds,
@@ -125,7 +131,14 @@ def list_jobs(request: Request, db: DbSession, actor: Actor = Depends(require_mi
         db.commit()
     bounded_limit = max(1, min(limit, 500))
     jobs = (
-        filter_jobs_query(db, actor, db.query(Job))
+        filter_jobs_query(
+            db,
+            actor,
+            db.query(Job),
+            target_session_id=session_id,
+            limit=bounded_limit,
+            order_by=(Job.created_at.desc(),),
+        )
         .options(load_only(*JOB_LIST_LOAD_ONLY))
         .filter(Job.space_id == actor.space_id)
         .order_by(Job.created_at.desc())

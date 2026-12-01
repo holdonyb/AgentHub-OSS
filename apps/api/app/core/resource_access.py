@@ -271,27 +271,157 @@ def visible_project_ids(db: Session, actor: Actor, action: str = "project.read")
         ProjectGrant.space_id == actor.space_id, ProjectGrant.user_id == actor.actor_id)) if _capable(g, action)]
 
 
-def filter_sessions_query(db: Session, actor: Actor, query, action: str = "session.read"):
-    from app.privacy_deletion_models import SessionPrivacyTombstone
-    worker_ids = visible_worker_ids(db, actor, action)
-    ids = []
-    # Historical sessions often share one root. Reuse a decision only within
-    # this listing; later requests and every execution still recheck live grants.
-    root_access: dict[tuple[str, str], bool] = {}
-    for session_id, worker_id, root in db.execute(select(AgentSession.session_id,
-            AgentSession.worker_id, AgentSession.workspace_root).where(
-                AgentSession.space_id == actor.space_id, AgentSession.worker_id.in_(worker_ids),
-                ~AgentSession.session_id.in_(select(SessionPrivacyTombstone.session_id).where(
-                    SessionPrivacyTombstone.space_id == actor.space_id)))):
-        key = (worker_id, root)
-        if key not in root_access:
+class _ListingAccessSnapshot:
+    """Request-local authorization snapshot for read listings (4 batched SQL queries).
+
+    Never shared across requests or used for mutations. Preserves live membership,
+    worker/project grant expiry, inference-only capability isolation, and inactive
+    workspace-binding root protection identically to per-row checks.
+    """
+
+    def __init__(self, db: Session, actor: Actor, base_action: str = "worker.read"):
+        self.db = db
+        self.actor = actor
+        self.space_id = str(actor.space_id)
+        _member(db, actor, base_action)
+        self._checked_actions: set[str] = {base_action}
+        self._workers: dict[str, tuple[Worker, WorkerGrant]] = {}
+        for grant, worker in db.execute(
+            select(WorkerGrant, Worker)
+            .join(Worker, and_(Worker.space_id == WorkerGrant.space_id, Worker.worker_id == WorkerGrant.worker_id))
+            .where(WorkerGrant.space_id == actor.space_id, WorkerGrant.user_id == actor.actor_id)
+        ):
+            self._workers[worker.worker_id] = (worker, grant)
+        self._projects: dict[str, tuple[WorkProject, ProjectGrant]] = {}
+        for grant, project in db.execute(
+            select(ProjectGrant, WorkProject)
+            .join(WorkProject, and_(WorkProject.space_id == ProjectGrant.space_id, WorkProject.project_id == ProjectGrant.project_id))
+            .where(ProjectGrant.space_id == actor.space_id, ProjectGrant.user_id == actor.actor_id)
+        ):
+            self._projects[project.project_id] = (project, grant)
+        self._bindings_by_worker: dict[str, list[tuple[str, str]]] = {}
+        if self._workers:
+            for worker_id, project_id, workspace_root in db.execute(
+                select(WorkspaceBinding.worker_id, WorkspaceBinding.project_id, WorkspaceBinding.workspace_root)
+                .where(
+                    WorkspaceBinding.space_id == actor.space_id,
+                    WorkspaceBinding.worker_id.in_(list(self._workers.keys())),
+                )
+            ):
+                self._bindings_by_worker.setdefault(worker_id, []).append((project_id, workspace_root))
+        self._root_cache: dict[tuple[str, str, str | None], bool] = {}
+
+    def _ensure_action_role(self, action: str) -> None:
+        if action not in self._checked_actions:
+            _member(self.db, self.actor, action)
+            self._checked_actions.add(action)
+
+    def visible_worker_ids(self, action: str = "worker.read") -> list[str]:
+        self._ensure_action_role(action)
+        visible: list[str] = []
+        for worker_id, (worker, grant) in self._workers.items():
+            is_inf = inference_only_worker(worker)
+            if is_inf and action not in INFERENCE_ONLY_CAPABILITIES:
+                continue
+            if _capable(grant, action, inference_only=is_inf):
+                visible.append(worker_id)
+        return visible
+
+    def project_allowed(self, project_id: str, action: str = "project.read") -> bool:
+        if action not in PROJECT_CAPABILITIES:
+            return False
+        try:
+            self._ensure_action_role(action)
+        except HTTPException:
+            return False
+        entry = self._projects.get(project_id)
+        if entry is None:
+            return False
+        project, grant = entry
+        if not _capable(grant, action):
+            return False
+        if project.archived_at is not None and action not in READ_ACTIONS | {"project.manage"}:
+            return False
+        return True
+
+    def worker_inference_allowed(self, worker_id: str) -> bool:
+        return self.worker_allowed(worker_id, "worker.infer") or self.worker_allowed(worker_id, "worker.execute")
+
+    def worker_allowed(self, worker_id: str, action: str, workspace_root: str | None = None) -> bool:
+        cache_key = (worker_id, action, workspace_root)
+        if cache_key in self._root_cache:
+            return self._root_cache[cache_key]
+        allowed = self._compute_worker_allowed(worker_id, action, workspace_root)
+        self._root_cache[cache_key] = allowed
+        return allowed
+
+    def _compute_worker_allowed(self, worker_id: str, action: str, workspace_root: str | None) -> bool:
+        if action not in WORKER_CAPABILITIES:
+            return False
+        try:
+            self._ensure_action_role(action)
+        except HTTPException:
+            return False
+        entry = self._workers.get(worker_id)
+        if entry is None:
+            return False
+        worker, grant = entry
+        is_inf = inference_only_worker(worker)
+        if is_inf and action not in INFERENCE_ONLY_CAPABILITIES:
+            return False
+        if not _capable(grant, action, inference_only=is_inf):
+            return False
+        if workspace_root:
             try:
-                require_worker_access(db, actor, worker_id, action, root)
-                root_access[key] = True
+                _path_parts(workspace_root)
             except HTTPException:
-                root_access[key] = False
-        if root_access[key]:
+                return False
+            project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
+            if project_action in PROJECT_CAPABILITIES:
+                overlapping: set[str] = set()
+                for project_id, bound_root in self._bindings_by_worker.get(worker_id, ()):
+                    try:
+                        if _contains_root(bound_root, workspace_root) or _contains_root(workspace_root, bound_root):
+                            overlapping.add(project_id)
+                    except HTTPException:
+                        return False
+                for project_id in overlapping:
+                    if not self.project_allowed(project_id, project_action):
+                        return False
+        return True
+
+
+def _authorized_session_ids(
+    db: Session,
+    actor: Actor,
+    action: str = "session.read",
+    *,
+    snapshot: _ListingAccessSnapshot | None = None,
+) -> list[str]:
+    from app.privacy_deletion_models import SessionPrivacyTombstone
+    snap = snapshot or _ListingAccessSnapshot(db, actor, action)
+    worker_ids = snap.visible_worker_ids(action)
+    if not worker_ids:
+        return []
+    ids: list[str] = []
+    for session_id, worker_id, root in db.execute(select(
+        AgentSession.session_id,
+        AgentSession.worker_id,
+        AgentSession.workspace_root,
+    ).where(
+        AgentSession.space_id == actor.space_id,
+        AgentSession.worker_id.in_(worker_ids),
+        ~AgentSession.session_id.in_(select(SessionPrivacyTombstone.session_id).where(
+            SessionPrivacyTombstone.space_id == actor.space_id
+        )),
+    )):
+        if snap.worker_allowed(worker_id, action, root):
             ids.append(session_id)
+    return ids
+
+
+def filter_sessions_query(db: Session, actor: Actor, query, action: str = "session.read"):
+    ids = _authorized_session_ids(db, actor, action)
     return query.filter(AgentSession.space_id == actor.space_id, AgentSession.session_id.in_(ids))
 
 
@@ -303,25 +433,55 @@ def _epoch(grant, action: str) -> dict:
             "action": action, "version": grant.version}
 
 
-def visible_session_ids(db: Session, actor: Actor, action: str = "session.read") -> list[str]:
-    return [row[0] for row in filter_sessions_query(db, actor, db.query(AgentSession.session_id), action).all()]
+def visible_session_ids(
+    db: Session,
+    actor: Actor,
+    action: str = "session.read",
+    *,
+    _snapshot: _ListingAccessSnapshot | None = None,
+) -> list[str]:
+    return _authorized_session_ids(db, actor, action, snapshot=_snapshot)
 
 
 class _JobListingAccess:
     """Read decisions scoped to one listing, never shared with writes or later requests."""
 
-    def __init__(self, db: Session, actor: Actor, session_ids: set[str] | None = None):
+    def __init__(
+        self,
+        db: Session,
+        actor: Actor,
+        session_ids: set[str] | None = None,
+        *,
+        snapshot: _ListingAccessSnapshot | None = None,
+    ):
         self.db, self.actor = db, actor
+        self.snapshot = snapshot or _ListingAccessSnapshot(db, actor, "worker.read")
         self.sessions = session_ids
         self.decisions: dict[tuple, bool] = {}
+        self.run_projects: dict[str, str | None] = {}
 
     def session(self, session_id: str):
         if self.sessions is None:
-            self.sessions = set(visible_session_ids(self.db, self.actor))
+            self.sessions = set(_authorized_session_ids(self.db, self.actor, "session.read", snapshot=self.snapshot))
         if session_id not in self.sessions:
             _deny(status=404)
 
     def check(self, function, *args):
+        if function is require_worker_access:
+            worker_id, action = args[0], args[1]
+            root = args[2] if len(args) > 2 else None
+            if not self.snapshot.worker_allowed(worker_id, action, root):
+                _deny(status=404)
+            return
+        if function is require_project_access:
+            project_id, action = args[0], args[1]
+            if not self.snapshot.project_allowed(project_id, action):
+                _deny(status=404)
+            return
+        if function is require_worker_inference:
+            if not self.snapshot.worker_inference_allowed(args[0]):
+                _deny(status=404)
+            return
         key = (function, *args)
         if key not in self.decisions:
             try:
@@ -331,6 +491,16 @@ class _JobListingAccess:
                 self.decisions[key] = False
         if not self.decisions[key]:
             _deny(status=404)
+
+    def run_project(self, run_id: str | None) -> str | None:
+        if not run_id:
+            return None
+        if run_id not in self.run_projects:
+            self.run_projects[run_id] = self.db.scalar(select(WorkRun.project_id).where(
+                WorkRun.space_id == self.actor.space_id,
+                WorkRun.run_id == run_id,
+            ))
+        return self.run_projects[run_id]
 
 
 def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = False,
@@ -369,28 +539,58 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
     # metadata permission alone is insufficient to reveal these contents.
     if job.kind.startswith("file_"):
         check(require_worker_access, job.worker_id, "file.write" if write else "file.read", job.workspace_root)
-    execution = loads_json(job.payload_json, {}).get("work_execution")
+    execution = None
+    if job.payload_json and "work_execution" in job.payload_json:
+        execution = loads_json(job.payload_json, {}).get("work_execution")
     if isinstance(execution, dict):
-        run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id,
-                                              WorkRun.run_id == execution.get("run_id")))
-        if run is None:
+        if _listing is not None:
+            project_id = _listing.run_project(execution.get("run_id"))
+        else:
+            run = db.scalar(select(WorkRun).where(WorkRun.space_id == actor.space_id,
+                                                  WorkRun.run_id == execution.get("run_id")))
+            project_id = run.project_id if run is not None else None
+        if project_id is None:
             _deny(status=404)
-        check(require_project_access, run.project_id, "work.dispatch" if write else "project.read")
+        check(require_project_access, project_id, "work.dispatch" if write else "project.read")
 
 
-def filter_jobs_query(db: Session, actor: Actor, query, *, _session_ids: set[str] | None = None):
-    ids = []
-    listing = _JobListingAccess(db, actor, _session_ids)
-    # Historical job results can contain large transcripts. Authorization needs
-    # only target metadata and the execution envelope, in bounded batches.
-    for job in db.scalars(select(Job).where(Job.space_id == actor.space_id,
-        Job.worker_id.in_(visible_worker_ids(db, actor))).options(load_only(
-            Job.space_id, Job.job_id, Job.worker_id, Job.kind, Job.target_session_id,
-            Job.workspace_root, Job.payload_json, Job.created_by, raiseload=True,
-        )).execution_options(yield_per=16)):
+def filter_jobs_query(
+    db: Session,
+    actor: Actor,
+    query,
+    *,
+    _session_ids: set[str] | None = None,
+    _snapshot: _ListingAccessSnapshot | None = None,
+    target_session_id: str | None = None,
+    limit: int | None = None,
+    order_by=None,
+):
+    snap = _snapshot or _ListingAccessSnapshot(db, actor, "worker.read")
+    worker_ids = snap.visible_worker_ids("worker.read")
+    if not worker_ids:
+        return query.filter(Job.space_id == actor.space_id, Job.job_id.in_([]))
+    listing = _JobListingAccess(db, actor, _session_ids, snapshot=snap)
+    stmt = select(Job).where(
+        Job.space_id == actor.space_id,
+        Job.worker_id.in_(worker_ids),
+    )
+    if target_session_id is not None:
+        stmt = stmt.where(Job.target_session_id == target_session_id)
+    if order_by is not None:
+        stmt = stmt.order_by(*order_by)
+    stmt = stmt.options(load_only(
+        Job.space_id, Job.job_id, Job.worker_id, Job.kind, Job.target_session_id,
+        Job.workspace_root, Job.payload_json, Job.created_by, raiseload=True,
+    ))
+    ids: list[str] = []
+    # Stream bounded batches; stop early once `limit` authorized jobs are gathered.
+    batch_size = max(16, min((limit or 64) * 2, 200))
+    for job in db.scalars(stmt.execution_options(yield_per=batch_size)):
         try:
             require_job_access(db, actor, job, _listing=listing)
             ids.append(job.job_id)
+            if limit is not None and len(ids) >= limit:
+                break
         except HTTPException:
             pass
     return query.filter(Job.space_id == actor.space_id, Job.job_id.in_(ids))
@@ -410,13 +610,24 @@ def require_task_access(db: Session, actor: Actor, task: AgentTask, *, write: bo
 
 
 def filter_tasks_query(db: Session, actor: Actor, query):
-    ids = []
-    for task in db.scalars(select(AgentTask).where(AgentTask.space_id == actor.space_id)):
-        try:
-            require_task_access(db, actor, task)
-            ids.append(task.task_id)
-        except HTTPException:
-            pass
+    snap = _ListingAccessSnapshot(db, actor, "worker.read")
+    head_projects = dict(db.execute(
+        select(WorkTaskHead.task_id, WorkTaskHead.project_id).where(WorkTaskHead.space_id == actor.space_id)
+    ).all())
+    ids: list[str] = []
+    for task_id, target_worker_id, workspace_root, created_by in db.execute(
+        select(AgentTask.task_id, AgentTask.target_worker_id, AgentTask.workspace_root, AgentTask.created_by)
+        .where(AgentTask.space_id == actor.space_id)
+    ):
+        project_id = head_projects.get(task_id)
+        if project_id and not snap.project_allowed(project_id, "project.read"):
+            continue
+        if target_worker_id:
+            if not snap.worker_allowed(target_worker_id, "session.read", workspace_root):
+                continue
+        elif project_id is None and created_by != actor.actor_id:
+            continue
+        ids.append(task_id)
     return query.filter(AgentTask.space_id == actor.space_id, AgentTask.task_id.in_(ids))
 
 
@@ -844,12 +1055,18 @@ def visible_organization_source_ids(
     actor: Actor,
     *,
     organization_enabled: bool | None = None,
+    _snapshot: _ListingAccessSnapshot | None = None,
 ) -> tuple[list[str], list[str]]:
     enabled = get_settings().organization_enabled if organization_enabled is None else organization_enabled
     if not enabled or not actor.space_id:
         return [], []
     from app.organization_models import OrganizationObjective, OrganizationResponsibility
-    allowed_projects = set(visible_project_ids(db, actor))
+    if _snapshot is not None:
+        allowed_projects = {
+            pid for pid in _snapshot._projects if _snapshot.project_allowed(pid, "project.read")
+        }
+    else:
+        allowed_projects = set(visible_project_ids(db, actor))
     if not allowed_projects:
         return [], []
     objectives = [

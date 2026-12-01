@@ -6,6 +6,7 @@ from sqlalchemy import and_, or_
 from app.core.deps import Actor, DbSession, require_space_user
 from app.core.notifications import notification_out
 from app.core.resource_access import (
+    _ListingAccessSnapshot,
     notification_access_allowed,
     visible_organization_source_ids,
     visible_session_ids,
@@ -18,9 +19,12 @@ router = APIRouter(tags=["notifications"])
 
 
 def _visible_notifications_filter(db: DbSession, actor: Actor, *, organization_enabled: bool):
-    conditions = [NotificationRecord.session_id.in_(visible_session_ids(db, actor))]
+    snapshot = _ListingAccessSnapshot(db, actor, "session.read")
+    conditions = [NotificationRecord.session_id.in_(visible_session_ids(db, actor, _snapshot=snapshot))]
     if organization_enabled:
-        objectives, responsibilities = visible_organization_source_ids(db, actor, organization_enabled=True)
+        objectives, responsibilities = visible_organization_source_ids(
+            db, actor, organization_enabled=True, _snapshot=snapshot
+        )
         if objectives:
             conditions.append(
                 and_(
