@@ -61,6 +61,33 @@ REQUIRED_ROOT_WORKSPACE_JOB_KINDS = frozenset(
         "workspace_snapshot_apply",
     }
 )
+WORKER_SYSTEM_CAPABILITY_KEYS = frozenset(
+    {
+        "psmux",
+        "tmux",
+        "file_transfer_v2",
+        "workspace_snapshot_v1",
+        "assistant_inference_v1",
+        "assistant_inference_only_v1",
+        "work_execution_workspace_controls_v1",
+        "work_execution_cancellation_v1",
+        "work_execution_lease_watchdog_v1",
+        "work_execution_preparation_v1",
+        "work_execution_process_containment_v1",
+        "remote_assist_v1",
+        "remote_desktop_v1",
+        "remote_uac_bridge_v1",
+        "runtime_events_v1",
+    }
+)
+
+
+def reachable_backends_from_capabilities(capabilities: dict[str, Any]) -> list[str]:
+    return [
+        name
+        for name, available in capabilities.items()
+        if bool(available) and name not in WORKER_SYSTEM_CAPABILITY_KEYS
+    ]
 
 
 def _preparation_rejection_was_recorded(job: dict[str, Any], error: Exception) -> bool:
@@ -525,7 +552,7 @@ class WorkerRuntime:
         if self.inference_only_backend:
             capabilities = {self.inference_only_backend: bool(capabilities.get(self.inference_only_backend))}
         workspace_roots = [normalize_workspace_root(str(root)) for root in self.workspace_roots]
-        reachable_backends = [name for name, available in capabilities.items() if available]
+        reachable_backends = reachable_backends_from_capabilities(capabilities)
         advertised_capabilities = dict(capabilities)
         advertised_capabilities["assistant_inference_v1"] = True
         if self.inference_only_backend:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 Role = Literal["owner", "admin", "operator", "viewer"]
@@ -380,7 +380,7 @@ class RuntimePreviousIn(RuntimeStrictModel):
 class RuntimeOpenIn(RuntimeStrictModel):
     worker_id: str = Field(min_length=1, max_length=160)
     producer_epoch: str = Field(min_length=36, max_length=36)
-    provider: str = Field(min_length=1, max_length=32)
+    provider: str = Field(min_length=1, max_length=64)
     provider_scope_ref: str = Field(min_length=1, max_length=180)
     provider_conversation_ref: str = Field(min_length=1, max_length=320)
     provider_runtime_ref: str | None = Field(default=None, min_length=1, max_length=320)
@@ -649,6 +649,9 @@ class SessionCreateIn(BaseModel):
     mode: str = "handoff_required"
     runtime_session_ref: str
     status: str = "ready"
+    session_role: Literal["primary", "subagent"] = "primary"
+    parent_session_id: str | None = Field(default=None, max_length=180)
+    subagent_role: str | None = Field(default=None, max_length=64)
     title: str = ""
     display_title: str = ""
     custom_title: str | None = None
@@ -662,6 +665,18 @@ class SessionCreateIn(BaseModel):
     runtime_metadata: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _validate_parent_not_self(self) -> "SessionCreateIn":
+        if self.parent_session_id is not None:
+            cleaned = self.parent_session_id.strip()
+            self.parent_session_id = cleaned or None
+        if self.subagent_role is not None:
+            cleaned_role = self.subagent_role.strip()
+            self.subagent_role = cleaned_role or None
+        if self.parent_session_id is not None and self.parent_session_id == self.session_id.strip():
+            raise ValueError("parent_session_id cannot equal session_id")
+        return self
+
 
 class SessionOut(BaseModel):
     space_id: str | None
@@ -674,6 +689,9 @@ class SessionOut(BaseModel):
     mode: str
     runtime_session_ref: str
     status: str
+    session_role: Literal["primary", "subagent"] = "primary"
+    parent_session_id: str | None = Field(default=None, max_length=180)
+    subagent_role: str | None = Field(default=None, max_length=64)
     execution_status: str
     execution_status_source: str
     execution_status_seq: int
@@ -685,7 +703,7 @@ class SessionOut(BaseModel):
     title: str
     display_title: str
     custom_title: str | None
-    heuristic_title: str
+    heuristic_title: str | None = ""
     llm_title: str | None
     activity_summary: str
     last_message: str
@@ -696,6 +714,12 @@ class SessionOut(BaseModel):
     metadata: dict[str, Any]
     archived_at: datetime | None
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def _validate_parent_not_self(self) -> "SessionOut":
+        if self.parent_session_id is not None and self.parent_session_id == self.session_id:
+            raise ValueError("parent_session_id cannot equal session_id")
+        return self
 
 
 class AgentTimelineItemIn(BaseModel):
@@ -783,7 +807,9 @@ class SessionControlsIn(BaseModel):
     interaction_bridge: str | None = None
     yolo: bool | None = None
     thinking: bool | None = None
+    effort: str | None = Field(default=None, max_length=32)
     agent: str | None = None
+    adapter_options: dict[str, str | bool | int] | None = None
     extra_workspace_dirs: list[str] | None = None
     secret_refs: list[str] | None = None
     secret_environment: str | None = None
@@ -803,18 +829,28 @@ class SessionAttachmentIn(BaseModel):
 class SessionInputIn(BaseModel):
     prompt: str = ""
     reply_mode: Literal["direct", "plan"] = "direct"
+    allow_subagent_override: bool = False
     attachments: list[SessionAttachmentIn] = Field(default_factory=list)
 
 
 class SessionStartIn(BaseModel):
-    worker_id: str = Field(min_length=1, max_length=160)
+    worker_id: str = Field(default="", max_length=160)
     backend: str = Field(min_length=1, max_length=64)
-    workspace_root: str = Field(min_length=1)
+    workspace_root: str = Field(default="")
     project_name: str | None = Field(default=None, max_length=240)
     namespace: str = Field(default="default", max_length=120)
     prompt: str = Field(min_length=1)
     title: str | None = Field(default=None, max_length=160)
     controls: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_worker_fields(self) -> "SessionStartIn":
+        if not self.backend.strip().lower().startswith("open:"):
+            if not self.worker_id.strip():
+                raise ValueError("worker_id is required")
+            if not self.workspace_root.strip():
+                raise ValueError("workspace_root is required")
+        return self
 
 
 TaskStatus = Literal[
@@ -1248,6 +1284,8 @@ class JobOut(BaseModel):
     job_id: str
     kind: str
     target_session_id: str | None
+    session_role: str | None = None
+    subagent_role: str | None = None
     worker_id: str | None
     backend: str | None
     workspace_root: str | None

@@ -3,7 +3,7 @@ from hashlib import sha256
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, update
 
 from app import assistant_service as assistant
@@ -15,7 +15,7 @@ from app.core.privacy_controls import model_context_allowed
 from app.core.resource_access import _epoch, require_job_access, require_project_access, require_session_access, require_worker_access
 from app.models import AgentSession, FileRef, Job, Worker, WorkspaceBinding, WorkCheckpoint, WorkExecutionLink, WorkMutationReceipt, WorkRun, WorkStep, WorkTaskHead, WorkTaskRevision
 from app.routers import sessions
-from app.services import job_out
+from app.services import BACKEND_SLUG_RE, NON_BACKEND_CAPABILITY_KEYS, job_out, reachable_agent_backends
 
 router = APIRouter(prefix="/api/sessions", tags=["session-handoff"])
 
@@ -24,9 +24,17 @@ class HandoffIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     context_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    backend: Literal["codex", "claude"]
+    backend: str = Field(min_length=1, max_length=64)
     mode: Literal["continue", "review"] = "continue"
     prompt: str = Field(min_length=1, max_length=8000)
+
+    @field_validator("backend")
+    @classmethod
+    def _validate_backend(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not BACKEND_SLUG_RE.fullmatch(normalized) or normalized in NON_BACKEND_CAPABILITY_KEYS:
+            raise ValueError("Invalid backend identifier")
+        return normalized
 
 
 def source_guard(db, actor, session):
@@ -115,7 +123,7 @@ def preview(session_id: str, response: Response, db: DbSession, actor: Actor = D
     context, _ = build_context(db, actor, session)
     worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == session.worker_id))
     return {"context": context, "context_sha256": sha256(dumps_json(context).encode()).hexdigest(),
-        "backends": [backend for backend in loads_json(worker.reachable_backends_json, []) if backend in {"codex", "claude"}]}
+        "backends": reachable_agent_backends(loads_json(worker.reachable_backends_json, [])) if worker else []}
 
 
 @router.post("/{session_id}/handoff")
@@ -124,6 +132,7 @@ def handoff(session_id: str, payload: HandoffIn, response: Response, db: DbSessi
     if not payload.prompt.strip():
         assistant.fail("HANDOFF_PROMPT_REQUIRED", "请填写接续或审查的要求。", 422)
     session = require_session_access(db, actor, session_id, "session.input")
+    sessions._reject_subagent_direct_mutation(session)
     require_worker_access(db, actor, session.worker_id, "worker.execute", session.workspace_root)
     # Serialize duplicate commits on the existing source, without editing it.
     db.execute(update(AgentSession).where(AgentSession.id == session.id).values(updated_at=AgentSession.updated_at))
@@ -153,7 +162,13 @@ def handoff(session_id: str, payload: HandoffIn, response: Response, db: DbSessi
     sessions._reject_unsupported_virtual_session(session, action="fork")
     controls = sessions._normalize_controls({}, backend=payload.backend)
     if payload.mode == "review":
-        controls.update({"yolo": False, **({"sandbox_mode": "read-only"} if payload.backend == "codex" else {"permission_mode": "plan"})})
+        base_backend = payload.backend.split(":", 1)[0]
+        if base_backend == "codex":
+            controls.update({"yolo": False, "sandbox_mode": "read-only"})
+        elif base_backend == "opencode":
+            controls.update({"yolo": False, "agent": "plan"})
+        else:
+            controls.update({"yolo": False, "permission_mode": "plan"})
     job = sessions._create_worker_job(db=db, actor=actor, kind="session_fork", target_session_id=session_id,
         worker_id=session.worker_id, backend=payload.backend, workspace_root=session.workspace_root, namespace=session.namespace,
         payload={"prompt": payload.prompt.strip(), "title": context["title"][:130] + (" · 审查" if payload.mode == "review" else " · 接续"),

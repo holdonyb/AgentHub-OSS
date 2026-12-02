@@ -26,7 +26,7 @@ from agenthub_worker.client import AgentHubClient
 from agenthub_worker.codex_maintenance import promote_exec_sessions_for_desktop
 from agenthub_worker.discovery import mark_session_publications, rebuild_recent_session_index
 from agenthub_worker.paths import default_agent_session_roots
-from agenthub_worker.runtime import WorkerRuntime, run_forever
+from agenthub_worker.runtime import WorkerRuntime, reachable_backends_from_capabilities, run_forever
 from agenthub_windows_worker.discovery import discover_capabilities, discover_sessions
 
 
@@ -214,7 +214,7 @@ def main() -> None:
         raise SystemExit(_run_maintenance(args))
     workspace_roots = _workspace_roots(args.workspace_roots)
     capabilities = discover_capabilities()
-    reachable_backends = [name for name, available in capabilities.items() if available]
+    reachable_backends = reachable_backends_from_capabilities(capabilities)
     worker_token_path_arg = args.worker_token_path if _argv_has_flag("--worker-token-path") else None
     token_path = _worker_token_path(args.worker_id, worker_token_path_arg)
     if token_path.parent.is_dir():

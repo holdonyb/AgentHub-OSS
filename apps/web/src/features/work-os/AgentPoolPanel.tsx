@@ -4,6 +4,7 @@ import { AgentHubApiError } from '@agenthub/client-core';
 import type { AgentAuthorityCeiling, AgentGrantV1, AgentProfileStatus, AgentProfileV1,
   OrchestrationAgentProvider, OrchestrationAgentRole } from '@agenthub/protocol';
 import { pickLocale, type LocaleCode } from '../../i18n';
+import { backendLabel, CANONICAL_BACKEND_ORDER, NON_BACKEND_CAPABILITY_KEYS } from '../../backends';
 import { useAgentPool, type AgentPoolState } from './useAgentPool';
 import './agent-pool.css';
 
@@ -19,7 +20,8 @@ export interface AgentPoolPanelProps {
   onOpenEnvironments?: () => void;
 }
 const roles: OrchestrationAgentRole[] = ['planner', 'implementer', 'verifier', 'reviewer'];
-const providers: OrchestrationAgentProvider[] = ['codex', 'claude', 'opencode'];
+const providers: OrchestrationAgentProvider[] = [...CANONICAL_BACKEND_ORDER];
+const CUSTOM_PROVIDER_VALUE = '__custom__';
 const statuses: AgentProfileStatus[] = ['ready', 'paused', 'offline', 'disabled'];
 type Translate = (cn: string, en: string, tw: string) => string;
 const splitValues = (text: string) => [...new Set(text.split(/[,，\n]/).map((value) => value.trim()).filter(Boolean))];
@@ -53,7 +55,8 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
 }) {
   const [name, setName] = useState('');
   const [ownerType, setOwnerType] = useState<'space' | 'user'>('user');
-  const [provider, setProvider] = useState<OrchestrationAgentProvider>('codex');
+  const [providerChoice, setProviderChoice] = useState<string>('codex');
+  const [customProvider, setCustomProvider] = useState('');
   const [workers, setWorkers] = useState('');
   const [capabilities, setCapabilities] = useState('code');
   const [selectedRoles, setSelectedRoles] = useState<OrchestrationAgentRole[]>(['implementer']);
@@ -63,10 +66,14 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (locked) return;
+    const resolvedProvider = (providerChoice === CUSTOM_PROVIDER_VALUE ? customProvider : providerChoice).trim().toLowerCase();
     const workerIds = splitValues(workers);
     const capabilityList = splitValues(capabilities);
-    if (!name.trim() || !capabilityList.length || !selectedRoles.length || !workerIds.length) {
-      setValidation(t('请填写名称、机器、能力和至少一个角色。', 'Add a name, Worker, capability and at least one role.', '請填寫名稱、機器、能力和至少一個角色。')); return;
+    if (!name.trim() || !resolvedProvider || !capabilityList.length || !selectedRoles.length || !workerIds.length) {
+      setValidation(t('请填写名称、运行工具、机器、能力和至少一个角色。', 'Add a name, runtime provider, Worker, capability and at least one role.', '請填寫名稱、執行工具、機器、能力和至少一個角色。')); return;
+    }
+    if (!/^[a-z0-9][a-z0-9._:-]{0,63}$/i.test(resolvedProvider) || NON_BACKEND_CAPABILITY_KEYS.has(resolvedProvider)) {
+      setValidation(t('请输入有效的运行工具标识（例如 claude:zai 或 open:my-bot）。', 'Enter a valid runtime provider ID (e.g. claude:zai or open:my-bot).', '請輸入有效的執行工具識別碼（例如 claude:zai 或 open:my-bot）。')); return;
     }
     if (bytes(name.trim()) > 240 || workerIds.length > 256 || workerIds.some((item) => bytes(item) > 160)
       || capabilityList.length > 128 || capabilityList.some((item) => bytes(item) > 120)
@@ -76,7 +83,7 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
     }
     setValidation('');
     try {
-      await pool.createProfile({ displayName: name, ownerType: canManageTeam ? ownerType : 'user', provider,
+      await pool.createProfile({ displayName: name, ownerType: canManageTeam ? ownerType : 'user', provider: resolvedProvider,
         workerIds, capabilities: capabilityList, allowedRoles: selectedRoles,
         maxConcurrency: Number(concurrency), costPriority: Number(priority) });
       onDone();
@@ -91,9 +98,13 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
         <option value="user">{t('我的个人 Agent', 'My personal Agent', '我的個人 Agent')}</option>
         {canManageTeam ? <option value="space">{t('团队 Agent', 'Team Agent', '團隊 Agent')}</option> : null}
       </select></label>
-      <label>{t('运行工具', 'Runtime provider', '執行工具')}<select value={provider} onChange={(event) => setProvider(event.target.value as OrchestrationAgentProvider)}>
-        {providers.map((item) => <option key={item} value={item}>{item === 'claude' ? 'Claude Code' : item === 'codex' ? 'Codex' : 'OpenCode'}</option>)}
+      <label>{t('运行工具', 'Runtime provider', '執行工具')}<select value={providerChoice} onChange={(event) => setProviderChoice(event.target.value)}>
+        {providers.map((item) => <option key={item} value={item}>{backendLabel(item)}</option>)}
+        <option value={CUSTOM_PROVIDER_VALUE}>{t('自定义 / 开放连接器…', 'Custom / Open Connector…', '自訂 / 開放連線器…')}</option>
       </select></label>
+      {providerChoice === CUSTOM_PROVIDER_VALUE ? (
+        <label>{t('自定义后端 ID', 'Custom provider ID', '自訂後端 ID')}<input value={customProvider} maxLength={64} placeholder="claude:zai / open:my-bot" onChange={(event) => setCustomProvider(event.target.value)} /></label>
+      ) : null}
       <label>{t('机器 ID', 'Worker IDs', '機器 ID')}<textarea rows={2} value={workers} onChange={(event) => setWorkers(event.target.value)} placeholder={t('每行一个已连接的机器 ID', 'One connected Worker ID per line', '每行一個已連線的機器 ID')} /></label>
       <label>{t('能力', 'Capabilities', '能力')}<input value={capabilities} onChange={(event) => setCapabilities(event.target.value)} placeholder="code, git" /></label>
       <RoleFields value={selectedRoles} onChange={setSelectedRoles} t={t} />
@@ -188,7 +199,7 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
   return <article className="agent-pool-card" aria-label={profile.display_name}>
     <header><div><span className="agent-pool-owner">{profile.owner_type === 'space' ? t('团队 Agent', 'Team Agent', '團隊 Agent') : t('我的个人 Agent', 'My personal Agent', '我的個人 Agent')}</span>
       <h3><Bot aria-hidden="true" />{profile.display_name}</h3></div><span className={`agent-pool-status is-${profile.status}`}>{statusLabel(profile.status, t)}</span></header>
-    <dl><div><dt>{t('运行工具', 'Runtime', '執行工具')}</dt><dd>{profile.provider === 'claude' ? 'Claude Code' : profile.provider === 'codex' ? 'Codex' : 'OpenCode'}</dd></div>
+    <dl><div><dt>{t('运行工具', 'Runtime', '執行工具')}</dt><dd>{backendLabel(profile.provider)}</dd></div>
       <div><dt>{t('角色', 'Roles', '角色')}</dt><dd>{profile.allowed_roles.map((role) => roleLabel(role, t)).join(' · ')}</dd></div>
       <div><dt>{t('机器', 'Workers', '機器')}</dt><dd>{profile.worker_selector.worker_ids.join(', ') || t('按可达机器选择', 'Any reachable Worker', '依可達機器選擇')}</dd></div>
       <div><dt>{t('能力', 'Capabilities', '能力')}</dt><dd>{profile.capabilities.join(', ')}</dd></div>

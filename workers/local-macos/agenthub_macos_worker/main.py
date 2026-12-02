@@ -26,9 +26,12 @@ from agenthub_worker.client import AgentHubClient
 from agenthub_worker.codex_maintenance import promote_exec_sessions_for_desktop
 from agenthub_worker.discovery import mark_session_publications, rebuild_recent_session_index
 from agenthub_worker.paths import default_agent_session_roots
-from agenthub_worker.runtime import WorkerRuntime, run_forever
-
-AGENT_BACKENDS = ("codex", "claude", "kimi", "opencode")
+from agenthub_worker.runtime import (
+    WORKER_SYSTEM_CAPABILITY_KEYS,
+    WorkerRuntime,
+    reachable_backends_from_capabilities,
+    run_forever,
+)
 
 
 def _normalize_existing_root(value: str | Path, *, label: str) -> Path:
@@ -82,7 +85,7 @@ def _session_roots() -> list[Path]:
 
 
 def _reachable_backends(capabilities: dict[str, bool]) -> list[str]:
-    return [backend for backend in AGENT_BACKENDS if capabilities.get(backend) is True]
+    return reachable_backends_from_capabilities(capabilities)
 
 
 class _MacOSClientProxy:
@@ -99,7 +102,9 @@ class _MacOSClientProxy:
             filtered["reachable_backends"] = _reachable_backends(capabilities)
         else:
             filtered["reachable_backends"] = [
-                backend for backend in filtered.get("reachable_backends", []) if backend in AGENT_BACKENDS
+                backend
+                for backend in filtered.get("reachable_backends", [])
+                if backend not in WORKER_SYSTEM_CAPABILITY_KEYS
             ]
         return self._client.heartbeat(filtered)
 

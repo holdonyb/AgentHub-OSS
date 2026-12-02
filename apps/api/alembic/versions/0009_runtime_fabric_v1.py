@@ -256,6 +256,19 @@ EXPECTED_SHAPE_DIGESTS: dict[str, dict[str, str]] = {
     },
 }
 
+SUCCESSOR_SHAPE_DIGESTS: dict[str, dict[str, frozenset[str]]] = {
+    "sqlite": {
+        "runtime_conversations": frozenset(
+            {"40e221015fa7779ad89c5decbec5264dda1ab6f496ce86e84a04a12e74c3f9a4"}
+        ),
+    },
+    "postgresql": {
+        "runtime_conversations": frozenset(
+            {"8ea8d18ca181bfc8c5b2ac114bcbd8851b5d9766b897f55f4685ce4874ffef3c"}
+        ),
+    },
+}
+
 
 def _normalized_sql(value: object | None) -> str | None:
     if value is None:
@@ -369,7 +382,11 @@ def _compatibility_bootstrap_already_created_schema() -> bool:
             raise RuntimeError(
                 f"Runtime Fabric schema adoption is unsupported for {dialect_name}"
             )
-        if _shape_digest(_schema_shape(inspector, table_name)) != expected_digest:
+        allowed_digests = {
+            expected_digest,
+            *SUCCESSOR_SHAPE_DIGESTS.get(dialect_name, {}).get(table_name, ()),
+        }
+        if _shape_digest(_schema_shape(inspector, table_name)) not in allowed_digests:
             raise RuntimeError(
                 f"incompatible Runtime Fabric schema shape for {table_name}"
             )

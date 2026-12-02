@@ -20,6 +20,7 @@ from app.core.resource_access import (
     revalidate_job_authorization,
 )
 from app.models import Job, Worker, utcnow
+from app.services import BACKEND_SLUG_RE, NON_BACKEND_CAPABILITY_KEYS, reachable_agent_backends
 
 logger = logging.getLogger("agenthub.assistant")
 
@@ -39,7 +40,13 @@ def validate_route(db, actor, route):
         service.fail("ASSISTANT_INFERENCE_STALE", "推理请求已失效。")
     require_worker_inference(db, actor, worker_id)
     worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == worker_id))
-    if backend not in {"claude", "codex"} or backend not in loads_json(worker.reachable_backends_json, []):
+    normalized_backend = backend.strip().lower()
+    reachable = set(reachable_agent_backends(loads_json(worker.reachable_backends_json, []))) if worker is not None else set()
+    if (
+        not BACKEND_SLUG_RE.fullmatch(normalized_backend)
+        or normalized_backend in NON_BACKEND_CAPABILITY_KEYS
+        or normalized_backend not in reachable
+    ):
         service.fail("ASSISTANT_RUNTIME_UNAVAILABLE", "这台电脑暂不能运行所选执行端。")
     if not inference_supported(worker):
         service.fail("ASSISTANT_WORKER_UPGRADE_REQUIRED", "请更新这台电脑上的 AgentHub，再使用已有订阅作为管家。")

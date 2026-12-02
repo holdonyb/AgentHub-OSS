@@ -38,6 +38,7 @@ from app.routers import (
     jobs,
     memory,
     notifications,
+    open_agents,
     orchestration,
     permissions,
     providers,
@@ -306,6 +307,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/api/voice/stream-auth",
             "/api/remote-assist/",
             "/api/worker/remote-assist",
+            "/api/open-agents/",
         )):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -338,6 +340,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(settings_router.router)
     app.include_router(permissions.router)
     app.include_router(providers.router)
+    app.include_router(open_agents.router)
     app.include_router(sync.router)
     app.include_router(voice.router)
     app.include_router(voice_actions.router)

@@ -92,14 +92,27 @@ def _ledger_payload(
             )
             .one_or_none()
         )
+        is_subagent = session is not None and session.session_role == "subagent"
+        attributed_session_id = (
+            (session.parent_session_id or permission.session_id)
+            if is_subagent and session is not None
+            else permission.session_id
+        )
+        raw_title = permission.title or f"{_session_label(session)} is waiting"
+        if is_subagent and session is not None:
+            role_tag = f" · {session.subagent_role}" if session.subagent_role else ""
+            prefix = f"[Subagent{role_tag}] "
+            if not raw_title.startswith("[Subagent"):
+                raw_title = f"{prefix}{raw_title}"
         return {
             "transition_key": f"permission:{permission.permission_id}",
             "notification_type": "approval",
             "source_type": "permission",
             "source_id": permission.permission_id,
-            "session_id": permission.session_id,
+            "session_id": attributed_session_id,
+            "access_session_id": permission.session_id,
             "title": _notification_summary(
-                permission.title or f"{_session_label(session)} is waiting",
+                raw_title,
                 "Approval required",
                 limit=NOTIFICATION_TITLE_LIMIT,
             ),
@@ -121,6 +134,8 @@ def _ledger_payload(
         .filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id)
         .one_or_none()
     )
+    if session is not None and session.session_role == "subagent":
+        return None
     failed = event_type == "job.fail"
     return {
         "transition_key": f"{event_type}:{job.job_id}",
@@ -158,7 +173,8 @@ def _persist_notification_records(
     for membership in memberships:
         try:
             recipient = load_delegated_actor(db, space_id, membership.user_id)
-            require_session_access(db, recipient, str(payload["session_id"] or ""))
+            check_sid = str(payload.get("access_session_id") or payload["session_id"] or "")
+            require_session_access(db, recipient, check_sid)
         except HTTPException:
             continue
         existing = (
@@ -517,6 +533,20 @@ def notify_for_audit_event(
 ) -> None:
     if event_type not in NOTIFIABLE_EVENT_TYPES:
         return
+
+    if event_type in {"job.complete", "job.fail"}:
+        job = db.query(Job).filter(Job.job_id == source_id).one_or_none()
+        if job is not None and job.target_session_id:
+            target_session = (
+                db.query(AgentSession)
+                .filter(
+                    AgentSession.space_id == job.space_id,
+                    AgentSession.session_id == job.target_session_id,
+                )
+                .one_or_none()
+            )
+            if target_session is not None and target_session.session_role == "subagent":
+                return
 
     _persist_notification_records(
         db,

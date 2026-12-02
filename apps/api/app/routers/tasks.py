@@ -58,16 +58,23 @@ def _authority_controls(
 ) -> dict[str, object]:
     controls = dict(requested_controls)
     backend_name = str(backend or "").strip().lower()
+    base_backend = backend_name.split(":", 1)[0]
     read_only = authority_preset in READ_ONLY_AUTHORITY_PRESETS
     controls["yolo"] = False
-    if backend_name == "codex":
+    if base_backend == "codex":
         controls.pop("permission_mode", None)
         controls["sandbox_mode"] = "read-only" if read_only else "workspace-write"
         controls["approval_mode"] = "on-request"
-    elif backend_name == "claude":
+    elif base_backend in {"claude", "grok", "gemini", "agy", "qwen", "codebuddy", "workbuddy", "zai", "qcode"}:
         controls.pop("sandbox_mode", None)
         controls.pop("approval_mode", None)
         controls["permission_mode"] = "plan" if read_only else "default"
+    elif base_backend == "opencode":
+        controls.pop("sandbox_mode", None)
+        controls.pop("approval_mode", None)
+        controls.pop("permission_mode", None)
+        if read_only:
+            controls["agent"] = "plan"
     else:
         controls.pop("sandbox_mode", None)
         controls.pop("approval_mode", None)

@@ -28,7 +28,7 @@ from agenthub_worker.codex_app_server import resolve_codex_executable
 from agenthub_worker.codex_maintenance import promote_exec_sessions_for_desktop
 from agenthub_worker.discovery import mark_session_publications, rebuild_recent_session_index
 from agenthub_worker.paths import default_agent_session_roots
-from agenthub_worker.runtime import WorkerRuntime, run_forever
+from agenthub_worker.runtime import WorkerRuntime, reachable_backends_from_capabilities, run_forever
 
 
 def _dedupe_roots(values: list[Path]) -> list[Path]:
@@ -208,9 +208,11 @@ def main() -> None:
             raise SystemExit("Install the CLI configured for this inference worker")
     if inference_backend == "codex":
         _check_codex_read_only_sandbox()
-    reachable_backends = [inference_backend] if inference_backend else [
-        name for name, available in capabilities.items() if available
-    ]
+    reachable_backends = (
+        [inference_backend]
+        if inference_backend
+        else reachable_backends_from_capabilities(capabilities)
+    )
     worker_token_path_arg = args.worker_token_path if _argv_has_flag("--worker-token-path") else None
     token_path = _worker_token_path(args.worker_id, worker_token_path_arg)
     cli_worker_token = args.worker_token if _argv_has_flag("--worker-token") else None

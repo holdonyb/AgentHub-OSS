@@ -363,11 +363,15 @@ def migrate_copy(path: Path, log: Path) -> None:
     try:
         # create_all skips indexes on existing tables. Add only known legacy
         # model indexes, with checkfirst, and preserve existing global identities.
+        from sqlalchemy import inspect as sa_inspect
         legacy = {item["name"] for item in json.loads(MANIFEST.read_text())["schema"] if item["type"] == "table"}
         with engine.begin() as connection:
+            inspector = sa_inspect(connection)
             for name in sorted(legacy):
+                existing_cols = {col["name"] for col in inspector.get_columns(name)}
                 for index in sorted(Base.metadata.tables[name].indexes, key=lambda item: item.name):
-                    index.create(connection, checkfirst=True)
+                    if {col.name for col in index.columns}.issubset(existing_cols):
+                        index.create(connection, checkfirst=True)
         bootstrap_resource_access(engine)
     finally:
         engine.dispose()

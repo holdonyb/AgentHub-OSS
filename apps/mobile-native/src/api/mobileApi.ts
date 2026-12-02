@@ -34,6 +34,7 @@ export interface NativeSessionControls {
   sandbox_mode?: string;
   permission_mode?: string;
   interaction_bridge?: string;
+  effort?: string;
   yolo?: boolean;
   thinking?: boolean;
   agent?: string;
@@ -48,6 +49,9 @@ export interface NativeSessionSummary {
   title: string;
   backend: string;
   worker_id: string;
+  session_role?: 'primary' | 'subagent';
+  parent_session_id?: string | null;
+  subagent_role?: string | null;
   status: NativeSessionStatus;
   last_activity_at: string | null;
   updated_at?: string | null;
@@ -630,6 +634,7 @@ export interface MobileApi {
     payload: {
       prompt: string;
       reply_mode?: 'direct' | 'plan';
+      allow_subagent_override?: boolean;
       attachments?: NativeSessionAttachmentInput[];
     },
     csrfToken: string,

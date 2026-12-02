@@ -17,9 +17,11 @@ from app.core.secrets import (
 import base64
 import binascii
 import re
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import case, select
 from sqlalchemy.orm import load_only
 
@@ -65,15 +67,18 @@ from app.schemas import (
 from app.runtime_fabric_service import RuntimeFabricService
 from app.services import (
     EMPTY_ACTIVITY_SUMMARIES,
+    NON_BACKEND_CAPABILITY_KEYS,
     SESSION_STATES,
     expire_superseded_pending_permissions,
     job_out,
+    reachable_agent_backends,
     session_summary_out,
     session_out,
     strip_ansi,
     sync_session_from_timeline,
     upsert_timeline_items,
 )
+from app.task_lifecycle import project_task_job_lifecycle
 
 router = APIRouter()
 ACK_TITLES = {"ok", "okay", "好", "好的", "可以", "行", "继续", "继续吧", "收到", "回复了"}
@@ -95,6 +100,9 @@ ALLOWED_ATTACHMENT_TYPES = {
     "text/xml",
 }
 UNSUPPORTED_VIRTUAL_SESSION_SOURCES = {"autopilot_cockpit"}
+READONLY_SUBAGENT_ROLES = frozenset(
+    {"research", "explore", "explorer", "guardian", "plan", "auditor", "readonly"}
+)
 
 SESSION_LIST_LOAD_ONLY = (
     AgentSession.space_id,
@@ -107,6 +115,9 @@ SESSION_LIST_LOAD_ONLY = (
     AgentSession.mode,
     AgentSession.runtime_session_ref,
     AgentSession.status,
+    AgentSession.session_role,
+    AgentSession.parent_session_id,
+    AgentSession.subagent_role,
     AgentSession.execution_status,
     AgentSession.execution_status_source,
     AgentSession.execution_status_seq,
@@ -262,6 +273,9 @@ def _session_visibility_fingerprint(session: AgentSession) -> tuple[object, ...]
         session.mode,
         session.runtime_session_ref,
         session.status,
+        session.session_role,
+        session.parent_session_id,
+        session.subagent_role,
         session.title,
         session.display_title,
         session.custom_title,
@@ -300,12 +314,9 @@ def _require_worker_backend_available(db: DbSession, space_id: str | None, worke
         )
     if worker.status == "offline":
         raise HTTPException(status_code=409, detail={"message": "Worker is offline", "code": "WORKER_OFFLINE"})
-    reachable_backends = {
-        str(backend).strip().lower()
-        for backend in loads_json(worker.reachable_backends_json, [])
-        if str(backend).strip()
-    }
-    if backend.strip().lower() not in reachable_backends:
+    reachable_backends = set(reachable_agent_backends(loads_json(worker.reachable_backends_json, [])))
+    normalized_backend = backend.strip().lower()
+    if normalized_backend in NON_BACKEND_CAPABILITY_KEYS or normalized_backend not in reachable_backends:
         raise HTTPException(
             status_code=409,
             detail={
@@ -411,6 +422,8 @@ def _session_handoff_context(db: DbSession, session: AgentSession) -> dict[str, 
         "worker_id": session.worker_id,
         "workspace_root": session.workspace_root,
         "project_name": session.project_name,
+        "session_role": session.session_role,
+        "subagent_role": session.subagent_role,
         "title": _handoff_text(session.custom_title or session.display_title or session.heuristic_title or session.title or session.session_id, 160),
         "activity_summary": _handoff_text(session.activity_summary or session.last_message or "", 1200),
         "last_message": _handoff_text(session.last_message or "", 1200),
@@ -461,13 +474,18 @@ def _controls_for_reply_mode(backend: str, controls: dict[str, object], reply_mo
     if reply_mode != "plan":
         return next_controls
     backend_name = backend.strip().lower()
-    if backend_name == "codex":
+    base_backend = backend_name.split(":", 1)[0]
+    if base_backend == "codex":
         return next_controls
     next_controls.pop("yolo", None)
-    if backend_name == "claude":
+    if str(next_controls.get("sandbox_mode") or "").strip().lower() == "danger-full-access":
+        next_controls["sandbox_mode"] = "read-only"
+    if base_backend in {"claude", "grok", "gemini", "agy", "qwen", "codebuddy", "workbuddy", "zai", "qcode"}:
         next_controls["permission_mode"] = "plan"
-    if backend_name == "opencode":
+    elif base_backend == "opencode":
         next_controls["agent"] = "plan"
+    else:
+        next_controls.setdefault("permission_mode", "plan")
     return next_controls
 
 NATIVE_GOAL_BACKENDS = {"codex"}
@@ -510,16 +528,180 @@ def _is_native_goal_command(db: DbSession, session: AgentSession, prompt: str) -
     return session.backend.strip().lower() in NATIVE_GOAL_BACKENDS
 
 
-def _normalize_controls(value: dict[str, object] | None, *, backend: str | None = None) -> dict[str, object]:
-    controls = dict(value) if isinstance(value, dict) else {}
+ELEVATED_SUBAGENT_PERMISSION_MODES = frozenset({"bypasspermissions", "dontask", "auto"})
+ELEVATED_SUBAGENT_APPROVAL_MODES = frozenset({"yolo", "never"})
+
+
+def _normalize_controls(value: Mapping[str, object] | None, *, backend: str | None = None) -> dict[str, object]:
+    controls = (
+        {
+            k: v
+            for k, v in value.items()
+            if isinstance(k, str) and not k.startswith("_")
+        }
+        if isinstance(value, Mapping)
+        else {}
+    )
     backend_name = (backend or "").strip().lower()
-    if backend_name == "claude":
+    base_backend = backend_name.split(":", 1)[0]
+    if base_backend == "claude":
         permission = str(controls.get("permission_mode") or "").strip()
         legacy_approval = str(controls.get("approval_mode") or "").strip()
-        if not permission and legacy_approval == "never":
+        if not permission and legacy_approval.lower() == "never":
             controls["permission_mode"] = "bypassPermissions"
         controls.pop("approval_mode", None)
     return controls
+
+
+def _has_elevated_subagent_controls(controls: Mapping[str, object] | None) -> bool:
+    if not isinstance(controls, Mapping):
+        return False
+    raw_refs = controls.get("secret_refs")
+    has_refs = (
+        bool([item for item in raw_refs if str(item).strip()])
+        if isinstance(raw_refs, list)
+        else bool(raw_refs and str(raw_refs).strip())
+    )
+    if has_refs or has_secret_controls(controls):
+        return True
+    if controls.get("yolo") is True or controls.get("always_approve") is True:
+        return True
+    if str(controls.get("sandbox_mode") or "").strip().lower() == "danger-full-access":
+        return True
+    if str(controls.get("permission_mode") or "").strip().lower() in ELEVATED_SUBAGENT_PERMISSION_MODES:
+        return True
+    if str(controls.get("mode") or "").strip().lower() == "auto":
+        return True
+    if str(controls.get("approval_mode") or "").strip().lower() in ELEVATED_SUBAGENT_APPROVAL_MODES:
+        return True
+    return False
+
+
+def _assert_subagent_controls_ceiling(controls: Mapping[str, object] | None) -> None:
+    if _has_elevated_subagent_controls(controls):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "SUBAGENT_PRIVILEGE_ESCALATION_FORBIDDEN",
+                "message": "Subagent sessions cannot attach secret references or bypass sandbox/permission controls",
+            },
+        )
+
+
+def _sanitize_subagent_controls(controls: Mapping[str, object] | None) -> dict[str, object]:
+    cleaned = (
+        {
+            k: v
+            for k, v in controls.items()
+            if isinstance(k, str) and not k.startswith("_")
+        }
+        if isinstance(controls, Mapping)
+        else {}
+    )
+    cleaned.pop("secret_refs", None)
+    cleaned.pop("secret_environment", None)
+    cleaned.pop("secret_namespace", None)
+    cleaned.pop("always_approve", None)
+    if "yolo" in cleaned:
+        cleaned["yolo"] = False
+    if str(cleaned.get("sandbox_mode") or "").strip().lower() == "danger-full-access":
+        cleaned["sandbox_mode"] = "workspace-write"
+    if str(cleaned.get("permission_mode") or "").strip().lower() in ELEVATED_SUBAGENT_PERMISSION_MODES:
+        cleaned.pop("permission_mode", None)
+    if str(cleaned.get("mode") or "").strip().lower() == "auto":
+        cleaned.pop("mode", None)
+    if str(cleaned.get("approval_mode") or "").strip().lower() in ELEVATED_SUBAGENT_APPROVAL_MODES:
+        cleaned.pop("approval_mode", None)
+    return cleaned
+
+
+def _reject_subagent_direct_mutation(session: AgentSession) -> None:
+    if session.session_role == "subagent":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SUBAGENT_DIRECT_MUTATION_FORBIDDEN",
+                "message": "Subagent is subordinate to its primary session; interact with the primary session or enable explicit override.",
+                "parent_session_id": session.parent_session_id,
+            },
+        )
+
+
+def _apply_readonly_controls(backend: str, controls: dict[str, object]) -> dict[str, object]:
+    base_backend = backend.strip().lower().split(":", 1)[0]
+    if base_backend == "codex":
+        controls["sandbox_mode"] = "read-only"
+    elif base_backend == "opencode":
+        controls["agent"] = "plan"
+    elif base_backend in {"claude", "grok", "gemini", "agy", "qwen", "codebuddy", "workbuddy", "zai", "qcode"}:
+        controls["permission_mode"] = "plan"
+    else:
+        controls["sandbox_mode"] = "read-only"
+        controls["permission_mode"] = "plan"
+    return controls
+
+
+def _clamp_subagent_override_controls(
+    db: DbSession,
+    session: AgentSession,
+    controls: dict[str, object],
+) -> dict[str, object]:
+    clamped = {
+        k: v
+        for k, v in controls.items()
+        if isinstance(k, str) and not k.startswith("_")
+    }
+    clamped.pop("secret_refs", None)
+    clamped.pop("secret_environment", None)
+    clamped.pop("secret_namespace", None)
+    clamped.pop("always_approve", None)
+    clamped["yolo"] = False
+    base_backend = (session.backend or "").strip().lower().split(":", 1)[0]
+    if str(clamped.get("sandbox_mode") or "").strip().lower() == "danger-full-access":
+        clamped["sandbox_mode"] = "workspace-write"
+    if str(clamped.get("permission_mode") or "").strip().lower() in ELEVATED_SUBAGENT_PERMISSION_MODES:
+        if base_backend == "agy":
+            clamped.pop("permission_mode", None)
+        else:
+            clamped["permission_mode"] = "default"
+    if str(clamped.get("mode") or "").strip().lower() == "auto":
+        clamped["mode"] = "accept-edits" if base_backend == "agy" else "default"
+    if str(clamped.get("approval_mode") or "").strip().lower() in ELEVATED_SUBAGENT_APPROVAL_MODES:
+        if base_backend in {"gemini", "qwen"}:
+            clamped["approval_mode"] = "default"
+        else:
+            clamped.pop("approval_mode", None)
+
+    force_readonly = (session.subagent_role or "").strip().lower() in READONLY_SUBAGENT_ROLES
+    if session.parent_session_id:
+        parent = (
+            db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == session.space_id,
+                AgentSession.session_id == session.parent_session_id,
+            )
+            .one_or_none()
+        )
+        if parent is not None:
+            parent_controls = _normalize_controls(
+                loads_json(parent.controls_json, {}), backend=parent.backend
+            )
+            if (
+                str(parent_controls.get("sandbox_mode") or "").strip().lower() == "read-only"
+                or str(parent_controls.get("permission_mode") or "").strip().lower() == "plan"
+                or str(parent_controls.get("mode") or "").strip().lower() == "plan"
+                or str(parent_controls.get("agent") or "").strip().lower() == "plan"
+            ):
+                force_readonly = True
+            parent_approval = str(parent_controls.get("approval_mode") or "").strip()
+            if parent_approval in {"untrusted", "on-request", "on-failure"} and (
+                str(clamped.get("approval_mode") or "").strip().lower() in {"", "never", "yolo"}
+            ):
+                clamped["approval_mode"] = parent_approval
+
+    if force_readonly:
+        _apply_readonly_controls(session.backend, clamped)
+    return clamped
 
 
 def _job_project_name(workspace_root: str, project_name: str | None) -> str:
@@ -559,11 +741,19 @@ def _create_worker_job(
     return job
 
 
-def upsert_session(db: DbSession, payload: SessionCreateIn, *, space_id: str | None) -> AgentSession:
+def upsert_session(
+    db: DbSession,
+    payload: SessionCreateIn,
+    *,
+    space_id: str | None,
+    sanitize_subagent_privileges: bool = False,
+) -> AgentSession:
     from app.privacy_deletion import guard_session_content
     guard_session_content(db, space_id, payload.session_id, lock=True)
     if payload.status not in SESSION_STATES:
         raise HTTPException(status_code=400, detail={"message": "Invalid session status", "code": "SESSION_STATUS_INVALID"})
+    if payload.parent_session_id and payload.parent_session_id == payload.session_id:
+        raise HTTPException(status_code=422, detail={"message": "parent_session_id cannot equal session_id", "code": "SESSION_PARENT_SELF"})
     session = db.query(AgentSession).filter(AgentSession.space_id == space_id, AgentSession.session_id == payload.session_id).one_or_none()
     if session is not None and session.worker_id != payload.worker_id:
         raise HTTPException(409, detail={"code": "SESSION_WORKER_MISMATCH", "message": "Session belongs to another worker"})
@@ -575,7 +765,21 @@ def upsert_session(db: DbSession, payload: SessionCreateIn, *, space_id: str | N
         session.space_id = space_id
     previous_visibility = None if is_new_session else _session_visibility_fingerprint(session)
     previous_activity_at = session.last_activity_at
+    effective_role = (
+        "subagent"
+        if payload.session_role == "subagent"
+        or (not is_new_session and session.session_role == "subagent")
+        else "primary"
+    )
     existing_controls = _normalize_controls(loads_json(session.controls_json, {}), backend=payload.backend)
+    incoming_controls = _normalize_controls(payload.controls, backend=payload.backend)
+    transitioning_to_subagent = (
+        not is_new_session and session.session_role != "subagent" and effective_role == "subagent"
+    )
+    if effective_role == "subagent" and (sanitize_subagent_privileges or transitioning_to_subagent):
+        existing_controls = _sanitize_subagent_controls(existing_controls)
+        if sanitize_subagent_privileges:
+            incoming_controls = _sanitize_subagent_controls(incoming_controls)
     runtime_metadata = dict(payload.runtime_metadata)
     timeline_items = runtime_metadata.pop("timeline", [])
     session.backend = payload.backend
@@ -585,6 +789,25 @@ def upsert_session(db: DbSession, payload: SessionCreateIn, *, space_id: str | N
     session.namespace = payload.namespace
     session.mode = payload.mode
     session.runtime_session_ref = payload.runtime_session_ref
+    session.session_role = effective_role
+    if payload.parent_session_id is not None:
+        if (
+            not is_new_session
+            and session.parent_session_id
+            and payload.parent_session_id != session.parent_session_id
+        ):
+            if not sanitize_subagent_privileges:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "SUBAGENT_REPARENT_FORBIDDEN",
+                        "message": "Cannot change parent_session_id of an existing session",
+                    },
+                )
+        else:
+            session.parent_session_id = payload.parent_session_id
+    if payload.subagent_role is not None:
+        session.subagent_role = payload.subagent_role
     set_session_status(
         session,
         _merged_discovered_status(db, session, payload.status),
@@ -614,7 +837,7 @@ def upsert_session(db: DbSession, payload: SessionCreateIn, *, space_id: str | N
         session.last_role = payload.last_role or session.last_role
     elif not session.activity_summary:
         session.activity_summary = payload.activity_summary or payload.last_message or "当前空闲"
-    session.controls_json = dumps_json(_normalize_controls(existing_controls or payload.controls, backend=payload.backend))
+    session.controls_json = dumps_json(_normalize_controls(existing_controls or incoming_controls, backend=payload.backend))
     session.runtime_metadata_json = dumps_json(runtime_metadata)
     session.metadata_json = dumps_json(payload.metadata)
     if isinstance(timeline_items, list) and timeline_items:
@@ -632,11 +855,48 @@ def create_session(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     require_worker_access(db, actor, payload.worker_id, "worker.execute", payload.workspace_root)
-    assert_secret_controls_authorized(actor, payload.controls, job_kind="session_start")
-    require_extra_workspace_dirs_access(db, actor, payload.worker_id, "worker.execute", payload.controls)
     existing = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == payload.session_id).one_or_none()
+    effective_role = (
+        "subagent"
+        if payload.session_role == "subagent"
+        or (existing is not None and existing.session_role == "subagent")
+        else "primary"
+    )
+    normalized_payload_controls = _normalize_controls(payload.controls, backend=payload.backend)
+    if effective_role == "subagent":
+        _assert_subagent_controls_ceiling(normalized_payload_controls)
+    if payload.parent_session_id:
+        from app.privacy_deletion import guard_session_content
+        from app.routers.open_agents import _assert_no_parent_cycle
+        _assert_no_parent_cycle(db, actor.space_id, payload.session_id, payload.parent_session_id)
+        parent_row = (
+            db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == actor.space_id,
+                AgentSession.session_id == payload.parent_session_id,
+            )
+            .one_or_none()
+        )
+        if parent_row is not None:
+            require_session_access(db, actor, payload.parent_session_id, "session.control")
+        else:
+            guard_session_content(db, actor.space_id, payload.parent_session_id, lock=False)
+    assert_secret_controls_authorized(actor, normalized_payload_controls, job_kind="session_start")
+    require_extra_workspace_dirs_access(db, actor, payload.worker_id, "worker.execute", normalized_payload_controls)
     if existing is not None:
         require_session_access(db, actor, payload.session_id, "session.control")
+        if (
+            existing.parent_session_id
+            and payload.parent_session_id is not None
+            and payload.parent_session_id != existing.parent_session_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "SUBAGENT_REPARENT_FORBIDDEN",
+                    "message": "Cannot change parent_session_id of an existing session",
+                },
+            )
         existing_controls = _normalize_controls(loads_json(existing.controls_json, {}), backend=existing.backend)
         if has_secret_controls(existing_controls) and actor.space_role not in {"admin", "owner"}:
             incoming_ns = (payload.namespace or "default").strip() or "default"
@@ -679,12 +939,18 @@ def list_sessions(
     status: str | None = None,
     search: str = "",
     archived: bool = False,
+    include_subagents: bool = Query(default=False),
+    parent_session_id: str | None = Query(default=None),
 ):
     if recover_stale_running_jobs_for_space(db, actor.space_id):
         db.commit()
     query = db.query(AgentSession).options(load_only(*SESSION_LIST_LOAD_ONLY)).filter(AgentSession.space_id == actor.space_id)
     query = filter_sessions_query(db, actor, query)
     query = query.filter(AgentSession.archived_at.is_not(None) if archived else AgentSession.archived_at.is_(None))
+    if parent_session_id is not None:
+        query = query.filter(AgentSession.parent_session_id == parent_session_id)
+    elif not include_subagents:
+        query = query.filter(AgentSession.session_role == "primary")
     if backend:
         query = query.filter(AgentSession.backend == backend)
     if project:
@@ -722,6 +988,54 @@ def _require_session(db: DbSession, space_id: str | None, session_id: str) -> Ag
     return session
 
 
+def _descendant_subagents(
+    db: DbSession,
+    space_id: str | None,
+    root_session_id: str,
+    *,
+    actor: Actor | None = None,
+    action: str = "session.control",
+) -> list[AgentSession]:
+    from app.core.resource_access import _authorized_session_ids
+    from app.privacy_deletion_models import SessionPrivacyTombstone
+
+    authorized_ids: set[str] | None = (
+        set(_authorized_session_ids(db, actor, action))
+        if actor is not None
+        else None
+    )
+    tombstoned_subquery = select(SessionPrivacyTombstone.session_id).where(
+        SessionPrivacyTombstone.space_id == space_id
+    )
+    descendants: list[AgentSession] = []
+    visited: set[str] = {root_session_id}
+    frontier: list[str] = [root_session_id]
+    depth = 0
+    while frontier and depth < 8:
+        depth += 1
+        children = (
+            db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == space_id,
+                AgentSession.parent_session_id.in_(frontier),
+                AgentSession.session_role == "subagent",
+                ~AgentSession.session_id.in_(tombstoned_subquery),
+            )
+            .all()
+        )
+        next_frontier: list[str] = []
+        for child in children:
+            if child.session_id in visited:
+                continue
+            visited.add(child.session_id)
+            if authorized_ids is not None and child.session_id not in authorized_ids:
+                continue
+            descendants.append(child)
+            next_frontier.append(child.session_id)
+        frontier = next_frontier
+    return descendants
+
+
 def _set_session_archive(
     *,
     session_id: str,
@@ -733,6 +1047,10 @@ def _set_session_archive(
     now = utcnow()
     session.archived_at = now if archived else None
     session.updated_at = now
+    if session.session_role != "subagent":
+        for child in _descendant_subagents(db, actor.space_id, session.session_id, actor=actor):
+            child.archived_at = now if archived else None
+            child.updated_at = now
     write_event(
         db,
         space_id=actor.space_id,
@@ -746,24 +1064,197 @@ def _set_session_archive(
     return {"session": session_out(session)}
 
 
+class SessionBatchArchiveIn(BaseModel):
+    session_ids: list[str] = Field(min_length=1, max_length=200)
+    archived: bool = True
+
+
+@router.post("/api/sessions/archive-batch")
+def archive_sessions_batch(
+    payload: SessionBatchArchiveIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    now = utcnow()
+    updated_sessions: list[AgentSession] = []
+    seen_ids: set[str] = set()
+    for raw_sid in payload.session_ids:
+        sid = raw_sid.strip()
+        if not sid or sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        require_session_access(db, actor, sid, "session.control")
+        session = _require_session(db, actor.space_id, sid)
+        session.archived_at = now if payload.archived else None
+        session.updated_at = now
+        if session.session_role != "subagent":
+            for child in _descendant_subagents(db, actor.space_id, session.session_id, actor=actor):
+                child.archived_at = now if payload.archived else None
+                child.updated_at = now
+        write_event(
+            db,
+            space_id=actor.space_id,
+            actor_type="user",
+            actor_id=actor.actor_id,
+            source_type="session",
+            source_id=session.session_id,
+            event_type="session.archive" if payload.archived else "session.unarchive",
+        )
+        updated_sessions.append(session)
+    db.commit()
+    return {"items": [session_out(session) for session in updated_sessions]}
+
+
 @router.post("/api/sessions/start")
 def start_session(
     payload: SessionStartIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
     backend = payload.backend.strip().lower()
     workspace_root = payload.workspace_root.strip()
-    require_worker_access(db, actor, payload.worker_id, "worker.execute", workspace_root)
-    _require_worker_backend_available(db, actor.space_id, payload.worker_id, backend)
+    worker_id = payload.worker_id.strip()
     controls = _normalize_controls(payload.controls, backend=backend)
+
+    # Check if backend is backed by an enabled Space Open Agent Connector when no worker owns it
+    worker_row = (
+        db.query(Worker)
+        .filter(Worker.space_id == actor.space_id, Worker.worker_id == worker_id)
+        .one_or_none()
+        if worker_id
+        else None
+    )
+    worker_has_backend = bool(
+        worker_row is not None
+        and worker_row.status != "offline"
+        and backend in set(reachable_agent_backends(loads_json(worker_row.reachable_backends_json, [])))
+    )
+    if not worker_has_backend:
+        from app.models import new_id
+        from app.routers.open_agents import (
+            execute_open_agent_connector_turn,
+            get_enabled_open_agent_connector,
+        )
+
+        connector = get_enabled_open_agent_connector(db, actor.space_id, backend)
+        if connector is not None:
+            from app.core.resource_access import _member
+
+            _member(db, actor, "session.input")
+            assert_secret_controls_authorized(actor, controls, job_kind="session_start")
+            now = utcnow()
+            new_sid = new_id("oas")
+            prompt_text = payload.prompt.strip()
+            reply_text = execute_open_agent_connector_turn(
+                connector,
+                settings=request.app.state.settings,
+                session_id=new_sid,
+                prompt=prompt_text,
+                history=[],
+                controls=controls,
+            )
+            title_text = (payload.title or "").strip() or prompt_text[:120]
+            project_label = (payload.project_name or "").strip() or str(
+                connector.get("display_name") or "open-connector"
+            )[:240]
+            session_in = SessionCreateIn(
+                session_id=new_sid,
+                backend=backend,
+                worker_id="",
+                workspace_root="",
+                project_name=project_label,
+                namespace=payload.namespace or "default",
+                mode="open_ingest",
+                runtime_session_ref=f"{backend}/{new_sid}"[:240],
+                status="ready",
+                session_role="primary",
+                title=title_text,
+                display_title=title_text,
+                heuristic_title=title_text,
+                activity_summary=reply_text[:400],
+                last_message=reply_text,
+                last_activity_at=now,
+                last_role="assistant",
+                controls=controls,
+                metadata={"source": "aoap.connector.v1", "connector_id": connector.get("connector_id")},
+            )
+            session = upsert_session(db, session_in, space_id=actor.space_id)
+            upsert_timeline_items(
+                db,
+                session.session_id,
+                [
+                    {
+                        "seq": 1,
+                        "item_type": "user_message",
+                        "role": "user",
+                        "text": prompt_text,
+                        "status": "completed",
+                    },
+                    {
+                        "seq": 2,
+                        "item_type": "assistant_message",
+                        "role": "assistant",
+                        "text": reply_text,
+                        "status": "completed",
+                    },
+                ],
+                space_id=actor.space_id,
+            )
+            sync_session_from_timeline(db, session)
+            job = Job(
+                space_id=actor.space_id,
+                kind="session_start",
+                target_session_id=session.session_id,
+                worker_id="open-connector",
+                backend=backend,
+                workspace_root="",
+                namespace=payload.namespace or "default",
+                status="succeeded",
+                payload_json=dumps_json(
+                    {
+                        "prompt": prompt_text,
+                        "title": title_text,
+                        "controls": controls,
+                        "project_name": project_label,
+                        "namespace": payload.namespace or "default",
+                        "start_mode": "new",
+                    }
+                ),
+                result_text=f"created_session_id={session.session_id}\n{reply_text}",
+                claimed_at=now,
+                completed_at=now,
+                created_by=actor.actor_id,
+            )
+            db.add(job)
+            db.flush()
+            write_event(
+                db,
+                space_id=actor.space_id,
+                actor_type="user",
+                actor_id=actor.actor_id,
+                source_type="job",
+                source_id=job.job_id,
+                event_type="session.start",
+                payload={"worker_id": "open-connector", "backend": backend, "session_id": session.session_id},
+            )
+            db.commit()
+            return {"job": job_out(job, reader_id=actor.actor_id), "session": session_out(session)}
+
+    if not worker_id or not workspace_root:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": "worker_id and workspace_root are required", "code": "WORKSPACE_TARGET_REQUIRED"},
+        )
+    require_worker_access(db, actor, worker_id, "worker.execute", workspace_root)
+    _require_worker_backend_available(db, actor.space_id, worker_id, backend)
     assert_secret_controls_authorized(actor, controls, job_kind="session_start")
-    require_extra_workspace_dirs_access(db, actor, payload.worker_id, "worker.execute", controls)
+    require_extra_workspace_dirs_access(db, actor, worker_id, "worker.execute", controls)
     job = _create_worker_job(
         db=db,
         actor=actor,
         kind="session_start",
-        worker_id=payload.worker_id,
+        worker_id=worker_id,
         backend=backend,
         workspace_root=workspace_root,
         namespace=payload.namespace or "default",
@@ -785,7 +1276,7 @@ def start_session(
         source_type="job",
         source_id=job.job_id,
         event_type="session.start",
-        payload={"worker_id": payload.worker_id, "backend": backend},
+        payload={"worker_id": worker_id, "backend": backend},
     )
     db.commit()
     return {"job": job_out(job, reader_id=actor.actor_id)}
@@ -970,6 +1461,7 @@ def fork_session(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    _reject_subagent_direct_mutation(session)
     _reject_unsupported_virtual_session(session, action="fork")
     worker_id = (payload.worker_id or session.worker_id).strip()
     backend = (payload.backend or session.backend).strip().lower()
@@ -1047,6 +1539,7 @@ def btw_session(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    _reject_subagent_direct_mutation(session)
     _reject_unsupported_virtual_session(session, action="btw")
     _require_worker_backend(db, session)
     existing_controls = _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend)
@@ -1499,6 +1992,7 @@ def _normalize_session_attachments(payload: SessionInputIn) -> list[dict[str, ob
 def send_session_input(
     session_id: str,
     payload: SessionInputIn,
+    request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
@@ -1518,7 +2012,151 @@ def send_session_input(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    if session.session_role == "subagent" and not payload.allow_subagent_override:
+        _reject_subagent_direct_mutation(session)
     _reject_unsupported_virtual_session(session, action="session_input")
+
+    if not (session.worker_id or "").strip():
+        from app.routers.open_agents import (
+            execute_open_agent_connector_turn,
+            get_enabled_open_agent_connector,
+        )
+
+        connector = get_enabled_open_agent_connector(db, actor.space_id, session.backend)
+        if connector is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Read-only session pushed via Open Ingest API",
+                    "code": "OPEN_INGEST_READ_ONLY",
+                },
+            )
+        controls = _controls_for_reply_mode(
+            session.backend,
+            _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend),
+            payload.reply_mode,
+        )
+        if session.session_role == "subagent":
+            controls = _clamp_subagent_override_controls(db, session, controls)
+        history_rows = (
+            db.query(AgentTimeline)
+            .filter(
+                AgentTimeline.space_id == session.space_id,
+                AgentTimeline.session_id == session.session_id,
+                AgentTimeline.item_type.in_(["user_message", "assistant_message"]),
+            )
+            .order_by(AgentTimeline.seq.asc())
+            .all()
+        )[-20:]
+        history_msgs = [
+            {
+                "role": row.role or ("assistant" if row.item_type == "assistant_message" else "user"),
+                "content": row.text,
+            }
+            for row in history_rows
+            if (row.text or "").strip()
+        ]
+        session_id_Snapshot = session.session_id
+        session_backend_snapshot = session.backend
+        turn_prompt = (
+            _plan_prompt(raw_prompt, session_backend_snapshot)
+            if payload.reply_mode == "plan"
+            else raw_prompt
+        )
+        # Release any SQLite row-lock write transaction acquired by guard_session_content
+        # before making the outbound connector HTTP call, then re-verify live access & tombstone after.
+        db.rollback()
+        reply_text = execute_open_agent_connector_turn(
+            connector,
+            settings=request.app.state.settings,
+            session_id=session_id_Snapshot,
+            prompt=turn_prompt,
+            history=history_msgs,
+            controls=controls,
+        )
+        session = require_session_access(db, actor, session_id_Snapshot, "session.input")
+        now = utcnow()
+        job = Job(
+            space_id=session.space_id,
+            kind="session_input",
+            target_session_id=session.session_id,
+            worker_id="open-connector",
+            backend=session.backend,
+            workspace_root="",
+            namespace=session.namespace,
+            status="succeeded",
+            payload_json=dumps_json(
+                {
+                    "prompt": turn_prompt,
+                    "raw_prompt": raw_prompt,
+                    "reply_mode": payload.reply_mode,
+                    "session_role": session.session_role,
+                    "subagent_role": session.subagent_role,
+                    "controls": controls,
+                }
+            ),
+            result_text=reply_text,
+            claimed_at=now,
+            completed_at=now,
+            created_by=actor.actor_id,
+        )
+        db.add(job)
+        db.flush()
+        expire_superseded_pending_permissions(
+            db,
+            session,
+            reason="new_session_input",
+            superseded_by_job_id=job.job_id,
+        )
+        upsert_timeline_items(
+            db,
+            session.session_id,
+            [
+                {
+                    "item_type": "user_message",
+                    "role": "user",
+                    "text": raw_prompt,
+                    "status": "completed",
+                    "payload": {
+                        "source": "session_input",
+                        "job_id": job.job_id,
+                        "reply_mode": payload.reply_mode,
+                        "attachments": _attachment_summaries(attachments),
+                    },
+                },
+                {
+                    "item_type": "assistant_message",
+                    "role": "assistant",
+                    "text": reply_text,
+                    "status": "completed",
+                    "payload": {
+                        "source": "open_connector",
+                        "job_id": job.job_id,
+                    },
+                },
+            ],
+            space_id=session.space_id,
+        )
+        set_session_status(session, "ready", source="job", at=now)
+        session.last_message = reply_text
+        session.last_role = "assistant"
+        session.activity_summary = reply_text[:400]
+        session.last_activity_at = now
+        session.updated_at = now
+        sync_session_from_timeline(db, session)
+        write_event(
+            db,
+            space_id=session.space_id,
+            actor_type="user",
+            actor_id=actor.actor_id,
+            source_type="job",
+            source_id=job.job_id,
+            event_type="job.create",
+            payload={"kind": job.kind, "session_id": session.session_id, "connector": True},
+        )
+        db.commit()
+        return {"job": job_out(job, reader_id=actor.actor_id), "session": session_out(session)}
+
     _require_worker_backend(db, session)
     session_was_running = _session_runtime_busy(session)
     reply_mode = payload.reply_mode
@@ -1539,11 +2177,15 @@ def send_session_input(
         _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend),
         reply_mode,
     )
+    if session.session_role == "subagent":
+        controls = _clamp_subagent_override_controls(db, session, controls)
     job_payload = {
         "prompt": job_prompt,
         "raw_prompt": raw_prompt,
         "reply_mode": reply_mode,
         "native_plan_mode": native_plan_mode,
+        "session_role": session.session_role,
+        "subagent_role": session.subagent_role,
         "timeout_seconds": get_settings().default_session_job_timeout_seconds,
         "controls": controls,
         "handoff_context": _session_handoff_context(db, session),
@@ -1736,6 +2378,8 @@ def update_session_controls(
         else:
             controls[key] = value
     controls = _normalize_controls(controls, backend=session.backend)
+    if session.session_role == "subagent":
+        _assert_subagent_controls_ceiling(controls)
     if any(key in changes for key in ("secret_refs", "secret_environment", "secret_namespace")):
         assert_secret_controls_authorized(actor, controls, job_kind="session_control")
         if secret_controls_signature(controls) != secret_controls_signature(existing_controls) and actor.space_role not in {"admin", "owner"}:
@@ -1780,6 +2424,113 @@ def unarchive_session(
     return _set_session_archive(session_id=session_id, archived=False, db=db, actor=actor)
 
 
+def _cancel_active_jobs_for_sessions(
+    db: DbSession,
+    request: Request,
+    *,
+    space_id: str | None,
+    actor_id: str,
+    sessions_to_stop: list[AgentSession],
+    reason_label: str,
+    now: datetime,
+) -> list[str]:
+    if not sessions_to_stop:
+        return []
+    target_ids = [s.session_id for s in sessions_to_stop]
+    active_jobs = (
+        db.query(Job)
+        .filter(
+            Job.space_id == space_id,
+            Job.target_session_id.in_(target_ids),
+            Job.status.in_(["queued", "running"]),
+        )
+        .all()
+    )
+    cancelled_ids: list[str] = []
+    settings = request.app.state.settings
+    for job in active_jobs:
+        job.status = "cancelled"
+        job.error_text = f"{reason_label} by {actor_id}"
+        job.completed_at = now
+        job.updated_at = now
+        cancelled_ids.append(job.job_id)
+        project_task_job_lifecycle(
+            db,
+            job,
+            state="cancelled",
+            at=now,
+            detail_text=job.error_text or "",
+            work_graph_enabled=settings.work_graph_canonical_projection_enabled,
+            work_graph_shadow_enabled=settings.work_graph_shadow_projection_enabled,
+        )
+        write_event(
+            db,
+            space_id=space_id,
+            actor_type="user",
+            actor_id=actor_id,
+            source_type="job",
+            source_id=job.job_id,
+            event_type="job.cancel",
+            payload={"kind": job.kind, "session_id": job.target_session_id},
+        )
+    db.flush()
+    return cancelled_ids
+
+
+@router.post("/api/sessions/{session_id}/stop")
+def stop_session(
+    session_id: str,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    require_session_access(db, actor, session_id, "session.control")
+    session = _require_session(db, actor.space_id, session_id)
+    now = utcnow()
+    children = (
+        _descendant_subagents(db, actor.space_id, session.session_id, actor=actor)
+        if session.session_role != "subagent"
+        else []
+    )
+    targets = [session, *children]
+    cancelled_job_ids = _cancel_active_jobs_for_sessions(
+        db,
+        request,
+        space_id=actor.space_id,
+        actor_id=actor.actor_id,
+        sessions_to_stop=targets,
+        reason_label="Stopped",
+        now=now,
+    )
+    if request.app.state.settings.runtime_fabric_enabled:
+        for target in targets:
+            RuntimeFabricService(db).record_server_state(
+                space_id=actor.space_id,
+                compat_session_id=target.session_id,
+                actor_id=actor.actor_id,
+                field="control",
+                value="cancel_requested",
+                source="human_control",
+            )
+    for target in targets:
+        if target.status in {"running", "queued"}:
+            set_session_status(target, "ready", source="user")
+            target.updated_at = now
+    session.updated_at = now
+    write_event(
+        db,
+        space_id=actor.space_id,
+        actor_type="user",
+        actor_id=actor.actor_id,
+        source_type="session",
+        source_id=session.session_id,
+        event_type="session.stop",
+        payload={"cancelled_job_count": len(cancelled_job_ids)},
+    )
+    db.commit()
+    return {"session": session_out(session), "cancelled_job_ids": cancelled_job_ids}
+
+
 @router.post("/api/sessions/{session_id}/terminate")
 def terminate_session(
     session_id: str,
@@ -1791,6 +2542,22 @@ def terminate_session(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
+    now = utcnow()
+    children = (
+        _descendant_subagents(db, actor.space_id, session.session_id, actor=actor)
+        if session.session_role != "subagent"
+        else []
+    )
+    if children:
+        _cancel_active_jobs_for_sessions(
+            db,
+            request,
+            space_id=actor.space_id,
+            actor_id=actor.actor_id,
+            sessions_to_stop=children,
+            reason_label="Terminated",
+            now=now,
+        )
     if request.app.state.settings.runtime_fabric_enabled:
         RuntimeFabricService(db).record_server_state(
             space_id=actor.space_id,
@@ -1800,8 +2567,21 @@ def terminate_session(
             value="cancel_requested",
             source="human_control",
         )
+        for child in children:
+            RuntimeFabricService(db).record_server_state(
+                space_id=actor.space_id,
+                compat_session_id=child.session_id,
+                actor_id=actor.actor_id,
+                field="control",
+                value="cancel_requested",
+                source="human_control",
+            )
+    for child in children:
+        if child.status in {"running", "queued", "needs_reply"}:
+            set_session_status(child, "terminated", source="user")
+            child.updated_at = now
     set_session_status(session, "terminated", source="user")
-    session.updated_at = utcnow()
+    session.updated_at = now
     write_event(
         db,
         space_id=actor.space_id,

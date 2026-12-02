@@ -657,11 +657,16 @@ def claim_job(
         work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
         work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
-    if job.target_session_id and _job_updates_target_session(job):
-        session = db.query(AgentSession).filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id).one_or_none()
-        if session:
-            set_session_status(session, "running", source="job", at=now)
-            _touch_session_activity(session, at=now, summary=session.activity_summary or "worker 已领取，正在运行")
+    target_session = (
+        db.query(AgentSession)
+        .filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id)
+        .one_or_none()
+        if job.target_session_id
+        else None
+    )
+    if target_session and _job_updates_target_session(job):
+        set_session_status(target_session, "running", source="job", at=now)
+        _touch_session_activity(target_session, at=now, summary=target_session.activity_summary or "worker 已领取，正在运行")
     write_event(
         db,
         space_id=worker.space_id,
@@ -672,7 +677,18 @@ def claim_job(
         event_type="job.claim",
         payload={"kind": job.kind},
     )
-    serialized = job_out(job, include_private_payload=True)
+    serialized = job_out(
+        job,
+        include_private_payload=True,
+        session_role=target_session.session_role if target_session else None,
+        subagent_role=target_session.subagent_role if target_session else None,
+    )
+    if target_session is not None and isinstance(serialized.get("payload"), dict):
+        serialized["payload"] = {
+            **serialized["payload"],
+            "session_role": target_session.session_role,
+            "subagent_role": target_session.subagent_role,
+        }
     serialized["work_lease"] = WorkStepLeaseService(db).job_lease_watchdog(
         space_id=job.space_id, worker_id=worker.worker_id, job=job,
     )
@@ -911,7 +927,14 @@ def discovered_sessions(
             raise HTTPException(status_code=400, detail={"message": "Discovered session worker mismatch", "code": "SESSION_WORKER_MISMATCH"})
         if session_content_deleted(db, worker.space_id, item.session_id):
             continue
-        sessions.append(upsert_session(db, item, space_id=worker.space_id))
+        sessions.append(
+            upsert_session(
+                db,
+                item,
+                space_id=worker.space_id,
+                sanitize_subagent_privileges=True,
+            )
+        )
     for session in sessions:
         run_shadow_operation(
             db,

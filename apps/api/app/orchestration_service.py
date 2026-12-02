@@ -68,12 +68,13 @@ def _workspace_execution_controls(provider: str, policy: object) -> dict[str, ob
     ceiling = policy.get("ceiling")
     if ceiling not in {"read_workspace", "write_workspace"}:
         raise OrchestrationServiceError("STEP_LEASE_AUTHORITY_UNSUPPORTED")
-    if provider == "codex":
+    base_provider = provider.strip().lower().split(":", 1)[0]
+    if base_provider == "codex":
         return {
             "yolo": False, "approval_mode": "never",
             "sandbox_mode": "read-only" if ceiling == "read_workspace" else "workspace-write",
         }
-    if provider == "claude":
+    if base_provider in {"claude", "grok", "gemini", "agy", "qwen", "codebuddy", "workbuddy"}:
         return {
             "yolo": False, "interaction_bridge": "none",
             "permission_mode": "plan" if ceiling == "read_workspace" else "acceptEdits",

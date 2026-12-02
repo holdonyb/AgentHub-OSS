@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { apiGet, apiPost } from '../../api';
 import { subscribeAccessLoss } from '../../accessRecovery';
+import { backendLabel, NON_BACKEND_CAPABILITY_KEYS } from '../../backends';
 import { pickLocale, type LocaleCode } from '../../i18n';
 import { JobProgress } from './JobProgress';
 import { assistantRequestKey } from './assistantTypes';
@@ -25,7 +26,9 @@ function recover(key: string): Recovery {
     if (typeof item?.job_id === 'string' && item.job_id) return { job_id: item.job_id };
     const input = item?.input;
     if (input && typeof input.request_key === 'string' && /^[a-f0-9]{64}$/.test(input.context_sha256)
-      && ['codex', 'claude'].includes(input.backend) && ['continue', 'review'].includes(input.mode)
+      && typeof input.backend === 'string' && /^[a-z0-9][a-z0-9._:-]{0,63}$/i.test(input.backend)
+      && !NON_BACKEND_CAPABILITY_KEYS.has(input.backend.toLowerCase())
+      && ['continue', 'review'].includes(input.mode)
       && typeof input.prompt === 'string' && input.prompt.trim()) return { input };
   } catch { /* Invalid recovery records cannot become requests. */ }
   return {};
@@ -146,7 +149,7 @@ export function SessionHandoff({ sessionId, userId, spaceId, csrfToken, locale, 
     {denied ? null : jobId ? <><JobProgress jobId={jobId} spaceId={spaceId} locale={locale} />{result ? <pre className="handoff-result">{result}</pre> : null}{createdSession ? <button type="button" onClick={() => { onOpenSession(createdSession); onClose(); }}>{t('打开接手的会话', 'Open the new session')}</button> : null}{finished ? <button type="button" onClick={() => {
       remember({}); setJobId(''); setResult(''); setCreatedSession(''); setFinished(false); setPlan(null); setReload((value) => value + 1);
     }}>{t('准备新的交接', 'Prepare another handoff')}</button> : null}</> : <form onSubmit={(event) => { event.preventDefault(); void send(); }}>
-      <fieldset disabled={busy || uncertain || !plan}><label>{t('接手的执行端', 'Receiving engine')}<select value={backend} onChange={(event) => setBackend(event.target.value)}>{plan?.backends.map((name) => <option key={name} value={name}>{name === 'codex' ? 'Codex' : 'Claude'}</option>)}</select></label>
+      <fieldset disabled={busy || uncertain || !plan}><label>{t('接手的执行端', 'Receiving engine')}<select value={backend} onChange={(event) => setBackend(event.target.value)}>{plan?.backends.filter((name) => !NON_BACKEND_CAPABILITY_KEYS.has(name.trim().toLowerCase())).map((name) => <option key={name} value={name}>{backendLabel(name)}</option>)}</select></label>
       <label>{t('工作方式', 'Action')}<select value={mode} onChange={(event) => setMode(event.target.value)}><option value="continue">{t('继续完成', 'Continue')}</option><option value="review">{t('审查并给出意见', 'Review and report')}</option></select></label>
       <label>{t('接续或审查要求', 'Request')}<textarea rows={4} maxLength={8000} value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label></fieldset>
       <small>{t('使用这台电脑的原生模型配置；费用未知。', 'Uses this computer’s native model configuration; cost unknown.')}</small>

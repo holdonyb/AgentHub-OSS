@@ -1,3 +1,4 @@
+import { fileURLToPath, URL } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
@@ -6,6 +7,11 @@ const apiProxyUrl = process.env.VITE_AGENTHUB_API_PROXY_URL || 'http://127.0.0.1
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    alias: {
+      '@agenthub/protocol': fileURLToPath(new URL('../../packages/protocol/ts/src/index.ts', import.meta.url)),
+    },
+  },
   build: {
     emptyOutDir: true,
     rollupOptions: {

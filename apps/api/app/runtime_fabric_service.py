@@ -2041,7 +2041,7 @@ class RuntimeFabricService:
             event_type="runtime.open.rejected",
             payload={
                 "reason": code,
-                "provider": command.provider.strip().lower()[:32],
+                "provider": command.provider.strip().lower()[:64],
                 "producer_epoch": command.producer_epoch[:64],
             },
         )

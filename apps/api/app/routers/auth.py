@@ -409,7 +409,8 @@ def create_token(
 ):
     response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
-    if payload.scopes:
+    supported_scopes = {"sessions:write", "*"}
+    if any(scope not in supported_scopes for scope in payload.scopes):
         raise HTTPException(status_code=422, detail={"message": "Token scopes are not supported", "code": "TOKEN_SCOPE_UNSUPPORTED"})
     now = utcnow()
     expires_at = (
