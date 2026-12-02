@@ -80,10 +80,10 @@ describe('Expo native identifiers', () => {
         ],
       },
     });
-    expect(patched.manifest.application[0].$?.['android:networkSecurityConfig']).toBe(
+    expect(patched.manifest.application[0]?.$?.['android:networkSecurityConfig']).toBe(
       '@xml/network_security_config',
     );
-    expect(patched.manifest.application[0].activity?.[0]['intent-filter']).toEqual([
+    expect(patched.manifest.application[0]?.activity?.[0]?.['intent-filter']).toEqual([
       { data: [{ $: { 'android:scheme': 'https' } }] },
     ]);
     expect(NETWORK_SECURITY_CONFIG_XML).toContain('<certificates src="system" />');
