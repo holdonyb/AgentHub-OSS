@@ -122,4 +122,12 @@ describe('messageRenderPreview helpers', () => {
       `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none';" />`,
     );
   });
+
+  it('renders strong emphasis around CJK punctuation immediately followed by CJK text while preserving code spans', () => {
+    const html = renderInlineMarkdown(
+      '**取完行李还能赶上，我就选直达大巴，当晚住拱北。**到那边大概凌晨一点半以后，而 `**保留原样。**不加粗` 保持代码块。',
+    );
+    expect(html).toContain('<strong>取完行李还能赶上，我就选直达大巴，当晚住拱北。</strong>到那边大概凌晨一点半以后');
+    expect(html).toContain('<code>**保留原样。**不加粗</code>');
+  });
 });

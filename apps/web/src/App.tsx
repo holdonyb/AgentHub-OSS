@@ -1162,8 +1162,19 @@ function backendLabel(value: string) {
   return labels[value.toLowerCase()] ?? value;
 }
 
+export function stripPlainTitleMarkdown(value: string) {
+  return value
+    .replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g, '$1')
+    .replace(/\*\*(?!\s)([^*\n]+?(?:\.{3}|…))$/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim();
+}
+
 function sessionTitle(session: AgentSession) {
-  return session.display_title || session.custom_title || session.llm_title || session.heuristic_title || session.title || '未命名会话';
+  if (session.custom_title) return session.custom_title;
+  const raw = session.display_title || session.llm_title || session.heuristic_title || session.title || '未命名会话';
+  return stripPlainTitleMarkdown(raw) || raw;
 }
 
 function valueFromControls(controls: Record<string, unknown>, key: string) {
@@ -2010,7 +2021,7 @@ function hasRawCommandTelemetry(value?: string | null) {
 }
 
 function agentOpsActivitySummary(value?: string | null, status = 'ready', limit = 128) {
-  const text = compactText(value, limit);
+  const text = compactText(value ? stripPlainTitleMarkdown(value) : value, limit);
   const exitCode = commandExitCode(value);
   if (exitCode !== null) {
     return exitCode === 0 ? '执行完成 · 查看执行详情' : '执行失败 · 查看执行详情';
@@ -3371,16 +3382,43 @@ function App() {
     stopNativeNotificationService();
     clearAgentHubSessionStorage();
     setAuthenticatedUser(null);
+    try {
+      const currentHistory = window.history.state;
+      if (currentHistory && typeof currentHistory === 'object' && 'selectedId' in currentHistory) {
+        window.history.replaceState({ ...currentHistory, selectedId: null }, '');
+      }
+    } catch {
+      // History state replacement is best-effort.
+    }
     // Discard every private controller, including previews and file contents.
     // Repeated denial must not cause an automatic authentication loop.
     setAccessView((current) => ({ generation: current.generation + 1, blocked: current.generation > 0 }));
   }, []);
   if (accessView.blocked) {
     const locale = initialLocale();
-    return <main className="center-shell text-ink bg-paper"><section>
-      <p role="alert">{pickLocale(locale, '访问权限已变化，已关闭原有内容。请重新加载当前可访问的工作区。', 'Access has changed and previous content has been closed. Reload your available workspace.')}</p>
-      <button type="button" onClick={() => setAccessView({ generation: 0, blocked: false })}>{pickLocale(locale, '重新加载', 'Reload')}</button>
-    </section></main>;
+    return (
+      <main className="center-shell text-ink bg-paper">
+        <section className="login-panel" aria-live="polite">
+          <div className="brand-row">
+            <AgentHubBrandMark size={24} />
+            <span>AgentHub</span>
+          </div>
+          <div className="login-welcome">
+            <h2>{pickLocale(locale, '工作区视图已刷新', 'Workspace access updated')}</h2>
+            <p role="alert">
+              {pickLocale(
+                locale,
+                '访问权限已变化，已关闭原有内容。请重新加载当前可访问的工作区。',
+                'Access has changed and previous content has been closed. Reload your available workspace.',
+              )}
+            </p>
+          </div>
+          <button type="button" onClick={() => setAccessView({ generation: 0, blocked: false })}>
+            {pickLocale(locale, '重新加载', 'Reload')}
+          </button>
+        </section>
+      </main>
+    );
   }
   return <AppSession key={accessView.generation} onAccessLoss={onAccessLoss} />;
 }

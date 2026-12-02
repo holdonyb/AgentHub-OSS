@@ -24,6 +24,7 @@ from app.core.security import hash_password, verify_password
 from app.factory import create_app
 from app.models import (
     AccessToken,
+    AgentSession,
     Event,
     Job,
     ProjectGrant,
@@ -1589,4 +1590,74 @@ def test_post_audit_remediations_legacy_fernet_session_retarget_fast_jobs_and_we
             },
         )
         assert missing_sid.status_code == 400, f"{fast_kind}: {missing_sid.text}"
+
+
+def test_worker_discovered_session_outside_configured_roots_accessible_while_arbitrary_roots_blocked(
+    client: TestClient,
+) -> None:
+    owner = bootstrap_owner(client)
+    owner_h = auth_headers(owner)
+    space_id = owner["space"]["space_id"]
+
+    reg = client.post(
+        "/api/workers/register",
+        headers={"Authorization": "Bearer worker-register-test-token"},
+        json={
+            "worker_id": "win-codex-app",
+            "machine_name": "win-codex-box",
+            "os": "windows",
+            "reachable_backends": ["codex"],
+            "workspace_roots": ["E:/work"],
+            "capabilities": {},
+        },
+    )
+    assert reg.status_code == 200, reg.text
+
+    discovered_root = "C:/Users/holdo/Documents/Codex/2026-12-02/ce-sh"
+    with client.app.state.SessionLocal() as db:
+        db.add(
+            AgentSession(
+                session_id="01a2352a-5dd9-75e3-9d96-67d99e568274",
+                space_id=space_id,
+                worker_id="win-codex-app",
+                backend="codex",
+                workspace_root=discovered_root,
+                project_name="ce-sh",
+                runtime_session_ref="01a2352a-5dd9-75e3-9d96-67d99e568274",
+                title="制定个人小规划",
+                status="ready",
+            )
+        )
+        db.commit()
+
+    inbox = client.get("/api/sync/inbox", headers=owner_h)
+    assert inbox.status_code == 200, inbox.text
+    assert "01a2352a-5dd9-75e3-9d96-67d99e568274" in set(inbox.json()["authorized_session_ids"])
+
+    timeline = client.get(
+        "/api/sessions/01a2352a-5dd9-75e3-9d96-67d99e568274/timeline",
+        headers=owner_h,
+    )
+    assert timeline.status_code == 200, timeline.text
+
+    sent_input = client.post(
+        "/api/sessions/01a2352a-5dd9-75e3-9d96-67d99e568274/input",
+        headers=owner_h,
+        json={"prompt": "继续完善这个规划"},
+    )
+    assert sent_input.status_code == 200, sent_input.text
+
+    # Arbitrary unregistered roots with no discovered session remain strictly rejected (HIGH-05).
+    unregistered_start = client.post(
+        "/api/sessions/start",
+        headers=owner_h,
+        json={
+            "worker_id": "win-codex-app",
+            "backend": "codex",
+            "workspace_root": "C:/Users/holdo/Documents/ArbitraryUnregistered",
+            "prompt": "should be rejected",
+        },
+    )
+    assert unregistered_start.status_code == 403, unregistered_start.text
+
 

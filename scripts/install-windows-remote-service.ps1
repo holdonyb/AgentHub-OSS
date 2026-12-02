@@ -1,7 +1,7 @@
 param(
     [string]$WorkerRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$WorkerId = $env:AGENTHUB_WORKER_ID,
-    [string]$ApiBaseUrl = $env:AGENTHUB_BASE_URL,
+    [string]$ApiBaseUrl = $(if ($env:AGENTHUB_API_URL) { $env:AGENTHUB_API_URL } else { $env:AGENTHUB_BASE_URL }),
     [string]$AllowedUserSid = ""
 )
 
@@ -22,7 +22,7 @@ if (Test-Path -LiteralPath $envScript) {
         $WorkerId = $env:AGENTHUB_WORKER_ID
     }
     if ([string]::IsNullOrWhiteSpace($ApiBaseUrl)) {
-        $ApiBaseUrl = $env:AGENTHUB_BASE_URL
+        $ApiBaseUrl = if ($env:AGENTHUB_API_URL) { $env:AGENTHUB_API_URL } else { $env:AGENTHUB_BASE_URL }
     }
 }
 

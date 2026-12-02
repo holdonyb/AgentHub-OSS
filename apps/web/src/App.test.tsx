@@ -6,6 +6,7 @@ import App, {
   mergeRevisionedSession,
   mergeTimelineItems,
   parseApiDate,
+  stripPlainTitleMarkdown,
   workspaceJobMatchesTarget,
 } from './App';
 import type { MessageRenderKind } from './messageRenderPreview';
@@ -8886,5 +8887,15 @@ describe('AgentHub console', () => {
 
     expect(mergeTimelineItems([newer], [stale]).find((item) => item.seq === 2)?.text).toBe('最终回复已经到了');
     expect(mergeTimelineItems([stale], [newer]).find((item) => item.seq === 2)?.text).toBe('最终回复已经到了');
+  });
+
+  it('strips inline markdown delimiters from plain-text session titles and truncated inbox previews', () => {
+    expect(stripPlainTitleMarkdown('明白了。你 7 号晚上十点多到的是**白云机场**，我倾向于...')).toBe(
+      '明白了。你 7 号晚上十点多到的是白云机场，我倾向于...',
+    );
+    expect(stripPlainTitleMarkdown('等你回复：有。**白云机场有大巴直达珠海拱北...')).toBe(
+      '等你回复：有。白云机场有大巴直达珠海拱北...',
+    );
+    expect(stripPlainTitleMarkdown('修复 `App.tsx` 与 [说明](https://example.com)')).toBe('修复 App.tsx 与 说明');
   });
 });

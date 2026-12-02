@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.core.resource_access import capture_job_authorization, capture_transfer_authorization, revalidate_transfer_authorization, load_delegated_actor, require_worker_access
+from app.core.resource_access import capture_job_authorization, capture_transfer_authorization, revalidate_transfer_authorization, load_delegated_actor, require_worker_access, worker_effective_roots
 
 from collections.abc import Mapping
 from datetime import timedelta
@@ -183,7 +183,7 @@ def _require_workspace(db: DbSession, actor: Actor, payload: WorkspaceFileTarget
 
     windows = worker.os.strip().lower() == "windows"
     requested = _normalized_workspace_root(payload.workspace_root, windows=windows)
-    roots = loads_json(worker.workspace_roots_json, [])
+    roots = worker_effective_roots(db, worker)
     canonical_root = next(
         (
             _canonical_workspace_root(str(root))

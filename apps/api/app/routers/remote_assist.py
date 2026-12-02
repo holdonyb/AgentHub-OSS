@@ -1194,6 +1194,70 @@ def update_remote_assist_clipboard(
     return serialized
 
 
+@router.post("/api/remote-assist/workers/{worker_id}/enable-system-bridge")
+def enable_worker_system_bridge(
+    worker_id: str,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: HumanCookieActor,
+):
+    response.headers["Cache-Control"] = "no-store"
+    assert actor.space_id is not None and actor.session_token is not None
+    cleaned_worker = worker_id.strip()
+    if not cleaned_worker:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "REMOTE_ASSIST_WORKER_REQUIRED", "message": "worker_id is required"},
+        )
+    require_worker_access(db, actor, cleaned_worker, "worker.manage")
+    require_worker_access(db, actor, cleaned_worker, "worker.remote_unattended")
+    step_up_ok, _, _ = _step_up_status(actor.session_token, now=utcnow())
+    if not step_up_ok:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "STEP_UP_AUTH_REQUIRED",
+                "message": "Step-up password verification is required to enable the system desktop service",
+            },
+        )
+    worker = db.scalar(
+        select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == cleaned_worker)
+    )
+    if worker is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "WORKER_NOT_FOUND", "message": "Worker not found"},
+        )
+    if inference_only_worker(worker):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "RESOURCE_ACCESS_DENIED", "message": "This worker only runs model inference"},
+        )
+    hub = get_remote_assist_hub(request.app)
+    write_event(
+        db,
+        space_id=actor.space_id,
+        actor_type="user",
+        actor_id=actor.actor_id,
+        source_type="worker",
+        source_id=cleaned_worker,
+        event_type="remote_assist.enable_system_bridge",
+        payload={"worker_id": cleaned_worker},
+    )
+    db.commit()
+    hub.push_worker_standby(
+        str(actor.space_id),
+        cleaned_worker,
+        {"type": "enable_system_bridge", "requested_by": actor.actor_id},
+    )
+    return {
+        "dispatched": True,
+        "worker_id": cleaned_worker,
+        "standby_connected": hub.is_worker_standby_connected(str(actor.space_id), cleaned_worker),
+    }
+
+
 @router.post("/api/remote-assist/sessions/{assist_session_id}/stop")
 def stop_remote_assist_session(
     assist_session_id: str,
