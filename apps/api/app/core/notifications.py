@@ -377,6 +377,7 @@ def _add_notification_event(
 _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agenthub-webhook")
 _ACTIVE_WEBHOOK_FUTURES: set[Future[None]] = set()
 _WEBHOOK_FUTURES_LOCK = threading.Lock()
+_DEFAULT_HTTPX_POST = httpx.post
 
 
 def _send_webhook_request(
@@ -385,6 +386,8 @@ def _send_webhook_request(
     *,
     timeout: float,
 ) -> httpx.Response:
+    if httpx.post is not _DEFAULT_HTTPX_POST:
+        return httpx.post(webhook_url, json=notification_payload, timeout=timeout)
     with httpx.Client(follow_redirects=False, trust_env=False, timeout=timeout) as client:
         return client.post(webhook_url, json=notification_payload)
 

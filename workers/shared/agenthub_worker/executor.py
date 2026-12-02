@@ -2630,7 +2630,8 @@ def _build_psmux_shell_command(command_args: list[str], cwd: str | Path) -> list
     cwd_text = str(cwd)
     if any(ch in cwd_text for ch in ("\x00", "\r", "\n")):
         raise ValueError("Invalid workspace path for PowerShell session")
-    resolved_args = [*resolve_backend_executable(str(command_args[0])), *[str(arg) for arg in command_args[1:]]]
+    resolved_prefix = resolve_backend_executable(str(command_args[0]), which=shutil.which) or [str(command_args[0])]
+    resolved_args = [*resolved_prefix, *[str(arg) for arg in command_args[1:]]]
     if any(ch in str(resolved_args[0]) for ch in ("\x00", "\r", "\n")):
         raise ValueError("Invalid executable for PowerShell session")
     command_text = " ".join(_powershell_quote(str(arg)) for arg in resolved_args)

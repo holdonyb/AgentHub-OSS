@@ -88,6 +88,10 @@ def test_fi_5_notification_webhook_failure_retries_and_does_not_block_job_comple
         assert completed.status_code == 200, completed.text
         assert completed.json()["job"]["status"] == "succeeded"
 
+        from app.core.notifications import flush_webhook_tasks
+
+        flush_webhook_tasks()
+
         with client.app.state.SessionLocal() as db:
             job = db.query(Job).filter(Job.job_id == job_id).one()
             session = db.query(AgentSession).filter(AgentSession.session_id == "notification-session").one()
