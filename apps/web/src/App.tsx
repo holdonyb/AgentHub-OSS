@@ -23,6 +23,8 @@ import {
   Mic,
   Maximize2,
   Minimize2,
+  Monitor,
+  MonitorUp,
   MoreHorizontal,
   Moon,
   Play,
@@ -71,6 +73,7 @@ import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
 import { clearPrivacyRecoveryForUser } from './privacyRecovery';
 import { clearAssistantRecovery, type ReadingContext, type AssistantWorkScope } from './features/assistant/assistantTypes';
+import { isInferenceOnlyWorker } from './features/remote-assist/remoteAssistApi';
 import { JobProgress } from './features/assistant/JobProgress';
 import { oauthAuthorizationResume } from './externalOAuth';
 import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
@@ -114,6 +117,7 @@ const AssistantPanel = lazy(() => import('./features/assistant/AssistantPanel').
 const SessionHandoff = lazy(() => import('./features/assistant/SessionHandoff').then((module) => ({ default: module.SessionHandoff })));
 const ExternalConnectionsPanel = lazy(() => import('./ExternalConnectionsPanel').then((module) => ({ default: module.ExternalConnectionsPanel })));
 const PrivacySettingsPanel = lazy(() => import('./PrivacySettingsPanel').then((module) => ({ default: module.PrivacySettingsPanel })));
+const RemoteAssistModal = lazy(() => import('./features/remote-assist/RemoteAssistModal').then((module) => ({ default: module.RemoteAssistModal })));
 
 type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
@@ -3471,6 +3475,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [mobilePane, setMobilePane] = useState<MobilePane>('sessions');
   const [mobileSessionActionsOpen, setMobileSessionActionsOpen] = useState(false);
   const [statusDetailsOpen, setStatusDetailsOpen] = useState(false);
+  const [remoteAssistTarget, setRemoteAssistTarget] = useState<{
+    workerId?: string | null;
+    linkedSessionId?: string | null;
+    linkedSessionTitle?: string | null;
+  } | null>(null);
+  const openRemoteAssist = (target: { workerId?: string | null; linkedSessionId?: string | null; linkedSessionTitle?: string | null } = {}) => {
+    setRemoteAssistTarget(target);
+    setMobileModeMenuOpen(false);
+    setMobileSessionActionsOpen(false);
+  };
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
   const [composerOptionsOpen, setComposerOptionsOpen] = useState(false);
@@ -7466,6 +7480,19 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         setNotice(pickLocale(locale, '服务器会话内容已删除。', 'Server session content deleted.', '伺服器會話內容已刪除。'));
         void loadInboxDelta(sessionArchiveView);
       }} /></Suspense> : null}
+      {remoteAssistTarget && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开远程协助…', 'Opening remote assistance…', '正在開啟遠端協助…')}</p>}><RemoteAssistModal
+        open={Boolean(remoteAssistTarget)}
+        spaceId={activeSpace.space_id}
+        csrfToken={csrfToken}
+        locale={locale}
+        userRole={user.role}
+        userEmail={user.email}
+        workers={workers}
+        initialWorkerId={remoteAssistTarget.workerId}
+        linkedSessionId={remoteAssistTarget.linkedSessionId}
+        linkedSessionTitle={remoteAssistTarget.linkedSessionTitle}
+        onClose={() => setRemoteAssistTarget(null)}
+      /></Suspense> : null}
       <VoiceActionPreviewDialog voice={voiceActions} locale={locale} />
       {voiceRecovery.pending && !(appMode === 'workbench' && workOsAvailable) ? <div className="voice-action-backdrop"><div className="voice-action-dialog" role="dialog" aria-modal="true" aria-label={pickLocale(locale, '确认上次操作结果', 'Confirm the previous operation')}><MutationRecoveryNotice recovery={voiceRecovery} locale={locale} /></div></div> : null}
       <WorkspaceNavigation disabled={workOsBusy}
@@ -7585,6 +7612,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => { setPrivacySettingsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Lock size={19} /><span><strong>{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}</strong><small>{pickLocale(locale, '会话历史使用与服务器内容', 'Session history use and server content', '會話歷史使用與伺服器內容')}</small></span>
                 </button>
+                {canOperate(user) ? (
+                  <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => openRemoteAssist({ workerId: selectedWorker && !isInferenceOnlyWorker(selectedWorker) ? selectedWorker.worker_id : undefined })}>
+                    <Monitor size={19} /><span><strong>{pickLocale(locale, '远端桌面', 'Remote Desktop', '遠端桌面')}</strong><small>{pickLocale(locale, '高清低延迟远程桌面与看屏排查', 'Low-latency remote desktop & screen troubleshooting', '高清低延遲遠端桌面與看屏排查')}</small></span>
+                  </button>
+                ) : null}
               </> : null}
               <div className="mobile-mode-worker-status">
                 <span className="status-dot status-good" />
@@ -7605,6 +7637,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           >
             <Folder size={17} />
           </button>
+          {user?.id && activeSpace && canOperate(user) ? (
+            <button
+              className="icon-button desktop-workspace-action"
+              type="button"
+              aria-label={pickLocale(locale, '远端桌面', 'Remote Desktop', '遠端桌面')}
+              title={pickLocale(locale, '远端桌面与协助', 'Remote Desktop & Assist', '遠端桌面與協助')}
+              disabled={workOsBusy}
+              onClick={() => openRemoteAssist({ workerId: selectedWorker && !isInferenceOnlyWorker(selectedWorker) ? selectedWorker.worker_id : undefined })}
+            >
+              <Monitor size={17} />
+            </button>
+          ) : null}
           {!(workOsAvailable && appMode === 'workbench') ? (
             <button
               className="icon-button primary-top-action"
@@ -8004,6 +8048,20 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                   <button type="button" className="icon-button desktop-session-action" onClick={() => setSessionHandoffOpen(true)} disabled={!canOperate(user)}>
                     <GitFork size={16} />{pickLocale(locale, '接续 / 审查', 'Continue / Review')}
                   </button>
+                  {selectedSession.worker_id && !isInferenceOnlyWorker(workers.find((worker) => worker.worker_id === selectedSession.worker_id)) ? (
+                    <button
+                      type="button"
+                      className="icon-button desktop-session-action"
+                      onClick={() => openRemoteAssist({
+                        workerId: selectedSession.worker_id,
+                        linkedSessionId: selectedSession.session_id,
+                        linkedSessionTitle: sessionTitle(selectedSession),
+                      })}
+                      disabled={!canOperate(user)}
+                    >
+                      <MonitorUp size={16} />{pickLocale(locale, '远程协助', 'Remote Assist', '遠端協助')}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="icon-button desktop-session-action"
@@ -8054,6 +8112,20 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                         <button type="button" role="menuitem" onClick={() => { setMobileSessionActionsOpen(false); setSessionHandoffOpen(true); }} disabled={!canOperate(user)}>
                           <GitFork size={16} />{pickLocale(locale, '接续 / 审查', 'Continue / Review')}
                         </button>
+                        {selectedSession.worker_id && !isInferenceOnlyWorker(workers.find((worker) => worker.worker_id === selectedSession.worker_id)) ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => openRemoteAssist({
+                              workerId: selectedSession.worker_id,
+                              linkedSessionId: selectedSession.session_id,
+                              linkedSessionTitle: sessionTitle(selectedSession),
+                            })}
+                            disabled={!canOperate(user)}
+                          >
+                            <MonitorUp size={16} />{pickLocale(locale, '远程协助', 'Remote Assist', '遠端協助')}
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           role="menuitem"
@@ -8912,6 +8984,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               <div className="rail-row" key={worker.worker_id}>
                 <span className={`status-dot ${statusClass(worker.status)}`} />
                 <span>{worker.worker_id}</span>
+                {canOperate(user) && !isInferenceOnlyWorker(worker) ? (
+                  <button
+                    type="button"
+                    className="message-action-button"
+                    disabled={worker.status === 'offline'}
+                    aria-label={pickLocale(locale, `连接 ${worker.worker_id} 远端桌面`, `Remote Desktop: ${worker.worker_id}`, `連線 ${worker.worker_id} 遠端桌面`)}
+                    onClick={() => openRemoteAssist({ workerId: worker.worker_id })}
+                  >
+                    <MonitorUp size={13} />
+                    {pickLocale(locale, '远端桌面', 'Remote Desktop', '遠端桌面')}
+                  </button>
+                ) : null}
                 <small>{statusLabel(worker.status, locale)}</small>
               </div>
             ))}
@@ -9057,6 +9141,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             locale={locale}
             canAdmin={canAdmin(user)}
             onAddWorker={openWorkerInstall}
+            canRemoteAssist={canOperate(user)}
+            onOpenRemoteAssist={(targetWorkerId) => openRemoteAssist({ workerId: targetWorkerId })}
           />
         )}
         {mobilePane === 'me' && (
@@ -10118,6 +10204,8 @@ function MobileWorkersPane({
   locale,
   canAdmin,
   onAddWorker,
+  canRemoteAssist = false,
+  onOpenRemoteAssist,
 }: {
   workers: Worker[];
   jobs: Job[];
@@ -10125,6 +10213,8 @@ function MobileWorkersPane({
   locale: LocaleCode;
   canAdmin: boolean;
   onAddWorker: () => void;
+  canRemoteAssist?: boolean;
+  onOpenRemoteAssist?: (workerId: string) => void;
 }) {
   const queuedJobs = jobs.filter((job) => job.status === 'queued').length;
   const runningJobs = jobs.filter((job) => job.status === 'running').length;
@@ -10150,6 +10240,19 @@ function MobileWorkersPane({
             <p>{worker.machine_name || worker.os} · {worker.connection_mode || 'private'} · {worker.transport_state || 'polling'}</p>
             <p>{t(locale, 'version', { version: worker.worker_version || 'unknown' })}</p>
             <p>{t(locale, 'backendPrefix')}{worker.reachable_backends.length > 0 ? worker.reachable_backends.map(backendLabel).join(' / ') : t(locale, 'backendMissing')}</p>
+            {canRemoteAssist && !isInferenceOnlyWorker(worker) ? (
+              <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="message-action-button"
+                  disabled={worker.status === 'offline'}
+                  onClick={() => onOpenRemoteAssist?.(worker.worker_id)}
+                >
+                  <MonitorUp size={14} />
+                  {pickLocale(locale, '远端桌面', 'Remote Desktop', '遠端桌面')}
+                </button>
+              </div>
+            ) : null}
             {workerProviders.length > 0 && (
               <div className="worker-provider-strip">
                 {workerProviders.map((provider) => (

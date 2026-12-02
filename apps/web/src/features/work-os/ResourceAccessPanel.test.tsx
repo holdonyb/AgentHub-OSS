@@ -65,6 +65,9 @@ describe('ResourceAccessPanel', () => {
     const form = await openCreate();
     expect(within(form).queryByRole('checkbox', { name: 'Execute on machine' })).not.toBeInTheDocument();
     expect(within(form).queryByRole('checkbox', { name: 'Read files' })).not.toBeInTheDocument();
+    expect(within(form).queryByRole('checkbox', { name: 'Remote screen view (read-only)' })).not.toBeInTheDocument();
+    expect(within(form).queryByRole('checkbox', { name: 'Attended remote control' })).not.toBeInTheDocument();
+    expect(within(form).queryByRole('checkbox', { name: 'Unattended remote desktop' })).not.toBeInTheDocument();
     fireEvent.click(within(form).getByRole('checkbox', { name: 'Run model inference' }));
     fireEvent.click(within(form).getByRole('checkbox', { name: /Grant these permissions/ }));
     fireEvent.click(within(form).getByRole('button', { name: 'Confirm access' }));
@@ -163,5 +166,29 @@ describe('ResourceAccessPanel', () => {
     await screen.findByRole('alert');
     expect(screen.queryByRole('article')).not.toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('offers native remote assistance capabilities on standard machines', async () => {
+    render(<ResourceAccessPanel {...props} />);
+    const form = await openCreate();
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'Remote screen view (read-only)' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'Attended remote control' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: 'Unattended remote desktop' }));
+    fireEvent.click(within(form).getByRole('checkbox', { name: /Grant these permissions/ }));
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm access' }));
+    await screen.findByRole('article', { name: 'member@example.com' });
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/api/resource-access/v1/workers/worker-1/grants',
+      expect.objectContaining({
+        capabilities: [
+          'worker.read',
+          'worker.remote_control',
+          'worker.remote_unattended',
+          'worker.remote_view',
+        ],
+      }),
+      'csrf',
+      expect.anything(),
+    );
   });
 });

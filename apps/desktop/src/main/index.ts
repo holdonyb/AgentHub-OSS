@@ -10,6 +10,7 @@ import {
 import {
   buildConsoleUrl,
   createWindowOptions,
+  isAllowedConsolePermissionCheck,
   isAllowedConsolePermissionRequest,
   isTrustedConsoleNavigation,
   isTrustedSetupNavigation,
@@ -384,6 +385,9 @@ function updateTray(): void {
 
 async function boot(): Promise<void> {
   app.setAppUserModelId('xin.ifix.agenthub.desktop');
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
+    isAllowedConsolePermissionCheck(permission, webContents?.getURL(), requestingOrigin, consoleUrl),
+  );
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
     callback(isAllowedConsolePermissionRequest(permission, details?.requestingUrl, consoleUrl));
   });

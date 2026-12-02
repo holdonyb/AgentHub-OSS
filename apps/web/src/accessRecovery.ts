@@ -44,8 +44,19 @@ export function invalidateAccessContext() {
   for (const listener of current) listener();
 }
 
+const REMOTE_ASSIST_ACTIONABLE_CODES = new Set([
+  'STEP_UP_INVALID_PASSWORD',
+  'STEP_UP_AUTH_REQUIRED',
+  'REMOTE_ASSIST_CLIPBOARD_FORBIDDEN',
+  'REMOTE_ASSIST_FORBIDDEN',
+  'REMOTE_ASSIST_SELF_APPROVAL_FORBIDDEN',
+  'REMOTE_ASSIST_CONCURRENCY_LIMIT',
+  'RESOURCE_ACCESS_DENIED',
+]);
+
 function accessWasLost(path: string, error: unknown): boolean {
   if (!(error instanceof AgentHubApiError) || path.startsWith('/api/auth/')) return false;
+  if (path.startsWith('/api/remote-assist/') && REMOTE_ASSIST_ACTIONABLE_CODES.has(error.code ?? '')) return false;
   // Missing model-context consent is an actionable preference, not lost access
   // to the source or account. Keep the draft so the user can enable it and retry.
   if (['ASSISTANT_CONTEXT_NOT_ALLOWED', 'HANDOFF_CONTEXT_NOT_ALLOWED'].includes(error.code ?? '')) return false;

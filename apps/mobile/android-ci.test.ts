@@ -70,8 +70,8 @@ describe('Android APK GitHub Actions workflow', () => {
     expect(releaseWorkflow).toContain('agenthub-native-android-release.aab');
     expect(buildGradle).toContain('signingConfigs');
     expect(buildGradle).toContain('AGENTHUB_ANDROID_KEYSTORE_FILE');
-    expect(buildGradle).toContain('versionCode 27');
-    expect(buildGradle).toContain('versionName "1.1.1"');
+    expect(buildGradle).toContain('versionCode 28');
+    expect(buildGradle).toContain('versionName "1.2.0"');
     expect(buildGradle).toContain('debug {');
     expect(buildGradle).toContain('release {');
     expect(buildGradle.match(/signingConfig signingConfigs\.agenthub/g)?.length).toBe(2);

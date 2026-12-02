@@ -949,7 +949,7 @@ class CodexAppServerClient:
         return self.request(
             "initialize",
             {
-                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.1.1"},
+                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.2.0"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout_seconds=30,

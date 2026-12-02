@@ -20,6 +20,7 @@ from app.routers.internal import (
     _recover_stale_running_jobs,
     _runtime_fabric_advertisement,
 )
+from app.routers.remote_assist import active_worker_remote_assist_directives, get_remote_assist_hub
 from app.schemas import WorkerEnrollmentCreateIn, WorkerHeartbeatIn, WorkerRegisterIn, WorkerRuntimeSettingsPatchIn
 from app.services import worker_out
 
@@ -188,6 +189,11 @@ def heartbeat_worker(
             space_id=str(worker.space_id), worker_id=worker.worker_id,
             active_job_ids=payload.active_job_ids,
         )
+    remote_assist_directives = active_worker_remote_assist_directives(
+        db,
+        worker,
+        get_remote_assist_hub(request.app),
+    )
     write_event(
         db,
         space_id=worker.space_id,
@@ -205,6 +211,7 @@ def heartbeat_worker(
         "runtime_fabric": _runtime_fabric_advertisement(request),
         "cancelled_work_job_ids": cancelled_work_job_ids,
         "active_work_leases": active_work_leases,
+        "remote_assist_directives": remote_assist_directives,
     }
 
 

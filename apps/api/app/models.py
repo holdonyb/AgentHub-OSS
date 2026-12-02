@@ -108,6 +108,7 @@ class SessionToken(Base):
     csrf_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    step_up_verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class Invite(Base):
@@ -2306,6 +2307,49 @@ class ResourceAccessReceipt(Base):
     request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     response_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class RemoteAssistSession(Base):
+    __tablename__ = "remote_assist_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("ras"))
+    assist_session_id: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True, default=lambda: new_id("ras"), nullable=False
+    )
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), index=True, nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(160), index=True, nullable=False)
+    initiator_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True, nullable=False)
+    approved_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    grant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    grant_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    clipboard_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    linked_session_id: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    reason: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    stop_reason: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True, nullable=False)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class RemoteAssistTicket(Base):
+    __tablename__ = "remote_assist_tickets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("rat"))
+    ticket_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    assist_session_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    space_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    client_mode: Mapped[str] = mapped_column(String(32), default="viewer", nullable=False)
+    grant_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    grant_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 # Register the isolated voice protocol tables for bootstrap/reset and migrations.

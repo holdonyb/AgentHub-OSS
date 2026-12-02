@@ -416,3 +416,27 @@ class AgentHubClient:
         response.raise_for_status()
         payload = response.json().get("secrets", {})
         return {str(key): str(value) for key, value in payload.items()} if isinstance(payload, dict) else {}
+
+    def get_remote_assist_directives(self) -> list[dict[str, Any]]:
+        response = self._get("/api/worker/remote-assist/directives")
+        response.raise_for_status()
+        items = response.json().get("items", [])
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def issue_remote_assist_ws_ticket(self, assist_session_id: str) -> dict[str, Any]:
+        safe_id = quote(assist_session_id, safe="")
+        response = self._post(f"/api/worker/remote-assist/{safe_id}/ws-ticket", json={})
+        response.raise_for_status()
+        body = response.json()
+        return body if isinstance(body, dict) else {}
+
+    def submit_remote_assist_local_consent(self, assist_session_id: str, action: str) -> dict[str, Any]:
+        safe_id = quote(assist_session_id, safe="")
+        response = self._post(
+            f"/api/worker/remote-assist/{safe_id}/local-consent",
+            json={"action": action},
+        )
+        response.raise_for_status()
+        body = response.json()
+        return body if isinstance(body, dict) else {}
+

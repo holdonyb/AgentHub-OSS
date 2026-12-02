@@ -119,6 +119,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if method == "POST":
             login_rules = {
                 "/api/auth/login": "auth_login",
+                "/api/remote-assist/step-up": "remote_assist_step_up",
                 "/api/invites/accept": "invite_accept",
                 "/api/worker/enroll": "worker_enroll",
                 "/api/workers/register": "worker_register",

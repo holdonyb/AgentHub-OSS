@@ -5,7 +5,7 @@ _PRIVATE_KEYS = frozenset({"token", "access_token", "refresh_token", "authorizat
     "secret", "secret_value", "data_base64", "prompt", "raw_prompt", "utterance", "transcript", "text",
     "message", "error", "error_text", "error_message", "exception", "traceback", "stdout", "stderr", "detail"})
 _ERROR_METADATA = frozenset({"code", "kind", "status", "reason", "reason_code", "reason_codes", "worker_id",
-    "session_id", "job_id", "task_id", "run_id", "step_id", "runtime_id", "lease_id", "transfer_id",
+    "session_id", "assist_session_id", "job_id", "task_id", "run_id", "step_id", "runtime_id", "lease_id", "transfer_id",
     "attempt", "attempt_number", "retry_count", "recovery_action", "grace_seconds", "active_job_count",
     "timeout_seconds", "provider", "backend", "count", "version", "diagnostics"})
 _DIAGNOSTICS = frozenset({"source", "input_format", "asr_format", "mime_type", "input_bytes", "prepared_bytes",

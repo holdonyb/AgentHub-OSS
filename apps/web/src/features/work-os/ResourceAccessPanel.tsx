@@ -35,7 +35,11 @@ interface Envelope { path: string; body: { mutation_id: string; expected_version
 const capabilityNames: Record<string, [string, string, string]> = {
   'worker.read': ['查看机器', 'View machine', '檢視機器'], 'worker.execute': ['在机器上执行任务', 'Execute on machine', '在機器上執行任務'],
   'worker.infer': ['调用模型', 'Run model inference', '呼叫模型'],
-  'worker.manage': ['管理机器', 'Manage machine', '管理機器'], 'project.read': ['查看项目', 'View project', '檢視項目'],
+  'worker.manage': ['管理机器', 'Manage machine', '管理機器'],
+  'worker.remote_view': ['远程看屏排查（只读）', 'Remote screen view (read-only)', '遠端看屏排查（唯讀）'],
+  'worker.remote_control': ['有人值守远程协助', 'Attended remote control', '有人值守遠端協助'],
+  'worker.remote_unattended': ['无人值守远程桌面', 'Unattended remote desktop', '無人值守遠端桌面'],
+  'project.read': ['查看项目', 'View project', '檢視項目'],
   'project.manage': ['管理项目', 'Manage project', '管理項目'], 'work.create': ['创建工作', 'Create Work', '建立工作'],
   'work.dispatch': ['调度工作', 'Dispatch Work', '排程工作'], 'work.review': ['验收工作', 'Review Work', '驗收工作'],
   'agent.use': ['使用 Agent', 'Use Agents', '使用 Agent'], 'session.read': ['查看会话', 'Read sessions', '檢視工作階段'],
@@ -44,7 +48,7 @@ const capabilityNames: Record<string, [string, string, string]> = {
   'file.download': ['下载文件', 'Download files', '下載檔案'],
 };
 const capabilitiesByKind: Record<ResourceKind, string[]> = {
-  worker: ['worker.read', 'worker.infer', 'worker.execute', 'worker.manage', 'session.read', 'session.input', 'session.control', 'file.read', 'file.write', 'file.download'],
+  worker: ['worker.read', 'worker.infer', 'worker.execute', 'worker.manage', 'worker.remote_view', 'worker.remote_control', 'worker.remote_unattended', 'session.read', 'session.input', 'session.control', 'file.read', 'file.write', 'file.download'],
   project: ['project.read', 'project.manage', 'work.create', 'work.dispatch', 'work.review', 'agent.use', 'session.read', 'session.input', 'session.control', 'file.read', 'file.write', 'file.download'],
 };
 const inferenceCapabilities = ['worker.read', 'worker.infer', 'worker.manage'];

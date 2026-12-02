@@ -20,6 +20,7 @@ from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
 from agenthub_worker.work_lease import WorkLeaseWatchdog
 from agenthub_worker.paths import is_workspace_within_roots, normalize_workspace_root
 from agenthub_worker.providers import provider_snapshots_from_capabilities
+from agenthub_worker.remote_assist import RemoteAssistSupervisor
 from agenthub_worker.runtime_events import (
     RuntimeConversationIdentity,
     RuntimeEventOutbox,
@@ -219,6 +220,13 @@ class WorkerRuntime:
                 worker_id=self.worker_id,
                 unsupported_callback=self.handle_runtime_transport_failure,
             )
+        assist_runtime_dir = self.runtime_event_state_dir or (Path(__file__).resolve().parents[3] / ".runtime")
+        self.remote_assist_supervisor = RemoteAssistSupervisor(
+            client=self.client,
+            worker_id=self.worker_id,
+            runtime_dir=assist_runtime_dir,
+            inference_only=bool(self.inference_only_backend),
+        )
 
     @staticmethod
     def _normalize_max_concurrent_jobs(value: Any) -> int:
@@ -529,6 +537,13 @@ class WorkerRuntime:
             advertised_capabilities["work_execution_lease_watchdog_v1"] = containment
             advertised_capabilities["work_execution_preparation_v1"] = containment
             advertised_capabilities["work_execution_process_containment_v1"] = containment
+            if self.remote_assist_supervisor.supported():
+                advertised_capabilities["remote_assist_v1"] = True
+                advertised_capabilities["remote_desktop_v1"] = (
+                    os.name == "nt"
+                    or sys.platform == "darwin"
+                    or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+                )
         if self.runtime_event_outbox is not None:
             advertised_capabilities["runtime_events_v1"] = True
         outbox_degraded = (
@@ -572,6 +587,8 @@ class WorkerRuntime:
         self._apply_runtime_fabric_advertisement(
             response.get("runtime_fabric") if isinstance(response, dict) else None
         )
+        if isinstance(response, dict) and isinstance(response.get("remote_assist_directives"), list):
+            self.remote_assist_supervisor.apply_directives(response["remote_assist_directives"])
         return capabilities
 
     def _set_max_concurrent_jobs(self, desired: int) -> None:
@@ -618,10 +635,14 @@ class WorkerRuntime:
         if self._heartbeat_poller_thread is not None and self._heartbeat_poller_thread is not threading.current_thread():
             self._heartbeat_poller_thread.join(timeout=max(2.0, self.heartbeat_interval_seconds + 1.0))
 
+    def start_remote_assist_standby(self) -> None:
+        self.remote_assist_supervisor.start()
+
     def shutdown(self, *, wait: bool = True) -> None:
         with self._active_jobs_lock:
             for event in self._work_cancellations.values():
                 event.set()
+        self.remote_assist_supervisor.stop()
         self.stop_heartbeat_poller()
         self.stop_job_poller()
         if self._executor is not None:
@@ -706,6 +727,9 @@ def run_forever(runtime: WorkerRuntime, interval_seconds: int) -> None:
     start_job_poller = getattr(runtime, "start_job_poller", None)
     if callable(start_job_poller):
         start_job_poller()
+    start_remote_assist = getattr(runtime, "start_remote_assist_standby", None)
+    if callable(start_remote_assist):
+        start_remote_assist()
     try:
         while True:
             try:

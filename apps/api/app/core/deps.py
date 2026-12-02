@@ -34,6 +34,10 @@ class Actor:
     space: Space | None = None
     space_membership: SpaceMembership | None = None
 
+    @property
+    def auth_method(self) -> str:
+        return self.auth_mode
+
 
 def get_db(request: Request):
     db = request.app.state.SessionLocal()
