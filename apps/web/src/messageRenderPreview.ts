@@ -252,9 +252,24 @@ export function sanitizeRunnableHtml(html: string) {
   return filterStyleAttributes(stripped);
 }
 
+function normalizeCjkStrongEmphasis(markdown: string): string {
+  if (!markdown.includes('**')) return markdown;
+  // Preserve fenced and inline code spans untouched while fixing CommonMark CJK
+  // punctuation flanking edge cases such as `**...。**到` or `是**“...”**`.
+  return markdown
+    .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
+    .map((segment, index) => {
+      if (index % 2 === 1) return segment;
+      return segment.replace(/\*\*(?!\s)([^*\n<>`[\]]+?)(?<!\s)\*\*/g, (full, inner: string) =>
+        /[\u3000-\u303f\uff00-\uffef“”‘’—…]/.test(inner) ? `<strong>${inner}</strong>` : full,
+      );
+    })
+    .join('');
+}
+
 export function renderMarkdownPreview(text: string) {
   return cachedLru(markdownPreviewCache, MAX_CACHE_ENTRIES, text, () => {
-    const rawHtml = stripBlockedContainers(marked.parse(text) as string);
+    const rawHtml = stripBlockedContainers(marked.parse(normalizeCjkStrongEmphasis(text)) as string);
     const clean = DOMPurify.sanitize(rawHtml, {
       ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
       ALLOWED_ATTR: MARKDOWN_ALLOWED_ATTR,
@@ -270,7 +285,7 @@ export function renderMarkdownPreview(text: string) {
 
 export function renderInlineMarkdown(text: string) {
   return cachedLru(inlineMarkdownCache, MAX_CACHE_ENTRIES, text, () => {
-    const rawHtml = stripBlockedContainers(marked.parse(text) as string);
+    const rawHtml = stripBlockedContainers(marked.parse(normalizeCjkStrongEmphasis(text)) as string);
     const clean = DOMPurify.sanitize(rawHtml, {
       ALLOWED_TAGS: INLINE_MARKDOWN_ALLOWED_TAGS,
       ALLOWED_ATTR: MARKDOWN_ALLOWED_ATTR,

@@ -133,6 +133,13 @@ def _send_windows_bridge_command(worker_id: str, payload: dict[str, Any]) -> dic
         return None
 
 
+def windows_system_bridge_ready(worker_id: str) -> bool:
+    if os.name != "nt":
+        return False
+    res = _send_windows_bridge_command(worker_id, {"cmd": "ping"})
+    return isinstance(res, dict) and res.get("ok") is True
+
+
 class _ActiveSessionRunner:
     def __init__(self, session_id: str, stop_fn) -> None:
         self.session_id = session_id
@@ -277,6 +284,8 @@ class RemoteAssistSupervisor:
                         sid = str(msg.get("assist_session_id") or "").strip()
                         if sid:
                             self._stop_session(sid)
+                    elif mtype == "enable_system_bridge":
+                        self._trigger_windows_system_bridge_install()
             except (WebSocketError, OSError, ValueError):
                 pass
             finally:
@@ -295,6 +304,60 @@ class RemoteAssistSupervisor:
             runner = self._active.pop(assist_session_id, None)
         if runner is not None:
             runner.stop()
+
+    def _trigger_windows_system_bridge_install(self) -> None:
+        if os.name != "nt" or windows_system_bridge_ready(self.worker_id):
+            return
+        script_path = _repo_root() / "scripts" / "install-windows-remote-service.ps1"
+        if not script_path.is_file():
+            return
+
+        def run_elevated_setup() -> None:
+            try:
+                base_url = str(getattr(self.client, "base_url", "") or "").strip()
+                sid_cmd = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-Command",
+                        "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                user_sid = (sid_cmd.stdout or "").strip()
+                ps_args = [
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-WorkerRoot",
+                    str(_repo_root()),
+                    "-WorkerId",
+                    self.worker_id,
+                ]
+                if base_url:
+                    ps_args.extend(["-ApiBaseUrl", base_url])
+                if user_sid:
+                    ps_args.extend(["-AllowedUserSid", user_sid])
+                encoded_list = ",".join("'" + a.replace("'", "''") + "'" for a in ps_args)
+                elevate_cmd = (
+                    f"Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList @({encoded_list})"
+                )
+                subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", elevate_cmd],
+                    timeout=120,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"AgentHub system bridge setup skipped: {exc}", file=sys.stderr)
+
+        threading.Thread(target=run_elevated_setup, name="agenthub-bridge-setup", daemon=True).start()
 
     def _maybe_prompt_local_consent(self, session: dict[str, Any]) -> None:
         sid = str(session.get("assist_session_id") or "").strip()

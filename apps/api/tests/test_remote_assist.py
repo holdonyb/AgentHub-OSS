@@ -1033,3 +1033,70 @@ def test_secondary_viewer_revocation_winlogon_clipboard_firewall_and_ticket_gc(
         ctrl_client.close()
         viewer_client.close()
 
+
+def test_enable_worker_system_bridge_step_up_and_standby_dispatch(client: TestClient) -> None:
+    owner = bootstrap_owner(client)
+    owner_h = auth_headers(owner)
+    worker = create_worker(client, "win-bridge-host")
+    worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
+    reg_infer = client.post(
+        "/api/workers/register",
+        headers={"Authorization": "Bearer worker-register-test-token"},
+        json={
+            "worker_id": "gcp-infer-bridge",
+            "machine_name": "gcp-infer-bridge",
+            "os": "linux",
+            "reachable_backends": ["codex"],
+            "workspace_roots": ["/srv/infer"],
+            "capabilities": {"assistant_inference_only_v1": True},
+        },
+    )
+    assert reg_infer.status_code == 200, reg_infer.text
+
+    # Requires step-up verification first.
+    no_step_up = client.post(
+        "/api/remote-assist/workers/win-bridge-host/enable-system-bridge",
+        headers=owner_h,
+        json={},
+    )
+    assert no_step_up.status_code == 403
+    assert no_step_up.json()["detail"]["code"] == "STEP_UP_AUTH_REQUIRED"
+
+    verified = client.post(
+        "/api/remote-assist/step-up",
+        headers=owner_h,
+        json={"password": PASSWORD},
+    )
+    assert verified.status_code == 200, verified.text
+
+    # Inference-only worker cannot accept desktop system bridge setup.
+    infer_blocked = client.post(
+        "/api/remote-assist/workers/gcp-infer-bridge/enable-system-bridge",
+        headers=owner_h,
+        json={},
+    )
+    assert infer_blocked.status_code == 403
+
+    with client.websocket_connect(
+        "/api/worker/remote-assist/standby",
+        headers=worker_headers,
+    ) as standby_ws:
+        assert standby_ws.receive_json() == {"type": "directives", "items": []}
+        dispatched = client.post(
+            "/api/remote-assist/workers/win-bridge-host/enable-system-bridge",
+            headers=owner_h,
+            json={},
+        )
+        assert dispatched.status_code == 200, dispatched.text
+        assert dispatched.json() == {
+            "dispatched": True,
+            "worker_id": "win-bridge-host",
+            "standby_connected": True,
+        }
+        msg = standby_ws.receive_json()
+        assert msg == {
+            "type": "enable_system_bridge",
+            "requested_by": owner["user"]["id"],
+        }
+
+

@@ -538,12 +538,16 @@ class WorkerRuntime:
             advertised_capabilities["work_execution_preparation_v1"] = containment
             advertised_capabilities["work_execution_process_containment_v1"] = containment
             if self.remote_assist_supervisor.supported():
+                from agenthub_worker.remote_assist import windows_system_bridge_ready
+
                 advertised_capabilities["remote_assist_v1"] = True
                 advertised_capabilities["remote_desktop_v1"] = (
                     os.name == "nt"
                     or sys.platform == "darwin"
                     or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
                 )
+                if os.name == "nt":
+                    advertised_capabilities["remote_uac_bridge_v1"] = windows_system_bridge_ready(self.worker_id)
         if self.runtime_event_outbox is not None:
             advertised_capabilities["runtime_events_v1"] = True
         outbox_degraded = (

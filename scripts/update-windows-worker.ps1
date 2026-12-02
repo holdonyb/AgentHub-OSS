@@ -84,6 +84,20 @@ try {
     if ($updateExitCode -ne 0) {
         Write-UpdateLog "worker auto-update exited code=$updateExitCode"
     }
+    elseif (!$DryRun) {
+        $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+        $remoteServiceInstaller = Join-Path $resolvedRepoRoot "scripts\install-windows-remote-service.ps1"
+        if ($isAdmin -and (Test-Path -LiteralPath $remoteServiceInstaller)) {
+            try {
+                & $remoteServiceInstaller -WorkerRoot $resolvedRepoRoot 2>&1 | ForEach-Object { Write-UpdateLog ([string]$_) }
+            }
+            catch {
+                Write-UpdateLog "remote bridge refresh skipped: $($_.Exception.Message)"
+            }
+        }
+    }
 }
 catch {
     Write-UpdateLog "worker auto-update exception: $($_.Exception.Message)"

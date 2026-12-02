@@ -47,6 +47,12 @@ export interface RemoteAssistWsTicketResponse {
   ws_path: string;
 }
 
+export interface EnableSystemBridgeResponse {
+  dispatched: boolean;
+  worker_id: string;
+  standby_connected: boolean;
+}
+
 export interface RemoteAssistMonitorInfo {
   index: number;
   name?: string;
@@ -210,6 +216,19 @@ export function issueRemoteAssistWsTicket(
 ): Promise<RemoteAssistWsTicketResponse> {
   return apiPost<RemoteAssistWsTicketResponse>(
     `/api/remote-assist/sessions/${encodeURIComponent(assistSessionId)}/ws-ticket`,
+    {},
+    csrfToken,
+    spaceRequestOptions(spaceId),
+  );
+}
+
+export function enableRemoteAssistSystemBridge(
+  workerId: string,
+  csrfToken?: string,
+  spaceId?: string | null,
+): Promise<EnableSystemBridgeResponse> {
+  return apiPost<EnableSystemBridgeResponse>(
+    `/api/remote-assist/workers/${encodeURIComponent(workerId)}/enable-system-bridge`,
     {},
     csrfToken,
     spaceRequestOptions(spaceId),

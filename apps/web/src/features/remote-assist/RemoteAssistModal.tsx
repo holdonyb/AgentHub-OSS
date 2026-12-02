@@ -2,7 +2,6 @@ import {
   Camera,
   Check,
   Clipboard,
-  Copy,
   Crosshair,
   Eye,
   Keyboard,
@@ -49,6 +48,7 @@ import {
   buildRemoteAssistWsUrl,
   createRemoteAssistSession,
   denyRemoteAssistSession,
+  enableRemoteAssistSystemBridge,
   getRemoteAssistSession,
   getStepUpStatus,
   isInferenceOnlyWorker,
@@ -128,7 +128,6 @@ const INITIAL_TELEMETRY: AhrfTelemetrySnapshot = {
   },
 };
 
-const SERVICE_UPGRADE_COMMAND = 'powershell -ExecutionPolicy Bypass -File scripts/install-windows-remote-service.ps1';
 export const MAX_TEXT_INPUT_CHARS = 2000;
 export const TEXT_INPUT_CHUNK_CHARS = 1500;
 
@@ -211,7 +210,9 @@ export function RemoteAssistModal({
   const [clipboardDraft, setClipboardDraft] = useState<string>('');
   const [remoteClipboardText, setRemoteClipboardText] = useState<string>('');
   const [uacBannerDismissed, setUacBannerDismissed] = useState<boolean>(false);
-  const [copiedUpgradeCmd, setCopiedUpgradeCmd] = useState<boolean>(false);
+  const [systemBridgeBusy, setSystemBridgeBusy] = useState<boolean>(false);
+  const [systemBridgeRequestedWorkers, setSystemBridgeRequestedWorkers] = useState<Record<string, boolean>>({});
+  const [pendingSystemBridgeAfterStepUp, setPendingSystemBridgeAfterStepUp] = useState<boolean>(false);
 
   const [telemetry, setTelemetry] = useState<AhrfTelemetrySnapshot>(INITIAL_TELEMETRY);
   const [canvasRect, setCanvasRect] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -766,6 +767,43 @@ export function RemoteAssistModal({
     [selectedWorkerId, ttlMinutes, reason, linkedSessionId, shareOffer, csrfToken, spaceId, connectSessionStream, tr],
   );
 
+  const handleEnableSystemBridge = useCallback(
+    async (targetWorkerId: string) => {
+      const cleaned = targetWorkerId.trim();
+      if (!cleaned || systemBridgeBusy) return;
+      setSystemBridgeBusy(true);
+      setErrorText('');
+      try {
+        await enableRemoteAssistSystemBridge(cleaned, csrfToken, spaceId);
+        setSystemBridgeRequestedWorkers((prev) => ({ ...prev, [cleaned]: true }));
+        setInfoText(
+          tr(
+            '已向被控电脑发送系统服务启用请求，请在被控端弹出的 Windows 授权窗口点击「是」即可永久生效。',
+            'System desktop service request sent to the host. Click "Yes" on the Windows elevation prompt once to enable Lock Screen & UAC support permanently.',
+          ),
+        );
+      } catch (cause) {
+        if (
+          cause instanceof AgentHubApiError &&
+          (cause.status === 401 || cause.status === 403) &&
+          /step.?up/i.test(`${cause.code ?? ''} ${cause.message}`)
+        ) {
+          setStepUpVerified(false);
+          setPendingSystemBridgeAfterStepUp(true);
+          return;
+        }
+        setErrorText(
+          cause instanceof Error && cause.message
+            ? cause.message
+            : tr('发送系统服务启用请求失败。', 'Failed to request system desktop service setup.'),
+        );
+      } finally {
+        setSystemBridgeBusy(false);
+      }
+    },
+    [systemBridgeBusy, csrfToken, spaceId, tr],
+  );
+
   const handleStepUpSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!stepUpPassword || stepUpBusy || busy) return;
@@ -781,6 +819,11 @@ export function RemoteAssistModal({
       }
       setStepUpVerified(true);
       setStepUpExpiresAt(res.expires_at);
+      if (pendingSystemBridgeAfterStepUp) {
+        setPendingSystemBridgeAfterStepUp(false);
+        await handleEnableSystemBridge(selectedWorkerId);
+        return;
+      }
       await startRemoteSession('unattended');
     } catch (cause) {
       setErrorText(
@@ -1090,6 +1133,16 @@ export function RemoteAssistModal({
   );
 
   const activeWorkerObj = workers.find((w) => w.worker_id === (activeSession?.worker_id || selectedWorkerId));
+  const selectedWorkerObj = workers.find((w) => w.worker_id === selectedWorkerId);
+  const showLauncherSystemBridgeCard = Boolean(
+    isPrivilegedRole &&
+      mode === 'unattended' &&
+      selectedWorkerObj &&
+      String(selectedWorkerObj.os ?? '').toLowerCase().includes('win') &&
+      selectedWorkerObj.capabilities?.remote_uac_bridge_v1 === false,
+  );
+  const currentBridgeWorkerId = activeSession?.worker_id || selectedWorkerId;
+  const currentBridgeRequested = Boolean(currentBridgeWorkerId && systemBridgeRequestedWorkers[currentBridgeWorkerId]);
   const machineLabel = activeWorkerObj?.machine_name || activeSession?.worker_id || selectedWorkerId || 'Worker';
 
   const effectiveMonitors: RemoteAssistMonitorInfo[] =
@@ -1463,6 +1516,35 @@ export function RemoteAssistModal({
                     </div>
                   ) : null}
 
+                  {showLauncherSystemBridgeCard ? (
+                    <div className="ra-request-row" role="region" aria-label={tr('锁屏与 UAC 系统支持', 'Lock Screen & UAC System Support')}>
+                      <div className="ra-request-meta">
+                        <strong>
+                          {tr('锁屏与 UAC 安全桌面增强可一键开启', 'Lock Screen & UAC Secure Desktop Ready to Enable')}
+                        </strong>
+                        <span>
+                          {tr(
+                            '常规桌面直连已就绪；开启系统桥接服务后，Windows 锁屏（Win+L）与管理员 UAC 弹窗也可不断流远程操作。',
+                            'Standard desktop control is ready; enable the system desktop service once to control Windows Lock Screen and UAC prompts.',
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ra-btn"
+                        disabled={systemBridgeBusy || busy || stepUpBusy || Boolean(systemBridgeRequestedWorkers[selectedWorkerId])}
+                        onClick={() => void handleEnableSystemBridge(selectedWorkerId)}
+                      >
+                        {systemBridgeRequestedWorkers[selectedWorkerId] ? <Check size={14} /> : <ShieldCheck size={14} />}
+                        {systemBridgeRequestedWorkers[selectedWorkerId]
+                          ? tr('已发送启用请求', 'Request Sent')
+                          : systemBridgeBusy
+                            ? tr('正在发送…', 'Sending…')
+                            : tr('一键启用系统支持', 'Enable System Support')}
+                      </button>
+                    </div>
+                  ) : null}
+
                   {needsStepUpInline ? (
                     <form className="ra-step-up-card" onSubmit={handleStepUpSubmit}>
                       <div className="ra-step-up-head">
@@ -1494,8 +1576,10 @@ export function RemoteAssistModal({
                         >
                           <Lock size={14} />
                           {stepUpBusy
-                            ? tr('正在核验并连接…', 'Verifying & connecting…')
-                            : tr('确认密码并立即连接', 'Verify & Connect Now', '確認密碼並立即連線')}
+                            ? tr('正在核验…', 'Verifying…')
+                            : pendingSystemBridgeAfterStepUp
+                              ? tr('确认密码并启用系统支持', 'Verify & Enable System Support', '確認密碼並啟用系統支援')
+                              : tr('确认密码并立即连接', 'Verify & Connect Now', '確認密碼並立即連線')}
                         </button>
                       </div>
                     </form>
@@ -1807,29 +1891,32 @@ export function RemoteAssistModal({
               <div className="ra-uac-banner" role="status">
                 <ShieldAlert size={16} />
                 <span>
-                  {tr(
-                    '检测到 Windows 锁屏或 UAC 提权界面。在被控机以管理员运行 ',
-                    'Windows Lock Screen or UAC prompt detected. Run ',
-                  )}
-                  <code>install-windows-remote-service.ps1</code>
-                  {tr(
-                    ' 安装系统桥接服务后，即可直接远程输入锁屏密码与点击 UAC。',
-                    ' as Administrator on the host to enable Lock Screen & UAC control.',
-                  )}
+                  {currentBridgeRequested
+                    ? tr(
+                        '已向被控端发送系统服务启用请求，请在被控电脑弹出的 Windows 授权框点击「是」，完成后锁屏与 UAC 界面将自动接管。',
+                        'System desktop service request sent. Click "Yes" on the host Windows elevation prompt to enable Lock Screen & UAC control.',
+                      )
+                    : tr(
+                        '检测到 Windows 锁屏或 UAC 安全桌面。启用系统桥接服务后，即可直接远程输入锁屏密码与点击 UAC 授权。',
+                        'Windows Lock Screen or UAC Secure Desktop detected. Enable the system desktop service once to control Lock Screen & UAC prompts.',
+                      )}
                 </span>
                 <div className="ra-inline-actions">
-                  <button
-                    type="button"
-                    className="ra-btn"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText?.(SERVICE_UPGRADE_COMMAND).catch(() => undefined);
-                      setCopiedUpgradeCmd(true);
-                      setTimeout(() => setCopiedUpgradeCmd(false), 1800);
-                    }}
-                  >
-                    <Copy size={13} />
-                    {copiedUpgradeCmd ? tr('已复制命令', 'Copied') : tr('复制升级命令', 'Copy Command')}
-                  </button>
+                  {isPrivilegedRole && currentBridgeWorkerId ? (
+                    <button
+                      type="button"
+                      className="ra-btn is-primary"
+                      disabled={systemBridgeBusy || currentBridgeRequested}
+                      onClick={() => void handleEnableSystemBridge(currentBridgeWorkerId)}
+                    >
+                      {currentBridgeRequested ? <Check size={13} /> : <ShieldCheck size={13} />}
+                      {currentBridgeRequested
+                        ? tr('已发送启用请求', 'Request Sent')
+                        : systemBridgeBusy
+                          ? tr('正在启用…', 'Enabling…')
+                          : tr('一键启用锁屏 / UAC 支持', 'Enable Lock Screen & UAC')}
+                    </button>
+                  ) : null}
                   <button type="button" className="ra-btn" onClick={() => setUacBannerDismissed(true)}>
                     {tr('知道了', 'Dismiss')}
                   </button>

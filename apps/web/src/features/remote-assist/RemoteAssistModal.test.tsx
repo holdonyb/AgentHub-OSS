@@ -122,6 +122,9 @@ describe('RemoteAssistModal', () => {
       if (url === '/api/remote-assist/sessions/ra-session-1/stop') {
         return { stopped: true };
       }
+      if (url === '/api/remote-assist/workers/win-pj-redmi/enable-system-bridge') {
+        return { dispatched: true, worker_id: 'win-pj-redmi', standby_connected: true };
+      }
       throw new Error(`Unexpected POST ${url}`);
     });
 
@@ -220,7 +223,18 @@ describe('RemoteAssistModal', () => {
 
     expect(await screen.findByText('无损文字')).toBeInTheDocument();
     expect(screen.getByText('🔒 Winlogon/UAC 安全桌面')).toBeInTheDocument();
-    expect(screen.getByText('install-windows-remote-service.ps1')).toBeInTheDocument();
+    expect(screen.queryByText(/install-windows-remote-service\.ps1/i)).not.toBeInTheDocument();
+    const enableBridgeBtn = screen.getByRole('button', { name: '一键启用锁屏 / UAC 支持' });
+    fireEvent.click(enableBridgeBtn);
+    await waitFor(() =>
+      expect(mockedPost).toHaveBeenCalledWith(
+        '/api/remote-assist/workers/win-pj-redmi/enable-system-bridge',
+        {},
+        'csrf-tok',
+        expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }),
+      ),
+    );
+    expect(await screen.findByRole('button', { name: '已发送启用请求' })).toBeDisabled();
     expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
       type: 'ack',
       frame_seq: 7,
@@ -611,5 +625,57 @@ describe('RemoteAssistModal', () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it('offers 1-click system bridge enablement in launcher when Windows worker advertises remote_uac_bridge_v1=false', async () => {
+    mockedGet.mockImplementation(async (url) => {
+      if (url === '/api/remote-assist/step-up/status') {
+        return { verified: true, expires_at: '2099-01-01T00:00:00Z' };
+      }
+      if (url.startsWith('/api/remote-assist/sessions')) {
+        return { items: [] };
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+    mockedPost.mockImplementation(async (url) => {
+      if (url === '/api/remote-assist/workers/win-pj-redmi/enable-system-bridge') {
+        return { dispatched: true, worker_id: 'win-pj-redmi', standby_connected: true };
+      }
+      throw new Error(`Unexpected POST ${url}`);
+    });
+
+    render(
+      <RemoteAssistModal
+        open
+        spaceId="space-1"
+        csrfToken="csrf-tok"
+        locale="zh-CN"
+        userRole="owner"
+        userEmail="owner@example.com"
+        workers={[
+          {
+            worker_id: 'win-pj-redmi',
+            machine_name: 'PJ-RedmiBook',
+            os: 'windows',
+            status: 'online',
+            capabilities: { remote_uac_bridge_v1: false },
+          },
+        ]}
+        initialWorkerId="win-pj-redmi"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const enableBtn = await screen.findByRole('button', { name: '一键启用系统支持' });
+    fireEvent.click(enableBtn);
+    await waitFor(() =>
+      expect(mockedPost).toHaveBeenCalledWith(
+        '/api/remote-assist/workers/win-pj-redmi/enable-system-bridge',
+        {},
+        'csrf-tok',
+        expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }),
+      ),
+    );
+    expect(await screen.findByRole('button', { name: '已发送启用请求' })).toBeDisabled();
   });
 });

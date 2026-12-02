@@ -290,3 +290,17 @@ Write-Host ('Worker env written to {0}' -f $envPath)
 Write-Host ('Scheduled task registered: {0}' -f $taskName)
 Write-Host ('Installed worker root: {0}' -f $resolvedRepoRoot)
 Write-Host ('Token cache path: {0}' -f $tokenPath)
+
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+$remoteServiceInstaller = Join-Path $resolvedRepoRoot "scripts\install-windows-remote-service.ps1"
+if ($isAdmin -and (Test-Path -LiteralPath $remoteServiceInstaller)) {
+    try {
+        $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & $remoteServiceInstaller -WorkerRoot $resolvedRepoRoot -WorkerId $WorkerId.Trim() -ApiBaseUrl $ApiUrl.Trim() -AllowedUserSid $currentSid
+    }
+    catch {
+        Write-Warning "Optional Secure Desktop service setup skipped: $($_.Exception.Message)"
+    }
+}

@@ -5,7 +5,7 @@ Delegations capture grant epochs so revoke/regrant cannot resurrect queued work.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
@@ -248,7 +248,50 @@ def _contains_root(parent: str, child: str) -> bool:
     return p_windows == c_windows and c[:len(p)] == p
 
 
-def _worker_allows_workspace_root(worker: Worker, workspace_root: str) -> bool:
+def worker_discovered_session_roots(db: Session, space_id: str | None, worker_id: str) -> list[str]:
+    from app.privacy_deletion_models import SessionPrivacyTombstone
+
+    if not space_id or not worker_id:
+        return []
+    rows = db.scalars(
+        select(AgentSession.workspace_root)
+        .where(
+            AgentSession.space_id == space_id,
+            AgentSession.worker_id == worker_id,
+            AgentSession.workspace_root.is_not(None),
+            AgentSession.workspace_root != "",
+            ~AgentSession.session_id.in_(
+                select(SessionPrivacyTombstone.session_id).where(
+                    SessionPrivacyTombstone.space_id == space_id
+                )
+            ),
+        )
+        .distinct()
+    ).all()
+    return [r.strip() for r in rows if isinstance(r, str) and r.strip()]
+
+
+def worker_effective_roots(db: Session, worker: Worker) -> list[str]:
+    raw_roots = loads_json(worker.workspace_roots_json, [])
+    configured = [r.strip() for r in raw_roots if isinstance(r, str) and r.strip()] if isinstance(raw_roots, list) else []
+    if not configured:
+        return []
+    seen = set(configured)
+    merged = list(configured)
+    for root in worker_discovered_session_roots(db, worker.space_id, worker.worker_id):
+        if root not in seen:
+            seen.add(root)
+            merged.append(root)
+    return merged
+
+
+def _worker_allows_workspace_root(
+    worker: Worker,
+    workspace_root: str,
+    *,
+    db: Session | None = None,
+    extra_allowed_roots: Iterable[str] = (),
+) -> bool:
     raw_roots = loads_json(worker.workspace_roots_json, [])
     if not isinstance(raw_roots, list):
         return True
@@ -258,6 +301,15 @@ def _worker_allows_workspace_root(worker: Worker, workspace_root: str) -> bool:
     for registered in registered_roots:
         try:
             if _contains_root(registered, workspace_root):
+                return True
+        except HTTPException:
+            continue
+    candidates = list(extra_allowed_roots)
+    if not candidates and db is not None:
+        candidates = worker_discovered_session_roots(db, worker.space_id, worker.worker_id)
+    for discovered in candidates:
+        try:
+            if _contains_root(discovered, workspace_root):
                 return True
         except HTTPException:
             continue
@@ -330,7 +382,8 @@ def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str
         _deny(status=404 if action in READ_ACTIONS else 403)
     if workspace_root:
         _path_parts(workspace_root)
-        if not _worker_allows_workspace_root(worker, workspace_root):
+        allow_discovered = action.startswith("session.")
+        if not _worker_allows_workspace_root(worker, workspace_root, db=db if allow_discovered else None):
             _deny("Workspace root is not registered for this worker")
         project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
         if project_action in PROJECT_CAPABILITIES:
@@ -413,15 +466,36 @@ class _ListingAccessSnapshot:
         ):
             self._projects[project.project_id] = (project, grant)
         self._bindings_by_worker: dict[str, list[tuple[str, str]]] = {}
+        self._session_roots_by_worker: dict[str, list[str]] = {}
         if self._workers:
+            from app.privacy_deletion_models import SessionPrivacyTombstone
+
+            worker_keys = list(self._workers.keys())
             for worker_id, project_id, workspace_root in db.execute(
                 select(WorkspaceBinding.worker_id, WorkspaceBinding.project_id, WorkspaceBinding.workspace_root)
                 .where(
                     WorkspaceBinding.space_id == actor.space_id,
-                    WorkspaceBinding.worker_id.in_(list(self._workers.keys())),
+                    WorkspaceBinding.worker_id.in_(worker_keys),
                 )
             ):
                 self._bindings_by_worker.setdefault(worker_id, []).append((project_id, workspace_root))
+            for worker_id, s_root in db.execute(
+                select(AgentSession.worker_id, AgentSession.workspace_root)
+                .where(
+                    AgentSession.space_id == actor.space_id,
+                    AgentSession.worker_id.in_(worker_keys),
+                    AgentSession.workspace_root.is_not(None),
+                    AgentSession.workspace_root != "",
+                    ~AgentSession.session_id.in_(
+                        select(SessionPrivacyTombstone.session_id).where(
+                            SessionPrivacyTombstone.space_id == actor.space_id
+                        )
+                    ),
+                )
+                .distinct()
+            ):
+                if isinstance(s_root, str) and s_root.strip():
+                    self._session_roots_by_worker.setdefault(worker_id, []).append(s_root.strip())
         self._root_cache: dict[tuple[str, str, str | None], bool] = {}
 
     def _ensure_action_role(self, action: str) -> None:
@@ -488,6 +562,17 @@ class _ListingAccessSnapshot:
             try:
                 _path_parts(workspace_root)
             except HTTPException:
+                return False
+            extra_roots = (
+                self._session_roots_by_worker.get(worker_id, ())
+                if action.startswith("session.")
+                else ()
+            )
+            if not _worker_allows_workspace_root(
+                worker,
+                workspace_root,
+                extra_allowed_roots=extra_roots,
+            ):
                 return False
             project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
             if project_action in PROJECT_CAPABILITIES:
