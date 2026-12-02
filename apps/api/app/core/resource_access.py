@@ -382,7 +382,8 @@ def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str
         _deny(status=404 if action in READ_ACTIONS else 403)
     if workspace_root:
         _path_parts(workspace_root)
-        if not _worker_allows_workspace_root(worker, workspace_root, db=db):
+        allow_discovered = action.startswith("session.")
+        if not _worker_allows_workspace_root(worker, workspace_root, db=db if allow_discovered else None):
             _deny("Workspace root is not registered for this worker")
         project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
         if project_action in PROJECT_CAPABILITIES:
@@ -562,10 +563,15 @@ class _ListingAccessSnapshot:
                 _path_parts(workspace_root)
             except HTTPException:
                 return False
+            extra_roots = (
+                self._session_roots_by_worker.get(worker_id, ())
+                if action.startswith("session.")
+                else ()
+            )
             if not _worker_allows_workspace_root(
                 worker,
                 workspace_root,
-                extra_allowed_roots=self._session_roots_by_worker.get(worker_id, ()),
+                extra_allowed_roots=extra_roots,
             ):
                 return False
             project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
