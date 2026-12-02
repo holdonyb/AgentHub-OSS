@@ -4,6 +4,7 @@ import {
   buildConsoleUrl,
   createWindowOptions,
   DEFAULT_CONSOLE_URL,
+  isAllowedConsolePermissionCheck,
   isAllowedConsolePermissionRequest,
   isTrustedConsoleNavigation,
   isTrustedSetupNavigation,
@@ -63,6 +64,7 @@ describe('AgentHub desktop window config', () => {
     expect(mainSource).toContain("window.webContents.on('will-redirect'");
     expect(mainSource).toContain('protectSetupNavigation');
     expect(mainSource).toContain('isTrustedSetupSender(event.sender)');
+    expect(mainSource).toContain('setPermissionCheckHandler');
     expect(mainSource).toContain('setPermissionRequestHandler');
     expect(mainSource).not.toContain('shell.openExternal(consoleUrl)');
   });
@@ -88,8 +90,16 @@ describe('AgentHub desktop window config', () => {
     const consoleUrl = 'https://agenthub.example.com';
     expect(isAllowedConsolePermissionRequest('media', 'https://agenthub.example.com/session/1', consoleUrl)).toBe(true);
     expect(isAllowedConsolePermissionRequest('clipboard-sanitized-write', 'https://agenthub.example.com/', consoleUrl)).toBe(true);
+    expect(isAllowedConsolePermissionRequest('clipboard-read', 'https://agenthub.example.com/', consoleUrl)).toBe(true);
     expect(isAllowedConsolePermissionRequest('notifications', 'https://agenthub.example.com/', consoleUrl)).toBe(true);
+    expect(isAllowedConsolePermissionRequest('fullscreen', 'https://agenthub.example.com/', consoleUrl)).toBe(true);
+    expect(isAllowedConsolePermissionRequest('pointerLock', 'https://agenthub.example.com/', consoleUrl)).toBe(true);
+    expect(isAllowedConsolePermissionRequest('keyboardLock', 'https://agenthub.example.com/', consoleUrl)).toBe(true);
     expect(isAllowedConsolePermissionRequest('geolocation', 'https://agenthub.example.com/', consoleUrl)).toBe(false);
+    expect(isAllowedConsolePermissionRequest('fullscreen', 'https://agenthub.example.com/chief/room', consoleUrl)).toBe(false);
+    expect(isAllowedConsolePermissionRequest('pointerLock', 'https://evil.example.com/', consoleUrl)).toBe(false);
+    expect(isAllowedConsolePermissionCheck('fullscreen', 'https://agenthub.example.com/app', 'https://agenthub.example.com', consoleUrl)).toBe(true);
+    expect(isAllowedConsolePermissionCheck('fullscreen', 'https://agenthub.example.com/chief/room', 'https://agenthub.example.com', consoleUrl)).toBe(false);
     expect(isAllowedConsolePermissionRequest('media', 'https://agenthub.example.com/chief/room', consoleUrl)).toBe(false);
     expect(isAllowedConsolePermissionRequest('media', 'https://evil.example.com/', consoleUrl)).toBe(false);
   });

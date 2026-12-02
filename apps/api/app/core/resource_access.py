@@ -30,6 +30,10 @@ PROJECT_CAPABILITIES = frozenset({
 WORKER_CAPABILITIES = frozenset({
     "worker.read", "worker.execute", "worker.infer", "worker.manage", "session.read", "session.input",
     "session.control", "file.read", "file.write", "file.download",
+    "worker.remote_view", "worker.remote_control", "worker.remote_unattended",
+})
+REMOTE_ADMIN_BACKFILL_CAPABILITIES = frozenset({
+    "worker.remote_view", "worker.remote_control", "worker.remote_unattended",
 })
 INFERENCE_ONLY_CAPABILITIES = frozenset({"worker.read", "worker.infer", "worker.manage"})
 INFERENCE_ONLY_CREATOR_CAPABILITIES = frozenset({"worker.read", "worker.manage"})
@@ -76,8 +80,10 @@ def _member(db: Session, actor: Actor, action: str) -> Actor:
     current = load_delegated_actor(db, str(actor.space_id), actor.actor_id)
     rank = ROLE_RANK.get(current.space_role or "", 0)
     required = 10 if action in READ_ACTIONS else 20
-    if action == "worker.manage":
+    if action in {"worker.manage", "worker.remote_unattended"}:
         required = 30
+    elif action in {"worker.remote_view", "worker.remote_control"}:
+        required = 20
     if rank < required:
         _deny("Your current Space role does not permit this action")
     return current
@@ -113,6 +119,34 @@ def bootstrap_resource_access(engine) -> None:
         for space_id in db.scalars(select(Space.space_id)).all():
             if db.scalar(select(SpaceMembership.id).where(SpaceMembership.space_id == space_id).limit(1)):
                 initialize_space_access(db, space_id)
+        for grant, worker, membership in db.execute(
+            select(WorkerGrant, Worker, SpaceMembership)
+            .join(
+                Worker,
+                and_(
+                    Worker.space_id == WorkerGrant.space_id,
+                    Worker.worker_id == WorkerGrant.worker_id,
+                ),
+            )
+            .join(
+                SpaceMembership,
+                and_(
+                    SpaceMembership.space_id == WorkerGrant.space_id,
+                    SpaceMembership.user_id == WorkerGrant.user_id,
+                ),
+            )
+            .where(
+                WorkerGrant.state == "active",
+                SpaceMembership.role.in_(("owner", "admin")),
+            )
+        ):
+            if inference_only_worker(worker):
+                continue
+            current_caps = set(loads_json(grant.capabilities_json, []))
+            if not {"worker.manage", "worker.execute"}.issubset(current_caps):
+                continue
+            if not REMOTE_ADMIN_BACKFILL_CAPABILITIES.issubset(current_caps):
+                grant.capabilities_json = dumps_json(sorted(current_caps | REMOTE_ADMIN_BACKFILL_CAPABILITIES))
         db.commit()
 
 
@@ -121,7 +155,7 @@ def grant_worker_creator(db: Session, worker: Worker, user_id: str | None) -> Wo
     if not user_id or not worker.space_id:
         return None
     try:
-        _member(db, load_delegated_actor(db, worker.space_id, user_id), "worker.execute")
+        creator = _member(db, load_delegated_actor(db, worker.space_id, user_id), "worker.execute")
     except HTTPException:
         return None
     existing = db.scalar(select(WorkerGrant).where(WorkerGrant.space_id == worker.space_id,
@@ -129,7 +163,15 @@ def grant_worker_creator(db: Session, worker: Worker, user_id: str | None) -> Wo
     if existing is not None:
         return existing
     db.flush()
-    initial_capabilities = INFERENCE_ONLY_CREATOR_CAPABILITIES if inference_only_worker(worker) else WORKER_CAPABILITIES
+    if inference_only_worker(worker):
+        initial_capabilities = INFERENCE_ONLY_CREATOR_CAPABILITIES
+    else:
+        rank = ROLE_RANK.get(creator.space_role or "", 0)
+        initial_capabilities = (
+            WORKER_CAPABILITIES
+            if rank >= 30
+            else (WORKER_CAPABILITIES - {"worker.remote_unattended"})
+        )
     grant = WorkerGrant(space_id=worker.space_id, worker_id=worker.worker_id, user_id=user_id,
                         capabilities_json=dumps_json(sorted(initial_capabilities)), created_by=user_id)
     db.add(grant)

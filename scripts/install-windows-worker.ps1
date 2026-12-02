@@ -139,6 +139,7 @@ $bundlePaths = @(
     "workers\shared\agenthub_worker",
     "workers\requirements.txt",
     "scripts\install-windows-worker.ps1",
+    "scripts\install-windows-remote-service.ps1",
     "scripts\windows-worker-loop.ps1",
     "scripts\update-windows-worker.ps1",
     "scripts\worker_self_update.py"

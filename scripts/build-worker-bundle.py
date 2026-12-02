@@ -22,6 +22,7 @@ COMMON_PATHS = (
 WINDOWS_PATHS = (
     Path("workers/local-windows/agenthub_windows_worker"),
     Path("scripts/install-windows-worker.ps1"),
+    Path("scripts/install-windows-remote-service.ps1"),
     Path("scripts/windows-worker-loop.ps1"),
     Path("scripts/update-windows-worker.ps1"),
 )

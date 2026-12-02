@@ -25,6 +25,7 @@ from app.routers.internal import (
 )
 from app.routers.permissions import get_permission_for_worker, request_permission, resolve_permission_from_worker
 from app.routers.providers import publish_provider_snapshots
+from app.routers.remote_assist import active_worker_remote_assist_directives, get_remote_assist_hub
 from app.routers.secrets import resolve_worker_secrets
 from app.routers.timeline import publish_session_timeline
 from app.routers.workers import _upsert_worker
@@ -164,6 +165,11 @@ def heartbeat_public(
             space_id=str(worker.space_id), worker_id=worker.worker_id,
             active_job_ids=payload.active_job_ids,
         )
+    remote_assist_directives = active_worker_remote_assist_directives(
+        db,
+        worker,
+        get_remote_assist_hub(request.app),
+    )
     write_event(
         db,
         space_id=worker.space_id,
@@ -182,6 +188,7 @@ def heartbeat_public(
         "runtime_fabric": _runtime_fabric_advertisement(request),
         "cancelled_work_job_ids": cancelled_work_job_ids,
         "active_work_leases": active_work_leases,
+        "remote_assist_directives": remote_assist_directives,
     }
 
 

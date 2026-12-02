@@ -99,6 +99,8 @@ def _ensure_compatible_columns(engine: Engine) -> None:
         "schedules": {"space_id": "VARCHAR(64)"},
         "invites": {"space_id": "VARCHAR(64)"},
         "access_tokens": {"space_id": "VARCHAR(64)", "expires_at": "DATETIME"},
+        "session_tokens": {"step_up_verified_at": "DATETIME"},
+        "remote_assist_tickets": {"grant_id": "VARCHAR(64)", "grant_version": "INTEGER"},
         "agent_task_executions": {"attempt_number": "INTEGER NOT NULL DEFAULT 1"},
     }
     existing = {column["name"] for column in inspector.get_columns("agent_sessions")}
@@ -221,11 +223,26 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                         "WHERE updated_at IS NULL"
                     )
                 )
-    elif "access_tokens" in table_names:
-        existing_token_cols = {column["name"] for column in inspector.get_columns("access_tokens")}
-        if "expires_at" not in existing_token_cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE access_tokens ADD COLUMN expires_at TIMESTAMP"))
+    elif (
+        "access_tokens" in table_names
+        or "session_tokens" in table_names
+        or "remote_assist_tickets" in table_names
+    ):
+        with engine.begin() as conn:
+            if "access_tokens" in table_names:
+                existing_token_cols = {column["name"] for column in inspector.get_columns("access_tokens")}
+                if "expires_at" not in existing_token_cols:
+                    conn.execute(text("ALTER TABLE access_tokens ADD COLUMN expires_at TIMESTAMP"))
+            if "session_tokens" in table_names:
+                existing_session_cols = {column["name"] for column in inspector.get_columns("session_tokens")}
+                if "step_up_verified_at" not in existing_session_cols:
+                    conn.execute(text("ALTER TABLE session_tokens ADD COLUMN step_up_verified_at TIMESTAMP"))
+            if "remote_assist_tickets" in table_names:
+                existing_rat_cols = {column["name"] for column in inspector.get_columns("remote_assist_tickets")}
+                if "grant_id" not in existing_rat_cols:
+                    conn.execute(text("ALTER TABLE remote_assist_tickets ADD COLUMN grant_id VARCHAR(64)"))
+                if "grant_version" not in existing_rat_cols:
+                    conn.execute(text("ALTER TABLE remote_assist_tickets ADD COLUMN grant_version INTEGER"))
     isolated_schema_metadata().create_all(bind=engine)
 
 

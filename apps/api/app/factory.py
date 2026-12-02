@@ -43,6 +43,7 @@ from app.routers import (
     providers,
     privacy_controls,
     push_devices,
+    remote_assist,
     resource_access,
     schedules,
     secrets,
@@ -84,6 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         storage_dir=settings.file_transfer_dir,
         legacy_body_ttl_seconds=settings.legacy_file_job_body_ttl_seconds,
     )
+    remote_assist_hub = remote_assist.RemoteAssistHub()
     mcp_transport = None
 
     @asynccontextmanager
@@ -109,6 +111,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if dispatch_task is not None:
                 await dispatch_task
             file_transfer_cleanup.stop()
+            remote_assist_hub.shutdown()
             if push_dispatcher is not None:
                 push_dispatcher.stop()
 
@@ -128,6 +131,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.SessionLocal = SessionLocal
     app.state.push_dispatcher = push_dispatcher
     app.state.file_transfer_cleanup = file_transfer_cleanup
+    app.state.remote_assist_hub = remote_assist_hub
     if settings.external_mcp_enabled:
         from app.external.transport import build_mcp_transport
 
@@ -295,11 +299,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Cache only the already-bounded bytes so validation can read it once.
             request._body = b"".join(chunks)
         response = await call_next(request)
-        if path.startswith(("/api/auth/", "/api/tokens", "/api/invites", "/api/voice/stream-auth")):
+        if path.startswith((
+            "/api/auth/",
+            "/api/tokens",
+            "/api/invites",
+            "/api/voice/stream-auth",
+            "/api/remote-assist/",
+            "/api/worker/remote-assist",
+        )):
             response.headers["Cache-Control"] = "no-store"
         return response
 
     app.include_router(auth.router)
+    app.include_router(remote_assist.router)
     app.include_router(external_router)
     app.include_router(privacy_controls.router)
     app.include_router(privacy_deletion_router)

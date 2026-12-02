@@ -6,7 +6,11 @@ export const DEFAULT_CONSOLE_URL = 'https://agenthub.example.com';
 const ALLOWED_CONSOLE_PERMISSIONS = new Set([
   'media',
   'clipboard-sanitized-write',
+  'clipboard-read',
   'notifications',
+  'fullscreen',
+  'pointerLock',
+  'keyboardLock',
 ]);
 
 export function resolveConsoleUrl({
@@ -57,6 +61,16 @@ export function isAllowedConsolePermissionRequest(
   if (!consoleUrl || !requestingUrl) return false;
   if (!ALLOWED_CONSOLE_PERMISSIONS.has(permission)) return false;
   return isTrustedConsoleNavigation(requestingUrl, consoleUrl);
+}
+
+export function isAllowedConsolePermissionCheck(
+  permission: string,
+  webContentsUrl: string | undefined,
+  requestingOrigin: string | undefined,
+  consoleUrl: string | null,
+): boolean {
+  const effectiveUrl = webContentsUrl || requestingOrigin;
+  return isAllowedConsolePermissionRequest(permission, effectiveUrl, consoleUrl);
 }
 
 export function resolvePreloadFilename(kind: 'main' | 'island' | 'setup'): 'preload.cjs' | 'preload-console.cjs' {

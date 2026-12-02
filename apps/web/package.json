@@ -1,6 +1,6 @@
 {
   "name": "@agenthub/web",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,8 +9,8 @@
     "test": "vitest"
   },
   "dependencies": {
-    "@agenthub/client-core": "1.1.1",
-    "@agenthub/protocol": "1.1.1",
+    "@agenthub/client-core": "1.2.0",
+    "@agenthub/protocol": "1.2.0",
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.11",
     "@capacitor/local-notifications": "^7.0.6",
