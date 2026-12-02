@@ -16,6 +16,81 @@ const BLOCKED_STYLE_PROPERTIES = new Set([
   'left',
 ]);
 
+const MARKDOWN_ALLOWED_TAGS = [
+  'p',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'blockquote',
+  'ul',
+  'ol',
+  'li',
+  'pre',
+  'code',
+  'strong',
+  'em',
+  'del',
+  'a',
+  'br',
+  'hr',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'img',
+  'sup',
+  'sub',
+];
+
+const INLINE_MARKDOWN_ALLOWED_TAGS = MARKDOWN_ALLOWED_TAGS.filter((tag) => tag !== 'img');
+
+const MARKDOWN_ALLOWED_ATTR = ['href', 'title', 'alt', 'src', 'colspan', 'rowspan', 'start'];
+
+const MARKDOWN_FORBID_TAGS = [
+  'style',
+  'script',
+  'iframe',
+  'form',
+  'object',
+  'embed',
+  'svg',
+  'math',
+  'button',
+  'input',
+  'textarea',
+  'select',
+  'video',
+  'audio',
+];
+
+const INLINE_MARKDOWN_FORBID_TAGS = [...MARKDOWN_FORBID_TAGS, 'img'];
+
+const MARKDOWN_FORBID_ATTR = [
+  'style',
+  'class',
+  'id',
+  'onerror',
+  'onclick',
+  'onload',
+  'onsubmit',
+  'srcset',
+];
+
+const MARKDOWN_ALLOWED_URI_REGEXP =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
+const STATIC_SRCDOC_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src 'none'; connect-src 'none'; form-action 'none';";
+
+const RUNTIME_SRCDOC_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none';";
+
 export function detectMessageRenderKind(text?: string | null): MessageRenderKind {
   const value = String(text ?? '').trim();
   if (!value) return 'plain';
@@ -55,6 +130,85 @@ function filterStyleAttributes(html: string) {
     const filtered = filterStyle(styleValue);
     return filtered ? `style="${filtered}"` : '';
   });
+}
+
+function parseExternalHttpUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function isSameOriginSafeImageSrc(rawSrc: string): boolean {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return false;
+  if (/^blob:/i.test(trimmed)) return true;
+  return trimmed.startsWith('/api/') && !trimmed.startsWith('//');
+}
+
+function isWorkspaceFileLinkCandidate(rawHref: string): boolean {
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return false;
+  if (/^\/(api|oauth|auth)(\/|$)/i.test(trimmed)) return false;
+  const withoutQueryOrHash = trimmed.split('#', 1)[0].split('?', 1)[0].trim();
+  if (!withoutQueryOrHash) return false;
+  if (/^file:\/\//i.test(withoutQueryOrHash)) {
+    return /(?:^|\/)[^/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/.test(withoutQueryOrHash);
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/i.test(withoutQueryOrHash) && !/^[A-Za-z]:[\\/]/.test(withoutQueryOrHash)) {
+    return false;
+  }
+  const normalized = withoutQueryOrHash.replace(/\\/g, '/');
+  return /(?:^|\/)[^/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/.test(normalized);
+}
+
+function postProcessSanitizedMarkdown(cleanHtml: string, allowWorkspaceLinks: boolean): string {
+  if (!cleanHtml.includes('<a') && !cleanHtml.includes('<img')) return cleanHtml;
+  const template = document.createElement('template');
+  template.innerHTML = cleanHtml;
+
+  for (const link of template.content.querySelectorAll('a')) {
+    const rawHref = link.getAttribute('href') ?? '';
+    const externalUrl = parseExternalHttpUrl(rawHref);
+    if (externalUrl) {
+      link.setAttribute('href', externalUrl);
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      continue;
+    }
+    link.removeAttribute('href');
+    link.removeAttribute('target');
+    link.removeAttribute('rel');
+    if (allowWorkspaceLinks && isWorkspaceFileLinkCandidate(rawHref)) {
+      link.setAttribute('data-workspace-path', rawHref.trim());
+      link.setAttribute('role', 'link');
+    }
+  }
+
+  for (const img of template.content.querySelectorAll('img')) {
+    const rawSrc = (img.getAttribute('src') ?? '').trim();
+    const externalUrl = parseExternalHttpUrl(rawSrc);
+    if (externalUrl) {
+      const replacement = document.createElement('a');
+      replacement.setAttribute('href', externalUrl);
+      replacement.setAttribute('target', '_blank');
+      replacement.setAttribute('rel', 'noopener noreferrer');
+      const alt = (img.getAttribute('alt') ?? '').trim();
+      replacement.textContent = alt || externalUrl;
+      img.replaceWith(replacement);
+      continue;
+    }
+    if (!isSameOriginSafeImageSrc(rawSrc)) {
+      img.removeAttribute('src');
+    }
+  }
+
+  return template.innerHTML;
 }
 
 const MAX_CACHE_ENTRIES = 256;
@@ -99,26 +253,44 @@ export function sanitizeRunnableHtml(html: string) {
 }
 
 export function renderMarkdownPreview(text: string) {
-  return cachedLru(markdownPreviewCache, MAX_CACHE_ENTRIES, text, () =>
-    sanitizeHtmlPreview(marked.parse(text) as string),
-  );
+  return cachedLru(markdownPreviewCache, MAX_CACHE_ENTRIES, text, () => {
+    const rawHtml = stripBlockedContainers(marked.parse(text) as string);
+    const clean = DOMPurify.sanitize(rawHtml, {
+      ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
+      ALLOWED_ATTR: MARKDOWN_ALLOWED_ATTR,
+      ALLOW_DATA_ATTR: false,
+      FORBID_TAGS: MARKDOWN_FORBID_TAGS,
+      FORBID_ATTR: MARKDOWN_FORBID_ATTR,
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+      ALLOWED_URI_REGEXP: MARKDOWN_ALLOWED_URI_REGEXP,
+    });
+    return postProcessSanitizedMarkdown(clean, true);
+  });
 }
 
 export function renderInlineMarkdown(text: string) {
-  return cachedLru(inlineMarkdownCache, MAX_CACHE_ENTRIES, text, () =>
-    DOMPurify.sanitize(marked.parse(text) as string, {
-      FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input', 'button', 'img', 'video', 'audio'],
-      FORBID_ATTR: ['style', 'class', 'id', 'srcset'],
+  return cachedLru(inlineMarkdownCache, MAX_CACHE_ENTRIES, text, () => {
+    const rawHtml = stripBlockedContainers(marked.parse(text) as string);
+    const clean = DOMPurify.sanitize(rawHtml, {
+      ALLOWED_TAGS: INLINE_MARKDOWN_ALLOWED_TAGS,
+      ALLOWED_ATTR: MARKDOWN_ALLOWED_ATTR,
+      ALLOW_DATA_ATTR: false,
+      FORBID_TAGS: INLINE_MARKDOWN_FORBID_TAGS,
+      FORBID_ATTR: MARKDOWN_FORBID_ATTR,
       ALLOW_UNKNOWN_PROTOCOLS: false,
-    }),
-  );
+      ALLOWED_URI_REGEXP: MARKDOWN_ALLOWED_URI_REGEXP,
+    });
+    return postProcessSanitizedMarkdown(clean, true);
+  });
 }
 
 export function buildSandboxedSrcDoc(html: string, options?: { allowScripts?: boolean }) {
   const allowScripts = options?.allowScripts ?? false;
+  const csp = allowScripts ? RUNTIME_SRCDOC_CSP : STATIC_SRCDOC_CSP;
   return [
     '<!doctype html>',
     '<html><head><meta charset="utf-8" />',
+    `<meta http-equiv="Content-Security-Policy" content="${csp}" />`,
     '<meta name="viewport" content="width=device-width, initial-scale=1" />',
     `<style>body{font-family:Inter,system-ui,sans-serif;padding:16px;line-height:1.6;word-break:break-word;}pre{white-space:pre-wrap;}table{border-collapse:collapse;max-width:100%;}td,th{border:1px solid #d7dce5;padding:6px 8px;}${
       allowScripts ? '' : 'img,video,audio{display:none !important;}'

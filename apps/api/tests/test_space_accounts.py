@@ -165,6 +165,7 @@ def test_invite_password_attempts_are_rate_limited(client):
 
 
 def test_forged_forwarding_headers_do_not_bypass_password_rate_limits(client):
+    client.app.state.settings.trusted_proxy_ips = []
     owner = bootstrap_owner(client)
     token = invite(client, owner, "owner@example.com")
     for attempt in range(4):

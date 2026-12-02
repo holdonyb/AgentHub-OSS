@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -80,13 +83,74 @@ def _load_worker_token(path: Path) -> str | None:
     return token or None
 
 
+_WINDOWS_USER_SID: str | None = None
+
+
+def _resolve_windows_user_sid() -> str:
+    global _WINDOWS_USER_SID
+    if _WINDOWS_USER_SID is not None:
+        return _WINDOWS_USER_SID
+    completed = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.returncode == 0 and completed.stdout.strip():
+        for row in csv.reader(completed.stdout.splitlines()):
+            if row and row[-1].strip().upper().startswith("S-1-"):
+                _WINDOWS_USER_SID = row[-1].strip()
+                return _WINDOWS_USER_SID
+    raise PermissionError("Unable to resolve current Windows user SID for private worker ACLs")
+
+
+def _apply_windows_private_acl(path: Path, *, directory: bool = False) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o700 if directory else 0o600)
+        return
+    user_sid = _resolve_windows_user_sid()
+    grant_spec = "(OI)(CI)F" if directory else "F"
+    completed = subprocess.run(
+        [
+            "icacls",
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            f"*{user_sid}:{grant_spec}",
+            f"*S-1-5-18:{grant_spec}",
+        ],
+        capture_output=True,
+        timeout=10,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.returncode != 0:
+        raise PermissionError(f"Unable to apply restrictive NTFS ACL to {path}")
+
+
 def _persist_worker_token(path: Path, token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{token.strip()}\n", encoding="utf-8")
+    _apply_windows_private_acl(path.parent, directory=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary_name)
     try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(f"{token.strip()}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        _apply_windows_private_acl(temporary_path, directory=False)
+        os.replace(temporary_path, path)
+        _apply_windows_private_acl(path, directory=False)
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def _generate_worker_token() -> str:
@@ -153,6 +217,13 @@ def main() -> None:
     reachable_backends = [name for name, available in capabilities.items() if available]
     worker_token_path_arg = args.worker_token_path if _argv_has_flag("--worker-token-path") else None
     token_path = _worker_token_path(args.worker_id, worker_token_path_arg)
+    if token_path.parent.is_dir():
+        _apply_windows_private_acl(token_path.parent, directory=True)
+    env_file_path = REPO_ROOT / ".runtime" / "windows-worker.env.ps1"
+    if env_file_path.is_file():
+        _apply_windows_private_acl(env_file_path, directory=False)
+    if token_path.is_file():
+        _apply_windows_private_acl(token_path, directory=False)
     cli_worker_token = args.worker_token if _argv_has_flag("--worker-token") else None
     env_worker_token = os.getenv("AGENTHUB_WORKER_TOKEN", "").strip() or None
     # Cached or explicit tokens must win before any inherited process-level token.
@@ -192,7 +263,10 @@ def main() -> None:
     )
     client = AgentHubClient(args.api_url, args.worker_id, worker_token, mode=args.connection_mode)
     def discover_worker_sessions(search_roots: list[Path]) -> list[dict]:
-        return discover_sessions(search_roots, opencode_roots=workspace_roots)
+        try:
+            return discover_sessions(search_roots, workspace_roots=workspace_roots, opencode_roots=workspace_roots)
+        except TypeError:
+            return discover_sessions(search_roots)
 
     runtime = WorkerRuntime(
         client=client,

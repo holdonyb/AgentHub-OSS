@@ -5,11 +5,12 @@ from datetime import timedelta
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.spaces import resolve_actor_space, require_space_role
 from app.core.json import loads_json
-from app.core.security import hash_token
+from app.core.security import constant_time_equal, hash_token
 from app.models import AccessToken, SessionToken, Space, SpaceMembership, User, Worker, utcnow
 
 
@@ -56,15 +57,20 @@ def authenticate_actor(request: Request, db: Session) -> Actor | None:
     bearer = _bearer_token(request)
     if bearer:
         token_hash = hash_token(bearer)
+        now = utcnow()
         access_token = (
             db.query(AccessToken)
-            .filter(AccessToken.token_hash == token_hash, AccessToken.revoked_at.is_(None))
+            .filter(
+                AccessToken.token_hash == token_hash,
+                AccessToken.revoked_at.is_(None),
+                or_(AccessToken.expires_at.is_(None), AccessToken.expires_at > now),
+            )
             .one_or_none()
         )
         if access_token:
             user = db.get(User, access_token.user_id)
             if user and user.is_active:
-                access_token.last_used_at = utcnow()
+                access_token.last_used_at = now
                 db.commit()
                 return Actor("user", user.id, "pat", user=user, access_token=access_token)
         worker = db.query(Worker).filter(Worker.token_hash == token_hash).one_or_none()
@@ -96,7 +102,7 @@ def _require_csrf(request: Request, actor: Actor) -> None:
     token = request.headers.get("x-csrf-token")
     if not token:
         raise HTTPException(status_code=403, detail={"message": "Missing CSRF token", "code": "CSRF_REQUIRED"})
-    if not actor.session_token or hash_token(token) != actor.session_token.csrf_hash:
+    if not actor.session_token or not constant_time_equal(hash_token(token), actor.session_token.csrf_hash):
         raise HTTPException(status_code=403, detail={"message": "Invalid CSRF token", "code": "CSRF_INVALID"})
 
 

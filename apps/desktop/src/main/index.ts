@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, nativeTheme, session, shell } from 'electron';
 import {
   clearStoredServerUrl,
   normalizeServerUrl,
@@ -10,8 +10,11 @@ import {
 import {
   buildConsoleUrl,
   createWindowOptions,
+  isAllowedConsolePermissionRequest,
   isTrustedConsoleNavigation,
+  isTrustedSetupNavigation,
   resolveConsoleUrl,
+  resolvePreloadFilename,
 } from './windowConfig.js';
 import { probeAgentHubServer } from './serverConnection.js';
 
@@ -94,8 +97,12 @@ function createIcon(): Electron.NativeImage {
   return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
 }
 
-function preloadPath(): string {
-  return path.join(app.getAppPath(), 'dist', 'main', 'preload.cjs');
+function preloadPathForKind(kind: 'main' | 'island' | 'setup'): string {
+  return path.join(app.getAppPath(), 'dist', 'main', resolvePreloadFilename(kind));
+}
+
+function isTrustedSetupSender(sender: Electron.WebContents): boolean {
+  return Boolean(setupWindow && !setupWindow.isDestroyed() && sender === setupWindow.webContents);
 }
 
 function loadConsole(window: BrowserWindow, view: 'main' | 'island'): void {
@@ -122,11 +129,26 @@ function protectConsoleNavigation(window: BrowserWindow): void {
     openExternalUrl(url);
     return { action: 'deny' };
   });
-  window.webContents.on('will-navigate', (event, url) => {
+  const guardNavigation = (event: Electron.Event, url: string) => {
     if (consoleUrl && isTrustedConsoleNavigation(url, consoleUrl)) return;
     event.preventDefault();
     openExternalUrl(url);
+  };
+  window.webContents.on('will-navigate', guardNavigation);
+  window.webContents.on('will-redirect', guardNavigation);
+}
+
+function protectSetupNavigation(window: BrowserWindow, setupDocumentUrl: string): void {
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalUrl(url);
+    return { action: 'deny' };
   });
+  const guardSetupNavigation = (event: Electron.Event, url: string) => {
+    if (isTrustedSetupNavigation(url, setupDocumentUrl)) return;
+    event.preventDefault();
+  };
+  window.webContents.on('will-navigate', guardSetupNavigation);
+  window.webContents.on('will-redirect', guardSetupNavigation);
 }
 
 function setupHtml(): string {
@@ -174,7 +196,7 @@ function setupHtml(): string {
     label { display: block; margin-bottom: 8px; color: var(--muted); font-size: 13px; font-weight: 500; }
     input { width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border); background: var(--input-bg); color: var(--ink); font-size: 14px; outline: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
     input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
-    button { margin-top: 14px; width: 100%; border: 0; border-radius: 10px; padding: 11px 14px; background: var(--accent); color: #ffffff; font-size: 14px; font-weight: 600; cursor: pointer; transition: background-color 140ms ease, transform 120ms ease; }
+    button { margin-top: 14px; width: 100%; border: 0; border-radius: 10px; padding: 11px 14px; background: var(--accent); color: #ffffff; font-size: 14px; font-weight: 650; cursor: pointer; transition: background-color 140ms ease, transform 120ms ease; }
     button:hover:not(:disabled) { background: var(--accent-hover); }
     button:active:not(:disabled) { transform: scale(0.99); }
     button:disabled { opacity: 0.65; cursor: wait; }
@@ -217,7 +239,7 @@ function setupHtml(): string {
 
 function createMainWindow(): BrowserWindow {
   const window = new BrowserWindow(
-    createWindowOptions({ kind: 'main', preloadPath: preloadPath(), darkMode: nativeTheme.shouldUseDarkColors }),
+    createWindowOptions({ kind: 'main', preloadPath: preloadPathForKind('main'), darkMode: nativeTheme.shouldUseDarkColors }),
   );
   trackWindowReadiness(window);
   protectConsoleNavigation(window);
@@ -236,7 +258,7 @@ function createMainWindow(): BrowserWindow {
 
 function createIslandWindow(): BrowserWindow {
   const window = new BrowserWindow(
-    createWindowOptions({ kind: 'island', preloadPath: preloadPath(), darkMode: nativeTheme.shouldUseDarkColors }),
+    createWindowOptions({ kind: 'island', preloadPath: preloadPathForKind('island'), darkMode: nativeTheme.shouldUseDarkColors }),
   );
   trackWindowReadiness(window);
   protectConsoleNavigation(window);
@@ -270,14 +292,16 @@ function ensureIslandWindow(): BrowserWindow {
 function ensureSetupWindow(): BrowserWindow {
   if (!setupWindow || setupWindow.isDestroyed()) {
     const window = new BrowserWindow(
-      createWindowOptions({ kind: 'setup', preloadPath: preloadPath(), darkMode: nativeTheme.shouldUseDarkColors }),
+      createWindowOptions({ kind: 'setup', preloadPath: preloadPathForKind('setup'), darkMode: nativeTheme.shouldUseDarkColors }),
     );
+    const setupDocumentUrl = `data:text/html;charset=utf-8,${encodeURIComponent(setupHtml())}`;
     trackWindowReadiness(window);
+    protectSetupNavigation(window, setupDocumentUrl);
     setupWindow = window;
     window.on('closed', () => {
       if (setupWindow === window) setupWindow = null;
     });
-    void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(setupHtml())}`);
+    void window.loadURL(setupDocumentUrl);
   }
   return setupWindow;
 }
@@ -313,7 +337,7 @@ function updateMenu(): void {
         { label: '打开控制台', click: showMain },
         { label: '打开 AgentHub Island', click: showIsland },
         { label: '服务器设置', click: showSetup },
-        { label: '在浏览器打开', click: () => (consoleUrl ? void shell.openExternal(consoleUrl) : showSetup()) },
+        { label: '在浏览器打开', click: () => (consoleUrl ? openExternalUrl(consoleUrl) : showSetup()) },
         { type: 'separator' },
         {
           label: '退出',
@@ -345,7 +369,7 @@ function updateTray(): void {
     { label: '打开控制台', click: showMain },
     { label: '打开 AgentHub Island', click: showIsland },
     { label: '服务器设置', click: showSetup },
-    { label: '在浏览器打开', click: () => (consoleUrl ? void shell.openExternal(consoleUrl) : showSetup()) },
+    { label: '在浏览器打开', click: () => (consoleUrl ? openExternalUrl(consoleUrl) : showSetup()) },
     { type: 'separator' },
     {
       label: '退出 AgentHub',
@@ -360,6 +384,9 @@ function updateTray(): void {
 
 async function boot(): Promise<void> {
   app.setAppUserModelId('xin.ifix.agenthub.desktop');
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+    callback(isAllowedConsolePermissionRequest(permission, details?.requestingUrl, consoleUrl));
+  });
   const target = resolveStartupConsoleTarget({
     argv: process.argv,
     env: process.env,
@@ -388,18 +415,26 @@ app.on('window-all-closed', () => {
   // Keep tray app alive.
 });
 
-ipcMain.handle('agenthub:getConfig', () => ({
-  consoleUrl,
-  platform: process.platform,
-  configSource,
-  configLocked,
-  requiresSetup: !consoleUrl,
-}));
-ipcMain.handle('agenthub:saveServerUrl', async (_event, value: string) => {
+ipcMain.handle('agenthub:getConfig', (event) => {
+  if (!isTrustedSetupSender(event.sender)) {
+    throw new Error('Unauthorized setup IPC sender');
+  }
+  return {
+    consoleUrl,
+    platform: process.platform,
+    configSource,
+    configLocked,
+    requiresSetup: !consoleUrl,
+  };
+});
+ipcMain.handle('agenthub:saveServerUrl', async (event, value: string) => {
+  if (!isTrustedSetupSender(event.sender)) {
+    return { ok: false, error: '未授权的配置请求' };
+  }
   try {
     if (configLocked) return { ok: false, error: '当前地址由启动参数或环境变量锁定' };
     const normalizedUrl = normalizeServerUrl(value);
-    if (!normalizedUrl) return { ok: false, error: '请输入有效的 HTTP 或 HTTPS 地址' };
+    if (!normalizedUrl) return { ok: false, error: '请输入有效的服务器根地址（公网地址需使用 HTTPS）' };
     const probe = await probeAgentHubServer(normalizedUrl);
     if (!probe.ok) return probe;
     consoleUrl = writeStoredServerUrl(app.getPath('userData'), normalizedUrl);
@@ -417,7 +452,8 @@ ipcMain.handle('agenthub:saveServerUrl', async (_event, value: string) => {
     return { ok: false, error: error instanceof Error ? error.message : 'Invalid AgentHub server URL' };
   }
 });
-ipcMain.handle('agenthub:clearServerUrl', () => {
+ipcMain.handle('agenthub:clearServerUrl', (event) => {
+  if (!isTrustedSetupSender(event.sender)) return false;
   if (configLocked) return false;
   clearStoredServerUrl(app.getPath('userData'));
   const target = resolveStartupConsoleTarget({
@@ -445,4 +481,4 @@ ipcMain.handle('agenthub:clearServerUrl', () => {
 });
 ipcMain.handle('agenthub:showMain', () => showMain());
 ipcMain.handle('agenthub:showIsland', () => showIsland());
-ipcMain.handle('agenthub:openExternalConsole', () => (consoleUrl ? shell.openExternal(consoleUrl) : showSetup()));
+ipcMain.handle('agenthub:openExternalConsole', () => (consoleUrl ? openExternalUrl(consoleUrl) : showSetup()));

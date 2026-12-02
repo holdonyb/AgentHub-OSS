@@ -4,13 +4,14 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import func, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
 from app.core.deps import CSRF_COOKIE, SESSION_COOKIE, SESSION_MAX_AGE_SECONDS, Actor, DbSession, require_account_user, require_min_role, require_space_user, require_user
 from app.core.json import dumps_json, loads_json
 from app.core.push_devices import disable_push_device
-from app.core.security import generate_token, hash_password, hash_token, verify_password
+from app.core.security import constant_time_equal, dummy_verify_password, generate_token, hash_password, hash_token, verify_password
 from app.core.spaces import (
     actor_space_payload,
     ensure_default_space,
@@ -18,7 +19,7 @@ from app.core.spaces import (
     preferred_space_id,
     set_preferred_space,
 )
-from app.models import AccessToken, Invite, PushDevice, SessionToken, Space, SpaceMembership, User, utcnow
+from app.models import AccessToken, Invite, PushDevice, SessionToken, SettingEntry, Space, SpaceMembership, User, utcnow
 from app.schemas import BootstrapIn, InviteAcceptIn, InviteCreateIn, LoginIn, LogoutIn, TokenCreateIn
 from app.services import user_out
 
@@ -87,24 +88,46 @@ def _issue_session(request: Request, response: Response, db: Session, user: User
     return csrf_token
 
 
+def _normalize_email(value: object) -> str:
+    return str(value).strip().lower()
+
+
 @router.post("/api/auth/bootstrap")
 def bootstrap_owner(payload: BootstrapIn, request: Request, response: Response, db: DbSession):
+    response.headers["Cache-Control"] = "no-store"
+    normalized_email = _normalize_email(payload.email)
     if db.query(User).count() > 0:
         raise HTTPException(status_code=409, detail={"message": "Owner already exists", "code": "BOOTSTRAP_USED"})
     bootstrap_token = request.app.state.bootstrap_token
-    if hash_token(payload.bootstrap_token) != hash_token(bootstrap_token):
+    if not constant_time_equal(hash_token(payload.bootstrap_token), hash_token(bootstrap_token)):
         write_event(
             db,
             actor_type="anonymous",
             actor_id="anonymous",
             source_type="auth",
-            source_id=payload.email,
+            source_id=normalized_email,
             event_type="auth.bootstrap_failed",
             level="warning",
         )
         db.commit()
         raise HTTPException(status_code=403, detail={"message": "Invalid bootstrap token", "code": "BOOTSTRAP_INVALID"})
-    user = User(email=str(payload.email), password_hash=hash_password(payload.password), role="owner")
+    try:
+        db.add(
+            SettingEntry(
+                scope_type="system",
+                scope_id="global",
+                key="auth.bootstrap_lock",
+                value_json="true",
+            )
+        )
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"message": "Owner already exists", "code": "BOOTSTRAP_USED"}) from None
+    if db.query(User).count() > 0:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"message": "Owner already exists", "code": "BOOTSTRAP_USED"})
+    user = User(email=normalized_email, password_hash=hash_password(payload.password), role="owner")
     db.add(user)
     db.flush()
     space = ensure_default_space(db, owner_user=user)
@@ -125,14 +148,28 @@ def bootstrap_owner(payload: BootstrapIn, request: Request, response: Response, 
 
 @router.post("/api/auth/login")
 def login(payload: LoginIn, request: Request, response: Response, db: DbSession):
-    user = db.query(User).filter(User.email == str(payload.email)).one_or_none()
-    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+    response.headers["Cache-Control"] = "no-store"
+    normalized_email = _normalize_email(payload.email)
+    user = db.query(User).filter(User.email == normalized_email).one_or_none()
+    if user is None:
+        user = (
+            db.query(User)
+            .filter(func.lower(User.email) == normalized_email)
+            .order_by(User.created_at.asc())
+            .first()
+        )
+    if user is None or not user.is_active:
+        dummy_verify_password(payload.password)
+        password_ok = False
+    else:
+        password_ok = verify_password(payload.password, user.password_hash)
+    if not password_ok:
         write_event(
             db,
             actor_type="anonymous",
             actor_id="anonymous",
             source_type="auth",
-            source_id=str(payload.email),
+            source_id=normalized_email,
             event_type="auth.login_failed",
             level="warning",
         )
@@ -144,11 +181,13 @@ def login(payload: LoginIn, request: Request, response: Response, db: DbSession)
 
 @router.post("/api/auth/logout")
 def logout(
+    request: Request,
     response: Response,
     db: DbSession,
     payload: LogoutIn | None = None,
     actor: Actor = Depends(require_account_user),
 ):
+    response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     changed = False
     if payload and payload.device_id:
@@ -177,13 +216,15 @@ def logout(
         changed = True
     if changed:
         db.commit()
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    response.delete_cookie(CSRF_COOKIE, path="/")
+    settings = request.app.state.settings
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=settings.cookie_secure, samesite="lax")
+    response.delete_cookie(CSRF_COOKIE, path="/", secure=settings.cookie_secure, samesite="lax")
     return {"ok": True}
 
 
 @router.get("/api/auth/me")
-def me(request: Request, actor: Actor = Depends(require_user)):
+def me(request: Request, response: Response, actor: Actor = Depends(require_user)):
+    response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     csrf_token = request.cookies.get(CSRF_COOKIE, "")
     return {"user": user_out(actor.user), "csrf_token": csrf_token, "space": actor_space_payload(actor)}
@@ -192,16 +233,19 @@ def me(request: Request, actor: Actor = Depends(require_user)):
 @router.post("/api/invites")
 def create_invite(
     payload: InviteCreateIn,
+    response: Response,
     db: DbSession,
     actor: Actor = Depends(require_min_role("admin")),
 ):
+    response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     if payload.role == "owner" and actor.space_role != "owner":
         raise HTTPException(status_code=403, detail={"message": "Only a space owner can invite an owner", "code": "FORBIDDEN"})
+    normalized_email = _normalize_email(payload.email)
     invite_token = generate_token("ahi")
     invite = Invite(
         space_id=actor.space_id,
-        email=str(payload.email),
+        email=normalized_email,
         role=payload.role,
         token_hash=hash_token(invite_token),
         expires_at=utcnow() + timedelta(hours=payload.expires_in_hours),
@@ -231,14 +275,25 @@ def create_invite(
 
 @router.post("/api/invites/accept")
 def accept_invite(payload: InviteAcceptIn, request: Request, response: Response, db: DbSession):
+    response.headers["Cache-Control"] = "no-store"
+    normalized_email = _normalize_email(payload.email)
     invite = db.query(Invite).filter(Invite.token_hash == hash_token(payload.invite_token)).one_or_none()
     if invite is None or invite.used_at is not None or invite.expires_at <= utcnow():
         raise HTTPException(status_code=400, detail={"message": "Invite is invalid or expired", "code": "INVITE_INVALID"})
-    if invite.email.lower() != str(payload.email).lower():
+    if _normalize_email(invite.email) != normalized_email:
         raise HTTPException(status_code=400, detail={"message": "Invite email mismatch", "code": "INVITE_EMAIL_MISMATCH"})
-    user = db.query(User).filter(func.lower(User.email) == str(payload.email).lower()).one_or_none()
-    if user is not None and (not user.is_active or not verify_password(payload.password, user.password_hash)):
-        raise HTTPException(status_code=401, detail={"message": "Sign in with the existing account password", "code": "BAD_CREDENTIALS"})
+    user = (
+        db.query(User)
+        .filter(func.lower(User.email) == normalized_email)
+        .order_by(User.created_at.asc())
+        .first()
+    )
+    if user is not None:
+        if not user.is_active:
+            dummy_verify_password(payload.password)
+            raise HTTPException(status_code=401, detail={"message": "Sign in with the existing account password", "code": "BAD_CREDENTIALS"})
+        if not verify_password(payload.password, user.password_hash):
+            raise HTTPException(status_code=401, detail={"message": "Sign in with the existing account password", "code": "BAD_CREDENTIALS"})
     event_space_id = invite.space_id or ensure_default_space(db).space_id
     space = db.get(Space, event_space_id)
     if space is None or space.archived_at is not None:
@@ -251,7 +306,7 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
     if claimed.rowcount != 1:
         raise HTTPException(status_code=400, detail={"message": "Invite is invalid or expired", "code": "INVITE_INVALID"})
     if user is None:
-        user = User(email=str(payload.email), password_hash=hash_password(payload.password), role=invite.role)
+        user = User(email=normalized_email, password_hash=hash_password(payload.password), role=invite.role)
         db.add(user)
         db.flush()
     membership = db.query(SpaceMembership).filter(
@@ -319,7 +374,8 @@ def activate_space(
 
 
 @router.get("/api/tokens")
-def list_tokens(db: DbSession, actor: Actor = Depends(require_space_user)):
+def list_tokens(response: Response, db: DbSession, actor: Actor = Depends(require_space_user)):
+    response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     tokens = (
         db.query(AccessToken)
@@ -335,7 +391,9 @@ def list_tokens(db: DbSession, actor: Actor = Depends(require_space_user)):
                 "name": token.name,
                 "scopes": loads_json(token.scopes_json, []),
                 "created_at": token.created_at,
+                "expires_at": token.expires_at,
                 "revoked_at": token.revoked_at,
+                "last_used_at": token.last_used_at,
             }
             for token in tokens
         ]
@@ -345,12 +403,20 @@ def list_tokens(db: DbSession, actor: Actor = Depends(require_space_user)):
 @router.post("/api/tokens")
 def create_token(
     payload: TokenCreateIn,
+    response: Response,
     db: DbSession,
     actor: Actor = Depends(require_space_user),
 ):
+    response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     if payload.scopes:
         raise HTTPException(status_code=422, detail={"message": "Token scopes are not supported", "code": "TOKEN_SCOPE_UNSUPPORTED"})
+    now = utcnow()
+    expires_at = (
+        now + timedelta(days=payload.expires_in_days)
+        if payload.expires_in_days is not None
+        else None
+    )
     token_value = generate_token("ahp")
     token = AccessToken(
         user_id=actor.user.id,
@@ -358,6 +424,8 @@ def create_token(
         name=payload.name,
         token_hash=hash_token(token_value),
         scopes_json=dumps_json(payload.scopes),
+        created_at=now,
+        expires_at=expires_at,
     )
     db.add(token)
     db.flush()
@@ -369,18 +437,28 @@ def create_token(
         source_type="token",
         source_id=token.id,
         event_type="token.create",
-        payload={"name": token.name},
+        payload={
+            "name": token.name,
+            **({"expires_in_days": payload.expires_in_days} if payload.expires_in_days is not None else {}),
+        },
     )
     db.commit()
-    return {"token_id": token.id, "token": token_value, "space_id": token.space_id}
+    return {
+        "token_id": token.id,
+        "token": token_value,
+        "space_id": token.space_id,
+        "expires_at": token.expires_at,
+    }
 
 
 @router.delete("/api/tokens/{token_id}")
 def revoke_token(
     token_id: str,
+    response: Response,
     db: DbSession,
     actor: Actor = Depends(require_space_user),
 ):
+    response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     token = (
         db.query(AccessToken)

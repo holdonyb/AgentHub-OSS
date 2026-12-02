@@ -33,6 +33,18 @@ interface Draft { text: string; reading: ReadingContext | null; target: string; 
 const emptyDraft = (): Draft => ({ text: '', reading: null, target: '', allow: false });
 const base = '/api/assistant/threads';
 
+function stripReadingContent(request: Pending): Pending {
+  if (!request.input.reading) return request;
+  const { content: _omitted, ...readingWithoutContent } = request.input.reading;
+  return {
+    ...request,
+    input: {
+      ...request.input,
+      reading: readingWithoutContent,
+    },
+  };
+}
+
 function stored(key: string): { threadId: string; pending?: Pending } | null {
   try {
     const value = JSON.parse(sessionStorage.getItem(key) ?? 'null');
@@ -40,7 +52,7 @@ function stored(key: string): { threadId: string; pending?: Pending } | null {
     const pending = value.pending;
     if (pending && (pending.threadId !== value.threadId || typeof pending.input?.request_key !== 'string'
       || typeof pending.input?.text !== 'string' || pending.input.text.length > 8000)) return { threadId: value.threadId };
-    return value;
+    return pending ? { threadId: value.threadId, pending: stripReadingContent(pending) } : value;
   } catch { return null; }
 }
 
@@ -159,8 +171,8 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     setDraft((current) => ({ ...current, target: '', allow: false, work: workRequest }));
   }, [workRequest, locked]);
   const reading = draft.reading;
-  const articleKey = reading ? `${reading.source_type}:${reading.source_id ?? reading.title}:${reading.version ?? reading.content.length}` : '';
-  const markdown = useMemo(() => reading ? renderAssistantMarkdown(reading.content) : '', [reading?.content]);
+  const articleKey = reading ? `${reading.source_type}:${reading.source_id ?? reading.title}:${reading.version ?? (reading.content?.length ?? 0)}` : '';
+  const markdown = useMemo(() => (reading?.content ? renderAssistantMarkdown(reading.content) : ''), [reading?.content]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -178,7 +190,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   }, [options, runtimeRefresh]);
 
   const remember = useCallback((id: string, request: Pending | null) => {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ threadId: id, ...(request ? { pending: request } : {}) })); }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ threadId: id, ...(request ? { pending: stripReadingContent(request) } : {}) })); }
     catch { /* Keep retry identity in memory if storage is unavailable. */ }
   }, [storageKey]);
 
@@ -413,7 +425,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
     if (!selection || selection.isCollapsed || !article.current?.contains(selection.anchorNode) || !article.current.contains(selection.focusNode)) return;
     const quote = selection.toString().trim();
     if (!quote) return;
-    const start = reading.content.indexOf(quote);
+    const start = (reading.content ?? '').indexOf(quote);
     if (start < 0 || quote.length > 8000) { setSelectionNotice(t('请选择同一段中的文字，最多 8000 字。', 'Select text within one paragraph, up to 8,000 characters.')); return; }
     setSelectionNotice('');
     setDraft((current) => ({ ...current, reading: current.reading ? { ...current.reading, selection: quote, anchor: `char:${start}-${start + quote.length}` } : null }));

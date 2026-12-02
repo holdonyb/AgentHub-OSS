@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react';
 import * as Clipboard from 'expo-clipboard';
-import { FlatList } from 'react-native';
+import { FlatList, Linking } from 'react-native';
 import type {
   NativeJob,
   NativePermission,
@@ -1594,5 +1594,59 @@ describe('native session detail', () => {
     expect(respondPermission).toHaveBeenCalledTimes(1);
     expect(renderedText(renderer)).toContain('刷新暂时失败');
     expect(() => renderer.root.findByProps({ accessibilityLabel: '提交 维护窗口 的选择' })).toThrow();
+  });
+
+  it('rejects non-http/https schemes before calling Linking.openURL on markdown links and timeline attachments', async () => {
+    const canOpenSpy = jest.spyOn(Linking, 'canOpenURL').mockResolvedValue(true);
+    const openUrlSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined as never);
+    try {
+      const untrustedTimeline: NativeTimelineItem[] = [
+        {
+          session_id: 'session-1',
+          seq: 10,
+          item_type: 'assistant_message',
+          role: 'assistant',
+          text: '# 链接检查\n\n- [危险链接](javascript:alert(1))\n- [安全链接](https://agenthub.example.com/docs)',
+          tool_call_id: null,
+          tool_name: null,
+          status: 'completed',
+          payload: {
+            input: {
+              attachments: [
+                { filename: 'intent.apk', content_type: 'application/octet-stream', size_bytes: 12, uri: 'intent://evil#Intent;end' },
+                { filename: 'guide.pdf', content_type: 'application/pdf', size_bytes: 64, uri: 'https://agenthub.example.com/guide.pdf' },
+              ],
+            },
+          },
+          created_at: '2026-07-11T12:10:00Z',
+        },
+      ];
+      const api = createDetailApi({
+        getSessionTimeline: jest.fn(async () => ({ items: untrustedTimeline, has_more: false })),
+      });
+      const renderer = await render(
+        <SessionDetailScreen
+          api={api}
+          canTerminate
+          csrfToken="csrf-token"
+          onBack={jest.fn()}
+          session={session}
+        />,
+      );
+      await settle();
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '附件 intent.apk' })));
+      await settle();
+      expect(canOpenSpy).not.toHaveBeenCalled();
+      expect(openUrlSpy).not.toHaveBeenCalled();
+      expect(renderedText(renderer)).toContain('仅支持打开 HTTP 或 HTTPS 附件链接');
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '附件 guide.pdf' })));
+      await settle();
+      expect(openUrlSpy).toHaveBeenCalledWith('https://agenthub.example.com/guide.pdf');
+    } finally {
+      canOpenSpy.mockRestore();
+      openUrlSpy.mockRestore();
+    }
   });
 });

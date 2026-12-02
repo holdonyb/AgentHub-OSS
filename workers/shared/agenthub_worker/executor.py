@@ -20,6 +20,11 @@ from typing import Any, cast
 
 from agenthub_protocol.workspace_snapshot import parse_workspace_snapshot_manifest
 
+from agenthub_worker.cli_resolver import (
+    build_sanitized_child_env,
+    resolve_backend_executable,
+    resolve_windows_shim_command,
+)
 from agenthub_worker.codex_app_server import (
     read_codex_fast_mode,
     resolve_codex_executable,
@@ -55,6 +60,59 @@ from agenthub_worker.workspace_materialization import (
 
 ALLOWED_SANDBOX = {"read-only", "workspace-write", "danger-full-access"}
 ALLOWED_APPROVAL = {"never", "on-request", "on-failure", "untrusted"}
+ALLOWED_CLAUDE_PERMISSION_MODES = {
+    "default",
+    "auto",
+    "plan",
+    "acceptEdits",
+    "dontAsk",
+    "bypassPermissions",
+}
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$")
+AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SECRET_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+BLOCKED_SECRET_ENV_PREFIXES = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "NODE_",
+    "AGENTHUB_",
+    "GIT_",
+    "CODEX_",
+    "CLAUDE_",
+)
+BLOCKED_SECRET_ENV_NAMES = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "BASH_ENV",
+        "ENV",
+        "SHELL",
+        "ZDOTDIR",
+        "IFS",
+        "PROMPT_COMMAND",
+        "PERL5OPT",
+        "RUBYOPT",
+        "JAVA_TOOL_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "OPENSSL_CONF",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
 HANDOFF_TIMELINE_TYPES = {"user_message", "assistant_message", "compaction", "error"}
 CODEX_CONTEXT_FULL_MARKERS = (
     "ran out of room in the model's context window",
@@ -106,9 +164,12 @@ SENSITIVE_FILE_NAMES = {
     "id_ed25519",
     "id_rsa",
     "kubeconfig",
+    "linux-worker.env",
+    "macos-worker.env",
     "secrets.json",
+    "windows-worker.env.ps1",
 }
-SENSITIVE_FILE_SUFFIXES = {".key", ".p12", ".pem", ".pfx"}
+SENSITIVE_FILE_SUFFIXES = {".key", ".p12", ".pem", ".pfx", ".worker-token"}
 CLAUDE_INTERACTIVE_BRIDGE_ENV = "AGENTHUB_CLAUDE_INTERACTIVE_BRIDGE"
 CLAUDE_INTERACTIVE_BRIDGE_READY_TEXT = "已送达 Claude 交互会话，等待 transcript 同步"
 
@@ -1111,39 +1172,132 @@ def _resolve_claude_interactive_bridge(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _validate_session_id(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or not SESSION_ID_RE.fullmatch(cleaned):
+        raise ValueError("Invalid session_id")
+    return cleaned
+
+
+def _validate_model_id(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if cleaned and not MODEL_ID_RE.fullmatch(cleaned):
+        raise ValueError("Invalid model identifier")
+    return cleaned
+
+
+def _validate_agent_name(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if cleaned and not AGENT_NAME_RE.fullmatch(cleaned):
+        raise ValueError("Invalid agent identifier")
+    return cleaned
+
+
+def _validate_workspace_arg(workspace_root: str) -> str:
+    cleaned = str(workspace_root or ".").strip() or "."
+    if cleaned.startswith("-"):
+        raise ValueError("Workspace root cannot start with '-'")
+    if "\x00" in cleaned:
+        raise ValueError("Workspace root cannot contain NUL bytes")
+    return cleaned
+
+
+def _ensure_registered_workspace_root(
+    raw_root: str,
+    registered_workspace_roots: tuple[Path, ...] | None,
+) -> None:
+    if not registered_workspace_roots:
+        return
+    cleaned = str(raw_root or "").strip()
+    if not cleaned:
+        raise ValueError("Workspace root is not registered for this worker")
+    resolved_target = Path(cleaned).resolve()
+    resolved_roots = tuple(Path(root).resolve() for root in registered_workspace_roots)
+    if not any(resolved_target.is_relative_to(reg) for reg in resolved_roots):
+        raise ValueError("Workspace root is not registered for this worker")
+
+
+def _validate_extra_workspace_dirs(
+    controls: dict[str, Any],
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+) -> list[str]:
+    extra_dirs = controls.get("extra_workspace_dirs")
+    if not isinstance(extra_dirs, list):
+        return []
+    validated: list[str] = []
+    resolved_roots = tuple(Path(root).resolve() for root in (registered_workspace_roots or ()))
+    for value in extra_dirs:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        raw = value.strip()
+        if raw.startswith("-") or "\x00" in raw:
+            raise ValueError("Invalid extra_workspace_dir")
+        candidate = Path(raw)
+        if ".." in candidate.parts:
+            raise ValueError("extra_workspace_dir is outside registered workspace roots")
+        if resolved_roots:
+            if not candidate.is_absolute():
+                raise ValueError("extra_workspace_dir is outside registered workspace roots")
+            resolved_candidate = candidate.resolve()
+            if not any(resolved_candidate.is_relative_to(reg) for reg in resolved_roots):
+                raise ValueError("extra_workspace_dir is outside registered workspace roots")
+        validated.append(raw)
+    return validated
+
+
+def _append_positional_prompt(args: list[str], prompt: str) -> None:
+    if prompt.startswith("-"):
+        args.extend(["--", prompt])
+    else:
+        args.append(prompt)
+
+
 def _model_for_backend(backend: str, controls: dict[str, Any]) -> str:
-    model = str(controls.get("model") or "").strip()
-    if model:
-        return model
+    if "model" in controls and controls.get("model") is not None:
+        raw_model = controls.get("model")
+        if not isinstance(raw_model, str):
+            raise ValueError("Invalid model identifier")
+        model = _validate_model_id(raw_model)
+        if model:
+            return model
     env_prefix = backend.replace("-", "_").upper()
     for name in (f"AGENTHUB_{env_prefix}_MODEL", f"AGENTHUB_{env_prefix}_DEFAULT_MODEL"):
-        configured = os.getenv(name, "").strip()
+        configured = _validate_model_id(os.getenv(name, ""))
         if configured:
             return configured
     return ""
 
 
 def _claude_permission_mode(controls: dict[str, Any]) -> str:
-    explicit = str(controls.get("permission_mode") or "").strip()
-    if explicit:
-        return explicit
+    if "permission_mode" in controls and controls.get("permission_mode") is not None:
+        raw_explicit = controls.get("permission_mode")
+        if not isinstance(raw_explicit, str):
+            raise ValueError("Unsupported claude permission_mode")
+        explicit = raw_explicit.strip()
+        if explicit:
+            if explicit not in ALLOWED_CLAUDE_PERMISSION_MODES:
+                raise ValueError("Unsupported claude permission_mode")
+            return explicit
     legacy = str(controls.get("approval_mode") or "").strip()
     if legacy == "never":
         return "bypassPermissions"
     return ""
 
 
-def _append_common_workspace(args: list[str], controls: dict[str, Any]) -> None:
-    extra_dirs = controls.get("extra_workspace_dirs")
-    if isinstance(extra_dirs, list):
-        for value in extra_dirs:
-            if isinstance(value, str) and value.strip():
-                args.extend(["--add-dir", value.strip()])
+def _append_common_workspace(
+    args: list[str],
+    controls: dict[str, Any],
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+) -> None:
+    for directory in _validate_extra_workspace_dirs(controls, registered_workspace_roots):
+        args.extend(["--add-dir", directory])
 
 
 def _codex_base_args(workspace_root: str, controls: dict[str, Any]) -> list[str]:
-    args = ["codex", "-C", workspace_root]
-    model = str(controls.get("model") or "").strip()
+    args = ["codex", "-C", _validate_workspace_arg(workspace_root)]
+    if "model" in controls and controls.get("model") is not None and not isinstance(controls.get("model"), str):
+        raise ValueError("Invalid model identifier")
+    model = _validate_model_id(str(controls.get("model") or ""))
     if model:
         args.extend(["--model", model])
     if controls.get("yolo"):
@@ -1167,19 +1321,22 @@ def build_backend_command(
     *,
     output_file: str | None = None,
     attachment_paths: list[str] | None = None,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
 ) -> list[str]:
     if job.get("kind") != "session_input":
         raise ValueError("Only session_input jobs have backend commands")
     backend = str(job.get("backend") or "").lower()
     session_id = str(job.get("target_session_id") or "").strip()
     payload = _payload(job)
-    workspace_root = _effective_workspace_root(job, payload)
+    workspace_root = _validate_workspace_arg(_effective_workspace_root(job, payload))
     prompt = _prompt(job)
     controls = _controls(job)
     model = _model_for_backend(backend, controls)
 
     if not session_id:
         raise ValueError("session_input target_session_id is required")
+    session_id = _validate_session_id(session_id)
+    _validate_extra_workspace_dirs(controls, registered_workspace_roots)
 
     if backend == "codex":
         args = _codex_base_args(workspace_root, controls)
@@ -1188,7 +1345,10 @@ def build_backend_command(
             args.extend(["--output-last-message", output_file])
         for path in attachment_paths or []:
             args.extend(["-i", path])
-        args.extend([session_id, prompt])
+        if prompt.startswith("-"):
+            args.extend(["--", session_id, prompt])
+        else:
+            args.extend([session_id, prompt])
         return args
 
     if backend == "claude":
@@ -1198,7 +1358,7 @@ def build_backend_command(
         permission = _claude_permission_mode(controls)
         if permission:
             args.extend(["--permission-mode", permission])
-        args.append(prompt)
+        _append_positional_prompt(args, prompt)
         return args
 
     if backend == "kimi":
@@ -1211,11 +1371,13 @@ def build_backend_command(
             args.append("--no-thinking")
         if controls.get("yolo"):
             args.append("--yolo")
-        agent = str(controls.get("agent") or "").strip()
+        if "agent" in controls and controls.get("agent") is not None and not isinstance(controls.get("agent"), str):
+            raise ValueError("Invalid agent identifier")
+        agent = _validate_agent_name(str(controls.get("agent") or ""))
         if agent:
             args.extend(["--agent", agent])
-        _append_common_workspace(args, controls)
-        args.extend(["-p", prompt])
+        _append_common_workspace(args, controls, registered_workspace_roots)
+        args.extend(["-p", f" {prompt}" if prompt.startswith("-") else prompt])
         return args
 
     if backend == "opencode":
@@ -1224,14 +1386,16 @@ def build_backend_command(
             args.extend(["--model", model])
         if controls.get("yolo"):
             args.append("--dangerously-skip-permissions")
-        agent = str(controls.get("agent") or "").strip()
+        if "agent" in controls and controls.get("agent") is not None and not isinstance(controls.get("agent"), str):
+            raise ValueError("Invalid agent identifier")
+        agent = _validate_agent_name(str(controls.get("agent") or ""))
         if agent:
             args.extend(["--agent", agent])
         if output_file:
             args.extend(["--format", "json"])
         for path in attachment_paths or []:
             args.extend(["--file", path])
-        args.append(prompt)
+        _append_positional_prompt(args, prompt)
         return args
 
     raise ValueError(f"Unsupported backend: {backend or 'unknown'}")
@@ -1242,23 +1406,25 @@ def build_session_start_command(
     *,
     output_file: str | None = None,
     prompt_override: str | None = None,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
 ) -> list[str]:
     if job.get("kind") not in {"session_start", "session_fork", "session_btw"}:
         raise ValueError("Only session_start, session_fork and session_btw jobs can start backend sessions")
     backend = str(job.get("backend") or "").lower()
-    workspace_root = str(job.get("workspace_root") or ".").strip() or "."
+    workspace_root = _validate_workspace_arg(str(job.get("workspace_root") or ".").strip() or ".")
     prompt = (prompt_override or _prompt(job)).strip()
     if not prompt:
         raise ValueError("session_start prompt cannot be empty")
     controls = _controls(job)
     model = _model_for_backend(backend, controls)
+    _validate_extra_workspace_dirs(controls, registered_workspace_roots)
 
     if backend == "codex":
         args = _codex_base_args(workspace_root, controls)
         args.extend(["exec", "--skip-git-repo-check"])
         if output_file:
             args.extend(["--output-last-message", output_file])
-        args.append(prompt)
+        _append_positional_prompt(args, prompt)
         return args
 
     if backend == "claude":
@@ -1268,8 +1434,8 @@ def build_session_start_command(
         permission = _claude_permission_mode(controls)
         if permission:
             args.extend(["--permission-mode", permission])
-        _append_common_workspace(args, controls)
-        args.append(prompt)
+        _append_common_workspace(args, controls, registered_workspace_roots)
+        _append_positional_prompt(args, prompt)
         return args
 
     if backend == "kimi":
@@ -1282,11 +1448,13 @@ def build_session_start_command(
             args.append("--no-thinking")
         if controls.get("yolo"):
             args.append("--yolo")
-        agent = str(controls.get("agent") or "").strip()
+        if "agent" in controls and controls.get("agent") is not None and not isinstance(controls.get("agent"), str):
+            raise ValueError("Invalid agent identifier")
+        agent = _validate_agent_name(str(controls.get("agent") or ""))
         if agent:
             args.extend(["--agent", agent])
-        _append_common_workspace(args, controls)
-        args.extend(["-p", prompt])
+        _append_common_workspace(args, controls, registered_workspace_roots)
+        args.extend(["-p", f" {prompt}" if prompt.startswith("-") else prompt])
         return args
 
     if backend == "opencode":
@@ -1295,12 +1463,14 @@ def build_session_start_command(
             args.extend(["--model", model])
         if controls.get("yolo"):
             args.append("--dangerously-skip-permissions")
-        agent = str(controls.get("agent") or "").strip()
+        if "agent" in controls and controls.get("agent") is not None and not isinstance(controls.get("agent"), str):
+            raise ValueError("Invalid agent identifier")
+        agent = _validate_agent_name(str(controls.get("agent") or ""))
         if agent:
             args.extend(["--agent", agent])
         if output_file:
             args.extend(["--format", "json"])
-        args.append(prompt)
+        _append_positional_prompt(args, prompt)
         return args
 
     raise ValueError(f"Unsupported backend: {backend or 'unknown'}")
@@ -1364,17 +1534,20 @@ def build_codex_compact_handoff_command(
     *,
     output_file: str | None = None,
     attachment_paths: list[str] | None = None,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
 ) -> list[str]:
     if str(job.get("backend") or "").lower() != "codex":
         raise ValueError("Only codex jobs support compact handoff")
-    workspace_root = str(job.get("workspace_root") or ".").strip() or "."
-    args = _codex_base_args(workspace_root, _controls(job))
+    workspace_root = _validate_workspace_arg(str(job.get("workspace_root") or ".").strip() or ".")
+    controls = _controls(job)
+    _validate_extra_workspace_dirs(controls, registered_workspace_roots)
+    args = _codex_base_args(workspace_root, controls)
     args.extend(["exec", "--skip-git-repo-check"])
     if output_file:
         args.extend(["--output-last-message", output_file])
     for path in attachment_paths or []:
         args.extend(["-i", path])
-    args.append(_build_codex_compact_handoff_prompt(job))
+    _append_positional_prompt(args, _build_codex_compact_handoff_prompt(job))
     return args
 
 
@@ -1661,6 +1834,9 @@ def _execute_session_start(
     attempt_materialization_root: Path | None = None,
 ) -> str:
     initial_payload = _payload(job)
+    initial_workspace_root = str(job.get("workspace_root") or "").strip()
+    if registered_workspace_roots:
+        _ensure_registered_workspace_root(initial_workspace_root, registered_workspace_roots)
     if not initial_payload.get("dry_run"):
         job = _prepare_attempt_workspace_job(
             job,
@@ -1669,8 +1845,9 @@ def _execute_session_start(
             attempt_materialization_root=attempt_materialization_root,
         )
     backend = str(job.get("backend") or "").lower()
-    workspace_root = str(job.get("workspace_root") or ".").strip() or "."
+    workspace_root = _validate_workspace_arg(str(job.get("workspace_root") or ".").strip() or ".")
     payload = _payload(job)
+    _validate_extra_workspace_dirs(_controls(job), registered_workspace_roots)
     prepared_task = prepare_task_workspace(job) if not payload.get("dry_run") else None
     output_file: str | None = None
     if backend == "codex" and not payload.get("dry_run"):
@@ -1723,7 +1900,12 @@ def _execute_session_start(
                 f"created_session_id={created_session_id}\n{CLAUDE_INTERACTIVE_BRIDGE_READY_TEXT}（{bridge_mode}:{session_name}）\n{result_text}".strip(),
                 prepared_task,
             )
-        args = build_session_start_command(job, output_file=output_file, prompt_override=prompt_override)
+        args = build_session_start_command(
+            job,
+            output_file=output_file,
+            prompt_override=prompt_override,
+            registered_workspace_roots=registered_workspace_roots,
+        )
         timeout_seconds = _job_timeout_seconds(payload)
         if payload.get("dry_run"):
             return f"dry_run: {_format_command(args)}"
@@ -1766,10 +1948,18 @@ def _execute_session_start(
             Path(output_file).unlink(missing_ok=True)
 
 
-def _execute_session_btw(job: dict[str, Any], *, client: Any | None) -> str:
+def _execute_session_btw(
+    job: dict[str, Any],
+    *,
+    client: Any | None,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+) -> str:
     backend = str(job.get("backend") or "").lower()
-    workspace_root = str(job.get("workspace_root") or ".").strip() or "."
+    workspace_root = _validate_workspace_arg(str(job.get("workspace_root") or ".").strip() or ".")
+    if registered_workspace_roots:
+        _ensure_registered_workspace_root(workspace_root, registered_workspace_roots)
     payload = _payload(job)
+    _validate_extra_workspace_dirs(_controls(job), registered_workspace_roots)
     output_file: str | None = None
     if backend == "codex" and not payload.get("dry_run"):
         fd, output_file = tempfile.mkstemp(prefix="agenthub-codex-btw-", suffix=".txt")
@@ -1820,7 +2010,12 @@ def _execute_session_btw(job: dict[str, Any], *, client: Any | None) -> str:
             finally:
                 _kill_interactive_session(session_name, workspace_root, process_env, bridge_mode)
                 _cleanup_claude_sidecar_runtime(created_session)
-        args = build_session_start_command(job, output_file=output_file, prompt_override=_build_session_btw_prompt(job))
+        args = build_session_start_command(
+            job,
+            output_file=output_file,
+            prompt_override=_build_session_btw_prompt(job),
+            registered_workspace_roots=registered_workspace_roots,
+        )
         timeout_seconds = _job_timeout_seconds(payload)
         process_env = _backend_process_env(job, secret_env)
         if payload.get("dry_run"):
@@ -1875,13 +2070,13 @@ def _run_control_command(
     *,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    executable = shutil.which(args[0])
-    if executable is None:
+    prefix = resolve_backend_executable(args[0], which=shutil.which)
+    if prefix is None:
         raise RuntimeError(f"Control command not found: {args[0]}")
     completed = subprocess.run(
-        [executable, *args[1:]],
+        [*prefix, *args[1:]],
         cwd=cwd if cwd and os.path.isdir(cwd) else None,
-        env={**os.environ, **env} if env else None,
+        env=build_sanitized_child_env(env),
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -2023,17 +2218,24 @@ def _run_backend_command(
     cancellation_event: threading.Event | None = None,
     strict_workspace: _StrictWorkWorkspace | None = None,
 ) -> str:
-    executable = resolve_codex_executable() if args[0] == "codex" else shutil.which(args[0])
-    if executable is None:
-        raise RuntimeError(f"Backend CLI not found: {args[0]}")
-    run_args = [executable, *args[1:]]
+    if args[0] == "codex":
+        codex_executable = resolve_codex_executable()
+        if codex_executable is None:
+            raise RuntimeError("Backend CLI not found: codex")
+        prefix = resolve_windows_shim_command(codex_executable)
+    else:
+        prefix = resolve_backend_executable(args[0], which=shutil.which)
+        if prefix is None:
+            raise RuntimeError(f"Backend CLI not found: {args[0]}")
+    run_args = [*prefix, *args[1:]]
+    child_env = build_sanitized_child_env(env)
     if require_terminal_output:
         strict_cwd = strict_workspace.validate() if strict_workspace is not None else str(_strict_work_directory(Path(cwd))[0])
         if strict_workspace is not None and Path(cwd) != strict_workspace.resolved:
             raise ValueError("Work command workspace does not match the admitted directory")
         completed, stdout_truncated = run_strict_process(
             run_args, cwd=strict_cwd,
-            env={**os.environ, **env} if env else None,
+            env=child_env,
             timeout_seconds=timeout_seconds, cancellation_event=cancellation_event,
         )
         stdout, stderr = completed.stdout, completed.stderr
@@ -2043,7 +2245,7 @@ def _run_backend_command(
         process = subprocess.Popen(
             run_args,
             cwd=cwd if cwd and os.path.isdir(cwd) else None,
-            env={**os.environ, **env} if env else None,
+            env=child_env,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -2207,12 +2409,27 @@ def _job_timeout_seconds(payload: dict[str, Any]) -> int:
         return DEFAULT_JOB_TIMEOUT_SECONDS
 
 
+def _validate_secret_env_name(raw_name: Any) -> str:
+    if not isinstance(raw_name, str):
+        raise ValueError("Invalid secret_ref environment variable name")
+    name = raw_name.strip()
+    if not SECRET_ENV_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid secret_ref environment variable name: {name}")
+    if name in BLOCKED_SECRET_ENV_NAMES or any(name.startswith(prefix) for prefix in BLOCKED_SECRET_ENV_PREFIXES):
+        raise ValueError(f"Disallowed secret_ref environment variable name: {name}")
+    return name
+
+
 def _resolve_job_secrets(client: Any | None, job: dict[str, Any], payload: dict[str, Any]) -> dict[str, str]:
     controls = payload.get("controls") if isinstance(payload.get("controls"), dict) else {}
     refs = controls.get("secret_refs") if isinstance(controls, dict) else None
     if not isinstance(refs, list):
         return {}
-    names = [str(ref).strip().upper() for ref in refs if str(ref).strip()]
+    names: list[str] = []
+    for ref in refs:
+        if isinstance(ref, str) and not ref.strip():
+            continue
+        names.append(_validate_secret_env_name(ref))
     if not names:
         return {}
     if client is None or not hasattr(client, "resolve_secrets"):
@@ -2223,7 +2440,14 @@ def _resolve_job_secrets(client: Any | None, job: dict[str, Any], payload: dict[
     environment = str(controls.get("secret_environment") or payload.get("secret_environment") or "default").strip() or "default"
     namespace = str(controls.get("secret_namespace") or payload.get("secret_namespace") or payload.get("namespace") or "default").strip() or "default"
     resolved = client.resolve_secrets(names, environment=environment, namespace=namespace, job_id=job_id)
-    env = {str(key).upper(): str(value) for key, value in resolved.items() if str(key).strip() and isinstance(value, str)}
+    env: dict[str, str] = {}
+    for key, value in resolved.items():
+        if not str(key).strip() or not isinstance(value, str):
+            continue
+        validated_key = _validate_secret_env_name(str(key))
+        if "\x00" in value:
+            raise ValueError(f"Invalid NUL byte in resolved secret: {validated_key}")
+        env[validated_key] = value
     missing = sorted(set(names) - set(env.keys()))
     if missing:
         raise RuntimeError(f"Missing AgentHub secret(s): {', '.join(missing)}")
@@ -2384,14 +2608,35 @@ def _start_tmux_command_session(
     time.sleep(0.35)
 
 
+_POWERSHELL_SINGLE_QUOTES_RE = re.compile(r"['\u2018\u2019\u201a\u201b]")
+
+
+def _powershell_quote(value: str) -> str:
+    text = str(value)
+    if "\x00" in text:
+        raise ValueError("PowerShell argument cannot contain NUL bytes")
+    return "'" + _POWERSHELL_SINGLE_QUOTES_RE.sub(lambda m: m.group(0) * 2, text) + "'"
+
+
 def _powershell_literal(value: str) -> str:
-    return value.replace("'", "''")
+    if "\x00" in value:
+        raise ValueError("PowerShell literal cannot contain NUL bytes")
+    return _POWERSHELL_SINGLE_QUOTES_RE.sub(lambda m: m.group(0) * 2, value)
 
 
-def _build_psmux_shell_command(command_args: list[str], cwd: str) -> list[str]:
-    command_text = _format_command(command_args)
-    script = f"Set-Location -LiteralPath '{_powershell_literal(cwd)}'; & {command_text}"
-    return ["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-Command", script]
+def _build_psmux_shell_command(command_args: list[str], cwd: str | Path) -> list[str]:
+    if not command_args:
+        raise ValueError("psmux command_args cannot be empty")
+    cwd_text = str(cwd)
+    if any(ch in cwd_text for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Invalid workspace path for PowerShell session")
+    resolved_args = [*resolve_backend_executable(str(command_args[0])), *[str(arg) for arg in command_args[1:]]]
+    if any(ch in str(resolved_args[0]) for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Invalid executable for PowerShell session")
+    command_text = " ".join(_powershell_quote(str(arg)) for arg in resolved_args)
+    script = f"Set-Location -LiteralPath {_powershell_quote(cwd_text)}; & {command_text}"
+    encoded_script = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return ["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand", encoded_script]
 
 
 def _start_psmux_command_session(
@@ -2646,14 +2891,23 @@ def _cleanup_claude_sidecar_runtime(session: dict[str, Any] | None) -> None:
         return
 
 
-def _execute_claude_interactive_bridge(job: dict[str, Any], payload: dict[str, Any], secret_env: dict[str, str]) -> str:
+def _execute_claude_interactive_bridge(
+    job: dict[str, Any],
+    payload: dict[str, Any],
+    secret_env: dict[str, str],
+    *,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+) -> str:
     bridge_mode = _resolve_claude_interactive_bridge(payload)
     if not bridge_mode:
         raise RuntimeError("claude interactive bridge is not available on this worker")
-    workspace_root = _effective_workspace_root(job, payload)
+    workspace_root = _validate_workspace_arg(_effective_workspace_root(job, payload))
+    _ensure_registered_workspace_root(workspace_root, registered_workspace_roots)
+    _validate_extra_workspace_dirs(_controls(job), registered_workspace_roots)
     session_id = str(job.get("target_session_id") or "").strip()
     if not session_id:
         raise ValueError("session_input target_session_id is required")
+    session_id = _validate_session_id(session_id)
     process_env = _backend_process_env(job, secret_env)
     session_name = _claude_interactive_session_name(session_id)
     if not _claude_interactive_session_exists(session_name, workspace_root, process_env, bridge_mode):
@@ -2674,7 +2928,12 @@ def _execute_claude_interactive_bridge(job: dict[str, Any], payload: dict[str, A
     return f"{CLAUDE_INTERACTIVE_BRIDGE_READY_TEXT}（{bridge_mode}:{session_name}）"
 
 
-def _execute_codex_native_plan_cli_fallback(job: dict[str, Any], payload: dict[str, Any]) -> str:
+def _execute_codex_native_plan_cli_fallback(
+    job: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
+) -> str:
     fallback_payload = dict(payload)
     fallback_payload["prompt"] = _build_codex_native_plan_fallback_prompt(job)
     fallback_job = dict(job)
@@ -2687,7 +2946,12 @@ def _execute_codex_native_plan_cli_fallback(job: dict[str, Any], payload: dict[s
         attachments = _materialize_attachments(payload)
         fallback_job = _job_with_attachment_context(fallback_job, attachments)
         image_paths = [str(attachment.path) for attachment in attachments if attachment.is_image]
-        args = build_backend_command(fallback_job, output_file=output_file, attachment_paths=image_paths)
+        args = build_backend_command(
+            fallback_job,
+            output_file=output_file,
+            attachment_paths=image_paths,
+            registered_workspace_roots=registered_workspace_roots,
+        )
         return _run_backend_command(
             args,
             str(job.get("workspace_root") or "."),
@@ -2705,9 +2969,12 @@ def _execute_session_input_cli(
     job: dict[str, Any], payload: dict[str, Any], secret_env: dict[str, str],
     *, cancellation_event: threading.Event | None = None,
     strict_workspace: _StrictWorkWorkspace | None = None,
+    registered_workspace_roots: tuple[Path, ...] | None = None,
 ) -> str:
     backend = str(job.get("backend") or "").lower()
     workspace_root = strict_workspace.validate() if strict_workspace is not None else _effective_workspace_root(job, payload)
+    _ensure_registered_workspace_root(workspace_root, registered_workspace_roots)
+    _validate_extra_workspace_dirs(_controls(job), registered_workspace_roots)
     output_file: str | None = None
     if backend == "codex" and not payload.get("dry_run"):
         fd, output_file = tempfile.mkstemp(prefix="agenthub-codex-", suffix=".txt")
@@ -2722,12 +2989,26 @@ def _execute_session_input_cli(
             and _resolve_claude_interactive_bridge(payload)
             and all(not attachment.is_image for attachment in attachments)
         ):
+            raw_session_id = str(job.get("target_session_id") or "").strip()
+            if not raw_session_id:
+                raise ValueError("session_input target_session_id is required")
+            validated_session_id = _validate_session_id(raw_session_id)
             if payload.get("dry_run"):
                 bridge_mode = _resolve_claude_interactive_bridge(payload)
-                return f"dry_run: claude interactive bridge ({bridge_mode}) --resume {job.get('target_session_id')}"
-            return _execute_claude_interactive_bridge(job_for_command, _payload(job_for_command), secret_env)
+                return f"dry_run: claude interactive bridge ({bridge_mode}) --resume {validated_session_id}"
+            return _execute_claude_interactive_bridge(
+                job_for_command,
+                _payload(job_for_command),
+                secret_env,
+                registered_workspace_roots=registered_workspace_roots,
+            )
         image_paths = [str(attachment.path) for attachment in attachments if attachment.is_image]
-        args = build_backend_command(job_for_command, output_file=output_file, attachment_paths=image_paths)
+        args = build_backend_command(
+            job_for_command,
+            output_file=output_file,
+            attachment_paths=image_paths,
+            registered_workspace_roots=registered_workspace_roots,
+        )
         timeout_seconds = _job_timeout_seconds(payload)
         process_env = _backend_process_env(job, secret_env)
         if payload.get("dry_run"):
@@ -2763,6 +3044,7 @@ def _execute_session_input_cli(
                 _job_with_attachment_context(job, attachments),
                 output_file=output_file,
                 attachment_paths=[str(attachment.path) for attachment in attachments if attachment.is_image],
+                registered_workspace_roots=registered_workspace_roots,
             )
             if process_env:
                 return _run_codex_command_with_capacity_fallback(
@@ -2819,11 +3101,13 @@ def execute_job(
             attempt_materialization_root=attempt_materialization_root,
         )
     if kind == "session_btw":
-        return _execute_session_btw(job, client=client)
+        return _execute_session_btw(job, client=client, registered_workspace_roots=registered_workspace_roots)
     if kind == "provider_login":
         return _execute_provider_auth(job, "login")
     if kind == "provider_logout":
         return _execute_provider_auth(job, "logout")
+    if str(kind).startswith("file_"):
+        _ensure_registered_workspace_root(str(job.get("workspace_root") or ""), registered_workspace_roots)
     if kind == "file_list":
         return _execute_file_list(job)
     if kind == "file_search":
@@ -2833,8 +3117,10 @@ def execute_job(
     if kind == "file_transfer_prepare":
         return _execute_file_transfer_prepare(job, client=client)
     if kind == "workspace_snapshot_prepare":
+        _ensure_registered_workspace_root(str(job.get("workspace_root") or ""), registered_workspace_roots)
         return _execute_workspace_snapshot_prepare(job, client=client)
     if kind == "workspace_snapshot_apply":
+        _ensure_registered_workspace_root(str(job.get("workspace_root") or ""), registered_workspace_roots)
         return _execute_workspace_snapshot_apply(job, client=client)
     if kind == "file_transfer_apply":
         return _execute_file_transfer_apply(job, client=client)
@@ -2852,12 +3138,16 @@ def execute_job(
         backend = str(job.get("backend") or "").lower()
         if backend != "codex":
             raise ValueError("session_fast_state_refresh is only supported for codex")
+        _validate_session_id(str(job.get("target_session_id") or ""))
+        _ensure_registered_workspace_root(str(job.get("workspace_root") or "."), registered_workspace_roots)
         timeout_seconds = _job_timeout_seconds(payload)
         return _json_result(read_codex_fast_mode(job, timeout_seconds=timeout_seconds))
     if kind == "session_fast_toggle":
         backend = str(job.get("backend") or "").lower()
         if backend != "codex":
             raise ValueError("session_fast_toggle is only supported for codex")
+        _validate_session_id(str(job.get("target_session_id") or ""))
+        _ensure_registered_workspace_root(str(job.get("workspace_root") or "."), registered_workspace_roots)
         timeout_seconds = _job_timeout_seconds(payload)
         enabled = bool(payload.get("enabled"))
         return _json_result(toggle_codex_fast_mode(job, enabled=enabled, timeout_seconds=timeout_seconds))
@@ -2893,8 +3183,19 @@ def execute_job(
             # different permissions. Strict Work jobs use a fresh controlled CLI.
             workspace = _strict_work_workspace(job, registered_workspace_roots)
             return _execute_session_input_cli(
-                job, payload, {}, cancellation_event=cancellation_event, strict_workspace=workspace,
+                job,
+                payload,
+                {},
+                cancellation_event=cancellation_event,
+                strict_workspace=workspace,
+                registered_workspace_roots=registered_workspace_roots,
             )
+        _ensure_registered_workspace_root(_effective_workspace_root(job, payload), registered_workspace_roots)
+        _validate_extra_workspace_dirs(_controls(job), registered_workspace_roots)
+        raw_session_id = str(job.get("target_session_id") or "").strip()
+        if not raw_session_id:
+            raise ValueError("session_input target_session_id is required")
+        _validate_session_id(raw_session_id)
         secret_env = _resolve_job_secrets(client, job, payload)
         native_turn_mode = str(payload.get("native_turn_mode") or "").strip().lower()
         if backend == "codex" and native_turn_mode == "default":
@@ -2919,12 +3220,21 @@ def execute_job(
                         timeout_seconds=timeout_seconds,
                     )
                 if _is_codex_native_default_fallback_error(str(exc)):
-                    return _execute_session_input_cli(job, payload, secret_env)
+                    return _execute_session_input_cli(
+                        job,
+                        payload,
+                        secret_env,
+                        registered_workspace_roots=registered_workspace_roots,
+                    )
                 raise
         if backend == "codex" and payload.get("reply_mode") == "plan" and payload.get("native_plan_mode") is True:
             timeout_seconds = _job_timeout_seconds(payload)
             if payload.get("attachments"):
-                return _execute_codex_native_plan_cli_fallback(job, payload)
+                return _execute_codex_native_plan_cli_fallback(
+                    job,
+                    payload,
+                    registered_workspace_roots=registered_workspace_roots,
+                )
             if payload.get("dry_run"):
                 return f"dry_run: codex app-server turn/start plan {_prompt(job)}"
             try:
@@ -2939,9 +3249,18 @@ def execute_job(
                         timeout_seconds=timeout_seconds,
                     )
                 if _is_codex_native_plan_fallback_error(str(exc)):
-                    return _execute_codex_native_plan_cli_fallback(job, payload)
+                    return _execute_codex_native_plan_cli_fallback(
+                        job,
+                        payload,
+                        registered_workspace_roots=registered_workspace_roots,
+                    )
                 raise
-        return _execute_session_input_cli(job, payload, secret_env)
+        return _execute_session_input_cli(
+            job,
+            payload,
+            secret_env,
+            registered_workspace_roots=registered_workspace_roots,
+        )
     if kind in {"observer", "reflector", "memory_extract"}:
         return f"{kind} accepted"
     raise ValueError(f"Unknown job kind: {kind}")

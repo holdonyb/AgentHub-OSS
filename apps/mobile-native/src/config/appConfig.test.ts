@@ -41,6 +41,23 @@ describe('Expo native identifiers', () => {
       },
     });
   });
+
+  it('pins Android network security trust anchors to system CAs while keeping opt-in private/Tailscale HTTP support and omitting unused browsable custom scheme', () => {
+    const buildProps = (appConfig.expo.plugins as unknown[]).find(
+      (entry) => Array.isArray(entry) && entry[0] === 'expo-build-properties',
+    ) as [string, { android?: { usesCleartextTraffic?: boolean } }] | undefined;
+    expect(buildProps?.[1]?.android?.usesCleartextTraffic).toBe(true);
+    expect(appConfig.expo.plugins).toContain('./plugins/withAgentHubAndroidSecurity.cjs');
+
+    const manifestPath = `${process.cwd().replace(/\\/g, '/')}/android/app/src/main/AndroidManifest.xml`;
+    const manifest = readFileSync(manifestPath, 'utf8');
+    expect(manifest).toContain('android:networkSecurityConfig="@xml/network_security_config"');
+    expect(manifest).not.toContain('android:scheme="agenthub-native"');
+
+    const networkSecurityPath = `${process.cwd().replace(/\\/g, '/')}/android/app/src/main/res/xml/network_security_config.xml`;
+    const networkSecurityXml = readFileSync(networkSecurityPath, 'utf8');
+    expect(networkSecurityXml).toContain('<certificates src="system" />');
+  });
 });
 
 describe('Expo push configuration', () => {

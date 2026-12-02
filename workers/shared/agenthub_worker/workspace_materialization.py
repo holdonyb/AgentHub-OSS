@@ -108,7 +108,7 @@ def _run_git(
     environment["GIT_TERMINAL_PROMPT"] = "0"
     try:
         completed = subprocess.run(
-            ["git", "-C", str(source_root), *args],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(source_root), *args],
             check=False,
             capture_output=True,
             text=True,
@@ -132,7 +132,7 @@ def _run_git_bytes(
     environment["GIT_TERMINAL_PROMPT"] = "0"
     try:
         completed = subprocess.run(
-            ["git", "-C", str(source_root), *args],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(source_root), *args],
             check=False,
             capture_output=True,
             timeout=timeout_seconds,

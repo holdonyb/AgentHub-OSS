@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from app.core.resource_access import capture_job_authorization, filter_tasks_query, require_task_access
+from app.core.resource_access import (
+    capture_job_authorization,
+    filter_tasks_query,
+    require_extra_workspace_dirs_access,
+    require_task_access,
+    require_worker_access,
+)
+from app.core.secrets import assert_secret_controls_authorized
 
 import hashlib
 from datetime import datetime
@@ -440,16 +447,22 @@ def create_task(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     backend = payload.backend.strip().lower() if payload.backend else None
+    assert_secret_controls_authorized(actor, payload.controls, job_kind="session_start")
     controls = _authority_controls(payload.authority_preset, backend, payload.controls)
+    target_worker_id = payload.target_worker_id.strip() if payload.target_worker_id else None
+    workspace_root = payload.workspace_root.strip() if payload.workspace_root else None
+    if target_worker_id and workspace_root:
+        require_worker_access(db, actor, target_worker_id, "worker.execute", workspace_root)
+    require_extra_workspace_dirs_access(db, actor, target_worker_id, "worker.execute", controls)
     task = AgentTask(
         space_id=actor.space_id,
         title=payload.title.strip(),
         brief_markdown=payload.brief_markdown.strip(),
         success_criteria_markdown=payload.success_criteria_markdown.strip(),
         priority=payload.priority,
-        target_worker_id=payload.target_worker_id.strip() if payload.target_worker_id else None,
+        target_worker_id=target_worker_id,
         backend=backend,
-        workspace_root=payload.workspace_root.strip() if payload.workspace_root else None,
+        workspace_root=workspace_root,
         namespace=(payload.namespace or "default").strip() or "default",
         created_by=actor.actor_id,
         metadata_json=dumps_json(

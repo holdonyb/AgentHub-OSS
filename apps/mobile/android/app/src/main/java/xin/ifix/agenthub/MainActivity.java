@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
@@ -21,6 +22,10 @@ import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
@@ -29,12 +34,26 @@ import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
+import com.getcapacitor.BridgeWebViewClient;
+import java.io.ByteArrayInputStream;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 
 public class MainActivity extends BridgeActivity {
     private static final int WEBVIEW_AUDIO_PERMISSION_REQUEST = 8701;
     private static final String APPROVAL_NOTIFICATION_CHANNEL_ID = "agenthub-approvals-v2";
+    private static final Set<String> ALLOWED_APK_PATHS = Collections.unmodifiableSet(
+        new HashSet<>(
+            Arrays.asList(
+                "/downloads/agenthub-android-release.apk",
+                "/downloads/agenthub-native-android-release.apk"
+            )
+        )
+    );
     private PermissionRequest pendingAudioPermissionRequest;
+    private volatile String currentWebViewUrl;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,15 +69,19 @@ public class MainActivity extends BridgeActivity {
         super.load();
         installSystemBarInsets();
         configureWebViewCookies();
+        configureWebViewSecurity();
         createAgentHubNotificationChannel();
+        bridge.setWebViewClient(new AgentHubWebViewClient(bridge, this));
         bridge.getWebView().setWebChromeClient(new AgentHubWebChromeClient(bridge, this));
         bridge.getWebView().addJavascriptInterface(new AgentHubAndroidBridge(this), "AgentHubAndroid");
         String configuredUrl = AgentHubServerConfig.loadServerUrl(this);
         if (configuredUrl == null) {
+            currentWebViewUrl = null;
             startActivity(new Intent(this, ServerSetupActivity.class));
             finish();
             return;
         }
+        currentWebViewUrl = configuredUrl;
         startNotificationServiceIfAllowed();
         bridge.getWebView().loadUrl(configuredUrl);
     }
@@ -67,8 +90,50 @@ public class MainActivity extends BridgeActivity {
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            cookieManager.setAcceptThirdPartyCookies(bridge.getWebView(), true);
+            cookieManager.setAcceptThirdPartyCookies(bridge.getWebView(), false);
         }
+    }
+
+    private void configureWebViewSecurity() {
+        WebView webView = bridge.getWebView();
+        if (webView == null) return;
+        WebSettings settings = webView.getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        }
+    }
+
+    private static int effectivePort(Uri uri) {
+        int port = uri.getPort();
+        if (port != -1) return port;
+        String scheme = uri.getScheme();
+        if ("https".equalsIgnoreCase(scheme)) return 443;
+        if ("http".equalsIgnoreCase(scheme)) return 80;
+        return -1;
+    }
+
+    static boolean isSameConfiguredOrigin(Uri candidate, String configuredUrl) {
+        if (candidate == null || configuredUrl == null || configuredUrl.trim().isEmpty()) return false;
+        Uri configured = Uri.parse(configuredUrl);
+        String candidateScheme = candidate.getScheme();
+        String configuredScheme = configured.getScheme();
+        String candidateHost = candidate.getHost();
+        String configuredHost = configured.getHost();
+        if (candidateScheme == null || configuredScheme == null || candidateHost == null || configuredHost == null) {
+            return false;
+        }
+        return candidateScheme.equalsIgnoreCase(configuredScheme)
+            && candidateHost.equalsIgnoreCase(configuredHost)
+            && effectivePort(candidate) == effectivePort(configured);
+    }
+
+    private boolean isCurrentWebViewOnConfiguredOrigin() {
+        String configuredUrl = AgentHubServerConfig.loadServerUrl(this);
+        String currentUrl = currentWebViewUrl;
+        if (configuredUrl == null || currentUrl == null || currentUrl.trim().isEmpty()) return false;
+        return isSameConfiguredOrigin(Uri.parse(currentUrl), configuredUrl);
     }
 
     private void installSystemBarInsets() {
@@ -93,7 +158,7 @@ public class MainActivity extends BridgeActivity {
             NotificationManager.IMPORTANCE_HIGH
         );
         channel.setDescription("Codex、Claude、Kimi 等会话需要你处理时弹出提醒");
-        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
         channel.enableVibration(true);
         channel.enableLights(true);
         channel.setShowBadge(true);
@@ -157,11 +222,22 @@ public class MainActivity extends BridgeActivity {
 
     private String downloadLatestApk(String url, String filename) {
         try {
+            if (!isCurrentWebViewOnConfiguredOrigin()) return "failed:untrusted-webview-origin";
+            String configuredUrl = AgentHubServerConfig.loadServerUrl(this);
+            if (configuredUrl == null || url == null || url.trim().isEmpty()) return "failed:invalid-apk-url";
+            Uri target = Uri.parse(url.trim());
+            if (target.getUserInfo() != null || !isSameConfiguredOrigin(target, configuredUrl)) {
+                return "failed:untrusted-apk-origin";
+            }
+            String path = target.getPath();
+            if (path == null || !ALLOWED_APK_PATHS.contains(path)) {
+                return "failed:disallowed-apk-path";
+            }
             DownloadManager downloadManager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
             if (downloadManager == null) return "failed:download-manager-unavailable";
             String safeFilename = filename == null || filename.trim().isEmpty() ? "agenthub-android-release.apk" : filename.trim();
             String targetFilename = uniqueApkFilename(safeFilename);
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            DownloadManager.Request request = new DownloadManager.Request(target);
             request.setTitle("AgentHub 更新包");
             request.setDescription("下载完成后点击系统通知安装");
             request.setMimeType("application/vnd.android.package-archive");
@@ -234,6 +310,80 @@ public class MainActivity extends BridgeActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
+    private static boolean isAllowedCleartextOrigin(Uri uri, String configuredUrl) {
+        if (uri == null) return false;
+        if (!"http".equalsIgnoreCase(uri.getScheme())) return true;
+        String host = uri.getHost();
+        return host != null
+            && isSameConfiguredOrigin(uri, configuredUrl)
+            && AgentHubServerConfig.isAllowedInsecureHost(host);
+    }
+
+    private static class AgentHubWebViewClient extends BridgeWebViewClient {
+        private final MainActivity activity;
+
+        AgentHubWebViewClient(Bridge bridge, MainActivity activity) {
+            super(bridge);
+            this.activity = activity;
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, Bitmap favicon) {
+            activity.currentWebViewUrl = url;
+            super.onPageStarted(view, url, favicon);
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            activity.currentWebViewUrl = url;
+            super.onPageFinished(view, url);
+        }
+
+        @Override
+        public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+            activity.currentWebViewUrl = url;
+            super.doUpdateVisitedHistory(view, url, isReload);
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            Uri uri = request != null ? request.getUrl() : null;
+            String configuredUrl = AgentHubServerConfig.loadServerUrl(activity);
+            if (uri != null && "http".equalsIgnoreCase(uri.getScheme()) && !isAllowedCleartextOrigin(uri, configuredUrl)) {
+                return new WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    403,
+                    "Cleartext Blocked",
+                    Collections.emptyMap(),
+                    new ByteArrayInputStream(new byte[0])
+                );
+            }
+            return super.shouldInterceptRequest(view, request);
+        }
+
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            Uri uri = request != null ? request.getUrl() : null;
+            if (uri == null) return true;
+            String configuredUrl = AgentHubServerConfig.loadServerUrl(activity);
+            String scheme = uri.getScheme();
+            if ("http".equalsIgnoreCase(scheme) && !isAllowedCleartextOrigin(uri, configuredUrl)) {
+                return true;
+            }
+            if (request.isForMainFrame() && !isSameConfiguredOrigin(uri, configuredUrl)) {
+                if ("https".equalsIgnoreCase(scheme)) {
+                    try {
+                        activity.startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                    } catch (Exception ignored) {
+                    }
+                }
+                return true;
+            }
+            return super.shouldOverrideUrlLoading(view, request);
+        }
+    }
+
     private static class AgentHubWebChromeClient extends BridgeWebChromeClient {
         private final MainActivity activity;
 
@@ -244,13 +394,18 @@ public class MainActivity extends BridgeActivity {
 
         @Override
         public void onPermissionRequest(PermissionRequest request) {
+            String configuredUrl = AgentHubServerConfig.loadServerUrl(activity);
+            if (!isSameConfiguredOrigin(request.getOrigin(), configuredUrl)) {
+                request.deny();
+                return;
+            }
             boolean wantsAudio = Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE);
             boolean wantsVideo = Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
             if (wantsAudio && !wantsVideo) {
                 activity.handleAudioPermissionRequest(request);
                 return;
             }
-            super.onPermissionRequest(request);
+            request.deny();
         }
     }
 
@@ -268,6 +423,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean requestMicrophonePermission() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return false;
             if (activity.hasAudioPermission()) return true;
             activity.runOnUiThread(activity::requestAudioPermission);
             return false;
@@ -275,16 +431,19 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean startNotificationService() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return false;
             return activity.startNotificationServiceIfAllowed();
         }
 
         @JavascriptInterface
         public boolean stopNotificationService() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return false;
             return activity.stopNotificationService();
         }
 
         @JavascriptInterface
         public boolean flushCookies() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return false;
             return activity.flushCookies();
         }
 
@@ -305,17 +464,20 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean copyText(String text) {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return false;
             return activity.copyTextToClipboard(text);
         }
 
         @JavascriptInterface
         public String configuredServerUrl() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return "";
             String serverUrl = AgentHubServerConfig.loadServerUrl(activity);
             return serverUrl == null ? "" : serverUrl;
         }
 
         @JavascriptInterface
         public boolean openServerSetup() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return false;
             activity.runOnUiThread(() -> activity.startActivity(new Intent(activity, ServerSetupActivity.class)));
             return true;
         }

@@ -186,6 +186,7 @@ public class AgentHubNotificationService extends Service {
         String csrfToken
     ) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl + path).openConnection();
+        connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod(method);
         connection.setConnectTimeout(HTTP_TIMEOUT_MS);
         connection.setReadTimeout(HTTP_TIMEOUT_MS);
@@ -321,7 +322,7 @@ public class AgentHubNotificationService extends Service {
             NotificationManager.IMPORTANCE_HIGH
         );
         alertChannel.setDescription("Codex、Claude、Kimi 等会话需要你处理时弹出提醒");
-        alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
         alertChannel.enableVibration(true);
         alertChannel.enableLights(true);
         alertChannel.setShowBadge(true);

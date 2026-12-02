@@ -499,6 +499,7 @@ class InviteAcceptIn(BaseModel):
 class TokenCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     scopes: list[str] = Field(default_factory=list)
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class TokenOut(BaseModel):
@@ -507,13 +508,16 @@ class TokenOut(BaseModel):
     name: str
     scopes: list[str]
     created_at: datetime
+    expires_at: datetime | None = None
     revoked_at: datetime | None = None
+    last_used_at: datetime | None = None
 
 
 class TokenCreatedOut(BaseModel):
     token_id: str
     token: str
     space_id: str | None = None
+    expires_at: datetime | None = None
 
 
 class WorkerRegisterIn(BaseModel):
@@ -793,7 +797,7 @@ class SessionFastToggleIn(BaseModel):
 class SessionAttachmentIn(BaseModel):
     filename: str = Field(min_length=1, max_length=180)
     content_type: str = Field(min_length=1, max_length=100)
-    data_base64: str = Field(min_length=1)
+    data_base64: str = Field(min_length=1, max_length=24_000_000)
 
 
 class SessionInputIn(BaseModel):
@@ -1001,30 +1005,54 @@ class SessionBtwIn(BaseModel):
     controls: dict[str, Any] | None = None
 
 
-class SessionFileListIn(BaseModel):
+def validate_relative_file_path(value: str, *, allow_root: bool = True) -> str:
+    if "\x00" in value:
+        raise ValueError("File path cannot contain NUL bytes")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("File path cannot be empty")
+    normalized = stripped.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) > 1 and normalized[1] == ":"):
+        raise ValueError("File path must be workspace-relative")
+    parts = [part for part in normalized.split("/") if part not in {"", "."}]
+    if any(part == ".." for part in parts):
+        raise ValueError("File path cannot contain '..' traversal segments")
+    if not allow_root and not parts:
+        raise ValueError("File path must reference a specific workspace entry")
+    return value
+
+
+class _RelativeFilePathModel(BaseModel):
+    @field_validator("path", "new_path", check_fields=False)
+    @classmethod
+    def _check_relative_path(cls, value: str) -> str:
+        return validate_relative_file_path(value)
+
+
+class SessionFileListIn(_RelativeFilePathModel):
     path: str = Field(default=".", min_length=1, max_length=1000)
 
 
-class SessionFileSearchIn(BaseModel):
+class SessionFileSearchIn(_RelativeFilePathModel):
     path: str = Field(default=".", min_length=1, max_length=1000)
     query: str = Field(min_length=1, max_length=200)
     max_results: int = Field(default=100, ge=1, le=200)
     include_hidden: bool = False
 
 
-class SessionFileReadIn(BaseModel):
+class SessionFileReadIn(_RelativeFilePathModel):
     path: str = Field(min_length=1, max_length=1000)
     max_bytes: int = Field(default=200_000, ge=1, le=5_000_000)
     reveal_sensitive: bool = False
 
 
-class SessionFileWriteIn(BaseModel):
+class SessionFileWriteIn(_RelativeFilePathModel):
     path: str = Field(min_length=1, max_length=1000)
     text: str = Field(max_length=1_000_000)
     expected_modified_at: str | None = Field(default=None, max_length=80)
 
 
-class SessionFileUploadIn(BaseModel):
+class SessionFileUploadIn(_RelativeFilePathModel):
     path: str = Field(default=".", min_length=1, max_length=1000)
     filename: str = Field(min_length=1, max_length=180)
     content_type: str = Field(min_length=1, max_length=120)
@@ -1032,17 +1060,17 @@ class SessionFileUploadIn(BaseModel):
     overwrite: bool = False
 
 
-class SessionFileCreateIn(BaseModel):
+class SessionFileCreateIn(_RelativeFilePathModel):
     path: str = Field(min_length=1, max_length=1000)
     text: str = Field(default="", max_length=1_000_000)
     overwrite: bool = False
 
 
-class SessionFileMkdirIn(BaseModel):
+class SessionFileMkdirIn(_RelativeFilePathModel):
     path: str = Field(min_length=1, max_length=1000)
 
 
-class SessionFileRenameIn(BaseModel):
+class SessionFileRenameIn(_RelativeFilePathModel):
     path: str = Field(min_length=1, max_length=1000)
     new_path: str = Field(min_length=1, max_length=1000)
     expected_modified_at: str | None = Field(default=None, max_length=80)
@@ -1053,43 +1081,50 @@ class WorkspaceFileTargetIn(BaseModel):
     workspace_root: str = Field(min_length=1, max_length=1000)
 
 
-class WorkspaceFileListIn(WorkspaceFileTargetIn):
+class _WorkspaceRelativeFileTargetIn(WorkspaceFileTargetIn):
+    @field_validator("path", "new_path", check_fields=False)
+    @classmethod
+    def _check_relative_path(cls, value: str) -> str:
+        return validate_relative_file_path(value)
+
+
+class WorkspaceFileListIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(default=".", min_length=1, max_length=1000)
 
 
-class WorkspaceFileSearchIn(WorkspaceFileTargetIn):
+class WorkspaceFileSearchIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(default=".", min_length=1, max_length=1000)
     query: str = Field(min_length=1, max_length=200)
     max_results: int = Field(default=100, ge=1, le=200)
     include_hidden: bool = False
 
 
-class WorkspaceFileReadIn(WorkspaceFileTargetIn):
+class WorkspaceFileReadIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(min_length=1, max_length=1000)
     offset_bytes: int = Field(default=0, ge=0)
     max_bytes: int = Field(default=200_000, ge=1, le=5_000_000)
     reveal_sensitive: bool = False
 
 
-class WorkspaceFileTransferCreateIn(WorkspaceFileTargetIn):
+class WorkspaceFileTransferCreateIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(min_length=1, max_length=1000)
     reveal_sensitive: bool = False
 
 
-class WorkspaceFileTransferUploadCreateIn(WorkspaceFileTargetIn):
+class WorkspaceFileTransferUploadCreateIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(default=".", min_length=1, max_length=1000)
     filename: str = Field(min_length=1, max_length=180)
     content_type: str = Field(default="application/octet-stream", min_length=1, max_length=120)
     overwrite: bool = False
 
 
-class WorkspaceFileWriteIn(WorkspaceFileTargetIn):
+class WorkspaceFileWriteIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(min_length=1, max_length=1000)
     text: str = Field(max_length=1_000_000)
     expected_modified_at: str | None = Field(default=None, max_length=80)
 
 
-class WorkspaceFileUploadIn(WorkspaceFileTargetIn):
+class WorkspaceFileUploadIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(default=".", min_length=1, max_length=1000)
     filename: str = Field(min_length=1, max_length=180)
     content_type: str = Field(min_length=1, max_length=120)
@@ -1097,17 +1132,17 @@ class WorkspaceFileUploadIn(WorkspaceFileTargetIn):
     overwrite: bool = False
 
 
-class WorkspaceFileCreateIn(WorkspaceFileTargetIn):
+class WorkspaceFileCreateIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(min_length=1, max_length=1000)
     text: str = Field(default="", max_length=1_000_000)
     overwrite: bool = False
 
 
-class WorkspaceFileMkdirIn(WorkspaceFileTargetIn):
+class WorkspaceFileMkdirIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(min_length=1, max_length=1000)
 
 
-class WorkspaceFileRenameIn(WorkspaceFileTargetIn):
+class WorkspaceFileRenameIn(_WorkspaceRelativeFileTargetIn):
     path: str = Field(min_length=1, max_length=1000)
     new_path: str = Field(min_length=1, max_length=1000)
     expected_modified_at: str | None = Field(default=None, max_length=80)
@@ -1116,7 +1151,7 @@ class WorkspaceFileRenameIn(WorkspaceFileTargetIn):
 class VoiceTranscribeIn(BaseModel):
     filename: str = Field(min_length=1, max_length=180)
     content_type: str = Field(min_length=1, max_length=100)
-    data_base64: str = Field(min_length=1)
+    data_base64: str = Field(min_length=1, max_length=24_000_000)
     language: str | None = Field(default=None, max_length=20)
     duration_ms: int | None = Field(default=None, ge=0, le=60 * 60 * 1000)
     chunk_count: int | None = Field(default=None, ge=0, le=100_000)
@@ -1243,7 +1278,7 @@ class EventOut(BaseModel):
 
 class MemoryExtractIn(BaseModel):
     namespace: str = "default"
-    observation: str = Field(min_length=1)
+    observation: str = Field(min_length=1, max_length=64_000)
     source: str = "manual"
     project_name: str | None = None
     backend: str | None = None
@@ -1345,7 +1380,6 @@ class SecretOut(BaseModel):
     has_value: bool
     created_at: datetime
     updated_at: datetime
-    revoked_at: datetime | None = None
 
 
 class SecretResolveIn(BaseModel):

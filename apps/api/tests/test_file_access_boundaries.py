@@ -169,8 +169,7 @@ def test_session_file_roots_use_os_path_containment(client: TestClient, os_name:
         "session_id": "project-session", "backend": "codex", "worker_id": "scoped",
         "workspace_root": requested, "project_name": "project", "runtime_session_ref": "project-session",
     })
-    path = PureWindowsPath(requested) if os_name == "windows" else PurePosixPath(requested)
-    if not path.is_absolute() or ".." in path.parts:
+    if not allowed:
         assert created.status_code == 403
         assert created.json()["detail"]["code"] == "RESOURCE_ACCESS_DENIED"
         # Upgraded databases can contain legacy roots. File access must reject

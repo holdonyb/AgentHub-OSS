@@ -56,6 +56,7 @@ final class AgentHubServerConfig {
         if (raw.isEmpty()) return null;
         try {
             Uri uri = Uri.parse(raw);
+            if (uri.getUserInfo() != null) return null;
             String scheme = safeLower(uri.getScheme());
             String host = uri.getHost();
             if (host == null || host.trim().isEmpty()) return null;
@@ -76,8 +77,10 @@ final class AgentHubServerConfig {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
 
-    private static boolean isAllowedInsecureHost(String host) {
+    static boolean isAllowedInsecureHost(String host) {
+        host = safeLower(host);
         if ("localhost".equals(host) || "127.0.0.1".equals(host) || "::1".equals(host)) return true;
+        if (host.endsWith(".ts.net") || host.endsWith(".local")) return true;
         if (!host.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) return false;
         String[] octets = host.split("\\.");
         int a = parseOctet(octets, 0);

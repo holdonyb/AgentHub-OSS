@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 api_url=""
-enrollment_token=""
+enrollment_token="${AGENTHUB_ENROLLMENT_TOKEN:-}"
 worker_id="$(hostname)"
 connection_mode="private"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -318,6 +318,7 @@ if [[ "$skip_launchctl" != "1" ]]; then
   stop_launch_agent
 fi
 mkdir -p "$runtime_root"
+chmod 700 "$runtime_root"
 
 "$python_path" - "$staging_root" "$resolved_repo_root" "$backup_root" "$switch_state_path" "${bundle_paths[@]}" <<'PY'
 import json
@@ -405,7 +406,7 @@ if [[ "$skip_bootstrap" != "1" ]]; then
   # shellcheck disable=SC1090
   source "$env_path"
   export PYTHONPATH="$resolved_repo_root/workers/shared:$resolved_repo_root/workers/local-macos:$resolved_repo_root/packages/protocol"
-  "$python_path" "$worker_path" --enrollment-token "$enrollment_token" --bootstrap-only
+  AGENTHUB_ENROLLMENT_TOKEN="$enrollment_token" "$python_path" "$worker_path" --bootstrap-only
 fi
 
 "$python_path" - "$plist_path" "$launch_agent_label" "$start_path" "$resolved_repo_root" "$stable_path" "$logs_dir/$safe_worker_id.stdout.log" "$logs_dir/$safe_worker_id.stderr.log" <<'PY'

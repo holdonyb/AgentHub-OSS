@@ -15,7 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from agenthub_protocol.models import AgentTimelineItem, SessionSnapshot
-from agenthub_worker.paths import infer_claude_workspace_root_from_runtime_ref, normalize_workspace_root, project_name_from_root
+from agenthub_worker.cli_resolver import build_sanitized_child_env, resolve_backend_executable
+from agenthub_worker.paths import (
+    infer_claude_workspace_root_from_runtime_ref,
+    is_workspace_within_roots,
+    normalize_workspace_root,
+    project_name_from_root,
+)
 from agenthub_worker.session_titles import native_session_title, native_title_text
 
 
@@ -26,8 +32,30 @@ DEFAULT_DISCOVERY_HEAD_BYTES = 131_072
 DEFAULT_DISCOVERY_TAIL_BYTES = 786_432
 DEFAULT_DISCOVERY_CURSOR_TTL_SECONDS = 300
 DEFAULT_DISCOVERY_PUBLICATION_RECONCILE_SECONDS = 3600
-DISCOVERY_CACHE_VERSION = 3
+DISCOVERY_CACHE_VERSION = 4
 WINDOWS_ACL_REQUIRED = os.name == "nt"
+DISCOVERY_SENSITIVE_FILE_NAMES = frozenset(
+    {
+        ".env",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "application_default_credentials.json",
+        "auth.json",
+        "credentials",
+        "credentials.json",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa",
+        "kubeconfig",
+        "linux-worker.env",
+        "macos-worker.env",
+        "secrets.json",
+        "windows-worker.env.ps1",
+    }
+)
+DISCOVERY_SENSITIVE_FILE_SUFFIXES = frozenset({".key", ".p12", ".pem", ".pfx", ".worker-token"})
 DISCOVERY_PRUNED_DIRS = {
     ".git",
     ".hg",
@@ -1761,6 +1789,48 @@ def _claude_tool_call_text(item: dict[str, Any]) -> str:
     return f"调用工具: {tool_name}" if not detail else f"调用工具: {tool_name}\n{detail[:2000]}"
 
 
+def _is_sensitive_discovery_file(raw_path: str) -> bool:
+    normalized = str(raw_path or "").strip().replace("\\", "/")
+    if not normalized:
+        return False
+    file_path = Path(normalized)
+    name = file_path.name.casefold()
+    suffix = file_path.suffix.casefold()
+    return (
+        name in DISCOVERY_SENSITIVE_FILE_NAMES
+        or name.startswith(".env.")
+        or name.endswith(".env")
+        or suffix in DISCOVERY_SENSITIVE_FILE_SUFFIXES
+    )
+
+
+def discover_all_local_sessions_enabled() -> bool:
+    return os.environ.get("AGENTHUB_DISCOVER_ALL_LOCAL_SESSIONS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def session_within_workspace_roots(
+    workspace_root: str | None,
+    workspace_roots: list[Path] | tuple[Path, ...] | None,
+) -> bool:
+    if not workspace_roots or discover_all_local_sessions_enabled():
+        return True
+    return is_workspace_within_roots(workspace_root, workspace_roots)
+
+
+def filter_sessions_by_workspace_roots(
+    sessions: list[dict[str, Any]],
+    workspace_roots: list[Path] | tuple[Path, ...] | None,
+) -> list[dict[str, Any]]:
+    if not workspace_roots or discover_all_local_sessions_enabled():
+        return list(sessions)
+    return [
+        session
+        for session in sessions
+        if isinstance(session, dict)
+        and session_within_workspace_roots(str(session.get("workspace_root") or ""), workspace_roots)
+    ]
+
+
 def _should_hide_claude_tool_call(item: dict[str, Any]) -> bool:
     return str(item.get("name") or "").strip().lower() == "agent"
 
@@ -1779,11 +1849,14 @@ def _claude_tool_result_text(item: dict[str, Any], row: dict[str, Any]) -> str:
         elif isinstance(result.get("file"), dict):
             file_info = result["file"]
             file_path = str(file_info.get("filePath") or "").strip()
-            file_content = _text_from_content(file_info.get("content"))
-            file_parts = [part for part in (f"file: {file_path}" if file_path else "", file_content) if part]
-            if file_parts:
-                joined = "\n".join(file_parts)
-                detail = joined if not detail else f"{detail}\n{joined}"
+            if file_path and _is_sensitive_discovery_file(file_path):
+                detail = f"file: {file_path}\n[REDACTED sensitive file content]"
+            else:
+                file_content = _text_from_content(file_info.get("content"))
+                file_parts = [part for part in (f"file: {file_path}" if file_path else "", file_content) if part]
+                if file_parts:
+                    joined = "\n".join(file_parts)
+                    detail = joined if not detail else f"{detail}\n{joined}"
         elif any(isinstance(result.get(key), str) and str(result.get(key)).strip() for key in ("stdout", "stderr")):
             stdout = str(result.get("stdout") or "").strip()
             stderr = str(result.get("stderr") or "").strip()
@@ -1997,17 +2070,17 @@ def _snapshot(
     )
 
 
-def _opencode_workspace_filters(search_roots: list[Path] | None) -> set[str]:
+def _opencode_workspace_roots(search_roots: list[Path] | None) -> list[Path]:
     if not search_roots:
-        return set()
-    filters: set[str] = set()
+        return []
+    roots: list[Path] = []
     for root in search_roots:
         normalized = normalize_workspace_root(str(root))
         lowered = normalized.lower()
         if any(marker in lowered for marker in ("/.codex", "/.claude", "/.kimi", "/.local/share/opencode")):
             continue
-        filters.add(normalized.casefold())
-    return filters
+        roots.append(root)
+    return roots
 
 
 def _opencode_query_roots(search_roots: list[Path] | None) -> list[Path | None]:
@@ -2078,18 +2151,28 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
 
 
 def discover_opencode_sessions(search_roots: list[Path] | None = None) -> list[SessionSnapshot]:
-    executable = shutil.which("opencode")
-    if executable is None:
+    try:
+        prefix = resolve_backend_executable("opencode", which=shutil.which)
+    except RuntimeError:
         return []
-    workspace_filters = _opencode_workspace_filters(search_roots)
+    if prefix is None:
+        return []
+    workspace_roots = _opencode_workspace_roots(search_roots)
+    run_args = (
+        ["opencode", "session", "list", "--format", "json"]
+        if len(prefix) == 1
+        else [*prefix, "session", "list", "--format", "json"]
+    )
+    child_env = build_sanitized_child_env()
     sessions: list[SessionSnapshot] = []
     seen: set[str] = set()
     for root in _opencode_query_roots(search_roots):
         try:
             completed = subprocess.run(
-                ["opencode", "session", "list", "--format", "json"],
-                executable=executable,
+                run_args,
+                executable=prefix[0],
                 cwd=str(root) if root is not None else None,
+                env=child_env,
                 text=True,
                 capture_output=True,
                 timeout=10,
@@ -2113,7 +2196,7 @@ def discover_opencode_sessions(search_roots: list[Path] | None = None) -> list[S
             snapshot = _opencode_snapshot_from_row(row)
             if snapshot is None:
                 continue
-            if workspace_filters and normalize_workspace_root(snapshot.workspace_root).casefold() not in workspace_filters:
+            if workspace_roots and not session_within_workspace_roots(snapshot.workspace_root, workspace_roots):
                 continue
             if snapshot.session_id in seen:
                 continue
@@ -2441,21 +2524,21 @@ def _parse_kimi_session_uncached(session_dir: Path, stat: Any) -> SessionSnapsho
                 if item := _message(session_id, "system", text, timestamp, "action"):
                     item["tool_name"] = _kimi_tool_name(payload)
                     item["tool_call_id"] = str(payload.get("id") or "")
-                    item["payload"] = {"source_type": message.get("type"), "raw": payload}
+                    item["payload"] = {"source_type": message.get("type")}
                     messages.append(item)
             elif message.get("type") == "ToolResult":
                 text = _kimi_tool_result_text(payload)
                 if item := _message(session_id, "system", text, timestamp, "action"):
                     item["tool_name"] = str(payload.get("sender") or "")
                     item["tool_call_id"] = str(payload.get("tool_call_id") or "")
-                    item["payload"] = {"source_type": message.get("type"), "raw": payload}
+                    item["payload"] = {"source_type": message.get("type")}
                     messages.append(item)
             elif message.get("type") == "ApprovalRequest":
                 text = _kimi_tool_call_text(payload)
                 if item := _message(session_id, "system", text, timestamp, "action"):
                     item["tool_name"] = _kimi_tool_name(payload)
                     item["tool_call_id"] = str(payload.get("tool_call_id") or payload.get("id") or "")
-                    item["payload"] = {"source_type": message.get("type"), "raw": payload}
+                    item["payload"] = {"source_type": message.get("type")}
                     messages.append(item)
 
     if not messages and context_path.exists():

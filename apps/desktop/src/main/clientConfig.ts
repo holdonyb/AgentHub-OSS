@@ -11,13 +11,46 @@ export type StartupConsoleTarget = {
   locked: boolean;
 };
 
+function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return null;
+  const parts = hostname.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((value) => !Number.isInteger(value) || value < 0 || value > 255)) {
+    return null;
+  }
+  return [parts[0]!, parts[1]!, parts[2]!, parts[3]!];
+}
+
+function isAllowedInsecureHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!normalized) return false;
+  if (normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1') {
+    return true;
+  }
+  if (normalized.endsWith('.local') || normalized.endsWith('.ts.net')) {
+    return true;
+  }
+  const octets = parseIpv4Octets(normalized);
+  if (!octets) return false;
+  const [a, b] = octets;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
 export function normalizeServerUrl(value: string | null | undefined): string | null {
   const raw = value?.trim();
   if (!raw) return null;
+  if (raw.includes('?') || raw.includes('#')) return null;
   try {
     const url = new URL(raw);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    return url.toString().replace(/\/$/, '');
+    if (!url.hostname) return null;
+    if (url.username || url.password || url.search || url.hash) return null;
+    if (url.pathname !== '' && url.pathname !== '/') return null;
+    if (url.protocol === 'http:' && !isAllowedInsecureHost(url.hostname)) return null;
+    return url.origin;
   } catch {
     return null;
   }

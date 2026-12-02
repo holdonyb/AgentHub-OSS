@@ -98,7 +98,7 @@ def _ensure_compatible_columns(engine: Engine) -> None:
         "memories": {"space_id": "VARCHAR(64)"},
         "schedules": {"space_id": "VARCHAR(64)"},
         "invites": {"space_id": "VARCHAR(64)"},
-        "access_tokens": {"space_id": "VARCHAR(64)"},
+        "access_tokens": {"space_id": "VARCHAR(64)", "expires_at": "DATETIME"},
         "agent_task_executions": {"attempt_number": "INTEGER NOT NULL DEFAULT 1"},
     }
     existing = {column["name"] for column in inspector.get_columns("agent_sessions")}
@@ -221,6 +221,11 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                         "WHERE updated_at IS NULL"
                     )
                 )
+    elif "access_tokens" in table_names:
+        existing_token_cols = {column["name"] for column in inspector.get_columns("access_tokens")}
+        if "expires_at" not in existing_token_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE access_tokens ADD COLUMN expires_at TIMESTAMP"))
     isolated_schema_metadata().create_all(bind=engine)
 
 

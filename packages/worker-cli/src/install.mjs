@@ -1,7 +1,7 @@
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 
-import { prepareBundle } from "./lib/bundle.mjs";
+import { assertSecureTransportUrl, prepareBundle } from "./lib/bundle.mjs";
 import { normalizePlatform } from "./lib/platform.mjs";
 import { runInstaller } from "./lib/run-installer.mjs";
 
@@ -30,33 +30,45 @@ export function defaultInstallRoot(platform, workerId, environment = {}) {
   return path.posix.join(homeDir, ".local", "share", "AgentHub", "workers", id);
 }
 
-export function buildInstallPlan(options) {
+export function buildInstallPlan(options, env = process.env) {
   const platform = normalizePlatform(options.platform);
   const apiUrl = (options.apiUrl || "").trim().replace(/\/+$/, "");
+  if (apiUrl) {
+    assertSecureTransportUrl(apiUrl, "API URL", env);
+  }
   const archiveName = ARCHIVES[platform];
   const manifestUrl = (options.workerManifestUrl || `${apiUrl}/downloads/workers/${MANIFEST_NAME}`).trim();
+  assertSecureTransportUrl(manifestUrl, "worker manifest URL", env);
   const manifestBase = new URL("./", manifestUrl).toString();
   const bundleUrl = (options.workerBundleUrl || new URL(archiveName, manifestBase).toString()).trim();
+  assertSecureTransportUrl(bundleUrl, "worker bundle URL", env);
   const installRoot = (options.installRoot || defaultInstallRoot(platform, options.workerId)).trim();
   return { platform, manifestUrl, bundleUrl, archiveName, installRoot };
 }
 
-export async function installWorker(options) {
+export async function installWorker(options, dependencies = {}) {
+  const env = dependencies.env || process.env;
   if (!options.apiUrl) {
     throw new Error("--api-url is required");
   }
-  if (!options.enrollmentToken) {
+  const enrollmentToken = options.enrollmentToken || env.AGENTHUB_ENROLLMENT_TOKEN;
+  if (!enrollmentToken) {
     throw new Error("--enrollment-token is required");
   }
 
-  const plan = buildInstallPlan(options);
-  const prepared = await prepareBundle(plan);
+  const plan = buildInstallPlan(options, env);
+  const prepare = dependencies.prepareBundle || prepareBundle;
+  const executeInstaller = dependencies.runInstaller || runInstaller;
+  const prepared = await prepare(plan, { env });
   try {
-    await runInstaller({
-      bundleRoot: prepared.bundleRoot,
-      plan,
-      options: { ...options, installRoot: plan.installRoot },
-    });
+    await executeInstaller(
+      {
+        bundleRoot: prepared.bundleRoot,
+        plan,
+        options: { ...options, enrollmentToken, installRoot: plan.installRoot },
+      },
+      { env },
+    );
   } finally {
     await prepared.cleanup();
   }

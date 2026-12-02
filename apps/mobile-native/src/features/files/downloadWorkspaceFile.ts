@@ -29,20 +29,24 @@ export async function downloadWorkspaceFile({
   const filename = safeFilename(transfer.filename || path.split(/[\\/]/).pop() || 'agenthub-file');
   const destination = `${FileSystem.cacheDirectory ?? ''}agenthub-${Date.now()}-${filename}`;
   const downloaded = await FileSystem.downloadAsync(ticket.download_url, destination);
-  if (downloaded.status < 200 || downloaded.status >= 300) {
-    throw new Error(`下载失败（HTTP ${downloaded.status}）`);
+  try {
+    if (downloaded.status < 200 || downloaded.status >= 300) {
+      throw new Error(`下载失败（HTTP ${downloaded.status}）`);
+    }
+    if (await Sharing.isAvailableAsync()) {
+      await Sharing.shareAsync(downloaded.uri, {
+        dialogTitle: `保存或打开 ${filename}`,
+        mimeType: transfer.content_type || 'application/octet-stream',
+      });
+    }
+    return {
+      uri: downloaded.uri,
+      filename,
+      contentType: transfer.content_type || 'application/octet-stream',
+    };
+  } finally {
+    await FileSystem.deleteAsync?.(downloaded.uri, { idempotent: true }).catch(() => undefined);
   }
-  if (await Sharing.isAvailableAsync()) {
-    await Sharing.shareAsync(downloaded.uri, {
-      dialogTitle: `保存或打开 ${filename}`,
-      mimeType: transfer.content_type || 'application/octet-stream',
-    });
-  }
-  return {
-    uri: downloaded.uri,
-    filename,
-    contentType: transfer.content_type || 'application/octet-stream',
-  };
 }
 
 async function waitForReadyTransfer(api: DownloadApi, transferId: string): Promise<NativeWorkspaceFileTransfer> {

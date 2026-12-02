@@ -1250,6 +1250,7 @@ class WorkStepLeaseService:
         space_id: str,
         viewer_user_id: str,
         lease_id: str,
+        allowed_worker_ids: set[str] | None = None,
     ) -> dict[str, object]:
         source = self._require_lease(space_id, lease_id)
         if self._materialize_expired(space_id=space_id, step_id=source.step_id):
@@ -1273,12 +1274,22 @@ class WorkStepLeaseService:
         )
         if step is None or run is None:
             raise OrchestrationServiceError("STEP_LEASE_STEP_NOT_FOUND")
+        if allowed_worker_ids is None:
+            from fastapi import HTTPException
+            from app.core.resource_access import load_delegated_actor, visible_worker_ids
+
+            try:
+                actor = load_delegated_actor(self.db, space_id, viewer_user_id)
+                allowed_worker_ids = set(visible_worker_ids(self.db, actor, "worker.execute"))
+            except HTTPException:
+                allowed_worker_ids = set()
         reachable_worker_ids = [
             worker_id
             for (worker_id,) in self.db.query(Worker.worker_id)
             .filter(Worker.space_id == space_id, Worker.status == "online")
             .order_by(Worker.worker_id.asc())
             .all()
+            if worker_id in allowed_worker_ids
         ]
         explanation = AgentPoolService(self.db).explain_project_assignment(
             space_id=space_id,

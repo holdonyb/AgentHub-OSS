@@ -92,7 +92,7 @@ def values(db, actor, payload):
 
 
 @router.post("/companions")
-def create_companion(payload: CompanionIn, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
+def create_companion(payload: CompanionIn, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
     response.headers["Cache-Control"] = "no-store"
     load_delegated_actor(db, str(actor.space_id), actor.actor_id)
     if payload.expected_version != 0:
@@ -110,7 +110,7 @@ def create_companion(payload: CompanionIn, response: Response, db: DbSession, ac
 
 
 @router.put("/companions/{companion_id}")
-def update_companion(companion_id: str, payload: CompanionIn, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
+def update_companion(companion_id: str, payload: CompanionIn, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
     response.headers["Cache-Control"] = "no-store"
     row = owned(db, actor, companion_id)
     changed = db.execute(update(AssistantCompanion).where(AssistantCompanion.companion_id == row.companion_id,
@@ -126,7 +126,7 @@ def update_companion(companion_id: str, payload: CompanionIn, response: Response
 
 
 @router.put("/threads/{thread_id}/companion")
-def attach_companion(thread_id: str, payload: AttachIn, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
+def attach_companion(thread_id: str, payload: AttachIn, response: Response, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
     response.headers["Cache-Control"] = "no-store"
     service.thread_for(db, actor, thread_id)
     db.execute(update(AssistantThread).where(AssistantThread.thread_id == thread_id).values(updated_at=utcnow()))

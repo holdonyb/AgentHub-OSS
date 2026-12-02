@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 api_url=""
-enrollment_token=""
+enrollment_token="${AGENTHUB_ENROLLMENT_TOKEN:-}"
 worker_id="$(hostname)"
 connection_mode="private"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -245,8 +245,10 @@ safe_worker_id="${safe_worker_id//\\/_}"
 token_path="$runtime_root/${safe_worker_id}.worker-token"
 service_path="$service_dir/$service_name"
 
-mkdir -p "$runtime_root"
 mkdir -p "$service_dir"
+umask 077
+mkdir -p "$runtime_root"
+chmod 700 "$runtime_root"
 chmod +x "$resolved_repo_root/scripts/install-linux-worker.sh" "$updater_path" 2>/dev/null || true
 
 if [[ ! -x "$python_path" ]]; then
@@ -277,6 +279,7 @@ AGENTHUB_WORKER_TOKEN_PATH=$token_path
 AGENTHUB_WORKSPACE_ROOTS=$workspace_root_value
 AGENTHUB_SESSION_ROOTS=$session_root_value
 EOF
+chmod 600 "$env_path"
 
 if [[ "$skip_bootstrap" != "1" ]]; then
   set -a
@@ -284,6 +287,9 @@ if [[ "$skip_bootstrap" != "1" ]]; then
   source "$env_path"
   set +a
   "$python_path" "$worker_path" --once
+fi
+if [[ -f "$token_path" ]]; then
+  chmod 600 "$token_path"
 fi
 
 cat >"$service_path" <<EOF
@@ -304,6 +310,7 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
+chmod 644 "$service_path"
 
 if [[ "$skip_systemd" != "1" ]]; then
   systemctl daemon-reload

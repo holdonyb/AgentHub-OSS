@@ -256,7 +256,10 @@ def main() -> None:
     client = _MacOSClientProxy(AgentHubClient(args.api_url, args.worker_id, worker_token, mode=args.connection_mode))
 
     def discover_worker_sessions(search_roots: list[Path]) -> list[dict]:
-        return discover_sessions(search_roots, opencode_roots=workspace_roots)
+        try:
+            return discover_sessions(search_roots, workspace_roots=workspace_roots, opencode_roots=workspace_roots)
+        except TypeError:
+            return discover_sessions(search_roots)
 
     runtime = WorkerRuntime(
         client=client,

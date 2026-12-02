@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     file_transfer_download_ticket_seconds: Annotated[int, Field(ge=15, le=300)] = 60
     file_transfer_cleanup_interval_seconds: Annotated[float, Field(ge=5, le=3600)] = 60.0
     max_file_transfer_bytes: Annotated[int, Field(ge=1024)] = 64 * 1024 * 1024
+    max_active_file_transfers_per_space: Annotated[int, Field(ge=1, le=4096)] = 64
     notification_webhook_url: str = ""
     notification_max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
     notification_timeout_seconds: Annotated[float, Field(ge=0.1, le=30)] = 2.0
@@ -139,6 +140,10 @@ class Settings(BaseSettings):
             raise ValueError("Work Graph V2 checkpoint bound cannot exceed the handoff bound")
         if self.work_graph_v2_max_review_note_bytes > self.work_graph_v2_max_handoff_bytes:
             raise ValueError("Work Graph V2 review-note bound cannot exceed the handoff bound")
+        if self.environment.strip().lower() == "production" and len(self.secret_encryption_key.strip()) < 32:
+            raise ValueError(
+                "AGENTHUB_SECRET_ENCRYPTION_KEY must be at least 32 characters in production"
+            )
         return self
 
     @property

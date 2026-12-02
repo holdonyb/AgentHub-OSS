@@ -1,5 +1,5 @@
 import type { FetchLike } from '@agenthub/client-core';
-import { createMobileApi } from './mobileApi';
+import { createMobileApi, resolveAbsoluteServerUrl } from './mobileApi';
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return {
@@ -889,5 +889,24 @@ describe('mobile API', () => {
         headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf-token' }),
       }),
     );
+  });
+
+  it('rejects cross-origin, protocol-relative, or non-root download ticket URLs in absoluteServerUrl', async () => {
+    expect(resolveAbsoluteServerUrl('https://agenthub.example.com', '/api/download?sig=1')).toBe(
+      'https://agenthub.example.com/api/download?sig=1',
+    );
+    expect(() => resolveAbsoluteServerUrl('https://agenthub.example.com', 'https://evil.example/payload')).toThrow();
+    expect(() => resolveAbsoluteServerUrl('https://agenthub.example.com', '//evil.example/payload')).toThrow();
+    expect(() => resolveAbsoluteServerUrl('https://agenthub.example.com', 'javascript:alert(1)')).toThrow();
+    expect(() => resolveAbsoluteServerUrl('https://agenthub.example.com', '/\\evil.example/payload')).toThrow();
+
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>(async () =>
+      jsonResponse({
+        download_url: 'https://evil.example/steal',
+        expires_at: 1,
+      }),
+    );
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+    await expect(api.createWorkspaceFileDownloadTicket('xfr-evil', 'csrf')).rejects.toThrow();
   });
 });

@@ -1,6 +1,13 @@
+import path from 'node:path';
 import type { BrowserWindowConstructorOptions } from 'electron';
 
 export const DEFAULT_CONSOLE_URL = 'https://agenthub.example.com';
+
+const ALLOWED_CONSOLE_PERMISSIONS = new Set([
+  'media',
+  'clipboard-sanitized-write',
+  'notifications',
+]);
 
 export function resolveConsoleUrl({
   env = process.env,
@@ -29,13 +36,43 @@ export function isTrustedConsoleNavigation(targetUrl: string, consoleUrl: string
   try {
     const target = new URL(targetUrl);
     const configured = new URL(consoleUrl);
-    return (
-      (target.protocol === 'http:' || target.protocol === 'https:') &&
-      target.origin === configured.origin
-    );
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+    if (target.origin !== configured.origin) return false;
+    if (target.pathname === '/chief' || target.pathname.startsWith('/chief/')) return false;
+    return true;
   } catch {
     return false;
   }
+}
+
+export function isTrustedSetupNavigation(targetUrl: string, setupDocumentUrl: string): boolean {
+  return Boolean(setupDocumentUrl) && targetUrl === setupDocumentUrl;
+}
+
+export function isAllowedConsolePermissionRequest(
+  permission: string,
+  requestingUrl: string | undefined,
+  consoleUrl: string | null,
+): boolean {
+  if (!consoleUrl || !requestingUrl) return false;
+  if (!ALLOWED_CONSOLE_PERMISSIONS.has(permission)) return false;
+  return isTrustedConsoleNavigation(requestingUrl, consoleUrl);
+}
+
+export function resolvePreloadFilename(kind: 'main' | 'island' | 'setup'): 'preload.cjs' | 'preload-console.cjs' {
+  return kind === 'setup' ? 'preload.cjs' : 'preload-console.cjs';
+}
+
+function selectWindowPreloadPath(kind: 'main' | 'island' | 'setup', preloadPath: string): string {
+  const expectedFile = resolvePreloadFilename(kind);
+  const base = path.basename(preloadPath);
+  if (kind !== 'setup' && base === 'preload.cjs') {
+    return path.join(path.dirname(preloadPath), expectedFile);
+  }
+  if (kind === 'setup' && base === 'preload-console.cjs') {
+    return path.join(path.dirname(preloadPath), expectedFile);
+  }
+  return preloadPath;
 }
 
 export function createWindowOptions({
@@ -47,12 +84,13 @@ export function createWindowOptions({
   preloadPath: string;
   darkMode?: boolean;
 }): BrowserWindowConstructorOptions {
+  const effectivePreload = selectWindowPreloadPath(kind, preloadPath);
   const common: BrowserWindowConstructorOptions = {
     show: false,
     backgroundColor: darkMode ? '#10151d' : '#f5f7fa',
     autoHideMenuBar: true,
     webPreferences: {
-      preload: preloadPath,
+      preload: effectivePreload,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

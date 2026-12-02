@@ -1,4 +1,4 @@
-import * as SecureStore from 'expo-secure-store';
+import { expoSecureStore } from '../../storage/expoSecureStore';
 
 const STORAGE_KEY = 'agenthub.recentWorkspaceFiles.v1';
 const MAX_RECENT_FILES = 20;
@@ -24,7 +24,7 @@ function isRecentFile(value: unknown): value is RecentWorkspaceFile {
 
 export async function loadRecentFiles(): Promise<RecentWorkspaceFile[]> {
   try {
-    const raw = await SecureStore.getItemAsync(STORAGE_KEY);
+    const raw = await expoSecureStore.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed)
@@ -41,6 +41,10 @@ export async function addRecentFile(file: RecentWorkspaceFile): Promise<RecentWo
     file,
     ...current.filter((item) => !(item.sessionId === file.sessionId && item.path === file.path)),
   ].slice(0, MAX_RECENT_FILES);
-  await SecureStore.setItemAsync(STORAGE_KEY, JSON.stringify(next));
+  await expoSecureStore.setItem(STORAGE_KEY, JSON.stringify(next));
   return next;
+}
+
+export async function clearRecentFiles(): Promise<void> {
+  await expoSecureStore.deleteItem(STORAGE_KEY);
 }

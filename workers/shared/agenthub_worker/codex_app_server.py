@@ -18,12 +18,20 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from agenthub_worker.cli_resolver import (
+    _STDLIB_WHICH,
+    _find_native_exe_on_path,
+    build_sanitized_child_env,
+    resolve_windows_shim_command,
+)
 from agenthub_worker.runtime_events import RuntimeConversationIdentity
 
 
 ALLOWED_SANDBOX = {"read-only", "workspace-write", "danger-full-access"}
 ALLOWED_APPROVAL = {"never", "on-request", "on-failure", "untrusted"}
 ALLOWED_EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh"}
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$")
 DEFAULT_PLAN_MODEL = "gpt-5.4"
 NATIVE_PERMISSION_SOURCE = "codex_request_user_input"
 CODEX_APPROVAL_SOURCES = {
@@ -79,6 +87,8 @@ def _session_id(job: dict[str, Any]) -> str:
     session_id = str(job.get("target_session_id") or "").strip()
     if not session_id:
         raise ValueError("codex plan target_session_id is required")
+    if not SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError("Invalid target_session_id")
     return session_id
 
 
@@ -529,14 +539,23 @@ def _prompt(job: dict[str, Any]) -> str:
     return prompt
 
 
+def _validate_model_id(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if cleaned and not MODEL_ID_RE.fullmatch(cleaned):
+        raise ValueError("Invalid model identifier")
+    return cleaned
+
+
 def _model(controls: dict[str, Any]) -> str:
+    explicit = _validate_model_id(str(controls.get("model") or ""))
+    if explicit:
+        return explicit
     return (
-        str(
-            controls.get("model")
-            or os.getenv("AGENTHUB_CODEX_PLAN_MODEL")
+        _validate_model_id(
+            os.getenv("AGENTHUB_CODEX_PLAN_MODEL")
             or os.getenv("AGENTHUB_CODEX_DEFAULT_MODEL")
             or DEFAULT_PLAN_MODEL
-        ).strip()
+        )
         or DEFAULT_PLAN_MODEL
     )
 
@@ -603,7 +622,7 @@ def build_thread_resume_params(job: dict[str, Any], *, thread_id: str | None = N
         "cwd": _workspace_root(job),
         "persistExtendedHistory": True,
     }
-    model = str(controls.get("model") or "").strip()
+    model = _validate_model_id(str(controls.get("model") or ""))
     if model:
         params["model"] = model
     approval = _approval_policy(controls)
@@ -687,14 +706,25 @@ def _candidate_native_codex(shim_path: str) -> str | None:
     path = Path(shim_path)
     if path.suffix.lower() not in {".cmd", ".bat", ".ps1"} and path.name.lower() != "codex":
         return shim_path if path.name.lower() == "codex.exe" else None
+    sibling_exe = path.with_suffix(".exe")
+    if sibling_exe.is_file():
+        return str(sibling_exe)
     npm_dir = path.parent
-    for candidate in npm_dir.glob("node_modules/@openai/codex/node_modules/@openai/codex-win32-*/vendor/**/codex.exe"):
-        if candidate.is_file():
-            return str(candidate)
+    for pattern in (
+        "node_modules/@openai/codex/node_modules/@openai/codex-win32-*/vendor/**/codex.exe",
+        "node_modules/@openai/codex-win32-*/vendor/**/codex.exe",
+    ):
+        for candidate in npm_dir.glob(pattern):
+            if candidate.is_file():
+                return str(candidate)
     return None
 
 
 def resolve_codex_executable() -> str:
+    if os.name == "nt" and shutil.which is _STDLIB_WHICH:
+        native_exe = _find_native_exe_on_path("codex.exe")
+        if native_exe:
+            return native_exe
     executable = shutil.which("codex")
     if executable is None:
         raise RuntimeError("Backend CLI not found: codex")
@@ -882,8 +912,10 @@ class CodexAppServerClient:
     def start(self) -> None:
         if self._process is not None:
             return
+        cmd_prefix = resolve_windows_shim_command(self.executable)
         self._process = subprocess.Popen(
-            [self.executable, "app-server", "--listen", "stdio://", "--enable", "goals"],
+            [*cmd_prefix, "app-server", "--listen", "stdio://", "--enable", "goals"],
+            env=build_sanitized_child_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -917,7 +949,7 @@ class CodexAppServerClient:
         return self.request(
             "initialize",
             {
-                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.1.0"},
+                "clientInfo": {"name": "AgentHub Worker", "title": "AgentHub Worker", "version": "1.1.1"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout_seconds=30,

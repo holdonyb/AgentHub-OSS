@@ -6,9 +6,22 @@ import { bootstrapSession } from './auth/bootstrapSession';
 
 jest.mock('./api/mobileApi', () => ({ createMobileApi: jest.fn() }));
 jest.mock('./auth/bootstrapSession', () => ({ bootstrapSession: jest.fn() }));
-jest.mock('./storage/expoSecureStore', () => ({ expoSecureStore: {} }));
+jest.mock('./storage/expoSecureStore', () => ({
+  expoSecureStore: {
+    getItem: jest.fn(async () => null),
+    setItem: jest.fn(async () => undefined),
+    deleteItem: jest.fn(async () => undefined),
+  },
+}));
+jest.mock('./features/files/recentFiles', () => ({
+  clearRecentFiles: jest.fn(async () => undefined),
+}));
+jest.mock('./notifications/nativeNotifications', () => ({
+  clearNativeNotificationState: jest.fn(async () => undefined),
+}));
 jest.mock('./notifications/pushRegistration', () => ({
-  currentPushDeviceId: jest.fn(async () => null),
+  clearPushDeviceId: jest.fn(async () => undefined),
+  currentPushDeviceId: jest.fn(async () => 'device-1'),
   revokeCurrentPushDevice: jest.fn(async () => true),
 }));
 jest.mock('./ui/themePreference', () => ({ loadAndApplyThemePreference: jest.fn(async () => true) }));
@@ -126,5 +139,30 @@ describe('native account boundary', () => {
 
     expect(mockPrivateControllersUnmount).not.toHaveBeenCalled();
     expect(JSON.stringify(renderer.toJSON())).toContain('private controller history and file preview');
+  });
+
+  it('calls best-effort logout and purges local recent-file and notification SecureStore keys on logout and server switch', async () => {
+    const { clearRecentFiles } = jest.requireMock('./features/files/recentFiles') as { clearRecentFiles: jest.Mock };
+    const { clearNativeNotificationState } = jest.requireMock('./notifications/nativeNotifications') as {
+      clearNativeNotificationState: jest.Mock;
+    };
+    const { clearPushDeviceId, revokeCurrentPushDevice } = jest.requireMock('./notifications/pushRegistration') as {
+      clearPushDeviceId: jest.Mock;
+      revokeCurrentPushDevice: jest.Mock;
+    };
+    const logout = jest.fn(async () => ({ ok: true }));
+    jest.mocked(createMobileApi).mockReturnValue({ logout } as unknown as ReturnType<typeof createMobileApi>);
+
+    const renderer = await renderMain();
+    const onChangeServer = renderer.root.findByProps({ testID: 'private-tabs' }).props.onChangeServer as () => Promise<void>;
+    await act(async () => {
+      await onChangeServer();
+    });
+
+    expect(revokeCurrentPushDevice).toHaveBeenCalledTimes(1);
+    expect(logout).toHaveBeenCalledWith('csrf', 'device-1');
+    expect(clearRecentFiles).toHaveBeenCalledTimes(1);
+    expect(clearNativeNotificationState).toHaveBeenCalledTimes(1);
+    expect(clearPushDeviceId).toHaveBeenCalledTimes(1);
   });
 });

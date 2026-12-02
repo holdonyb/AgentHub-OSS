@@ -17,6 +17,23 @@ describe('Android APK GitHub Actions workflow', () => {
     expect(ciWorkflow).toContain('npm run mobile:native:build:android:debug');
   });
 
+  it('enforces least-privilege workflow permissions and pins third-party GitHub Actions to full commit SHAs', () => {
+    const ciWorkflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf-8');
+    const apkWorkflow = readFileSync(new URL('../../.github/workflows/android-apk.yml', import.meta.url), 'utf-8');
+    const faultWorkflow = readFileSync(new URL('../../.github/workflows/fault-injection.yml', import.meta.url), 'utf-8');
+    const releaseWorkflow = readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf-8');
+    const secretScanWorkflow = readFileSync(new URL('../../.github/workflows/secret-scan.yml', import.meta.url), 'utf-8');
+
+    for (const source of [ciWorkflow, apkWorkflow, faultWorkflow, releaseWorkflow, secretScanWorkflow]) {
+      expect(source).toMatch(/permissions:\r?\n\s+contents:\s*read/);
+    }
+    expect(ciWorkflow).toMatch(/uses:\s*android-actions\/setup-android@[0-9a-f]{40}\s+#\s*v4/);
+    expect(apkWorkflow).toMatch(/uses:\s*android-actions\/setup-android@[0-9a-f]{40}\s+#\s*v3/);
+    expect(releaseWorkflow).toMatch(/uses:\s*android-actions\/setup-android@[0-9a-f]{40}\s+#\s*v4/);
+    expect(releaseWorkflow).toMatch(/uses:\s*softprops\/action-gh-release@[0-9a-f]{40}\s+#\s*v2/);
+    expect(secretScanWorkflow).toMatch(/uses:\s*gitleaks\/gitleaks-action@[0-9a-f]{40}\s+#\s*v2/);
+  });
+
   it('requires a persistent signing key for APK artifacts', () => {
     const workflow = readFileSync(
       new URL('../../.github/workflows/android-apk.yml', import.meta.url),
@@ -53,8 +70,8 @@ describe('Android APK GitHub Actions workflow', () => {
     expect(releaseWorkflow).toContain('agenthub-native-android-release.aab');
     expect(buildGradle).toContain('signingConfigs');
     expect(buildGradle).toContain('AGENTHUB_ANDROID_KEYSTORE_FILE');
-    expect(buildGradle).toContain('versionCode 26');
-    expect(buildGradle).toContain('versionName "1.1.0"');
+    expect(buildGradle).toContain('versionCode 27');
+    expect(buildGradle).toContain('versionName "1.1.1"');
     expect(buildGradle).toContain('debug {');
     expect(buildGradle).toContain('release {');
     expect(buildGradle.match(/signingConfig signingConfigs\.agenthub/g)?.length).toBe(2);
@@ -148,6 +165,34 @@ describe('Android APK GitHub Actions workflow', () => {
     expect(service).toContain('START_STICKY');
     expect(service).not.toContain('https://agenthub.example.com');
     expect(manifest).toContain('ServerSetupActivity');
+    expect(manifest).not.toContain('usesCleartextTraffic="true"');
+    expect(manifest).toContain('android:networkSecurityConfig="@xml/network_security_config"');
+    const networkSecurityConfig = readFileSync(
+      new URL('android/app/src/main/res/xml/network_security_config.xml', import.meta.url),
+      'utf-8',
+    );
+    expect(networkSecurityConfig).toContain('<certificates src="system" />');
+    expect(mainActivity).toContain('AgentHubWebViewClient');
+    expect(mainActivity).toContain('isAllowedCleartextOrigin');
+    expect(mainActivity).not.toContain('CountDownLatch');
+    const filePathsXml = readFileSync(
+      new URL('android/app/src/main/res/xml/file_paths.xml', import.meta.url),
+      'utf-8',
+    );
+    expect(filePathsXml).not.toContain('<external-path');
+    expect(filePathsXml).toContain('<cache-path name="cache" path="." />');
+    expect(filePathsXml).toContain('<files-path name="files" path="." />');
+    expect(mainActivity).toContain('setAcceptThirdPartyCookies(bridge.getWebView(), false)');
+    expect(mainActivity).toContain('setAllowFileAccess(false)');
+    expect(mainActivity).toContain('setAllowContentAccess(false)');
+    expect(mainActivity).toContain('Notification.VISIBILITY_PRIVATE');
+    expect(mainActivity).not.toContain('Notification.VISIBILITY_PUBLIC');
+    expect(mainActivity).toContain('/downloads/agenthub-android-release.apk');
+    expect(mainActivity).toContain('/downloads/agenthub-native-android-release.apk');
+    expect(mainActivity).toContain('isSameConfiguredOrigin(request.getOrigin(), configuredUrl)');
+    expect(mainActivity).toContain('isCurrentWebViewOnConfiguredOrigin()');
+    expect(service).toContain('setInstanceFollowRedirects(false)');
+    expect(service).toContain('Notification.VISIBILITY_PRIVATE');
     expect(capacitorSettings).toContain("include ':capacitor-local-notifications'");
     expect(capacitorSettings).toContain("include ':capacitor-app'");
   });

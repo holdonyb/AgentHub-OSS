@@ -4,6 +4,7 @@ import * as SecureStore from 'expo-secure-store';
 import { AgentHubApiError } from '@agenthub/client-core';
 import type { MobileApi } from '../api/mobileApi';
 import {
+  clearPushDeviceId,
   currentPushDeviceId,
   registerCurrentPushDevice,
   revokeCurrentPushDevice,
@@ -14,8 +15,10 @@ jest.mock('expo-notifications', () => ({
   getExpoPushTokenAsync: jest.fn(),
 }));
 jest.mock('expo-secure-store', () => ({
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
   getItemAsync: jest.fn(),
   setItemAsync: jest.fn(),
+  deleteItemAsync: jest.fn(),
 }));
 jest.mock('expo-constants', () => ({
   __esModule: true,
@@ -73,6 +76,7 @@ it('stores a stable device id and registers the Expo token without returning it'
   expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
     'agenthub.pushDeviceId.v1',
     expect.stringMatching(/^agenthub-(android|ios)-/),
+    { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY },
   );
   expect(api.upsertPushDevice).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -125,5 +129,8 @@ it('rotates a device id once when it belongs to another account', async () => {
   expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
     'agenthub.pushDeviceId.v1',
     expect.not.stringMatching(/previous-account/),
+    { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY },
   );
+  await clearPushDeviceId();
+  expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('agenthub.pushDeviceId.v1');
 });
