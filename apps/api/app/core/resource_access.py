@@ -49,6 +49,7 @@ WORKSPACE_ROOT_REQUIRED_JOB_KINDS = frozenset({
 TARGET_SESSION_REQUIRED_JOB_KINDS = frozenset({
     "session_input",
     "send_input",
+    "session_fork",
     "session_btw",
     "session_interrupt",
     "session_terminate",
@@ -328,9 +329,16 @@ def extract_extra_workspace_dirs(controls: Mapping[str, Any] | None) -> list[str
         _deny("Invalid extra_workspace_dirs", status=400)
     cleaned: list[str] = []
     for item in raw:
-        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+        if (
+            not isinstance(item, str)
+            or not item.strip()
+            or any(ch == "," or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item)
+        ):
             _deny("Invalid extra workspace directory", status=400)
-        cleaned.append(item.strip())
+        cleaned_item = item.strip()
+        if cleaned_item.startswith("-"):
+            _deny("Invalid extra workspace directory", status=400)
+        cleaned.append(cleaned_item)
     return cleaned
 
 
@@ -409,9 +417,40 @@ def require_session_access(db: Session, actor: Actor, session_id: str,
                                                    AgentSession.session_id == session_id))
     if session is None:
         _deny(status=404)
-    require_worker_access(db, actor, session.worker_id, action, session.workspace_root)
+    if session.mode == "open_ingest" and not (session.worker_id or "").strip():
+        if not action.startswith("session."):
+            _deny(status=404 if action in READ_ACTIONS else 403)
+        _member(db, actor, action)
+    else:
+        require_worker_access(db, actor, session.worker_id, action, session.workspace_root)
     from app.privacy_deletion import guard_session_content
     guard_session_content(db, actor.space_id, session_id, lock=action not in READ_ACTIONS)
+    if session.session_role == "subagent" or session.parent_session_id:
+        visited: set[str] = {session.session_id}
+        current_parent_id = (session.parent_session_id or "").strip()
+        depth = 0
+        while current_parent_id:
+            if current_parent_id in visited or depth >= 8:
+                _deny(status=404 if action in READ_ACTIONS else 403)
+            visited.add(current_parent_id)
+            depth += 1
+            ancestor = db.scalar(
+                select(AgentSession).where(
+                    AgentSession.space_id == actor.space_id,
+                    AgentSession.session_id == current_parent_id,
+                )
+            )
+            if ancestor is not None:
+                if ancestor.mode == "open_ingest" and not (ancestor.worker_id or "").strip():
+                    if not action.startswith("session."):
+                        _deny(status=404 if action in READ_ACTIONS else 403)
+                    _member(db, actor, action)
+                else:
+                    require_worker_access(db, actor, ancestor.worker_id, action, ancestor.workspace_root)
+            guard_session_content(db, actor.space_id, current_parent_id, lock=False)
+            if ancestor is None:
+                break
+            current_parent_id = (ancestor.parent_session_id or "").strip()
     return session
 
 
@@ -598,23 +637,71 @@ def _authorized_session_ids(
 ) -> list[str]:
     from app.privacy_deletion_models import SessionPrivacyTombstone
     snap = snapshot or _ListingAccessSnapshot(db, actor, action)
-    worker_ids = snap.visible_worker_ids(action)
-    if not worker_ids:
+    worker_ids = set(snap.visible_worker_ids(action))
+    allow_open_ingest = action.startswith("session.")
+    if allow_open_ingest:
+        try:
+            snap._ensure_action_role(action)
+        except HTTPException:
+            allow_open_ingest = False
+    if not worker_ids and not allow_open_ingest:
         return []
+    tombstoned_ids = set(
+        db.scalars(
+            select(SessionPrivacyTombstone.session_id).where(
+                SessionPrivacyTombstone.space_id == actor.space_id
+            )
+        ).all()
+    )
+    rows = db.execute(
+        select(
+            AgentSession.session_id,
+            AgentSession.worker_id,
+            AgentSession.workspace_root,
+            AgentSession.mode,
+            AgentSession.session_role,
+            AgentSession.parent_session_id,
+        ).where(AgentSession.space_id == actor.space_id)
+    ).all()
+    by_id = {row[0]: row for row in rows}
+
+    def _row_allowed(row_tuple) -> bool:
+        sid, wid, root, mode, _srole, _pid = row_tuple
+        if sid in tombstoned_ids:
+            return False
+        if mode == "open_ingest" and not (wid or "").strip():
+            return allow_open_ingest
+        return wid in worker_ids and snap.worker_allowed(wid, action, root)
+
     ids: list[str] = []
-    for session_id, worker_id, root in db.execute(select(
-        AgentSession.session_id,
-        AgentSession.worker_id,
-        AgentSession.workspace_root,
-    ).where(
-        AgentSession.space_id == actor.space_id,
-        AgentSession.worker_id.in_(worker_ids),
-        ~AgentSession.session_id.in_(select(SessionPrivacyTombstone.session_id).where(
-            SessionPrivacyTombstone.space_id == actor.space_id
-        )),
-    )):
-        if snap.worker_allowed(worker_id, action, root):
-            ids.append(session_id)
+    for row_tuple in rows:
+        session_id, _worker_id, _root, _mode, session_role, parent_session_id = row_tuple
+        if not _row_allowed(row_tuple):
+            continue
+        if session_role == "subagent" or parent_session_id:
+            ancestors_ok = True
+            visited: set[str] = {session_id}
+            current_parent_id = (parent_session_id or "").strip()
+            depth = 0
+            while current_parent_id:
+                if current_parent_id in visited or depth >= 8:
+                    ancestors_ok = False
+                    break
+                visited.add(current_parent_id)
+                depth += 1
+                if current_parent_id in tombstoned_ids:
+                    ancestors_ok = False
+                    break
+                ancestor_row = by_id.get(current_parent_id)
+                if ancestor_row is None:
+                    break
+                if not _row_allowed(ancestor_row):
+                    ancestors_ok = False
+                    break
+                current_parent_id = (ancestor_row[5] or "").strip()
+            if not ancestors_ok:
+                continue
+        ids.append(session_id)
     return ids
 
 
@@ -712,6 +799,14 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
 
     if job.space_id != actor.space_id or not job.worker_id:
         _deny(status=404)
+    if job.worker_id == "open-connector":
+        if not job.target_session_id:
+            _deny(status=404)
+        if _listing is None:
+            require_session_access(db, actor, job.target_session_id, "session.control" if write else "session.read")
+        else:
+            _listing.session(job.target_session_id)
+        return
     if job.kind == "assistant_inference":
         if job.created_by != actor.actor_id:
             _deny(status=404)
@@ -743,6 +838,10 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
     effective_sid = job.target_session_id or (
         raw_payload_sid.strip() if isinstance(raw_payload_sid, str) and raw_payload_sid.strip() else None
     )
+    raw_source_sid = parsed_payload.get("source_session_id")
+    if raw_source_sid is not None:
+        if not isinstance(raw_source_sid, str) or not raw_source_sid.strip() or raw_source_sid.strip() != effective_sid:
+            _deny(status=404 if _listing is not None else 403)
     if effective_sid and not job.target_session_id:
         if _listing is None:
             require_session_access(db, actor, effective_sid, "session.control" if write else "session.read")
@@ -942,6 +1041,12 @@ def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | Non
             status_code=400,
             detail={"code": "TARGET_SESSION_REQUIRED", "message": f"{job.kind} requires target_session_id"},
         )
+    raw_source_sid = payload.get("source_session_id")
+    if raw_source_sid is not None:
+        if not isinstance(raw_source_sid, str) or not raw_source_sid.strip():
+            _deny("Invalid source_session_id", status=400)
+        if raw_source_sid.strip() != target_session_id:
+            _deny("Job source_session_id does not match target_session_id", status=403)
     if job.kind.startswith("file_") and not root:
         raise HTTPException(
             status_code=400,
@@ -952,8 +1057,38 @@ def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | Non
     if target_session_id:
         from app.privacy_deletion import guard_session_content
         guard_session_content(db, actor.space_id, target_session_id, lock=True)
-        session = require_session_access(db, actor, target_session_id,
-            action if action.startswith("session.") else "session.read")
+        session_action = action if action.startswith("session.") else "session.read"
+        session = require_session_access(db, actor, target_session_id, session_action)
+        if session.session_role == "subagent" or session.parent_session_id:
+            visited_parents: set[str] = {session.session_id}
+            current_parent_id = (session.parent_session_id or "").strip()
+            depth = 0
+            while current_parent_id:
+                if current_parent_id in visited_parents or depth >= 8:
+                    _deny("Subagent hierarchy cycle or depth limit exceeded")
+                visited_parents.add(current_parent_id)
+                depth += 1
+                ancestor = db.scalar(
+                    select(AgentSession).where(
+                        AgentSession.space_id == actor.space_id,
+                        AgentSession.session_id == current_parent_id,
+                    )
+                )
+                if ancestor is None:
+                    break
+                if (ancestor.worker_id or "").strip():
+                    anc_grant = require_worker_access(
+                        db, actor, ancestor.worker_id, session_action, ancestor.workspace_root
+                    )
+                    source_requirements.append(_epoch(anc_grant, session_action))
+                    if session_action in PROJECT_CAPABILITIES and ancestor.workspace_root:
+                        for pid in _bound_projects(
+                            db, str(actor.space_id), ancestor.worker_id, ancestor.workspace_root
+                        ):
+                            source_requirements.append(
+                                _epoch(require_project_access(db, actor, pid, session_action), session_action)
+                            )
+                current_parent_id = (ancestor.parent_session_id or "").strip()
         if job.kind == "session_fork":
             source_requirements.append(_epoch(require_worker_access(db, actor, session.worker_id,
                 "session.read", session.workspace_root), "session.read"))
@@ -988,7 +1123,14 @@ def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | Non
     project_action = "work.dispatch" if action == "worker.execute" else action
     for pid in sorted(set(projects)):
         requirements.append(_epoch(require_project_access(db, actor, pid, project_action), project_action))
-    return requirements
+    deduped_requirements: list[dict] = []
+    seen_req_keys: set[tuple] = set()
+    for req in requirements:
+        req_key = (req["kind"], req["grant_id"], req["resource_id"], req["action"], req["version"])
+        if req_key not in seen_req_keys:
+            seen_req_keys.add(req_key)
+            deduped_requirements.append(req)
+    return deduped_requirements
 
 
 def _external_delegation(db: Session, *, run_id: str | None = None, task_id: str | None = None) -> dict | None:
@@ -1358,6 +1500,22 @@ def notification_access_allowed(
         actor = load_delegated_actor(db, record.space_id, record.recipient_user_id)
         if record.session_id:
             require_session_access(db, actor, record.session_id)
+            if record.source_type == "permission" and record.source_id:
+                require_source_access(
+                    db,
+                    actor,
+                    "permission",
+                    record.source_id,
+                    organization_enabled=organization_enabled,
+                )
+            elif record.source_type == "session" and record.source_id and record.source_id != record.session_id:
+                require_session_access(db, actor, record.source_id)
+            elif record.source_type == "job" and record.source_id:
+                job_row = db.scalar(
+                    select(Job).where(Job.space_id == actor.space_id, Job.job_id == record.source_id)
+                )
+                if job_row is not None:
+                    require_job_access(db, actor, job_row)
         else:
             require_source_access(
                 db,

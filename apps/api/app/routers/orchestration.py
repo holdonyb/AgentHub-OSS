@@ -9,7 +9,7 @@ from app.core.resource_access import (
 from app.models import AgentGrant
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -36,7 +36,9 @@ from app.orchestration_service import (
 router = APIRouter(prefix="/api/orchestration/v1", tags=["orchestration-v1"])
 
 AgentRole = Literal["planner", "implementer", "verifier", "reviewer"]
-Provider = Literal["codex", "claude", "opencode"]
+Provider = Annotated[
+    str, Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+]
 ProfileStatus = Literal["ready", "paused", "offline", "disabled"]
 AuthorityCeiling = Literal[
     "read_workspace", "write_workspace", "elevated", "external_publish"
@@ -126,7 +128,7 @@ class AssignmentExplainIn(OrchestrationStrictModel):
     role: AgentRole
     required_capabilities: list[str] = Field(default_factory=list, max_length=128)
     reachable_worker_ids: list[str] = Field(min_length=1, max_length=256)
-    preferred_providers: list[Provider] = Field(default_factory=list, max_length=3)
+    preferred_providers: list[Provider] = Field(default_factory=list, max_length=16)
 
 
 class WorkStepLeaseAcquireIn(OrchestrationStrictModel):

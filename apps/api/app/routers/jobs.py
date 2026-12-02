@@ -133,9 +133,34 @@ def create_job(payload: JobCreateIn, db: DbSession, actor: Actor = Depends(requi
         raise HTTPException(status_code=400, detail={"message": f"{payload.kind} requires workspace_root", "code": "WORKSPACE_ROOT_REQUIRED"})
     if payload.kind in TARGET_SESSION_REQUIRED_JOB_KINDS and not target_session_id:
         raise HTTPException(status_code=400, detail={"message": f"{payload.kind} requires target_session_id", "code": "TARGET_SESSION_REQUIRED"})
+    if "source_session_id" in payload.payload and payload.payload.get("source_session_id") is not None:
+        raw_source_sid = payload.payload.get("source_session_id")
+        if not isinstance(raw_source_sid, str) or not raw_source_sid.strip() or raw_source_sid.strip() != target_session_id:
+            raise HTTPException(
+                status_code=400,
+                detail={"message": "Job source_session_id does not match target_session_id", "code": "SOURCE_SESSION_MISMATCH"},
+            )
 
-    payload_controls = payload.payload.get("controls") if isinstance(payload.payload.get("controls"), dict) else None
-    assert_secret_controls_authorized(actor, payload_controls, job_kind=payload.kind, payload=payload.payload)
+    job_payload = dict(payload.payload)
+    payload_controls = job_payload.get("controls") if isinstance(job_payload.get("controls"), dict) else None
+    if target_session_id:
+        from app.core.resource_access import require_session_access
+        session_check_action = (
+            "session.control"
+            if payload.kind in {"session_interrupt", "session_terminate", "session_control", "session_fast_state_refresh", "session_fast_toggle"}
+            else "session.input"
+            if payload.kind in {"send_input", "session_input", "session_btw"}
+            else "session.read"
+        )
+        target_session = require_session_access(db, actor, target_session_id, session_check_action)
+        job_payload["session_role"] = target_session.session_role
+        job_payload["subagent_role"] = target_session.subagent_role
+        if target_session.session_role == "subagent":
+            from app.routers.sessions import _assert_subagent_controls_ceiling, _reject_subagent_direct_mutation
+            if payload.kind in {"session_input", "send_input", "session_fork", "session_btw"}:
+                _reject_subagent_direct_mutation(target_session)
+            _assert_subagent_controls_ceiling(payload_controls)
+    assert_secret_controls_authorized(actor, payload_controls, job_kind=payload.kind, payload=job_payload)
 
     if payload.kind.startswith("file_"):
         if not payload.worker_id or not workspace_root:
@@ -143,7 +168,7 @@ def create_job(payload: JobCreateIn, db: DbSession, actor: Actor = Depends(requi
         _, workspace_root = _require_workspace(db, actor, WorkspaceFileTargetIn(
             worker_id=payload.worker_id, workspace_root=workspace_root,
         ))
-        _validate_file_job_payload_paths(payload.kind, payload.payload)
+        _validate_file_job_payload_paths(payload.kind, job_payload)
     job = Job(
         space_id=actor.space_id,
         kind=payload.kind,
@@ -153,7 +178,7 @@ def create_job(payload: JobCreateIn, db: DbSession, actor: Actor = Depends(requi
         workspace_root=workspace_root,
         namespace=payload.namespace,
         priority=payload.priority,
-        payload_json=dumps_json(payload.payload),
+        payload_json=dumps_json(job_payload),
         created_by=actor.actor_id,
     )
     db.add(job)

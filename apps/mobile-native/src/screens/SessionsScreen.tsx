@@ -17,6 +17,7 @@ import { projectRuntimeOverview } from '../features/cockpit/runtimeOverview';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
 import { createThemedStyles, hitSlop, useThemeColors, type ThemeColors } from '../ui/theme';
+import { backendLabel, filterBackendKeys, normalizedBackends } from './backendPresentation';
 import { formatLastActivity, sessionActivityAt, sessionStatusLabel, sortSessionsByRecentActivity } from './resourcePresentation';
 import { SessionDetailScreen } from './SessionDetailScreen';
 
@@ -61,12 +62,14 @@ interface SessionLaunchDraft {
   approvalMode: string;
   permissionMode: string;
   interactionBridge: string;
+  effort: string;
   agent: string;
   thinking: '' | 'true' | 'false';
   yolo: boolean;
 }
 
 type SessionArchiveView = 'active' | 'archived';
+type SessionHierarchyFilter = 'primary' | 'all' | 'subagent';
 
 const emptyLaunchDraft: SessionLaunchDraft = {
   workerId: '',
@@ -80,6 +83,7 @@ const emptyLaunchDraft: SessionLaunchDraft = {
   approvalMode: '',
   permissionMode: '',
   interactionBridge: '',
+  effort: '',
   agent: '',
   thinking: '',
   yolo: false,
@@ -92,6 +96,8 @@ const defaultComposerPreferences: Pick<NativeUserPreferences, 'quick_replies' | 
 
 interface SessionRowProps {
   item: NativeSessionSummary;
+  subagentCount?: number;
+  runningSubagentCount?: number;
   batchSelecting: boolean;
   selected: boolean;
   onPress(item: NativeSessionSummary): void;
@@ -113,7 +119,14 @@ function sessionStatusColors(status: NativeSessionStatus, colors: ThemeColors) {
   return { dot: colors.muted, bg: colors.surfaceMuted, text: colors.muted };
 }
 
-const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, onPress }: SessionRowProps) {
+const SessionRow = memo(function SessionRow({
+  item,
+  subagentCount = 0,
+  runningSubagentCount = 0,
+  batchSelecting,
+  selected,
+  onPress,
+}: SessionRowProps) {
   const styles = useStyles();
   const colors = useThemeColors();
   const summary = item.activity_summary || item.last_message || item.project_name || item.workspace_root || '';
@@ -135,7 +148,19 @@ const SessionRow = memo(function SessionRow({ item, batchSelecting, selected, on
         <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={18} />
       </View>
       <View style={styles.metadataRow}>
-        <View style={styles.badge}><Text style={styles.badgeText}>{item.backend}</Text></View>
+        <View style={styles.badge}><Text style={styles.badgeText}>{backendLabel(item.backend)}</Text></View>
+        {item.session_role === 'subagent' ? (
+          <View style={styles.subagentTag}>
+            <Text style={styles.subagentTagText}>↳ 子代理{item.subagent_role ? ` · ${item.subagent_role}` : ''}</Text>
+          </View>
+        ) : null}
+        {subagentCount > 0 ? (
+          <View style={styles.subagentPill}>
+            <Text style={styles.subagentPillText}>
+              ↳ {subagentCount} 个子代理{runningSubagentCount > 0 ? ` · ${runningSubagentCount} 运行中` : ''}
+            </Text>
+          </View>
+        ) : null}
         <Text numberOfLines={1} style={styles.workerText}>{item.worker_id}</Text>
       </View>
       {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
@@ -184,6 +209,7 @@ export function SessionsScreen({
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [archiveView, setArchiveView] = useState<SessionArchiveView>('active');
+  const [hierarchyFilter, setHierarchyFilter] = useState<SessionHierarchyFilter>('primary');
   const [backendFilter, setBackendFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | NativeSessionStatus>('all');
   const [workerFilter, setWorkerFilter] = useState('all');
@@ -245,9 +271,20 @@ export function SessionsScreen({
     [overviewResource.data, sessions],
   );
   const availableBackends = useMemo(
-    () => ['all', ...new Set(sessions.map((item) => item.backend?.trim().toLowerCase()).filter(Boolean))],
+    () => ['all', ...filterBackendKeys(sessions.map((item) => item.backend))],
     [sessions],
   );
+  const subagentsByParentId = useMemo(() => {
+    const grouped = new Map<string, NativeSessionSummary[]>();
+    for (const item of sessions) {
+      if (item.session_role === 'subagent' && item.parent_session_id) {
+        const current = grouped.get(item.parent_session_id);
+        if (current) current.push(item);
+        else grouped.set(item.parent_session_id, [item]);
+      }
+    }
+    return grouped;
+  }, [sessions]);
   const availableStatuses = useMemo(
     () => [...new Set(sessions.map((item) => item.status))],
     [sessions],
@@ -258,27 +295,41 @@ export function SessionsScreen({
   );
   const activeFilterCount = Number(backendFilter !== 'all')
     + Number(statusFilter !== 'all')
-    + Number(workerFilter !== 'all');
+    + Number(workerFilter !== 'all')
+    + Number(hierarchyFilter !== 'primary');
   const normalizedQuery = query.trim().toLowerCase();
   const filteredSessions = useMemo(() => {
+    const matchesSessionQuery = (candidate: NativeSessionSummary) => {
+      const haystack = [
+        candidate.title,
+        candidate.backend,
+        backendLabel(candidate.backend),
+        candidate.worker_id,
+        candidate.project_name,
+        candidate.workspace_root,
+        candidate.last_message,
+        candidate.activity_summary,
+        candidate.subagent_role,
+      ].filter(Boolean).join(' ').toLowerCase();
+      return haystack.includes(normalizedQuery);
+    };
     return sessions.filter((session) => {
+      const role = session.session_role ?? 'primary';
+      if (hierarchyFilter === 'primary' && role === 'subagent') return false;
+      if (hierarchyFilter === 'subagent' && role !== 'subagent') return false;
       if (backendFilter !== 'all' && session.backend?.trim().toLowerCase() !== backendFilter) return false;
       if (statusFilter !== 'all' && session.status !== statusFilter) return false;
       if (workerFilter !== 'all' && session.worker_id !== workerFilter) return false;
-      const haystack = [
-        session.title,
-        session.backend,
-        session.worker_id,
-        session.project_name,
-        session.workspace_root,
-        session.last_message,
-        session.activity_summary,
-      ].filter(Boolean).join(' ').toLowerCase();
-      return !normalizedQuery || haystack.includes(normalizedQuery);
+      if (!normalizedQuery) return true;
+      if (matchesSessionQuery(session)) return true;
+      if (hierarchyFilter === 'primary') {
+        return (subagentsByParentId.get(session.session_id) ?? []).some(matchesSessionQuery);
+      }
+      return false;
     });
-  }, [backendFilter, normalizedQuery, sessions, statusFilter, workerFilter]);
+  }, [backendFilter, hierarchyFilter, normalizedQuery, sessions, statusFilter, subagentsByParentId, workerFilter]);
   const availableLaunchWorkers = useMemo(
-    () => launchWorkers.filter((worker) => worker.reachable_backends.length > 0 && worker.status !== 'offline'),
+    () => launchWorkers.filter((worker) => normalizedBackends(worker).length > 0 && worker.status !== 'offline'),
     [launchWorkers],
   );
   const launchWorker = useMemo(
@@ -300,9 +351,11 @@ export function SessionsScreen({
   const launchApprovalModes = useMemo(() => providerModes(launchProvider, 'approval_mode'), [launchProvider]);
   const launchPermissionModes = useMemo(() => providerModes(launchProvider, 'permission_mode'), [launchProvider]);
   const launchInteractionBridges = useMemo(() => providerModes(launchProvider, 'interaction_bridge'), [launchProvider]);
+  const launchEffortModes = useMemo(() => providerModes(launchProvider, 'effort'), [launchProvider]);
   const launchAgents = useMemo(() => providerModes(launchProvider, 'agent'), [launchProvider]);
   const supportsLaunchThinking = launchProvider?.features?.thinking === true;
   const supportsLaunchYolo = launchProvider?.features?.yolo === true;
+  const supportsLaunchEffort = launchEffortModes.length > 0 || launchProvider?.features?.effort === true;
 
   useEffect(() => {
     void loadComposerPreferences();
@@ -391,7 +444,7 @@ export function SessionsScreen({
         api.listProviderSnapshots(),
       ]);
       const workers = workersPayload.items.filter((worker) => (
-        worker.status !== 'offline' && worker.reachable_backends.length > 0
+        worker.status !== 'offline' && normalizedBackends(worker).length > 0
       ));
       setLaunchWorkers(workers);
       setLaunchProviders(providersPayload.items);
@@ -412,6 +465,7 @@ export function SessionsScreen({
           approvalMode: '',
           permissionMode: '',
           interactionBridge: '',
+          effort: '',
           agent: '',
           thinking: '',
           yolo: false,
@@ -437,6 +491,7 @@ export function SessionsScreen({
       approvalMode: '',
       permissionMode: '',
       interactionBridge: '',
+      effort: '',
       agent: '',
       thinking: '',
       yolo: false,
@@ -452,6 +507,7 @@ export function SessionsScreen({
       approvalMode: '',
       permissionMode: '',
       interactionBridge: '',
+      effort: '',
       agent: '',
       thinking: '',
       yolo: false,
@@ -475,6 +531,7 @@ export function SessionsScreen({
           : {}),
         ...(launchDraft.permissionMode ? { permission_mode: launchDraft.permissionMode } : {}),
         ...(launchDraft.interactionBridge ? { interaction_bridge: launchDraft.interactionBridge } : {}),
+        ...(launchDraft.effort ? { effort: launchDraft.effort } : {}),
         ...(launchDraft.agent ? { agent: launchDraft.agent } : {}),
         ...(launchDraft.thinking ? { thinking: launchDraft.thinking === 'true' } : {}),
         ...(launchDraft.yolo ? { yolo: true } : {}),
@@ -516,15 +573,21 @@ export function SessionsScreen({
     }
   }, []);
   const renderSession = useCallback(
-    ({ item }: { item: NativeSessionSummary }) => (
-      <SessionRow
-        batchSelecting={batchSelecting}
-        item={item}
-        onPress={handleSessionPress}
-        selected={selectedSessionIds.has(item.session_id)}
-      />
-    ),
-    [batchSelecting, handleSessionPress, selectedSessionIds],
+    ({ item }: { item: NativeSessionSummary }) => {
+      const children = subagentsByParentId.get(item.session_id) ?? [];
+      const runningSubagentCount = children.filter((child) => child.status === 'running').length;
+      return (
+        <SessionRow
+          batchSelecting={batchSelecting}
+          item={item}
+          onPress={handleSessionPress}
+          runningSubagentCount={runningSubagentCount}
+          selected={selectedSessionIds.has(item.session_id)}
+          subagentCount={children.length}
+        />
+      );
+    },
+    [batchSelecting, handleSessionPress, selectedSessionIds, subagentsByParentId],
   );
 
   if (selectedSession) {
@@ -533,10 +596,21 @@ export function SessionsScreen({
         api={api}
         canOperate={canOperate}
         canTerminate={canTerminate}
+        childSubagents={subagentsByParentId.get(selectedSession.session_id) ?? []}
         csrfToken={csrfToken}
         onBack={() => {
           setSelectedSession(null);
           void resource.reloadSilently();
+        }}
+        onOpenRelatedSession={(sessionId) => {
+          const found = sessions.find((item) => item.session_id === sessionId);
+          if (found) {
+            setSelectedSession(found);
+            return;
+          }
+          void api.getSession(sessionId)
+            .then((payload) => setSelectedSession(payload.session))
+            .catch((error) => onRequestError?.(error));
         }}
         onRequestError={onRequestError}
         focusedPermissionId={requestedPermissionId}
@@ -795,13 +869,34 @@ export function SessionsScreen({
                 <Ionicons color={colors.text} name="close" size={22} />
               </Pressable>
             </View>
+            <Text style={styles.filterSectionTitle}>层级</Text>
+            <View style={styles.filterChoices}>
+              <ChoiceChip
+                accessibilityLabel="筛选会话层级 主会话"
+                label="主会话"
+                onPress={() => setHierarchyFilter('primary')}
+                selected={hierarchyFilter === 'primary'}
+              />
+              <ChoiceChip
+                accessibilityLabel="筛选会话层级 含子代理"
+                label="含子代理"
+                onPress={() => setHierarchyFilter('all')}
+                selected={hierarchyFilter === 'all'}
+              />
+              <ChoiceChip
+                accessibilityLabel="筛选会话层级 仅子代理"
+                label="仅子代理"
+                onPress={() => setHierarchyFilter('subagent')}
+                selected={hierarchyFilter === 'subagent'}
+              />
+            </View>
             <Text style={styles.filterSectionTitle}>后端</Text>
             <View style={styles.filterChoices}>
               {availableBackends.map((backend) => (
                 <ChoiceChip
                   accessibilityLabel={backend === 'all' ? '筛选全部后端' : `筛选后端 ${backend}`}
                   key={backend}
-                  label={backend === 'all' ? '全部' : backend}
+                  label={backend === 'all' ? '全部' : backendLabel(backend)}
                   onPress={() => setBackendFilter(backend)}
                   selected={backendFilter === backend}
                 />
@@ -838,6 +933,7 @@ export function SessionsScreen({
                 accessibilityLabel="重置会话筛选"
                 accessibilityRole="button"
                 onPress={() => {
+                  setHierarchyFilter('primary');
                   setBackendFilter('all');
                   setStatusFilter('all');
                   setWorkerFilter('all');
@@ -935,7 +1031,7 @@ export function SessionsScreen({
                         <ChoiceChip
                           accessibilityLabel={`选择后端 ${backend}`}
                           key={backend}
-                          label={backend}
+                          label={backendLabel(backend, launchProviders)}
                           onPress={() => chooseLaunchBackend(backend)}
                           selected={backend === launchDraft.backend}
                         />
@@ -998,6 +1094,20 @@ export function SessionsScreen({
                         <ChoiceChip accessibilityLabel="选择交互通道 default" label="default" onPress={() => setLaunchDraft((current) => ({ ...current, interactionBridge: '' }))} selected={!launchDraft.interactionBridge} />
                         {launchInteractionBridges.map((mode) => (
                           <ChoiceChip accessibilityLabel={`选择交互通道 ${mode.id}`} key={mode.id} label={mode.label} onPress={() => setLaunchDraft((current) => ({ ...current, interactionBridge: mode.id }))} selected={launchDraft.interactionBridge === mode.id} />
+                        ))}
+                      </LaunchChoiceSection>
+                    ) : null}
+                    {supportsLaunchEffort ? (
+                      <LaunchChoiceSection label="推理强度">
+                        <ChoiceChip accessibilityLabel="选择推理强度 default" label="default" onPress={() => setLaunchDraft((current) => ({ ...current, effort: '' }))} selected={!launchDraft.effort} />
+                        {(launchEffortModes.length > 0
+                          ? launchEffortModes
+                          : [
+                              { id: 'low', label: 'low' },
+                              { id: 'medium', label: 'medium' },
+                              { id: 'high', label: 'high' },
+                            ]).map((mode) => (
+                          <ChoiceChip accessibilityLabel={`选择推理强度 ${mode.id}`} key={mode.id} label={mode.label} onPress={() => setLaunchDraft((current) => ({ ...current, effort: mode.id }))} selected={launchDraft.effort === mode.id} />
                         ))}
                       </LaunchChoiceSection>
                     ) : null}
@@ -1106,11 +1216,6 @@ function ChoiceChip({
       <Text numberOfLines={1} style={[styles.choiceChipText, selected && styles.choiceChipTextSelected]}>{label}</Text>
     </Pressable>
   );
-}
-
-function normalizedBackends(worker: NativeWorkerSummary | null | undefined): string[] {
-  const values = worker?.reachable_backends ?? [];
-  return [...new Set(values.map((value) => value.trim().toLowerCase()).filter(Boolean))];
 }
 
 function providerModels(provider: NativeProviderSnapshot | undefined): Array<{ id: string; label: string }> {
@@ -1268,10 +1373,14 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
   cardPressed: { backgroundColor: colors.surfaceMuted },
   cardTitleRow: { alignItems: 'flex-start', flexDirection: 'row', gap: 10 },
   cardTitle: { color: colors.text, flex: 1, fontSize: 15, fontWeight: '600', lineHeight: 22 },
-  metadataRow: { alignItems: 'center', flexDirection: 'row', gap: 7 },
+  metadataRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
   summaryText: { color: colors.muted, fontSize: 13, lineHeight: 20 },
   badge: { backgroundColor: colors.surfaceMuted, borderRadius: 6, paddingHorizontal: 7, paddingVertical: 3 },
   badgeText: { color: colors.text, fontSize: 11.5, fontWeight: '500' },
+  subagentPill: { backgroundColor: colors.accentSoft, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  subagentPillText: { color: colors.accent, fontSize: 11, fontWeight: '600' },
+  subagentTag: { backgroundColor: colors.surfaceMuted, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  subagentTagText: { color: colors.muted, fontSize: 11, fontWeight: '600' },
   workerText: { color: colors.muted, flex: 1, fontSize: 12 },
   footerRow: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 },
   statusPill: { alignItems: 'center', borderRadius: 999, flexDirection: 'row', gap: 6, paddingHorizontal: 8, paddingVertical: 3 },

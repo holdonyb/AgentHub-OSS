@@ -53,14 +53,101 @@ def isolated_schema_metadata() -> MetaData:
 def init_database(engine: Engine) -> None:
     from app import models  # noqa: F401
 
-    isolated_schema_metadata().create_all(bind=engine)
     _ensure_compatible_columns(engine)
+    isolated_schema_metadata().create_all(bind=engine)
     _ensure_compatible_indexes(engine)
     _bootstrap_default_space(engine)
     _ensure_timeline_space_constraint(engine)
     _bootstrap_pending_notifications(engine)
     from app.core.resource_access import bootstrap_resource_access
     bootstrap_resource_access(engine)
+
+
+def _ensure_open_agent_profiles_schema(engine: Engine) -> None:
+    """Upgrade existing live SQLite agent_profiles tables that still pin legacy providers."""
+    if engine.dialect.name != "sqlite":
+        return
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import String
+
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        row = conn.execute(
+            text(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_profiles'"
+            )
+        ).first()
+        sql_text = (row[0] or "").lower() if row is not None else ""
+        normalized_profile_sql = " ".join(sql_text.replace('"', "").replace("`", "").split())
+        needs_profile_rebuild = bool(
+            normalized_profile_sql and "('codex', 'claude', 'opencode')" in normalized_profile_sql
+        )
+        rt_row = conn.execute(
+            text(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runtime_conversations'"
+            )
+        ).first()
+        rt_sql = (rt_row[0] or "").lower() if rt_row is not None else ""
+        normalized_rt_sql = " ".join(rt_sql.replace('"', "").replace("`", "").split())
+        needs_runtime_rebuild = bool(normalized_rt_sql and "provider varchar(32)" in normalized_rt_sql)
+        if not needs_profile_rebuild and not needs_runtime_rebuild:
+            return
+        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        try:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                ops = Operations(MigrationContext.configure(conn))
+                if needs_profile_rebuild:
+                    existing_checks = {
+                        chk.get("name")
+                        for chk in inspect(conn).get_check_constraints("agent_profiles")
+                        if chk.get("name")
+                    }
+                    with ops.batch_alter_table("agent_profiles") as batch:
+                        batch.alter_column(
+                            "provider",
+                            existing_type=String(32),
+                            type_=String(64),
+                            existing_nullable=False,
+                        )
+                        if "ck_agent_profiles_provider" in existing_checks:
+                            batch.drop_constraint("ck_agent_profiles_provider", type_="check")
+                        batch.create_check_constraint(
+                            "ck_agent_profiles_provider",
+                            "length(trim(provider)) > 0",
+                        )
+                if needs_runtime_rebuild:
+                    with ops.batch_alter_table("runtime_conversations") as batch:
+                        batch.alter_column(
+                            "provider",
+                            existing_type=String(32),
+                            type_=String(64),
+                            existing_nullable=False,
+                        )
+                conn.exec_driver_sql("COMMIT")
+            except Exception:
+                conn.exec_driver_sql("ROLLBACK")
+                raise
+        finally:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+
+def _backfill_subagent_sessions(engine: Engine) -> None:
+    inspector = inspect(engine)
+    if "agent_sessions" not in set(inspector.get_table_names()):
+        return
+    columns = {column["name"] for column in inspector.get_columns("agent_sessions")}
+    if not {"session_role", "backend", "title", "display_title"}.issubset(columns):
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE agent_sessions SET session_role = 'subagent' "
+                "WHERE session_role = 'primary' "
+                "AND LOWER(backend) = 'opencode' "
+                "AND (LOWER(title) LIKE '%(@% subagent)' OR LOWER(display_title) LIKE '%(@% subagent)')"
+            )
+        )
 
 
 def _ensure_timeline_space_constraint(engine: Engine) -> None:
@@ -123,6 +210,9 @@ def _ensure_compatible_columns(engine: Engine) -> None:
         "attention_reason": "VARCHAR(32) NOT NULL DEFAULT ''",
         "attention_revision": "INTEGER NOT NULL DEFAULT 0",
         "attention_changed_at": "DATETIME",
+        "session_role": "VARCHAR(16) NOT NULL DEFAULT 'primary'",
+        "parent_session_id": "VARCHAR(180)",
+        "subagent_role": "VARCHAR(64)",
     }
     if engine.dialect.name == "sqlite":
         with engine.begin() as conn:
@@ -244,6 +334,8 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                 if "grant_version" not in existing_rat_cols:
                     conn.execute(text("ALTER TABLE remote_assist_tickets ADD COLUMN grant_version INTEGER"))
     isolated_schema_metadata().create_all(bind=engine)
+    _ensure_open_agent_profiles_schema(engine)
+    _backfill_subagent_sessions(engine)
 
 
 def _ensure_compatible_indexes(engine: Engine) -> None:
@@ -269,6 +361,9 @@ def _ensure_compatible_indexes(engine: Engine) -> None:
         "agent_sessions": [
             ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_archived_activity ON agent_sessions (space_id, archived_at, last_activity_at DESC)", {"space_id", "archived_at", "last_activity_at"}),
             ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_updated_session ON agent_sessions (space_id, updated_at ASC, session_id ASC)", {"space_id", "updated_at", "session_id"}),
+            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_session_role ON agent_sessions (session_role)", {"session_role"}),
+            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_parent_session_id ON agent_sessions (parent_session_id)", {"parent_session_id"}),
+            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_parent ON agent_sessions (space_id, parent_session_id)", {"space_id", "parent_session_id"}),
         ],
         "agent_permissions": [
             ("CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_session_status ON agent_permissions (space_id, session_id, status)", {"space_id", "session_id", "status"}),
@@ -419,6 +514,8 @@ def reset_database(engine: Engine) -> None:
 
     isolated_schema_metadata().drop_all(bind=engine)
     isolated_schema_metadata().create_all(bind=engine)
+    _ensure_open_agent_profiles_schema(engine)
+    _backfill_subagent_sessions(engine)
     _bootstrap_default_space(engine)
 
 

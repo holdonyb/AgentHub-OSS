@@ -169,7 +169,10 @@ class Worker(Base):
 
 class AgentSession(Base):
     __tablename__ = "agent_sessions"
-    __table_args__ = (UniqueConstraint("space_id", "session_id", name="uq_agent_sessions_space_session_id"),)
+    __table_args__ = (
+        UniqueConstraint("space_id", "session_id", name="uq_agent_sessions_space_session_id"),
+        Index("ix_agent_sessions_space_parent", "space_id", "parent_session_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("ses"))
     space_id: Mapped[str | None] = mapped_column(ForeignKey("spaces.space_id"), nullable=True, index=True)
@@ -182,6 +185,11 @@ class AgentSession(Base):
     mode: Mapped[str] = mapped_column(String(64), default="handoff_required", nullable=False)
     runtime_session_ref: Mapped[str] = mapped_column(String(240), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="ready", nullable=False)
+    session_role: Mapped[str] = mapped_column(
+        String(16), default="primary", server_default="primary", nullable=False, index=True
+    )
+    parent_session_id: Mapped[str | None] = mapped_column(String(180), nullable=True, index=True)
+    subagent_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
     execution_status: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
     execution_status_source: Mapped[str] = mapped_column(String(32), default="legacy", nullable=False)
     execution_status_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -511,7 +519,7 @@ class RuntimeConversation(Base):
     space_id: Mapped[str] = mapped_column(
         ForeignKey("spaces.space_id"), nullable=False, index=True
     )
-    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
     provider_scope_ref: Mapped[str] = mapped_column(String(180), nullable=False)
     provider_conversation_ref: Mapped[str] = mapped_column(String(320), nullable=False)
     compat_session_id: Mapped[str] = mapped_column(String(180), nullable=False)
@@ -1944,7 +1952,7 @@ class AgentProfile(Base):
             name="ck_agent_profiles_owner_identity",
         ),
         CheckConstraint(
-            "provider IN ('codex', 'claude', 'opencode')",
+            "length(trim(provider)) > 0",
             name="ck_agent_profiles_provider",
         ),
         CheckConstraint(
@@ -1976,7 +1984,7 @@ class AgentProfile(Base):
     owner_user_id: Mapped[str | None] = mapped_column(
         ForeignKey("users.id"), nullable=True, index=True
     )
-    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
     worker_selector_json: Mapped[str] = mapped_column(Text, nullable=False)
     capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
     allowed_roles_json: Mapped[str] = mapped_column(Text, nullable=False)

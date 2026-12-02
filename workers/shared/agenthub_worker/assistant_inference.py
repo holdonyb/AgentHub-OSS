@@ -13,7 +13,11 @@ import tempfile
 import time
 from datetime import datetime
 
-from agenthub_worker.cli_resolver import STRIPPED_AGENTHUB_ENV_KEYS, resolve_windows_shim_command
+from agenthub_worker.cli_resolver import (
+    STRIPPED_AGENTHUB_ENV_KEYS,
+    resolve_backend_executable,
+    resolve_windows_shim_command,
+)
 from agenthub_worker.codex_app_server import resolve_codex_executable
 
 OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["content", "tool_calls"],
@@ -78,6 +82,12 @@ def command(backend, executable, directory, model):
         args = [*prefix, "--print", "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
             "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
+    elif backend == "agy":
+        args = [*prefix, "-p", "--disable-slash-commands", "--sandbox", "--mode", "plan",
+            "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
+    elif backend == "grok":
+        args = [*prefix, "--disable-web-search", "--no-subagents", "--tools", "", "--permission-mode", "plan",
+            "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
     else:
         args = [*prefix, "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
             "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "--json",
@@ -93,8 +103,10 @@ def command(backend, executable, directory, model):
         for key, value in config.items():
             args.extend(["-c", key + "=" + json.dumps(value)])
     if model:
-        args.extend(["--model", model])
-    if backend == "codex":
+        args.extend(["-m" if backend == "grok" else "--model", model])
+    if backend == "grok":
+        args.extend(["--prompt-file", str(directory / "prompt.json")])
+    elif backend == "codex":
         args.append("-")
     return args
 
@@ -131,9 +143,14 @@ def check_subscription(backend, executable, cwd, env):
 
 def execute(job, client):
     payload, backend = job.get("payload", {}), job.get("backend")
-    if backend not in {"codex", "claude"} or payload.get("schema") != "assistant-inference.v1" or client is None:
+    if backend not in {"codex", "claude", "agy", "grok"} or payload.get("schema") != "assistant-inference.v1" or client is None:
         raise ValueError("Invalid assistant inference request")
-    executable = resolve_codex_executable() if backend == "codex" else claude_executable()
+    if backend == "codex":
+        executable = resolve_codex_executable()
+    elif backend == "claude":
+        executable = claude_executable()
+    else:
+        executable = resolve_backend_executable(backend)
     if not executable:
         raise RuntimeError("ASSISTANT_RUNTIME_MISSING: Install the selected native runtime")
     # Put context on stdin, never the process command line or a repository file.
@@ -148,7 +165,10 @@ def execute(job, client):
     with tempfile.TemporaryDirectory(prefix="agenthub-manager-") as temporary:
         directory = Path(temporary)
         (directory / "response.schema.json").write_text(json.dumps(OUTPUT_SCHEMA), encoding="utf-8")
-        check_subscription(backend, executable, temporary, env)
+        if backend == "grok":
+            (directory / "prompt.json").write_text(prompt, encoding="utf-8")
+        if backend in {"codex", "claude"}:
+            check_subscription(backend, executable, temporary, env)
         if not client.assistant_lease(job["job_id"], attempt):
             raise RuntimeError("ASSISTANT_CANCELLED: Request is no longer authorized")
         with tempfile.TemporaryFile() as input_file, tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:

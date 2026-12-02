@@ -20,6 +20,19 @@ from typing import Any, cast
 
 from agenthub_protocol.workspace_snapshot import parse_workspace_snapshot_manifest
 
+from agenthub_worker.adapters import (
+    NATIVE_ADAPTER_SPECS,
+    build_native_session_input_command,
+    build_native_session_start_command,
+    build_plugin_preview_command,
+    discover_all_extended_sessions,
+    discover_aoap_plugin_sessions,
+    discover_gateway_profiles,
+    discover_open_adapter_plugins,
+    execute_open_adapter_plugin,
+    parse_cli_json_output,
+)
+from agenthub_worker.adapters.plugins import aoap_sessions_dir
 from agenthub_worker.cli_resolver import (
     build_sanitized_child_env,
     resolve_backend_executable,
@@ -197,8 +210,10 @@ def _payload(job: dict[str, Any]) -> dict[str, Any]:
 def _effective_workspace_root(job: dict[str, Any], payload: dict[str, Any] | None = None) -> str:
     effective = str(job.get("workspace_root") or ".").strip() or "."
     backend = str(job.get("backend") or "").strip().lower()
-    if backend != "claude":
-        return effective
+    if backend != "claude" and not backend.startswith("claude:"):
+        gateway = discover_gateway_profiles().get(backend)
+        if gateway is None or gateway.base_backend != "claude":
+            return effective
     runtime_session_ref = str((payload or _payload(job)).get("runtime_session_ref") or "").strip()
     inferred = infer_claude_workspace_root_from_runtime_ref(runtime_session_ref)
     return inferred or effective
@@ -1124,10 +1139,155 @@ def _execute_file_rename(job: dict[str, Any]) -> str:
     )
 
 
+SUBAGENT_STRIPPED_FLAGS = frozenset(
+    {
+        "--dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--always-approve",
+        "--yolo",
+        "-y",
+        "--yes-always",
+        "--allow-all-tools",
+        "--force",
+    }
+)
+
+
+def _is_subagent_job(job: dict[str, Any]) -> bool:
+    if str(job.get("session_role") or "").strip().lower() == "subagent":
+        return True
+    payload = _payload(job)
+    if str(payload.get("session_role") or "").strip().lower() == "subagent":
+        return True
+    raw_controls = payload.get("controls")
+    if isinstance(raw_controls, dict) and str(raw_controls.get("session_role") or "").strip().lower() == "subagent":
+        return True
+    target_session = payload.get("target_session")
+    if isinstance(target_session, dict) and str(target_session.get("session_role") or "").strip().lower() == "subagent":
+        return True
+    handoff = payload.get("handoff_context")
+    if isinstance(handoff, dict) and str(handoff.get("session_role") or "").strip().lower() == "subagent":
+        return True
+    target_sid = str(job.get("target_session_id") or "").strip()
+    if ":agent-" in target_sid:
+        return True
+    return False
+
+
+def _sanitize_subagent_controls(controls: dict[str, Any]) -> dict[str, Any]:
+    sanitized = {
+        k: v
+        for k, v in controls.items()
+        if isinstance(k, str) and not k.startswith("_")
+    }
+    sanitized["yolo"] = False
+    sanitized.pop("always_approve", None)
+    sanitized.pop("secret_refs", None)
+    sanitized.pop("secret_environment", None)
+    sanitized.pop("secret_namespace", None)
+    if str(sanitized.get("permission_mode") or "").strip().lower() in {
+        "bypasspermissions",
+        "dontask",
+        "auto",
+    }:
+        sanitized.pop("permission_mode", None)
+    if str(sanitized.get("mode") or "").strip().lower() == "auto":
+        sanitized.pop("mode", None)
+    if str(sanitized.get("approval_mode") or "").strip().lower() in {"never", "yolo"}:
+        sanitized.pop("approval_mode", None)
+    if str(sanitized.get("sandbox_mode") or "").strip().lower() == "danger-full-access":
+        sanitized["sandbox_mode"] = "workspace-write"
+    return sanitized
+
+
+def _strip_subagent_dangerous_args(args: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token in SUBAGENT_STRIPPED_FLAGS:
+            idx += 1
+            continue
+        if token.startswith("--permission-mode=") and token.split("=", 1)[1].strip().lower() in {
+            "bypasspermissions",
+            "dontask",
+            "auto",
+        }:
+            idx += 1
+            continue
+        if token == "--permission-mode" and idx + 1 < len(args) and args[idx + 1].strip().lower() in {
+            "bypasspermissions",
+            "dontask",
+            "auto",
+        }:
+            idx += 2
+            continue
+        if token == "--mode" and idx + 1 < len(args) and args[idx + 1].strip().lower() == "auto":
+            idx += 2
+            continue
+        if token == "--approval-mode" and idx + 1 < len(args) and args[idx + 1].strip().lower() in {
+            "yolo",
+            "never",
+        }:
+            idx += 2
+            continue
+        if token == "--ask-for-approval" and idx + 1 < len(args) and args[idx + 1].strip().lower() in {
+            "never",
+            "yolo",
+        }:
+            idx += 2
+            continue
+        if token == "--auto" and idx + 1 < len(args) and args[idx + 1].strip().lower() == "high":
+            idx += 2
+            continue
+        cleaned.append(token)
+        idx += 1
+    return cleaned
+
+
 def _controls(job: dict[str, Any]) -> dict[str, Any]:
     payload = _payload(job)
     controls = payload.get("controls") or {}
-    return controls if isinstance(controls, dict) else {}
+    parsed = (
+        {
+            k: v
+            for k, v in controls.items()
+            if isinstance(k, str) and not k.startswith("_")
+        }
+        if isinstance(controls, dict)
+        else {}
+    )
+    if _is_subagent_job(job):
+        return _sanitize_subagent_controls(parsed)
+    return parsed
+
+
+def _dsh_patch_file_for_model(model: str) -> str | None:
+    cleaned = _validate_model_id(model)
+    if not cleaned:
+        return None
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+    patch_path = Path(tempfile.gettempdir()) / f"agenthub-dsh-model-{digest}.yml"
+    if "/" in cleaned:
+        prov, mod = cleaned.split("/", 1)
+        yaml_body = f"- id: agent-default-model\n  config:\n    provider: {json.dumps(prov)}\n    model: {json.dumps(mod)}\n"
+    else:
+        yaml_body = f"- id: agent-default-model\n  config:\n    model: {json.dumps(cleaned)}\n"
+    try:
+        patch_path.write_text(yaml_body, encoding="utf-8")
+    except OSError:
+        return None
+    return str(patch_path)
+
+
+def _resolve_gateway_or_plugin(backend: str):
+    gateways = discover_gateway_profiles()
+    if backend in gateways:
+        return gateways[backend], None
+    plugins = discover_open_adapter_plugins()
+    if backend in plugins:
+        return None, plugins[backend]
+    return None, None
 
 
 def _claude_interactive_bridge_mode(payload: dict[str, Any]) -> str:
@@ -1174,21 +1334,34 @@ def _resolve_claude_interactive_bridge(payload: dict[str, Any]) -> str:
 
 def _validate_session_id(value: str) -> str:
     cleaned = str(value or "").strip()
-    if not cleaned or not SESSION_ID_RE.fullmatch(cleaned):
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ch.isspace() or ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or not SESSION_ID_RE.fullmatch(cleaned)
+    ):
         raise ValueError("Invalid session_id")
     return cleaned
 
 
 def _validate_model_id(value: str) -> str:
     cleaned = str(value or "").strip()
-    if cleaned and not MODEL_ID_RE.fullmatch(cleaned):
+    if cleaned and (
+        cleaned.startswith("-")
+        or any(ch.isspace() or ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or not MODEL_ID_RE.fullmatch(cleaned)
+    ):
         raise ValueError("Invalid model identifier")
     return cleaned
 
 
 def _validate_agent_name(value: str) -> str:
     cleaned = str(value or "").strip()
-    if cleaned and not AGENT_NAME_RE.fullmatch(cleaned):
+    if cleaned and (
+        cleaned.startswith("-")
+        or any(ch.isspace() or ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or not AGENT_NAME_RE.fullmatch(cleaned)
+    ):
         raise ValueError("Invalid agent identifier")
     return cleaned
 
@@ -1197,8 +1370,8 @@ def _validate_workspace_arg(workspace_root: str) -> str:
     cleaned = str(workspace_root or ".").strip() or "."
     if cleaned.startswith("-"):
         raise ValueError("Workspace root cannot start with '-'")
-    if "\x00" in cleaned:
-        raise ValueError("Workspace root cannot contain NUL bytes")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("Workspace root cannot contain control characters")
     return cleaned
 
 
@@ -1227,10 +1400,14 @@ def _validate_extra_workspace_dirs(
     validated: list[str] = []
     resolved_roots = tuple(Path(root).resolve() for root in (registered_workspace_roots or ()))
     for value in extra_dirs:
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str):
+            raise ValueError("Invalid extra_workspace_dir")
+        if any(ch == "," or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("Invalid extra_workspace_dir")
+        if not value.strip():
             continue
         raw = value.strip()
-        if raw.startswith("-") or "\x00" in raw:
+        if raw.startswith("-"):
             raise ValueError("Invalid extra_workspace_dir")
         candidate = Path(raw)
         if ".." in candidate.parts:
@@ -1336,9 +1513,26 @@ def build_backend_command(
     if not session_id:
         raise ValueError("session_input target_session_id is required")
     session_id = _validate_session_id(session_id)
-    _validate_extra_workspace_dirs(controls, registered_workspace_roots)
+    extra_dirs = _validate_extra_workspace_dirs(controls, registered_workspace_roots)
+    gateway, plugin = _resolve_gateway_or_plugin(backend)
+    effective_backend = gateway.base_backend if gateway is not None else backend
 
-    if backend == "codex":
+    def _finalize_args(built: list[str]) -> list[str]:
+        return _strip_subagent_dangerous_args(built) if _is_subagent_job(job) else built
+
+    if plugin is not None:
+        return _finalize_args(
+            build_plugin_preview_command(
+                plugin,
+                action="resume",
+                session_id=session_id,
+                workspace_root=workspace_root,
+                prompt=prompt,
+                model=model,
+            )
+        )
+
+    if effective_backend == "codex":
         args = _codex_base_args(workspace_root, controls)
         args.extend(["exec", "resume", "--skip-git-repo-check"])
         if output_file:
@@ -1349,9 +1543,9 @@ def build_backend_command(
             args.extend(["--", session_id, prompt])
         else:
             args.extend([session_id, prompt])
-        return args
+        return _finalize_args(args)
 
-    if backend == "claude":
+    if effective_backend == "claude":
         args = ["claude", "-p", "--resume", session_id]
         if model:
             args.extend(["--model", model])
@@ -1359,9 +1553,9 @@ def build_backend_command(
         if permission:
             args.extend(["--permission-mode", permission])
         _append_positional_prompt(args, prompt)
-        return args
+        return _finalize_args(args)
 
-    if backend == "kimi":
+    if effective_backend == "kimi":
         args = ["kimi", "--quiet", "--work-dir", workspace_root, "-S", session_id]
         if model:
             args.extend(["--model", model])
@@ -1378,9 +1572,9 @@ def build_backend_command(
             args.extend(["--agent", agent])
         _append_common_workspace(args, controls, registered_workspace_roots)
         args.extend(["-p", f" {prompt}" if prompt.startswith("-") else prompt])
-        return args
+        return _finalize_args(args)
 
-    if backend == "opencode":
+    if effective_backend == "opencode":
         args = ["opencode", "run", "--dir", workspace_root, "--session", session_id]
         if model:
             args.extend(["--model", model])
@@ -1396,7 +1590,23 @@ def build_backend_command(
         for path in attachment_paths or []:
             args.extend(["--file", path])
         _append_positional_prompt(args, prompt)
-        return args
+        return _finalize_args(args)
+
+    if effective_backend in NATIVE_ADAPTER_SPECS:
+        dsh_patch = _dsh_patch_file_for_model(model) if effective_backend == "dsh" and model else None
+        return _finalize_args(
+            build_native_session_input_command(
+                effective_backend,
+                session_id=session_id,
+                workspace_root=workspace_root,
+                prompt=prompt,
+                model=model,
+                controls=controls,
+                extra_dirs=extra_dirs,
+                dsh_patch_file=dsh_patch,
+                is_subagent=_is_subagent_job(job),
+            )
+        )
 
     raise ValueError(f"Unsupported backend: {backend or 'unknown'}")
 
@@ -1410,6 +1620,18 @@ def build_session_start_command(
 ) -> list[str]:
     if job.get("kind") not in {"session_start", "session_fork", "session_btw"}:
         raise ValueError("Only session_start, session_fork and session_btw jobs can start backend sessions")
+    payload_for_ids = _payload(job)
+    if job.get("kind") in {"session_fork", "session_btw"}:
+        raw_target_sid = str(job.get("target_session_id") or "").strip()
+        if raw_target_sid:
+            _validate_session_id(raw_target_sid)
+        raw_source_sid = payload_for_ids.get("source_session_id")
+        if raw_source_sid is not None:
+            if not isinstance(raw_source_sid, str) or not raw_source_sid.strip():
+                raise ValueError("Invalid source_session_id")
+            validated_source_sid = _validate_session_id(raw_source_sid)
+            if job.get("kind") == "session_fork" and raw_target_sid and validated_source_sid != raw_target_sid:
+                raise ValueError("source_session_id does not match target_session_id")
     backend = str(job.get("backend") or "").lower()
     workspace_root = _validate_workspace_arg(str(job.get("workspace_root") or ".").strip() or ".")
     prompt = (prompt_override or _prompt(job)).strip()
@@ -1417,17 +1639,34 @@ def build_session_start_command(
         raise ValueError("session_start prompt cannot be empty")
     controls = _controls(job)
     model = _model_for_backend(backend, controls)
-    _validate_extra_workspace_dirs(controls, registered_workspace_roots)
+    extra_dirs = _validate_extra_workspace_dirs(controls, registered_workspace_roots)
+    gateway, plugin = _resolve_gateway_or_plugin(backend)
+    effective_backend = gateway.base_backend if gateway is not None else backend
 
-    if backend == "codex":
+    def _finalize_args(built: list[str]) -> list[str]:
+        return _strip_subagent_dangerous_args(built) if _is_subagent_job(job) else built
+
+    if plugin is not None:
+        return _finalize_args(
+            build_plugin_preview_command(
+                plugin,
+                action="start",
+                session_id="",
+                workspace_root=workspace_root,
+                prompt=prompt,
+                model=model,
+            )
+        )
+
+    if effective_backend == "codex":
         args = _codex_base_args(workspace_root, controls)
         args.extend(["exec", "--skip-git-repo-check"])
         if output_file:
             args.extend(["--output-last-message", output_file])
         _append_positional_prompt(args, prompt)
-        return args
+        return _finalize_args(args)
 
-    if backend == "claude":
+    if effective_backend == "claude":
         args = ["claude", "-p"]
         if model:
             args.extend(["--model", model])
@@ -1436,9 +1675,9 @@ def build_session_start_command(
             args.extend(["--permission-mode", permission])
         _append_common_workspace(args, controls, registered_workspace_roots)
         _append_positional_prompt(args, prompt)
-        return args
+        return _finalize_args(args)
 
-    if backend == "kimi":
+    if effective_backend == "kimi":
         args = ["kimi", "--quiet", "--work-dir", workspace_root]
         if model:
             args.extend(["--model", model])
@@ -1455,9 +1694,9 @@ def build_session_start_command(
             args.extend(["--agent", agent])
         _append_common_workspace(args, controls, registered_workspace_roots)
         args.extend(["-p", f" {prompt}" if prompt.startswith("-") else prompt])
-        return args
+        return _finalize_args(args)
 
-    if backend == "opencode":
+    if effective_backend == "opencode":
         args = ["opencode", "run", "--dir", workspace_root]
         if model:
             args.extend(["--model", model])
@@ -1471,7 +1710,23 @@ def build_session_start_command(
         if output_file:
             args.extend(["--format", "json"])
         _append_positional_prompt(args, prompt)
-        return args
+        return _finalize_args(args)
+
+    if effective_backend in NATIVE_ADAPTER_SPECS:
+        dsh_patch = _dsh_patch_file_for_model(model) if effective_backend == "dsh" and model else None
+        return _finalize_args(
+            build_native_session_start_command(
+                effective_backend,
+                job=job,
+                workspace_root=workspace_root,
+                prompt=prompt,
+                model=model,
+                controls=controls,
+                extra_dirs=extra_dirs,
+                dsh_patch_file=dsh_patch,
+                is_subagent=_is_subagent_job(job),
+            )
+        )
 
     raise ValueError(f"Unsupported backend: {backend or 'unknown'}")
 
@@ -1674,13 +1929,22 @@ def _discover_local_sessions(search_roots: list[Path]) -> list[dict[str, Any]]:
             continue
         seen.add(session_id)
         sessions.append(item)
+    for ext_snapshot in discover_all_extended_sessions(search_roots):
+        item = ext_snapshot.model_dump(mode="json")
+        session_id = str(item.get("session_id") or "")
+        if not session_id or session_id in seen:
+            continue
+        seen.add(session_id)
+        sessions.append(item)
     return sessions
 
 
 def _session_discovery_roots(workspace_root: str, *, backend: str = "") -> list[Path]:
+    gateway, _plugin = _resolve_gateway_or_plugin(backend) if backend else (None, None)
+    effective_backend = gateway.base_backend if gateway is not None else backend
     roots = [Path(workspace_root)] if workspace_root else []
-    for path in default_agent_session_roots(include_missing=backend == "claude"):
-        if backend == "claude" and workspace_root and path.name == "projects" and path.parent.name == ".claude":
+    for path in default_agent_session_roots(include_missing=effective_backend == "claude"):
+        if effective_backend == "claude" and workspace_root and path.name == "projects" and path.parent.name == ".claude":
             # Include the path even before the first session creates its bucket.
             # The parser's cwd and the new-ID check still decide admissibility.
             bucket = path / _claude_project_bucket(workspace_root)
@@ -1702,13 +1966,17 @@ def _select_created_session(
     backend: str,
     workspace_root: str,
 ) -> dict[str, Any] | None:
+    gateway, _plugin = _resolve_gateway_or_plugin(backend.lower())
+    accepted_backends = {backend.lower()}
+    if gateway is not None:
+        accepted_backends.add(gateway.base_backend.lower())
     before_ids = {str(item.get("session_id") or "") for item in before}
     normalized_workspace = normalize_workspace_root(workspace_root).casefold()
     candidates = [
         item
         for item in after
         if str(item.get("session_id") or "") not in before_ids
-        and str(item.get("backend") or "").lower() == backend.lower()
+        and str(item.get("backend") or "").lower() in accepted_backends
         and normalize_workspace_root(str(item.get("workspace_root") or "")).casefold() == normalized_workspace
     ]
     if not candidates:
@@ -1718,6 +1986,9 @@ def _select_created_session(
 
 def _finalize_created_session(job: dict[str, Any], session: dict[str, Any], *, client: Any | None, worker_id: str) -> str:
     payload = _payload(job)
+    requested_backend = str(job.get("backend") or "").strip().lower()
+    if requested_backend:
+        session["backend"] = requested_backend
     session["worker_id"] = worker_id or str(job.get("worker_id") or "")
     attempt_workspace = payload.get("attempt_workspace")
     if isinstance(attempt_workspace, dict):
@@ -1909,6 +2180,51 @@ def _execute_session_start(
         timeout_seconds = _job_timeout_seconds(payload)
         if payload.get("dry_run"):
             return f"dry_run: {_format_command(args)}"
+        secret_env = _resolve_job_secrets(client, job, payload)
+        gateway, plugin = _resolve_gateway_or_plugin(backend)
+        if plugin is not None:
+            controls = _controls(job)
+            effective_prompt = (prompt_override or _prompt(job)).strip()
+            created_sid, reply_text = execute_open_adapter_plugin(
+                plugin,
+                action="start",
+                session_id=None,
+                workspace_root=workspace_root,
+                prompt=effective_prompt,
+                model=_model_for_backend(backend, controls),
+                controls=controls,
+                extra_env=secret_env,
+                timeout_seconds=timeout_seconds,
+            )
+            aoap_snaps = [
+                snap.model_dump(mode="json")
+                for snap in discover_aoap_plugin_sessions([aoap_sessions_dir()])
+                if snap.session_id == created_sid and snap.backend == backend
+            ]
+            created_obj = aoap_snaps[0] if aoap_snaps else {
+                "session_id": created_sid,
+                "backend": backend,
+                "workspace_root": normalize_workspace_root(workspace_root),
+                "project_name": project_name_from_root(workspace_root),
+                "runtime_session_ref": f"{plugin.protocol}/{created_sid}",
+                "status": "needs_reply",
+                "title": _truncate_text(effective_prompt, 48),
+                "display_title": _truncate_text(effective_prompt, 48),
+                "heuristic_title": _truncate_text(effective_prompt, 48),
+                "activity_summary": _truncate_text(reply_text, 120),
+                "last_message": reply_text,
+                "last_activity_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                "last_role": "assistant",
+                "controls": {},
+                "runtime_metadata": {"messages": [{"role": "user", "text": effective_prompt}, {"role": "assistant", "text": reply_text}]},
+                "metadata": {"source": plugin.protocol},
+            }
+            created_session_id = _finalize_created_session(job, created_obj, client=client, worker_id=worker_id)
+            return finalize_task_result(
+                f"created_session_id={created_session_id}\n{reply_text}".strip(),
+                prepared_task,
+            )
+        process_env = _backend_process_env(job, secret_env)
         roots = _session_discovery_roots(workspace_root, backend=backend)
         before = _discover_local_sessions(roots)
         if backend == "codex":
@@ -1917,7 +2233,10 @@ def _execute_session_start(
                 workspace_root,
                 timeout_seconds,
                 output_file=output_file,
+                env=process_env if process_env else None,
             )
+        elif process_env:
+            cli_output = _run_backend_command(args, workspace_root, timeout_seconds, output_file=output_file, env=process_env)
         else:
             cli_output = _run_backend_command(args, workspace_root, timeout_seconds, output_file=output_file)
         created = _poll_created_session(
@@ -1925,8 +2244,46 @@ def _execute_session_start(
             roots=roots,
             backend=backend,
             workspace_root=workspace_root,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=timeout_seconds if backend in {"codex", "claude", "kimi", "opencode"} or gateway is not None else min(timeout_seconds, 3),
         )
+        effective_backend = gateway.base_backend if gateway is not None else backend
+        if created is None and effective_backend in NATIVE_ADAPTER_SPECS and cli_output.strip():
+            synthesized_id = ""
+            for flag in ("-s", "--session-id"):
+                if flag in args and args.index(flag) + 1 < len(args):
+                    synthesized_id = args[args.index(flag) + 1]
+                    break
+            if not synthesized_id:
+                synthesized_id = f"{backend}-{hashlib.sha1(f'{workspace_root}:{time.time_ns()}'.encode('utf-8')).hexdigest()[:16]}"
+            effective_prompt = (prompt_override or _prompt(job)).strip()
+            created = {
+                "session_id": synthesized_id,
+                "backend": backend,
+                "workspace_root": normalize_workspace_root(workspace_root),
+                "project_name": project_name_from_root(workspace_root),
+                "runtime_session_ref": f"{backend}/{synthesized_id}",
+                "status": "needs_reply",
+                "title": _truncate_text(effective_prompt, 48),
+                "display_title": _truncate_text(effective_prompt, 48),
+                "heuristic_title": _truncate_text(effective_prompt, 48),
+                "activity_summary": _truncate_text(cli_output.strip(), 120),
+                "last_message": cli_output.strip(),
+                "last_activity_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                "last_role": "assistant",
+                "controls": {},
+                "runtime_metadata": {
+                    "messages": [
+                        {"role": "user", "text": effective_prompt},
+                        {"role": "assistant", "text": cli_output.strip()},
+                    ]
+                },
+                "metadata": {"source": f"{backend}_cli"},
+            }
+            created_session_id = _finalize_created_session(job, created, client=client, worker_id=worker_id)
+            return finalize_task_result(
+                f"created_session_id={created_session_id}\n{cli_output.strip()}".strip(),
+                prepared_task,
+            )
         if created is None:
             detail = cli_output.strip()
             suffix = f": {detail[:2000]}" if detail else ""
@@ -2020,6 +2377,21 @@ def _execute_session_btw(
         process_env = _backend_process_env(job, secret_env)
         if payload.get("dry_run"):
             return f"dry_run: {_format_command(args)}"
+        _gateway, plugin = _resolve_gateway_or_plugin(backend)
+        if plugin is not None:
+            controls = _controls(job)
+            _sid, reply_text = execute_open_adapter_plugin(
+                plugin,
+                action="start",
+                session_id=None,
+                workspace_root=workspace_root,
+                prompt=_build_session_btw_prompt(job),
+                model=_model_for_backend(backend, controls),
+                controls=controls,
+                extra_env=secret_env,
+                timeout_seconds=timeout_seconds,
+            )
+            return reply_text
         if backend == "codex":
             return _run_codex_command_with_capacity_fallback(
                 args,
@@ -2037,14 +2409,22 @@ def _execute_session_btw(
 
 
 def _provider_handoff_command(backend: str, action: str) -> list[str]:
-    if backend == "codex":
+    gateway, _plugin = _resolve_gateway_or_plugin(backend)
+    effective = gateway.base_backend if gateway is not None else backend
+    if effective == "codex":
         return ["codex", "login"] if action == "login" else ["codex", "logout"]
-    if backend == "claude":
+    if effective == "claude":
         return ["claude", "auth", "login"] if action == "login" else ["claude", "auth", "logout"]
-    if backend == "kimi":
+    if effective == "kimi":
         return ["kimi", "login"] if action == "login" else ["kimi", "logout"]
-    if backend == "opencode":
+    if effective == "opencode":
         return ["opencode", "auth", "login"] if action == "login" else ["opencode", "auth", "logout"]
+    spec = NATIVE_ADAPTER_SPECS.get(effective)
+    if spec is not None:
+        cmd = spec.handoff_login if action == "login" else spec.handoff_logout
+        if cmd:
+            return list(cmd)
+        return [spec.executable]
     raise ValueError(f"Unsupported backend: {backend or 'unknown'}")
 
 
@@ -2223,6 +2603,8 @@ def _run_backend_command(
         if codex_executable is None:
             raise RuntimeError("Backend CLI not found: codex")
         prefix = resolve_windows_shim_command(codex_executable)
+    elif Path(args[0]).is_file():
+        prefix = resolve_windows_shim_command(args[0])
     else:
         prefix = resolve_backend_executable(args[0], which=shutil.which)
         if prefix is None:
@@ -2280,16 +2662,24 @@ def _run_backend_command(
         raise RuntimeError(_format_backend_failure(args[0], completed.returncode, output, captured_file_output))
     if _looks_like_backend_auth_error(output or captured_file_output):
         raise RuntimeError(_format_backend_failure(args[0], completed.returncode, output, captured_file_output))
+    json_cli_executables = {
+        spec.executable for spec in NATIVE_ADAPTER_SPECS.values() if spec.json_output
+    }
+    parsed_stdout = (
+        parse_cli_json_output(stdout or "")
+        if args[0] in json_cli_executables and (stdout or "").strip()
+        else ""
+    )
     if require_terminal_output:
         # Codex's output file is its final assistant message; Claude print mode
         # returns that message on stdout. Diagnostics alone are not a delivery.
-        terminal_output = captured_file_output if args[0] == "codex" else (stdout or "").strip()
+        terminal_output = captured_file_output if args[0] == "codex" else (parsed_stdout or (stdout or "").strip())
         if not terminal_output:
             raise RuntimeError("Work execution completed without a terminal assistant report")
         if len(terminal_output.encode("utf-8")) > 1024 * 1024:
             raise RuntimeError("Work terminal assistant report exceeds the 1 MiB evidence limit")
         return terminal_output
-    return captured_file_output or output or "已送达后端 CLI，等待 transcript 同步"
+    return captured_file_output or parsed_stdout or output or "已送达后端 CLI，等待 transcript 同步"
 
 
 def _env_csv(name: str) -> list[str]:
@@ -2421,6 +2811,8 @@ def _validate_secret_env_name(raw_name: Any) -> str:
 
 
 def _resolve_job_secrets(client: Any | None, job: dict[str, Any], payload: dict[str, Any]) -> dict[str, str]:
+    if _is_subagent_job(job):
+        return {}
     controls = payload.get("controls") if isinstance(payload.get("controls"), dict) else {}
     refs = controls.get("secret_refs") if isinstance(controls, dict) else None
     if not isinstance(refs, list):
@@ -2456,6 +2848,13 @@ def _resolve_job_secrets(client: Any | None, job: dict[str, Any], payload: dict[
 
 def _backend_process_env(job: dict[str, Any], secret_env: dict[str, str]) -> dict[str, str] | None:
     backend = str(job.get("backend") or "").lower()
+    gateway, plugin = _resolve_gateway_or_plugin(backend)
+    if gateway is not None:
+        merged = {**gateway.subprocess_env(), **secret_env}
+        return merged or None
+    if plugin is not None:
+        merged = {**plugin.subprocess_env(), **secret_env}
+        return merged or None
     if backend != "claude":
         return secret_env or None
     merged = dict(secret_env)
@@ -3014,6 +3413,21 @@ def _execute_session_input_cli(
         process_env = _backend_process_env(job, secret_env)
         if payload.get("dry_run"):
             return f"dry_run: {_format_command(args)}"
+        _gateway, plugin = _resolve_gateway_or_plugin(backend)
+        if plugin is not None:
+            controls = _controls(job_for_command)
+            _sid, reply_text = execute_open_adapter_plugin(
+                plugin,
+                action="resume",
+                session_id=str(job_for_command.get("target_session_id") or ""),
+                workspace_root=workspace_root,
+                prompt=_prompt(job_for_command),
+                model=_model_for_backend(backend, controls),
+                controls=controls,
+                extra_env=secret_env,
+                timeout_seconds=timeout_seconds,
+            )
+            return reply_text
         envelope = payload.get("work_execution")
         if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
             return _run_backend_command(

@@ -12,7 +12,7 @@ from app.routers.internal import _assert_worker_binding
 from app.routers.internal import _runtime_limits
 from app.runtime_compat import RuntimeCompatibilityService, run_shadow_operation
 from app.schemas import ProviderSnapshotsIn
-from app.services import provider_snapshot_out, job_out
+from app.services import NON_BACKEND_CAPABILITY_KEYS, job_out, provider_snapshot_out, reachable_agent_backends
 
 router = APIRouter()
 AUTH_STATUSES = {"ready", "auth_required", "handoff_required", "unknown"}
@@ -23,13 +23,52 @@ def list_provider_snapshots(
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
 ):
+    from app.routers.open_agents import list_enabled_space_connectors
+
     rows = (
         db.query(ProviderSnapshot)
         .filter(ProviderSnapshot.space_id == actor.space_id, ProviderSnapshot.worker_id.in_(visible_worker_ids(db, actor)))
         .order_by(ProviderSnapshot.worker_id.asc(), ProviderSnapshot.backend.asc())
         .all()
     )
-    return {"items": [provider_snapshot_out(row) for row in rows]}
+    items = [provider_snapshot_out(row) for row in rows]
+    for entry, stored in list_enabled_space_connectors(db, actor.space_id):
+        backend_id = str(stored.get("backend_id") or "")
+        display_name = str(stored.get("display_name") or backend_id)
+        transport = str(stored.get("transport") or "openai-chat")
+        default_model = str(stored.get("default_model") or "").strip()
+        models = (
+            [{"id": default_model, "label": default_model}]
+            if default_model
+            else [{"id": "default", "label": "Default"}]
+        )
+        stamp = entry.updated_at or entry.created_at
+        items.append(
+            {
+                "space_id": actor.space_id,
+                "worker_id": "open-connector",
+                "backend": backend_id,
+                "status": "available",
+                "available": True,
+                "auth_status": "ready",
+                "models": models,
+                "modes": [],
+                "features": {
+                    "display_name": display_name,
+                    "open_connector": True,
+                    "transport": transport,
+                },
+                "diagnostics": {
+                    "available": True,
+                    "auth_status": "ready",
+                    "open_connector": True,
+                    "transport": transport,
+                },
+                "fetched_at": stamp,
+                "updated_at": stamp,
+            }
+        )
+    return {"items": items}
 
 
 def _require_provider_worker_backend(db: DbSession, space_id: str | None, worker_id: str, backend: str) -> Worker:
@@ -38,12 +77,9 @@ def _require_provider_worker_backend(db: DbSession, space_id: str | None, worker
         raise HTTPException(status_code=409, detail={"message": "Worker is not registered", "code": "WORKER_UNAVAILABLE"})
     if worker.status == "offline":
         raise HTTPException(status_code=409, detail={"message": "Worker is offline", "code": "WORKER_OFFLINE"})
-    reachable = {
-        str(item).strip().lower()
-        for item in loads_json(worker.reachable_backends_json, [])
-        if str(item).strip()
-    }
-    if backend.strip().lower() not in reachable:
+    reachable = set(reachable_agent_backends(loads_json(worker.reachable_backends_json, [])))
+    normalized_backend = backend.strip().lower()
+    if normalized_backend in NON_BACKEND_CAPABILITY_KEYS or normalized_backend not in reachable:
         raise HTTPException(
             status_code=409,
             detail={"message": f"Worker {worker_id} cannot run {backend}", "code": "WORKER_BACKEND_UNAVAILABLE"},

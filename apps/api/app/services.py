@@ -112,9 +112,84 @@ def _is_machine_title(value: str) -> bool:
     return re.fullmatch(r"[0-9a-f][0-9a-f_:t.\-]{7,}", normalized) is not None
 
 
+BACKEND_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+NON_BACKEND_CAPABILITY_KEYS = frozenset(
+    {
+        "psmux",
+        "tmux",
+        "file_transfer_v2",
+        "workspace_snapshot_v1",
+        "assistant_inference_v1",
+        "assistant_inference_only_v1",
+        "work_execution_workspace_controls_v1",
+        "work_execution_cancellation_v1",
+        "work_execution_lease_watchdog_v1",
+        "work_execution_preparation_v1",
+        "work_execution_process_containment_v1",
+        "remote_assist_v1",
+        "remote_desktop_v1",
+        "remote_uac_bridge_v1",
+        "runtime_events_v1",
+    }
+)
+BACKEND_LABELS = {
+    "codex": "Codex",
+    "claude": "Claude",
+    "kimi": "Kimi",
+    "opencode": "OpenCode",
+    "agy": "Antigravity",
+    "dsh": "DeepSeek DSH",
+    "grok": "Grok",
+    "gemini": "Gemini",
+    "qwen": "Qwen Code",
+    "pi": "Pi",
+    "workbuddy": "WorkBuddy",
+    "codebuddy": "CodeBuddy",
+    "zai": "Z.AI",
+    "qcode": "QCode",
+    "cursor": "Cursor",
+    "copilot": "Copilot",
+    "goose": "Goose",
+    "aider": "Aider",
+    "droid": "Droid",
+    "crush": "Crush",
+}
+
+
+def reachable_agent_backends(raw_backends: Any) -> list[str]:
+    if not isinstance(raw_backends, list):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_backends:
+        slug = str(item or "").strip().lower()
+        if not slug or slug in NON_BACKEND_CAPABILITY_KEYS or slug in seen:
+            continue
+        if BACKEND_SLUG_RE.fullmatch(slug):
+            seen.add(slug)
+            result.append(slug)
+    return result
+
+
+def _single_backend_label(slug: str) -> str:
+    cleaned = slug.strip()
+    lowered = cleaned.lower()
+    if lowered in BACKEND_LABELS:
+        return BACKEND_LABELS[lowered]
+    return cleaned.replace("-", " ").replace("_", " ").title() or "Agent"
+
+
 def _backend_label(backend: str) -> str:
-    labels = {"codex": "Codex", "claude": "Claude", "kimi": "Kimi"}
-    return labels.get(backend.lower(), backend.strip().title() or "Agent")
+    cleaned = backend.strip()
+    if not cleaned:
+        return "Agent"
+    lowered = cleaned.lower()
+    if lowered in BACKEND_LABELS:
+        return BACKEND_LABELS[lowered]
+    if ":" in cleaned:
+        base, profile = cleaned.split(":", 1)
+        return f"{_single_backend_label(base)} ({_single_backend_label(profile)})"
+    return _single_backend_label(cleaned)
 
 
 def _title_from_runtime_ref(session: AgentSession) -> str:
@@ -151,7 +226,7 @@ def worker_out(worker: Worker) -> dict[str, Any]:
         "connection_mode": worker.connection_mode,
         "transport_state": worker.transport_state,
         "worker_version": worker.worker_version,
-        "reachable_backends": loads_json(worker.reachable_backends_json, []),
+        "reachable_backends": [item for item in loads_json(worker.reachable_backends_json, []) if str(item).strip().lower() not in NON_BACKEND_CAPABILITY_KEYS],
         "workspace_roots": loads_json(worker.workspace_roots_json, []),
         "capabilities": loads_json(worker.capabilities_json, {}),
         "status": worker.status,
@@ -180,6 +255,9 @@ def session_out(session: AgentSession) -> dict[str, Any]:
         "mode": session.mode,
         "runtime_session_ref": session.runtime_session_ref,
         "status": session.status,
+        "session_role": getattr(session, "session_role", None) or "primary",
+        "parent_session_id": getattr(session, "parent_session_id", None),
+        "subagent_role": getattr(session, "subagent_role", None),
         "execution_status": session.execution_status,
         "execution_status_source": session.execution_status_source,
         "execution_status_seq": session.execution_status_seq,
@@ -221,6 +299,9 @@ def session_summary_out(session: AgentSession) -> dict[str, Any]:
         "mode": session.mode,
         "runtime_session_ref": session.runtime_session_ref,
         "status": session.status,
+        "session_role": getattr(session, "session_role", None) or "primary",
+        "parent_session_id": getattr(session, "parent_session_id", None),
+        "subagent_role": getattr(session, "subagent_role", None),
         "execution_status": session.execution_status,
         "execution_status_source": session.execution_status_source,
         "execution_status_seq": session.execution_status_seq,
@@ -1055,9 +1136,26 @@ def _file_job_payload_metadata(payload: Any) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if key in FILE_JOB_METADATA_FIELDS}
 
 
-def job_out(job: Job, *, include_private_payload: bool = False, reader_id: str | None = None) -> dict[str, Any]:
+def job_out(
+    job: Job,
+    *,
+    include_private_payload: bool = False,
+    reader_id: str | None = None,
+    session_role: str | None = None,
+    subagent_role: str | None = None,
+) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
+    effective_session_role = session_role or (
+        str(raw_payload.get("session_role")).strip()
+        if isinstance(raw_payload, dict) and raw_payload.get("session_role")
+        else None
+    )
+    effective_subagent_role = subagent_role or (
+        str(raw_payload.get("subagent_role")).strip()
+        if isinstance(raw_payload, dict) and raw_payload.get("subagent_role")
+        else None
+    )
     hide_file_body = job.kind.startswith("file_") and not include_private_payload and (
         not reader_id or reader_id != job.created_by
     )
@@ -1069,6 +1167,8 @@ def job_out(job: Job, *, include_private_payload: bool = False, reader_id: str |
         "job_id": job.job_id,
         "kind": job.kind,
         "target_session_id": job.target_session_id,
+        "session_role": effective_session_role,
+        "subagent_role": effective_subagent_role,
         "worker_id": job.worker_id,
         "backend": job.backend,
         "workspace_root": job.workspace_root,

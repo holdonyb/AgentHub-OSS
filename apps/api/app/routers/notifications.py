@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, select
 
 from app.core.deps import Actor, DbSession, require_space_user
 from app.core.notifications import notification_out
@@ -11,7 +11,7 @@ from app.core.resource_access import (
     visible_organization_source_ids,
     visible_session_ids,
 )
-from app.models import NotificationRecord, utcnow
+from app.models import AgentPermission, NotificationRecord, utcnow
 from app.schemas import NotificationListOut, NotificationTransitionOut
 
 
@@ -20,7 +20,20 @@ router = APIRouter(tags=["notifications"])
 
 def _visible_notifications_filter(db: DbSession, actor: Actor, *, organization_enabled: bool):
     snapshot = _ListingAccessSnapshot(db, actor, "session.read")
-    conditions = [NotificationRecord.session_id.in_(visible_session_ids(db, actor, _snapshot=snapshot))]
+    visible_sessions = visible_session_ids(db, actor, _snapshot=snapshot)
+    allowed_perm_ids = select(AgentPermission.permission_id).where(
+        AgentPermission.space_id == actor.space_id,
+        AgentPermission.session_id.in_(visible_sessions),
+    )
+    conditions = [
+        and_(
+            NotificationRecord.session_id.in_(visible_sessions),
+            or_(
+                NotificationRecord.source_type != "permission",
+                NotificationRecord.source_id.in_(allowed_perm_ids),
+            ),
+        )
+    ]
     if organization_enabled:
         objectives, responsibilities = visible_organization_source_ids(
             db, actor, organization_enabled=True, _snapshot=snapshot

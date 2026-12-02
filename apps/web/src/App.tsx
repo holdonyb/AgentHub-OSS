@@ -28,6 +28,7 @@ import {
   MoreHorizontal,
   Moon,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -110,6 +111,15 @@ import {
   sanitizeRunnableHtml,
   type MessageRenderKind,
 } from './messageRenderPreview';
+import {
+  backendLabel,
+  CLASSIC_DEFAULT_BACKENDS,
+  filterBackendKeys,
+  NON_BACKEND_CAPABILITY_KEYS,
+  normalizeBackendId,
+  sortBackendIds,
+} from './backends';
+export { backendLabel, NON_BACKEND_CAPABILITY_KEYS } from './backends';
 
 const WorkOsShell = lazy(() => import('./features/work-os/WorkOsShell').then((module) => ({ default: module.WorkOsShell })));
 const OrganizationPanel = lazy(() => import('./features/organization/OrganizationPanel').then((module) => ({ default: module.OrganizationPanel })));
@@ -118,11 +128,13 @@ const SessionHandoff = lazy(() => import('./features/assistant/SessionHandoff').
 const ExternalConnectionsPanel = lazy(() => import('./ExternalConnectionsPanel').then((module) => ({ default: module.ExternalConnectionsPanel })));
 const PrivacySettingsPanel = lazy(() => import('./PrivacySettingsPanel').then((module) => ({ default: module.PrivacySettingsPanel })));
 const RemoteAssistModal = lazy(() => import('./features/remote-assist/RemoteAssistModal').then((module) => ({ default: module.RemoteAssistModal })));
+const OpenAgentModal = lazy(() => import('./features/open-agents/OpenAgentModal').then((module) => ({ default: module.OpenAgentModal })));
 
 type LoadState = 'loading' | 'ready' | 'login' | 'spaces' | 'error';
 type MobilePane = 'sessions' | 'thread' | 'controls' | 'files' | 'workers' | 'me';
 type WorkspaceView = 'explorer' | 'preview';
-type ProviderFilter = 'all' | 'codex' | 'claude' | 'kimi' | 'opencode';
+type ProviderFilter = string;
+type SessionHierarchyFilter = 'primary' | 'all' | 'subagent';
 type InspectorMode = 'overview' | 'controls';
 type SessionArchiveView = 'active' | 'archived';
 type TimelineFilter = 'focus' | 'all' | 'messages' | 'tools' | 'events';
@@ -306,6 +318,7 @@ interface ControlsDraft {
   approval_mode: string;
   permission_mode: string;
   interaction_bridge: string;
+  effort: string;
   agent: string;
   yolo: boolean;
   thinking: string;
@@ -472,9 +485,8 @@ const slashCommandOptions: SlashCommandOption[] = [
   {
     command: '/goal',
     title: '目标模式',
-    description: 'Codex 原生支持；Claude、Kimi、OpenCode 走 AgentHub 兼容目标提示。',
+    description: '原生支持则透传 /goal，其余 CLI 走 AgentHub 兼容目标提示。',
     insertText: '/goal ',
-    backends: ['codex', 'claude', 'kimi', 'opencode'],
     featureKey: 'goal',
   },
   {
@@ -629,6 +641,7 @@ interface SessionLaunchDraft {
   approval_mode: string;
   permission_mode: string;
   interaction_bridge: string;
+  effort: string;
   yolo: boolean;
   thinking: string;
   agent: string;
@@ -729,6 +742,7 @@ const emptyControls: ControlsDraft = {
   approval_mode: '',
   permission_mode: '',
   interaction_bridge: '',
+  effort: '',
   agent: '',
   yolo: false,
   thinking: '',
@@ -763,13 +777,33 @@ const defaultSecretDraft: SecretDraft = {
   description: '',
 };
 
-function providerFilters(locale: LocaleCode): { id: ProviderFilter; label: string }[] {
+function providerFilters(
+  locale: LocaleCode,
+  sessions: AgentSession[] = [],
+  providers: ProviderSnapshot[] = [],
+  workers: Worker[] = [],
+): { id: ProviderFilter; label: string }[] {
+  const discovered = new Set<string>();
+  for (const session of sessions) {
+    const normalized = normalizeBackendId(session.backend);
+    if (normalized && !NON_BACKEND_CAPABILITY_KEYS.has(normalized)) discovered.add(normalized);
+  }
+  for (const provider of providers) {
+    const normalized = normalizeBackendId(provider.backend);
+    if (normalized && !NON_BACKEND_CAPABILITY_KEYS.has(normalized)) discovered.add(normalized);
+  }
+  for (const worker of workers) {
+    for (const backend of filterBackendKeys(worker.reachable_backends)) {
+      discovered.add(backend);
+    }
+  }
+  const orderedIds =
+    discovered.size > 0
+      ? sortBackendIds(discovered)
+      : [...CLASSIC_DEFAULT_BACKENDS];
   return [
     { id: 'all', label: t(locale, 'allProviders') },
-    { id: 'codex', label: 'Codex' },
-    { id: 'claude', label: 'Claude' },
-    { id: 'kimi', label: 'Kimi' },
-    { id: 'opencode', label: 'OpenCode' },
+    ...orderedIds.map((id) => ({ id, label: backendLabel(id, providers) })),
   ];
 }
 
@@ -870,7 +904,8 @@ const fullAccessControls = {
 };
 
 function isClaudeBackendName(value: string | null | undefined) {
-  return (value ?? '').trim().toLowerCase() === 'claude';
+  const normalized = normalizeBackendId(value);
+  return normalized === 'claude' || normalized.startsWith('claude:');
 }
 
 const maxReplyAttachments = 5;
@@ -898,7 +933,7 @@ const defaultWorkerInstallDraft: WorkerInstallDraft = {
 
 function emptyLaunchDraft(worker?: Worker, session?: AgentSession): SessionLaunchDraft {
   const controls = session ? controlsFromSession(session) : emptyControls;
-  const backend = session?.backend ?? worker?.reachable_backends.find((item) => ['codex', 'claude', 'kimi', 'opencode'].includes(item.toLowerCase())) ?? 'codex';
+  const backend = session?.backend ?? workerBackendOptions(worker)[0] ?? 'codex';
   const workspace = session?.workspace_root ?? worker?.workspace_roots[0] ?? '';
   return {
     worker_id: session?.worker_id ?? worker?.worker_id ?? '',
@@ -912,6 +947,7 @@ function emptyLaunchDraft(worker?: Worker, session?: AgentSession): SessionLaunc
     approval_mode: isClaudeBackendName(backend) ? '' : controls.approval_mode,
     permission_mode: controls.permission_mode,
     interaction_bridge: controls.interaction_bridge,
+    effort: controls.effort,
     yolo: controls.yolo,
     thinking: controls.thinking,
     agent: controls.agent,
@@ -1037,6 +1073,7 @@ function controlsFromLaunchDraft(draft: SessionLaunchDraft) {
   if (!isClaude && draft.approval_mode) controls.approval_mode = draft.approval_mode;
   if (draft.permission_mode) controls.permission_mode = draft.permission_mode;
   if (draft.interaction_bridge) controls.interaction_bridge = draft.interaction_bridge;
+  if (draft.effort) controls.effort = draft.effort;
   if (draft.agent.trim()) controls.agent = draft.agent.trim();
   if (draft.yolo) controls.yolo = true;
   if (draft.thinking) controls.thinking = draft.thinking === 'true';
@@ -1050,9 +1087,25 @@ function splitSecretRefs(value: string) {
     .filter(Boolean);
 }
 
-function workerBackendOptions(worker: Worker | undefined) {
-  const values = worker?.reachable_backends ?? ['codex', 'claude', 'kimi', 'opencode'];
-  return values.filter((backend) => ['codex', 'claude', 'kimi', 'opencode'].includes(backend.toLowerCase()));
+function workerBackendOptions(worker: Worker | undefined, providers?: ProviderSnapshot[]) {
+  const openConnectors = providers
+    ? filterBackendKeys(
+        providers
+          .filter((item) => Boolean(item.features?.open_connector))
+          .map((item) => item.backend),
+      )
+    : [];
+  if (!worker) return sortBackendIds([...CLASSIC_DEFAULT_BACKENDS, ...openConnectors]);
+  const fromWorker = filterBackendKeys(worker.reachable_backends);
+  const fromProviders = providers
+    ? filterBackendKeys(
+        providers
+          .filter((item) => item.worker_id === worker.worker_id || Boolean(item.features?.open_connector))
+          .map((item) => item.backend),
+      )
+    : [];
+  const merged = sortBackendIds([...fromWorker, ...fromProviders]);
+  return merged.length > 0 ? merged : [...CLASSIC_DEFAULT_BACKENDS];
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer) {
@@ -1154,12 +1207,9 @@ function cancellableSessionInputJob(jobs: Job[]) {
 
 function workerSupportsBackend(worker: Worker | undefined, session: AgentSession | null) {
   if (!worker || !session) return true;
-  return worker.reachable_backends.some((backend) => backend.toLowerCase() === session.backend.toLowerCase());
-}
-
-function backendLabel(value: string) {
-  const labels: Record<string, string> = { codex: 'Codex', claude: 'Claude', kimi: 'Kimi', opencode: 'OpenCode' };
-  return labels[value.toLowerCase()] ?? value;
+  const sessionBackend = normalizeBackendId(session.backend);
+  if (sessionBackend.startsWith('open:')) return true;
+  return filterBackendKeys(worker.reachable_backends).some((backend) => backend === sessionBackend);
 }
 
 export function stripPlainTitleMarkdown(value: string) {
@@ -1189,15 +1239,16 @@ function controlsFromSession(session?: AgentSession): ControlsDraft {
   const secretRefs = Array.isArray(controls.secret_refs)
     ? controls.secret_refs.map((item) => String(item)).filter(Boolean).join('\n')
     : '';
-  const backend = session.backend.toLowerCase();
+  const isClaude = isClaudeBackendName(session.backend);
   const approval = valueFromControls(controls, 'approval_mode');
-  const permission = valueFromControls(controls, 'permission_mode') || (backend === 'claude' && approval === 'never' ? 'bypassPermissions' : '');
+  const permission = valueFromControls(controls, 'permission_mode') || (isClaude && approval === 'never' ? 'bypassPermissions' : '');
   return {
     model: valueFromControls(controls, 'model'),
     sandbox_mode: valueFromControls(controls, 'sandbox_mode'),
-    approval_mode: backend === 'claude' ? '' : approval,
+    approval_mode: isClaude ? '' : approval,
     permission_mode: permission,
     interaction_bridge: valueFromControls(controls, 'interaction_bridge'),
+    effort: valueFromControls(controls, 'effort'),
     agent: valueFromControls(controls, 'agent'),
     yolo: controls.yolo === true,
     thinking: typeof thinking === 'boolean' ? String(thinking) : '',
@@ -1305,6 +1356,47 @@ function modeOptions(provider: ProviderSnapshot | undefined, kind: string, fallb
     .filter((mode) => mode.kind === kind)
     .map((mode) => String(mode.id));
   return fromProvider.length > 0 ? fromProvider : fallback;
+}
+
+function providerHasModeKind(provider: ProviderSnapshot | undefined, kind: string) {
+  return Boolean((provider?.modes ?? []).some((mode) => mode.kind === kind));
+}
+
+function providerSupportsEffort(provider: ProviderSnapshot | undefined) {
+  return providerHasModeKind(provider, 'effort') || provider?.features?.effort === true;
+}
+
+function providerControlCapabilities(backend: string | null | undefined, provider: ProviderSnapshot | undefined) {
+  const normalized = normalizeBackendId(backend);
+  const isLegacy = !provider || normalized === 'codex' || isClaudeBackendName(normalized);
+  if (isLegacy) {
+    return {
+      model: true,
+      sandbox_mode: true,
+      approval_mode: !isClaudeBackendName(normalized),
+      permission_mode: true,
+      interaction_bridge: true,
+      effort: providerSupportsEffort(provider),
+      agent: true,
+      thinking: true,
+      yolo: true,
+    };
+  }
+  return {
+    model: (provider.models?.length ?? 0) > 0 || provider.features?.model !== false,
+    sandbox_mode: providerHasModeKind(provider, 'sandbox_mode') || provider.features?.sandbox_mode === true,
+    approval_mode:
+      !isClaudeBackendName(normalized) &&
+      (providerHasModeKind(provider, 'approval_mode') || provider.features?.approval_mode === true),
+    permission_mode: providerHasModeKind(provider, 'permission_mode') || provider.features?.permission_mode === true,
+    interaction_bridge:
+      providerHasModeKind(provider, 'interaction_bridge') ||
+      provider.features?.interaction_bridge_selectable === true,
+    effort: providerSupportsEffort(provider),
+    agent: providerHasModeKind(provider, 'agent') || provider.features?.agent === true,
+    thinking: providerHasModeKind(provider, 'thinking') || provider.features?.thinking === true,
+    yolo: providerHasModeKind(provider, 'yolo') || provider.features?.yolo === true,
+  };
 }
 
 function slashQuery(value: string) {
@@ -1540,8 +1632,9 @@ function sandboxSummary(session?: AgentSession | null, locale: LocaleCode = 'zh-
   return `${sandbox} / ${approval}`;
 }
 
-function quoteCliArg(value: string) {
-  return `"${value.replace(/"/g, '\\"')}"`;
+export function quoteCliArg(value: string) {
+  const sanitized = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  return `'${sanitized.replace(/'/g, `'\\''`)}'`;
 }
 
 function sessionRuntimeSource(session: AgentSession) {
@@ -1557,24 +1650,49 @@ function isVirtualResumeOnlySession(session: AgentSession) {
 
 function localResumeCommand(session: AgentSession) {
   if (isVirtualResumeOnlySession(session)) return '';
-  const backend = session.backend.toLowerCase();
+  const backend = normalizeBackendId(session.backend);
+  const baseBackend = backend.split(':', 1)[0];
   const sessionId = quoteCliArg(session.session_id);
   const workspace = session.workspace_root?.trim() ? ` -C ${quoteCliArg(session.workspace_root.trim())}` : '';
-  if (backend === 'codex') {
+  if (baseBackend === 'codex') {
     return `codex resume --all --include-non-interactive${workspace} ${sessionId}`;
   }
-  if (backend === 'claude') {
+  if (baseBackend === 'claude') {
     return `claude --resume ${sessionId}`;
   }
-  if (backend === 'kimi') {
+  if (baseBackend === 'agy') {
+    return `agy -r ${sessionId}`;
+  }
+  if (baseBackend === 'grok') {
+    return `grok -r ${sessionId}`;
+  }
+  if (baseBackend === 'gemini') {
+    return `gemini -r ${sessionId}`;
+  }
+  if (baseBackend === 'qwen') {
+    return `qwen -r ${sessionId}`;
+  }
+  if (baseBackend === 'pi') {
+    return `pi --session ${sessionId}`;
+  }
+  if (baseBackend === 'codebuddy') {
+    return `codebuddy --resume ${sessionId}`;
+  }
+  if (baseBackend === 'dsh') {
+    return 'dsh web';
+  }
+  if (baseBackend === 'kimi') {
     const workDir = session.workspace_root?.trim() ? ` --work-dir ${quoteCliArg(session.workspace_root.trim())}` : '';
     return `kimi${workDir} -S ${sessionId}`;
   }
-  if (backend === 'opencode') {
+  if (baseBackend === 'opencode') {
     const workDir = session.workspace_root?.trim() ? ` ${quoteCliArg(session.workspace_root.trim())}` : '';
     return `opencode --session ${sessionId}${workDir}`;
   }
-  return `${backend} resume ${sessionId}`;
+  if (baseBackend === 'open') {
+    return '';
+  }
+  return `${baseBackend} resume ${sessionId}`;
 }
 
 function localResumeHint(session: AgentSession) {
@@ -2991,7 +3109,7 @@ function jobResultSummary(text?: string | null) {
   if (/^executed:\s+codex\b/i.test(value) || value.includes('等待 transcript 同步')) {
     return '已送达 Codex，等待 transcript 同步';
   }
-  if (/^executed:\s+(claude|kimi)\b/i.test(value)) {
+  if (/^executed:\s+[a-z0-9._:-]+\b/i.test(value)) {
     return '已送达后端 CLI，等待同步';
   }
   return value;
@@ -3433,6 +3551,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [user, setUser] = useState<User | null>(null);
   const [activeSpace, setActiveSpace] = useState<SpaceSummary | null>(null);
   const [externalConnectionsOpen, setExternalConnectionsOpen] = useState(false);
+  const [openAgentModalOpen, setOpenAgentModalOpen] = useState(false);
   const [privacySettingsOpen, setPrivacySettingsOpen] = useState(false);
   const [organizationOpen, setOrganizationOpen] = useState(false);
   const [assistantWorkRequest, setAssistantWorkRequest] = useState<AssistantWorkScope | null>(null);
@@ -3501,6 +3620,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [notice, setNotice] = useState('');
   const [query, setQuery] = useState('');
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
+  const [sessionHierarchyFilter, setSessionHierarchyFilter] = useState<SessionHierarchyFilter>('primary');
+  const [subagentTopologyOpen, setSubagentTopologyOpen] = useState(true);
+  const [subagentOverrideUnlocked, setSubagentOverrideUnlocked] = useState(false);
   const [sessionFiltersOpen, setSessionFiltersOpen] = useState(false);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>('overview');
   const [sessionArchiveView, setSessionArchiveView] = useState<SessionArchiveView>('active');
@@ -3660,26 +3782,53 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     workerRuntime: pickLocale(locale, 'Worker 默认参数', 'Worker Runtime Defaults'),
   };
 
+  const subagentsByParentId = useMemo(() => {
+    const grouped = new Map<string, AgentSession[]>();
+    for (const session of sessions) {
+      if (session.session_role === 'subagent' && session.parent_session_id) {
+        const current = grouped.get(session.parent_session_id);
+        if (current) current.push(session);
+        else grouped.set(session.parent_session_id, [session]);
+      }
+    }
+    for (const children of grouped.values()) {
+      children.sort((left, right) => sessionTimestamp(right) - sessionTimestamp(left));
+    }
+    return grouped;
+  }, [sessions]);
+
   const filteredSessions = useMemo(() => {
     const needle = query.trim().toLowerCase();
+    const matchesNeedle = (candidate: AgentSession) =>
+      [
+        sessionTitle(candidate),
+        candidate.activity_summary,
+        candidate.project_name,
+        candidate.backend,
+        candidate.worker_id,
+        candidate.last_message,
+        candidate.subagent_role ?? '',
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(needle);
+
     return sessions
       .filter((session) => {
-        if (providerFilter !== 'all' && session.backend.toLowerCase() !== providerFilter) return false;
+        const role = session.session_role ?? 'primary';
+        if (sessionHierarchyFilter === 'primary' && role === 'subagent') return false;
+        if (sessionHierarchyFilter === 'subagent' && role !== 'subagent') return false;
+        if (providerFilter !== 'all' && normalizeBackendId(session.backend) !== providerFilter) return false;
         if (!needle) return true;
-        return [
-          sessionTitle(session),
-          session.activity_summary,
-          session.project_name,
-          session.backend,
-          session.worker_id,
-          session.last_message,
-        ]
-          .join(' ')
-          .toLowerCase()
-          .includes(needle);
+        if (matchesNeedle(session)) return true;
+        if (sessionHierarchyFilter === 'primary') {
+          const children = subagentsByParentId.get(session.session_id) ?? [];
+          return children.some(matchesNeedle);
+        }
+        return false;
       })
       .sort((left, right) => sessionTimestamp(right) - sessionTimestamp(left));
-  }, [providerFilter, query, sessions]);
+  }, [providerFilter, query, sessionHierarchyFilter, sessions, subagentsByParentId]);
 
   useEffect(() => {
     sessionsRef.current = sessions;
@@ -3756,13 +3905,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     setIsWorkerRuntimeDirty(true);
     setWorkerRuntimeDraft((current) => (typeof updater === 'function' ? updater(current) : updater));
   }
+  useEffect(() => {
+    setSubagentOverrideUnlocked(false);
+  }, [selectedId, selectedSession?.session_id]);
+
   const selectedProvider = useMemo(
     () =>
       selectedSession
         ? providers.find(
             (provider) =>
-              provider.worker_id === selectedSession.worker_id && provider.backend === selectedSession.backend,
-          ) ?? providers.find((provider) => provider.backend === selectedSession.backend)
+              provider.worker_id === selectedSession.worker_id &&
+              normalizeBackendId(provider.backend) === normalizeBackendId(selectedSession.backend),
+          ) ?? providers.find((provider) => normalizeBackendId(provider.backend) === normalizeBackendId(selectedSession.backend))
         : undefined,
     [providers, selectedSession],
   );
@@ -3791,17 +3945,42 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     : undefined;
   const launchWorker = workers.find((worker) => worker.worker_id === launchDraft.worker_id) ?? workers[0];
   const launchProvider =
-    providers.find((provider) => provider.worker_id === launchDraft.worker_id && provider.backend === launchDraft.backend) ??
-    providers.find((provider) => provider.backend === launchDraft.backend);
+    providers.find(
+      (provider) =>
+        provider.worker_id === launchDraft.worker_id &&
+        normalizeBackendId(provider.backend) === normalizeBackendId(launchDraft.backend),
+    ) ?? providers.find((provider) => normalizeBackendId(provider.backend) === normalizeBackendId(launchDraft.backend));
   const taskDraftWorker = workers.find((worker) => worker.worker_id === taskDraft.target_worker_id) ?? workers[0];
-  const taskBackendOptions = taskDraftWorker?.reachable_backends ?? [];
+  const taskBackendOptions = filterBackendKeys(taskDraftWorker?.reachable_backends);
   const taskWorkspaceOptions = taskDraftWorker?.workspace_roots ?? [];
-  const replyBlockedReason =
-    selectedSession && !workerSupportsBackend(selectedWorker, selectedSession)
-      ? `当前 worker 不支持 ${backendLabel(selectedSession.backend)}`
+  const selectedChildSubagents = useMemo(
+    () => (selectedSession ? subagentsByParentId.get(selectedSession.session_id) ?? [] : []),
+    [selectedSession, subagentsByParentId],
+  );
+  const isSubagentSession = selectedSession?.session_role === 'subagent';
+  const isSubagentLocked = Boolean(isSubagentSession && !subagentOverrideUnlocked);
+  const isReadOnlyOpenIngest = Boolean(
+    selectedSession &&
+      selectedSession.mode === 'open_ingest' &&
+      !selectedSession.worker_id?.trim() &&
+      !providers.some(
+        (p) =>
+          Boolean((p.features as Record<string, unknown> | undefined)?.open_connector) &&
+          normalizeBackendId(p.backend) === normalizeBackendId(selectedSession.backend),
+      ),
+  );
+  const replyBlockedReason = isReadOnlyOpenIngest
+    ? pickLocale(
+        locale,
+        '该会话由外部智能体主动推送（只读展示）',
+        'Read-only session pushed via Open Ingest API',
+        '該會話由外部智慧體主動推送（唯讀展示）',
+      )
+    : selectedSession && !workerSupportsBackend(selectedWorker, selectedSession)
+      ? `当前 worker 不支持 ${backendLabel(selectedSession.backend, providers)}`
       : '';
   const canReply = Boolean(selectedSession && canOperate(user) && !replyBlockedReason);
-  const canSendReply = canReply && !isTranscribing && !isPreparingAttachment;
+  const canSendReply = canReply && !isSubagentLocked && !isTranscribing && !isPreparingAttachment;
   const visibleSlashCommands = useMemo(
     () => (canReply && replyAttachments.length === 0 ? availableSlashCommands(reply, selectedSession, selectedProvider) : []),
     [canReply, reply, replyAttachments.length, selectedProvider, selectedSession],
@@ -4335,7 +4514,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       selectedIdRef.current === sessionId && (transcriptPinnedToBottomRef.current || transcriptNearBottom());
     timelineLoadingRef.current.add(sessionId);
     try {
-      const payload = await apiGet<TimelinePayload>(`/api/sessions/${sessionId}/timeline`);
+      const payload = await apiGet<TimelinePayload>(`/api/sessions/${encodeURIComponent(sessionId)}/timeline`);
       const merged = mergeServerTimeline(sessionId, timelineBySessionRef.current[sessionId] ?? [], payload.items);
       if (keepPinnedToBottom) {
         shouldScrollTranscriptToBottomRef.current = true;
@@ -4548,7 +4727,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       const params = new URLSearchParams();
       if (cursor) params.set('cursor', cursor);
       if (afterSeq > 0) params.set('after_seq', String(afterSeq));
-      const pagePayload = await apiGet<SessionSyncPayload>(`/api/sync/session/${sessionId}?${params.toString()}`);
+      const pagePayload = await apiGet<SessionSyncPayload>(`/api/sync/session/${encodeURIComponent(sessionId)}?${params.toString()}`);
       payload = pagePayload;
       items = [...items, ...pagePayload.items];
       jobs = pagePayload.jobs;
@@ -4740,13 +4919,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     const activeSelectedExists = activeSelectedId
       ? sessionPayload.items.some((session) => session.session_id === activeSelectedId)
       : false;
-    const nextSelectedId = activeSelectedExists ? activeSelectedId : sessionPayload.items[0]?.session_id ?? null;
+    const defaultPrimarySessionId =
+      sessionPayload.items.find((session) => (session.session_role ?? 'primary') !== 'subagent')?.session_id ??
+      sessionPayload.items[0]?.session_id ??
+      null;
+    const nextSelectedId = activeSelectedExists ? activeSelectedId : defaultPrimarySessionId;
     const keepPinnedToBottom =
       Boolean(nextSelectedId) &&
       nextSelectedId === selectedIdRef.current &&
       (transcriptPinnedToBottomRef.current || transcriptNearBottom());
     const timelinePayload = nextSelectedId
-      ? await apiGet<TimelinePayload>(`/api/sessions/${nextSelectedId}/timeline`)
+      ? await apiGet<TimelinePayload>(`/api/sessions/${encodeURIComponent(nextSelectedId)}/timeline`)
       : { items: [] };
     setSessions(sessionPayload.items);
     setWorkers(workerPayload.items);
@@ -4758,7 +4941,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (notificationPayload === null) {
       alertNewPendingPermissions(permissionPayload.items);
       if (archiveView === 'active') {
-        alertNewNeedsReplySessions(sessionPayload.items, permissionPayload.items);
+        alertNewNeedsReplySessions(
+          sessionPayload.items.filter((session) => (session.session_role ?? 'primary') !== 'subagent'),
+          permissionPayload.items,
+        );
       }
     }
     inboxCursorRef.current[archiveView] = inboxCursorForSessions(sessionPayload.items);
@@ -5606,8 +5792,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   function providerBackendFromSlashArgument(argument: string) {
     const backend = argument.trim().toLowerCase();
     if (!backend) return selectedSession?.backend ?? '';
-    if (['codex', 'claude', 'kimi', 'opencode'].includes(backend)) return backend;
-    setNotice('用法：/login、/logout，或指定 /login codex、/logout claude、/login kimi、/login opencode');
+    if (/^[a-z0-9][a-z0-9._:-]{0,63}$/i.test(backend) && !NON_BACKEND_CAPABILITY_KEYS.has(backend)) {
+      return backend;
+    }
+    setNotice('用法：/login、/logout，或指定 /login <backend>（如 codex、claude、agy、grok、gemini、kimi、opencode）');
     return '';
   }
 
@@ -5879,6 +6067,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   function openSession(sessionId: string, pane: MobilePane = 'thread') {
+    if (sessionId !== selectedIdRef.current) {
+      setSubagentOverrideUnlocked(false);
+    }
     shouldScrollTranscriptToBottomRef.current = true;
     preserveTranscriptScrollRef.current = null;
     setIsTranscriptScrolled(false);
@@ -5948,7 +6139,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     setNotice('');
     try {
       const payload = await apiGet<TimelinePayload>(
-        `/api/sessions/${selectedSession.session_id}/timeline?${cursor}&limit=100`,
+        `/api/sessions/${encodeURIComponent(selectedSession.session_id)}/timeline?${cursor}&limit=100`,
       );
       setTimelineBySession((current) => ({
         ...current,
@@ -6677,9 +6868,23 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setNotice(replyBlockedReason);
       return;
     }
+    if (selectedSession.session_role === 'subagent' && !subagentOverrideUnlocked) {
+      setNotice(
+        pickLocale(
+          locale,
+          '当前为只读观察子代理模式；如需直接发送指令请点击上方「直接介入子代理」或返回主会话统筹',
+          'Observing subagent in read-only mode. Click "Intervene in Subagent" above to send instructions directly, or return to the primary session.',
+          '目前為唯讀觀察子代理模式；如需直接傳送指令請點擊上方「直接介入子代理」或返回主會話統籌',
+        ),
+      );
+      return;
+    }
     const rawPrompt = currentReplyValue.trim();
     const inputPayload: Record<string, unknown> =
       replyMode === 'plan' ? { prompt: rawPrompt, reply_mode: 'plan' } : { prompt: rawPrompt };
+    if (selectedSession.session_role === 'subagent' && subagentOverrideUnlocked) {
+      inputPayload.allow_subagent_override = true;
+    }
     if (currentAttachments.length > 0) inputPayload.attachments = currentAttachments.map(replyAttachmentPayload);
     const imageCount = currentAttachments.filter((attachment) => attachment.content_type.startsWith('image/')).length;
     const attachmentSummary =
@@ -6724,7 +6929,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     let response: { job: Job };
     try {
       response = await apiPost<{ job: Job }>(
-        `/api/sessions/${selectedSession.session_id}/input`,
+        `/api/sessions/${encodeURIComponent(selectedSession.session_id)}/input`,
         inputPayload,
         csrfToken,
       );
@@ -6748,11 +6953,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     replaceOptimisticUserMessage(optimisticItem, confirmedOptimisticItem);
     rememberOptimisticUserMessage(confirmedOptimisticItem);
     const queuedNotice =
-      selectedSession.status === 'running' || selectedSession.status === 'queued'
-        ? '已排队，当前作业结束后自动执行'
-        : '已入队，worker 会自动执行';
+      response.job.status === 'succeeded'
+        ? pickLocale(locale, '已收到开放连接器回复', 'Received Open Agent connector reply', '已收到開放連線器回覆')
+        : selectedSession.status === 'running' || selectedSession.status === 'queued'
+          ? '已排队，当前作业结束后自动执行'
+          : '已入队，worker 会自动执行';
     setNotice(queuedNotice);
     try {
+      if (response.job.status === 'succeeded') {
+        await loadTimelineForSession(selectedSession.session_id, { force: true });
+      }
       await loadData();
     } catch {
       setNotice(`${queuedNotice}；刷新失败，稍后自动同步`);
@@ -7211,6 +7421,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (!isClaude && controlsDraft.approval_mode) payload.approval_mode = controlsDraft.approval_mode;
     if (controlsDraft.permission_mode) payload.permission_mode = controlsDraft.permission_mode;
     if (controlsDraft.interaction_bridge) payload.interaction_bridge = controlsDraft.interaction_bridge;
+    if (controlsDraft.effort) payload.effort = controlsDraft.effort;
     if (controlsDraft.agent.trim()) payload.agent = controlsDraft.agent.trim();
     if (controlsDraft.yolo) payload.yolo = true;
     if (controlsDraft.thinking) payload.thinking = controlsDraft.thinking === 'true';
@@ -7505,6 +7716,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         onOpenWork={(taskHeadId) => { setAssistantWorkTarget(taskHeadId); setAppMode('workbench'); }}
       /></Suspense> : null}
       {externalConnectionsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开外部连接…', 'Opening external connections…')}</p>}><ExternalConnectionsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setExternalConnectionsOpen(false)} /></Suspense> : null}
+      {openAgentModalOpen && user ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开开放 Agent 接入…', 'Opening Open Agent Connectors…', '正在開啟開放 Agent 接入…')}</p>}><OpenAgentModal spaceId={activeSpace?.space_id ?? ''} canManage={['admin', 'owner'].includes(activeSpace?.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setOpenAgentModalOpen(false)} onConnectorsChanged={() => { void loadData(); }} /></Suspense> : null}
       {privacySettingsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开隐私设置…', 'Opening privacy settings…')}</p>}><PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
         setSessions((current) => current.filter((item) => item.session_id !== sessionId));
         setSelectedId(null); selectedIdRef.current = null; setReply('');
@@ -7647,6 +7859,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setExternalConnectionsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Shield size={19} /><span><strong>{pickLocale(locale, '外部连接', 'External connections', '外部連線')}</strong><small>{pickLocale(locale, '管理应用与项目授权', 'Manage applications and project consent', '管理應用與項目授權')}</small></span>
                 </button>
+                <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setOpenAgentModalOpen(true); setMobileModeMenuOpen(false); }}>
+                  <Plug size={19} /><span><strong>{pickLocale(locale, '开放 Agent 接入', 'Open Agent Connectors', '開放 Agent 接入')}</strong><small>{pickLocale(locale, '接入 HTTP 网关、CLI 插件与推送流', 'Connect HTTP gateways, CLI adapters & ingest stream', '接入 HTTP 閘道、CLI 外掛與推送流')}</small></span>
+                </button>
                 <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => { setPrivacySettingsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Lock size={19} /><span><strong>{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}</strong><small>{pickLocale(locale, '会话历史使用与服务器内容', 'Session history use and server content', '會話歷史使用與伺服器內容')}</small></span>
                 </button>
@@ -7738,6 +7953,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           >
             <Bell size={17} />
             {unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount}</span>}
+          </button>
+          <button className="icon-button" type="button" disabled={workOsBusy || !user} onClick={() => setOpenAgentModalOpen(true)}>
+            <Plug size={17} />{pickLocale(locale, '开放 Agent 接入', 'Open Agents', '開放 Agent 接入')}
           </button>
           <button className="icon-button" type="button" disabled={workOsBusy || !user?.id || !activeSpace} onClick={() => setExternalConnectionsOpen(true)}>
             <Shield size={17} />{pickLocale(locale, '外部连接', 'External connections', '外部連線')}
@@ -7904,8 +8122,25 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             className={`session-filter-drawer ${sessionFiltersOpen ? 'is-open' : ''}`}
             data-open={sessionFiltersOpen}
           >
+            <div className="session-hierarchy-filter" role="group" aria-label={pickLocale(locale, '会话层级筛选', 'Session hierarchy', '會話層級篩選')}>
+              {([
+                ['primary', pickLocale(locale, '主会话', 'Primary', '主會話')],
+                ['all', pickLocale(locale, '含子代理', 'Include Subagents', '含子代理')],
+                ['subagent', pickLocale(locale, '仅子代理', 'Subagents Only', '僅子代理')],
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={sessionHierarchyFilter === id ? 'selected' : ''}
+                  aria-pressed={sessionHierarchyFilter === id}
+                  onClick={() => setSessionHierarchyFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <div className="provider-filter" aria-label={pickLocale(locale, 'Provider 筛选', 'Provider filters')}>
-              {providerFilters(locale).map((filter) => (
+              {providerFilters(locale, sessions, providers, workers).map((filter) => (
                 <button
                   key={filter.id}
                   type="button"
@@ -7998,8 +8233,31 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                     <span className="session-row-meta">
                       <span className="backend-mark">
                         <TerminalSquare size={14} />
-                        {backendLabel(session.backend)}
+                        {backendLabel(session.backend, providers)}
                       </span>
+                      {session.session_role === 'subagent' ? (
+                        <span className="subagent-role-chip">
+                          ↳ {pickLocale(locale, '子代理', 'Subagent', '子代理')}
+                          {session.subagent_role ? ` · ${session.subagent_role}` : ''}
+                        </span>
+                      ) : null}
+                      {(subagentsByParentId.get(session.session_id)?.length ?? 0) > 0 ? (() => {
+                        const children = subagentsByParentId.get(session.session_id) ?? [];
+                        const runningCount = children.filter((child) => child.status === 'running').length;
+                        return (
+                          <span
+                            className="subagent-count-pill"
+                            onClick={() => setSubagentTopologyOpen(true)}
+                          >
+                            {pickLocale(
+                              locale,
+                              `↳ ${children.length} 个子代理${runningCount > 0 ? ` · ${runningCount} 运行中` : ''}`,
+                              `↳ ${children.length} subagent${children.length > 1 ? 's' : ''}${runningCount > 0 ? ` · ${runningCount} running` : ''}`,
+                              `↳ ${children.length} 個子代理${runningCount > 0 ? ` · ${runningCount} 執行中` : ''}`,
+                            )}
+                          </span>
+                        );
+                      })() : null}
                       <span>{session.project_name} / {session.namespace}</span>
                       <small>{formatRelative(session.last_activity_at, locale) || formatWhen(session.last_activity_at)}</small>
                     </span>
@@ -8036,7 +8294,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             <>
               <div className="thread-head">
                 <div>
-                  <p>{backendLabel(selectedSession.backend)} · {selectedSession.namespace}</p>
+                  <p>{backendLabel(selectedSession.backend, providers)} · {selectedSession.namespace}</p>
                   <h2>{sessionTitle(selectedSession)}</h2>
                   <small>{agentOpsTaskSummary(selectedSession)}</small>
                   <button
@@ -8049,7 +8307,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                     <span className={`state-pill ${statusClass(selectedSession.status)}`}>
                       {statusLabel(selectedSession.status, locale)}
                     </span>
-                    <span>{backendLabel(selectedSession.backend)}</span>
+                    <span>{backendLabel(selectedSession.backend, providers)}</span>
                     <span>{selectedSession.worker_id}</span>
                     <span>{sandboxSummary(selectedSession, locale)}</span>
                     <span>{formatWhen(selectedSession.last_activity_at) || selectedSession.project_name}</span>
@@ -8181,6 +8439,107 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                   </div>
                 </div>
               </div>
+
+              {!isSubagentSession && selectedChildSubagents.length > 0 ? (
+                <section
+                  className="subagent-topology-strip"
+                  aria-label={pickLocale(locale, '子代理协同', 'Subagent collaboration', '子代理協同')}
+                >
+                  <button
+                    type="button"
+                    className="subagent-topology-toggle"
+                    aria-expanded={subagentTopologyOpen}
+                    onClick={() => setSubagentTopologyOpen((open) => !open)}
+                  >
+                    <GitFork size={14} aria-hidden="true" />
+                    <strong>
+                      {pickLocale(
+                        locale,
+                        `子代理协同 (${selectedChildSubagents.length})`,
+                        `Subagent Collaboration (${selectedChildSubagents.length})`,
+                        `子代理協同 (${selectedChildSubagents.length})`,
+                      )}
+                    </strong>
+                    <ChevronDown
+                      size={14}
+                      className={subagentTopologyOpen ? 'is-open' : ''}
+                      aria-hidden="true"
+                    />
+                  </button>
+                  {subagentTopologyOpen ? (
+                    <div className="subagent-topology-list">
+                      {selectedChildSubagents.map((child) => (
+                        <button
+                          key={child.session_id}
+                          type="button"
+                          className="subagent-topology-chip"
+                          onClick={() => openSession(child.session_id, 'thread')}
+                        >
+                          <span className={`status-dot ${statusClass(child.status)}`} />
+                          <span className="subagent-chip-role">[{child.subagent_role || 'subagent'}]</span>
+                          <span className="subagent-chip-title">{sessionTitle(child)}</span>
+                          <small>· {statusLabel(child.status, locale)}</small>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+
+              {isSubagentSession ? (
+                <section
+                  className="subagent-authority-banner"
+                  aria-label={pickLocale(locale, '子代理权限提示', 'Subagent authority notice', '子代理權限提示')}
+                >
+                  <div className="subagent-authority-copy">
+                    <div className="subagent-authority-badges">
+                      <span className="subagent-authority-pill">
+                        <Shield size={13} aria-hidden="true" />
+                        {pickLocale(locale, '子代理 · 受限权限', 'Subagent · Restricted Authority', '子代理 · 受限權限')}
+                      </span>
+                      <span className="subagent-authority-role">
+                        {selectedSession.subagent_role || 'subagent'}
+                      </span>
+                    </div>
+                    <p>
+                      {pickLocale(
+                        locale,
+                        '该子代理归属于主会话，工作区、沙箱与密钥权限受主会话严格约束，不会独立推送打扰通知。',
+                        'This subagent belongs to a primary session. Its workspace, sandbox, and secret permissions are strictly bounded by the primary session, and it never pushes independent notifications.',
+                        '該子代理歸屬於主會話，工作區、沙箱與金鑰權限受主會話嚴格約束，不會獨立推送打擾通知。',
+                      )}
+                    </p>
+                  </div>
+                  <div className="subagent-authority-actions">
+                    {selectedSession.parent_session_id ? (
+                      <button
+                        type="button"
+                        className="subagent-primary-btn"
+                        onClick={() => {
+                          if (selectedSession.parent_session_id) {
+                            openSession(selectedSession.parent_session_id, 'thread');
+                          }
+                        }}
+                      >
+                        <ArrowLeft size={14} aria-hidden="true" />
+                        {pickLocale(locale, '返回主会话', 'Back to Primary Session', '返回主會話')}
+                      </button>
+                    ) : null}
+                    {canOperate(user) ? (
+                      <button
+                        type="button"
+                        className={`subagent-override-btn ${subagentOverrideUnlocked ? 'is-unlocked' : ''}`}
+                        aria-pressed={subagentOverrideUnlocked}
+                        onClick={() => setSubagentOverrideUnlocked((unlocked) => !unlocked)}
+                      >
+                        {subagentOverrideUnlocked
+                          ? pickLocale(locale, '收起直接介入', 'Lock Direct Intervention', '收起直接介入')
+                          : pickLocale(locale, '直接介入子代理', 'Intervene in Subagent', '直接介入子代理')}
+                      </button>
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
 
               <section className="message-block" aria-label="Transcript" ref={transcriptRef} onScroll={handleTranscriptScroll}>
                 {selectedPermissions.length > 0 && (
@@ -8337,6 +8696,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                   </button>
                   <span className="reply-mode-hint">{replyModeHint(replyMode, selectedSession, selectedProvider, locale)}</span>
                 </div>
+                {isSubagentLocked ? (
+                  <p className="subagent-composer-hint" role="status">
+                    {pickLocale(
+                      locale,
+                      '当前为只读观察子代理模式；如需直接发送指令请点击上方「直接介入子代理」或返回主会话统筹',
+                      'Observing subagent in read-only mode. Click "Intervene in Subagent" above to send instructions directly, or return to the primary session.',
+                      '目前為唯讀觀察子代理模式；如需直接傳送指令請點擊上方「直接介入子代理」或返回主會話統籌',
+                    )}
+                  </p>
+                ) : null}
                 <textarea
                   id="reply"
               ref={replyTextareaRef}
@@ -8348,7 +8717,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                   rows={2}
                   placeholder="输入你的消息..."
                   enterKeyHint="enter"
-                  disabled={!canReply}
+                  disabled={!canReply || isSubagentLocked}
                 />
                 {visibleSlashCommands.length > 0 && (
                   <div className="slash-command-palette" role="listbox" aria-label="Slash commands">
@@ -8728,128 +9097,161 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                       </div>
                     </div>
                   )}
-                  <div className="control-fields">
-                    <label>
-                      {pickLocale(locale, '模型', 'Model')}
-                      <select
-                        aria-label={pickLocale(locale, '模型', 'Model')}
-                        value={controlsDraft.model}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, model: event.target.value }))}
-                        disabled={!canOperate(user)}
-                      >
-                        <option value="">default</option>
-                        {controlsDraft.model &&
-                          !selectedProvider?.models?.some((model) => model.id === controlsDraft.model) && (
-                            <option value={controlsDraft.model}>{controlsDraft.model}</option>
-                          )}
-                        {selectedProvider?.models?.map((model) => (
-                          <option value={model.id} key={model.id}>
-                            {model.label ?? model.id}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      {pickLocale(locale, '沙箱', 'Sandbox')}
-                      <select
-                        aria-label={pickLocale(locale, '沙箱', 'Sandbox')}
-                        value={controlsDraft.sandbox_mode}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, sandbox_mode: event.target.value }))}
-                        disabled={!canOperate(user)}
-                      >
-                        <option value="">default</option>
-                        {modeOptions(selectedProvider, 'sandbox_mode', [
-                          'read-only',
-                          'workspace-write',
-                          'danger-full-access',
-                        ]).map((value) => (
-                          <option value={value} key={value}>
-                            {value}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    {!isClaudeBackendName(selectedProvider?.backend) ? (
-                      <label>
-                        {pickLocale(locale, '审批', 'Approval')}
-                        <select
-                          aria-label={pickLocale(locale, '审批', 'Approval')}
-                          value={controlsDraft.approval_mode}
-                          onChange={(event) => updateControlsDraft((current) => ({ ...current, approval_mode: event.target.value }))}
-                          disabled={!canOperate(user)}
-                        >
-                          <option value="">default</option>
-                          {modeOptions(selectedProvider, 'approval_mode', ['never', 'on-request', 'on-failure', 'untrusted']).map(
-                            (value) => (
-                              <option value={value} key={value}>
-                                {value}
-                              </option>
-                            ),
-                          )}
-                        </select>
-                      </label>
-                    ) : null}
-                    <label>
-                      {pickLocale(locale, '权限策略', 'Permission Policy')}
-                      <select
-                        aria-label={pickLocale(locale, '权限策略', 'Permission Policy')}
-                        value={controlsDraft.permission_mode}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, permission_mode: event.target.value }))}
-                        disabled={!canOperate(user)}
-                      >
-                        <option value="">default</option>
-                        {modeOptions(selectedProvider, 'permission_mode', [
-                          'default',
-                          'auto',
-                          'plan',
-                          'dontAsk',
-                          'bypassPermissions',
-                        ]).map((value) => (
-                          <option value={value} key={value}>
-                            {value}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      {pickLocale(locale, '交互桥', 'Interaction Bridge')}
-                      <select
-                        aria-label={pickLocale(locale, '交互桥', 'Interaction Bridge')}
-                        value={controlsDraft.interaction_bridge}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, interaction_bridge: event.target.value }))}
-                        disabled={!canOperate(user)}
-                      >
-                        <option value="">default</option>
-                        {modeOptions(selectedProvider, 'interaction_bridge', ['compatibility', 'tmux', 'psmux']).map((value) => (
-                          <option value={value} key={value}>
-                            {value}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      {pickLocale(locale, '执行器', 'Executor')}
-                      <input
-                        aria-label={pickLocale(locale, '执行器', 'Executor')}
-                        value={controlsDraft.agent}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, agent: event.target.value }))}
-                        placeholder="codex exec / kimi -p"
-                        disabled={!canOperate(user)}
-                      />
-                    </label>
-                    <label>
-                      {pickLocale(locale, '思考', 'Thinking')}
-                      <select
-                        aria-label={pickLocale(locale, '思考', 'Thinking')}
-                        value={controlsDraft.thinking}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, thinking: event.target.value }))}
-                        disabled={!canOperate(user)}
-                      >
-                        <option value="">default</option>
-                        <option value="true">on</option>
-                        <option value="false">off</option>
-                      </select>
-                    </label>
+                  {(() => {
+                    const controlCaps = providerControlCapabilities(selectedSession.backend, selectedProvider);
+                    return (
+                      <div className="control-fields">
+                        {controlCaps.model ? (
+                          <label>
+                            {pickLocale(locale, '模型', 'Model')}
+                            <select
+                              aria-label={pickLocale(locale, '模型', 'Model')}
+                              value={controlsDraft.model}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, model: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              {controlsDraft.model &&
+                                !selectedProvider?.models?.some((model) => model.id === controlsDraft.model) && (
+                                  <option value={controlsDraft.model}>{controlsDraft.model}</option>
+                                )}
+                              {selectedProvider?.models?.map((model) => (
+                                <option value={model.id} key={model.id}>
+                                  {model.label ?? model.id}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        {controlCaps.sandbox_mode ? (
+                          <label>
+                            {pickLocale(locale, '沙箱', 'Sandbox')}
+                            <select
+                              aria-label={pickLocale(locale, '沙箱', 'Sandbox')}
+                              value={controlsDraft.sandbox_mode}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, sandbox_mode: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              {modeOptions(selectedProvider, 'sandbox_mode', [
+                                'read-only',
+                                'workspace-write',
+                                'danger-full-access',
+                              ]).map((value) => (
+                                <option value={value} key={value}>
+                                  {value}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        {controlCaps.approval_mode ? (
+                          <label>
+                            {pickLocale(locale, '审批', 'Approval')}
+                            <select
+                              aria-label={pickLocale(locale, '审批', 'Approval')}
+                              value={controlsDraft.approval_mode}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, approval_mode: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              {modeOptions(selectedProvider, 'approval_mode', ['never', 'on-request', 'on-failure', 'untrusted']).map(
+                                (value) => (
+                                  <option value={value} key={value}>
+                                    {value}
+                                  </option>
+                                ),
+                              )}
+                            </select>
+                          </label>
+                        ) : null}
+                        {controlCaps.permission_mode ? (
+                          <label>
+                            {pickLocale(locale, '权限策略', 'Permission Policy')}
+                            <select
+                              aria-label={pickLocale(locale, '权限策略', 'Permission Policy')}
+                              value={controlsDraft.permission_mode}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, permission_mode: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              {modeOptions(selectedProvider, 'permission_mode', [
+                                'default',
+                                'auto',
+                                'plan',
+                                'dontAsk',
+                                'bypassPermissions',
+                              ]).map((value) => (
+                                <option value={value} key={value}>
+                                  {value}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        {controlCaps.interaction_bridge ? (
+                          <label>
+                            {pickLocale(locale, '交互桥', 'Interaction Bridge')}
+                            <select
+                              aria-label={pickLocale(locale, '交互桥', 'Interaction Bridge')}
+                              value={controlsDraft.interaction_bridge}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, interaction_bridge: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              {modeOptions(selectedProvider, 'interaction_bridge', ['compatibility', 'tmux', 'psmux']).map((value) => (
+                                <option value={value} key={value}>
+                                  {value}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        {controlCaps.effort ? (
+                          <label>
+                            {pickLocale(locale, '推理强度', 'Effort', '推理強度')}
+                            <select
+                              aria-label={pickLocale(locale, '推理强度', 'Effort', '推理強度')}
+                              value={controlsDraft.effort}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, effort: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              {modeOptions(selectedProvider, 'effort', ['low', 'medium', 'high']).map((value) => (
+                                <option value={value} key={value}>
+                                  {value}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        {controlCaps.agent ? (
+                          <label>
+                            {pickLocale(locale, '执行器', 'Executor')}
+                            <input
+                              aria-label={pickLocale(locale, '执行器', 'Executor')}
+                              value={controlsDraft.agent}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, agent: event.target.value }))}
+                              placeholder="codex exec / kimi -p"
+                              disabled={!canOperate(user)}
+                            />
+                          </label>
+                        ) : null}
+                        {controlCaps.thinking ? (
+                          <label>
+                            {pickLocale(locale, '思考', 'Thinking')}
+                            <select
+                              aria-label={pickLocale(locale, '思考', 'Thinking')}
+                              value={controlsDraft.thinking}
+                              onChange={(event) => updateControlsDraft((current) => ({ ...current, thinking: event.target.value }))}
+                              disabled={!canOperate(user)}
+                            >
+                              <option value="">default</option>
+                              <option value="true">on</option>
+                              <option value="false">off</option>
+                            </select>
+                          </label>
+                        ) : null}
                     <label>
                       {pickLocale(locale, 'Secret 环境', 'Secret Environment')}
                       <input
@@ -8860,17 +9262,19 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                         disabled={!canOperate(user)}
                       />
                     </label>
-                    <label>
-                      {pickLocale(locale, 'Secret 命名空间', 'Secret Namespace')}
-                      <input
-                        aria-label={pickLocale(locale, 'Secret 命名空间', 'Secret Namespace')}
-                        value={controlsDraft.secret_namespace}
-                        onChange={(event) => updateControlsDraft((current) => ({ ...current, secret_namespace: event.target.value }))}
-                        placeholder="default"
-                        disabled={!canOperate(user)}
-                      />
-                    </label>
-                  </div>
+                        <label>
+                          {pickLocale(locale, 'Secret 命名空间', 'Secret Namespace')}
+                          <input
+                            aria-label={pickLocale(locale, 'Secret 命名空间', 'Secret Namespace')}
+                            value={controlsDraft.secret_namespace}
+                            onChange={(event) => updateControlsDraft((current) => ({ ...current, secret_namespace: event.target.value }))}
+                            placeholder="default"
+                            disabled={!canOperate(user)}
+                          />
+                        </label>
+                      </div>
+                    );
+                  })()}
                   <label className="secret-ref-field">
                     {pickLocale(locale, 'Secret 引用', 'Secret References')}
                     <textarea
@@ -8882,16 +9286,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                       disabled={!canOperate(user)}
                     />
                   </label>
-                  <label className="toggle-row">
-                    <input
-                      aria-label="Yolo"
-                      type="checkbox"
-                      checked={controlsDraft.yolo}
-                      onChange={(event) => updateControlsDraft((current) => ({ ...current, yolo: event.target.checked }))}
-                      disabled={!canOperate(user)}
-                    />
-                    {pickLocale(locale, '自动确认', 'Auto confirm')} <small>YOLO</small>
-                  </label>
+                  {providerControlCapabilities(selectedSession.backend, selectedProvider).yolo ? (
+                    <label className="toggle-row">
+                      <input
+                        aria-label="Yolo"
+                        type="checkbox"
+                        checked={controlsDraft.yolo}
+                        onChange={(event) => updateControlsDraft((current) => ({ ...current, yolo: event.target.checked }))}
+                        disabled={!canOperate(user)}
+                      />
+                      {pickLocale(locale, '自动确认', 'Auto confirm')} <small>YOLO</small>
+                    </label>
+                  ) : null}
                   <button type="submit" disabled={!canOperate(user)}>
                     <Check size={16} />
                     {pickLocale(locale, '保存控制', 'Save Controls')}
@@ -8928,19 +9334,19 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               providers.map((provider) => (
                 <div className="provider-row" key={`${provider.worker_id}-${provider.backend}`}>
                   <div>
-                    <strong>{backendLabel(provider.backend)}</strong>
+                    <strong>{backendLabel(provider.backend, providers)}</strong>
                     <small>
                       {provider.worker_id} · {statusLabel(provider.status, locale)} · {provider.auth_status ?? 'unknown'}
                     </small>
                     <span className="provider-interaction">{providerInteractionSummary(provider, locale)}</span>
                   </div>
-                  {canAdmin(user) && (
+                  {canAdmin(user) && !provider.features?.open_connector && (
                     <div className="provider-actions">
                       <button type="button" onClick={() => handleProviderAuth(provider.worker_id, provider.backend, 'login')}>
                         {pickLocale(locale, '登录', 'Log in')}
                       </button>
                       <button type="button" onClick={() => handleProviderAuth(provider.worker_id, provider.backend, 'logout')}>
-                        {backendLabel(provider.backend)} {pickLocale(locale, '退出', 'Log out')}
+                        {backendLabel(provider.backend, providers)} {pickLocale(locale, '退出', 'Log out')}
                       </button>
                     </div>
                   )}
@@ -8949,6 +9355,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             ) : (
               <p className="empty">{pickLocale(locale, '暂无 Provider 快照。', 'No provider snapshots.')}</p>
             )}
+            <button
+              type="button"
+              className="secondary-action rail-open-agents-button"
+              onClick={() => setOpenAgentModalOpen(true)}
+            >
+              <Plug size={14} aria-hidden="true" />
+              {pickLocale(locale, '开放 Agent 接入 (AOAP)', 'Open Agent Connectors (AOAP)', '開放 Agent 接入 (AOAP)')}
+            </button>
           </Panel>
 
           {canAdmin(user) && (
@@ -9392,12 +9806,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           mode={launchMode}
           draft={launchDraft}
           workers={workers}
+          providers={providers}
           launchWorker={launchWorker}
           provider={launchProvider}
           selectedSession={selectedSession}
           canSubmit={canOperate(user)}
           onChange={setLaunchDraft}
           onClose={closeLaunchDialog}
+          onOpenAgents={() => {
+            closeLaunchDialog();
+            setOpenAgentModalOpen(true);
+          }}
           onSubmit={handleLaunchSubmit}
         />
       )}
@@ -10277,7 +10696,7 @@ function MobileWorkersPane({
             </div>
             <p>{worker.machine_name || worker.os} · {worker.connection_mode || 'private'} · {worker.transport_state || 'polling'}</p>
             <p>{t(locale, 'version', { version: worker.worker_version || 'unknown' })}</p>
-            <p>{t(locale, 'backendPrefix')}{worker.reachable_backends.length > 0 ? worker.reachable_backends.map(backendLabel).join(' / ') : t(locale, 'backendMissing')}</p>
+            <p>{t(locale, 'backendPrefix')}{filterBackendKeys(worker.reachable_backends).length > 0 ? filterBackendKeys(worker.reachable_backends).map((backend) => backendLabel(backend, workerProviders)).join(' / ') : t(locale, 'backendMissing')}</p>
             {canRemoteAssist && !isInferenceOnlyWorker(worker) ? (
               <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
                 <button
@@ -10754,28 +11173,33 @@ function SessionLaunchDialog({
   mode,
   draft,
   workers,
+  providers,
   launchWorker,
   provider,
   selectedSession,
   canSubmit,
   onChange,
   onClose,
+  onOpenAgents,
   onSubmit,
 }: {
   mode: LaunchMode;
   draft: SessionLaunchDraft;
   workers: Worker[];
+  providers?: ProviderSnapshot[];
   launchWorker?: Worker;
   provider?: ProviderSnapshot;
   selectedSession?: AgentSession;
   canSubmit: boolean;
   onChange: Dispatch<SetStateAction<SessionLaunchDraft>>;
   onClose: () => void;
+  onOpenAgents?: () => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => Promise<void>;
 }) {
-  const backendOptions = workerBackendOptions(launchWorker);
+  const backendOptions = workerBackendOptions(launchWorker, providers);
   const workspaceRoots = launchWorker?.workspace_roots ?? [];
   const title = mode === 'fork' ? 'Fork 会话' : '新建会话';
+  const controlCaps = providerControlCapabilities(draft.backend, provider);
   return (
     <div className="dialog-backdrop" role="presentation">
       <form className="launch-dialog" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}>
@@ -10800,7 +11224,7 @@ function SessionLaunchDialog({
                 onChange({
                   ...draft,
                   worker_id: event.target.value,
-                  backend: workerBackendOptions(worker)[0]?.toLowerCase() ?? draft.backend,
+                  backend: workerBackendOptions(worker, providers)[0]?.toLowerCase() ?? draft.backend,
                   workspace_root: worker?.workspace_roots[0] ?? draft.workspace_root,
                 });
               }}
@@ -10818,11 +11242,24 @@ function SessionLaunchDialog({
             <select
               aria-label="Backend"
               value={draft.backend}
-              onChange={(event) => onChange((current) => ({ ...current, backend: event.target.value }))}
+              onChange={(event) =>
+                onChange((current) => ({
+                  ...current,
+                  backend: event.target.value,
+                  model: '',
+                  sandbox_mode: '',
+                  approval_mode: '',
+                  permission_mode: '',
+                  effort: '',
+                  agent: '',
+                  thinking: '',
+                  yolo: false,
+                }))
+              }
             >
               {backendOptions.map((backend) => (
                 <option value={backend.toLowerCase()} key={backend}>
-                  {backendLabel(backend)}
+                  {backendLabel(backend, providers)}
                 </option>
               ))}
             </select>
@@ -10858,37 +11295,41 @@ function SessionLaunchDialog({
               placeholder={mode === 'fork' ? 'Fork 后的新会话名' : '可选'}
             />
           </label>
-          <label>
-            模型
-            <select
-              aria-label="Launch 模型"
-              value={draft.model}
-              onChange={(event) => onChange((current) => ({ ...current, model: event.target.value }))}
-            >
-              <option value="">default</option>
-              {provider?.models?.map((model) => (
-                <option value={model.id} key={model.id}>
-                  {model.label ?? model.id}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            沙箱
-            <select
-              aria-label="Launch 沙箱"
-              value={draft.sandbox_mode}
-              onChange={(event) => onChange((current) => ({ ...current, sandbox_mode: event.target.value }))}
-            >
-              <option value="">default</option>
-              {modeOptions(provider, 'sandbox_mode', ['read-only', 'workspace-write', 'danger-full-access']).map((value) => (
-                <option value={value} key={value}>
-                  {value}
-                </option>
-              ))}
-            </select>
-          </label>
-          {!isClaudeBackendName(provider?.backend) ? (
+          {controlCaps.model ? (
+            <label>
+              模型
+              <select
+                aria-label="Launch 模型"
+                value={draft.model}
+                onChange={(event) => onChange((current) => ({ ...current, model: event.target.value }))}
+              >
+                <option value="">default</option>
+                {provider?.models?.map((model) => (
+                  <option value={model.id} key={model.id}>
+                    {model.label ?? model.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {controlCaps.sandbox_mode ? (
+            <label>
+              沙箱
+              <select
+                aria-label="Launch 沙箱"
+                value={draft.sandbox_mode}
+                onChange={(event) => onChange((current) => ({ ...current, sandbox_mode: event.target.value }))}
+              >
+                <option value="">default</option>
+                {modeOptions(provider, 'sandbox_mode', ['read-only', 'workspace-write', 'danger-full-access']).map((value) => (
+                  <option value={value} key={value}>
+                    {value}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {controlCaps.approval_mode ? (
             <label>
               审批
               <select
@@ -10898,6 +11339,23 @@ function SessionLaunchDialog({
               >
                 <option value="">default</option>
                 {modeOptions(provider, 'approval_mode', ['never', 'on-request', 'on-failure', 'untrusted']).map((value) => (
+                  <option value={value} key={value}>
+                    {value}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {controlCaps.effort ? (
+            <label>
+              推理强度
+              <select
+                aria-label="Launch 推理强度"
+                value={draft.effort}
+                onChange={(event) => onChange((current) => ({ ...current, effort: event.target.value }))}
+              >
+                <option value="">default</option>
+                {modeOptions(provider, 'effort', ['low', 'medium', 'high']).map((value) => (
                   <option value={value} key={value}>
                     {value}
                   </option>
@@ -10919,59 +11377,73 @@ function SessionLaunchDialog({
         </label>
 
         <div className="launch-options">
-          <label className="toggle-row">
-            <input
-              type="checkbox"
-              checked={draft.yolo}
-              onChange={(event) => onChange((current) => ({ ...current, yolo: event.target.checked }))}
-            />
-            Yolo
-          </label>
-          <label>
-            权限策略
-            <select
-              aria-label="Launch 权限策略"
-              value={draft.permission_mode}
-              onChange={(event) => onChange((current) => ({ ...current, permission_mode: event.target.value }))}
-            >
-              <option value="">default</option>
+          {controlCaps.yolo ? (
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={draft.yolo}
+                onChange={(event) => onChange((current) => ({ ...current, yolo: event.target.checked }))}
+              />
+              Yolo
+            </label>
+          ) : null}
+          {controlCaps.permission_mode ? (
+            <label>
+              权限策略
+              <select
+                aria-label="Launch 权限策略"
+                value={draft.permission_mode}
+                onChange={(event) => onChange((current) => ({ ...current, permission_mode: event.target.value }))}
+              >
+                <option value="">default</option>
                 {modeOptions(provider, 'permission_mode', ['default', 'auto', 'plan', 'dontAsk', 'bypassPermissions']).map((value) => (
                   <option value={value} key={value}>
                     {value}
                   </option>
                 ))}
-            </select>
-          </label>
-          <label>
-            交互桥
-            <select
-              aria-label="Launch 交互桥"
-              value={draft.interaction_bridge}
-              onChange={(event) => onChange((current) => ({ ...current, interaction_bridge: event.target.value }))}
-            >
-              <option value="">default</option>
-              {modeOptions(provider, 'interaction_bridge', ['compatibility', 'tmux', 'psmux']).map((value) => (
-                <option value={value} key={value}>
-                  {value}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            思考
-            <select
-              aria-label="Launch 思考"
-              value={draft.thinking}
-              onChange={(event) => onChange((current) => ({ ...current, thinking: event.target.value }))}
-            >
-              <option value="">default</option>
-              <option value="true">on</option>
-              <option value="false">off</option>
-            </select>
-          </label>
+              </select>
+            </label>
+          ) : null}
+          {controlCaps.interaction_bridge ? (
+            <label>
+              交互桥
+              <select
+                aria-label="Launch 交互桥"
+                value={draft.interaction_bridge}
+                onChange={(event) => onChange((current) => ({ ...current, interaction_bridge: event.target.value }))}
+              >
+                <option value="">default</option>
+                {modeOptions(provider, 'interaction_bridge', ['compatibility', 'tmux', 'psmux']).map((value) => (
+                  <option value={value} key={value}>
+                    {value}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {controlCaps.thinking ? (
+            <label>
+              思考
+              <select
+                aria-label="Launch 思考"
+                value={draft.thinking}
+                onChange={(event) => onChange((current) => ({ ...current, thinking: event.target.value }))}
+              >
+                <option value="">default</option>
+                <option value="true">on</option>
+                <option value="false">off</option>
+              </select>
+            </label>
+          ) : null}
         </div>
 
         <div className="dialog-actions">
+          {onOpenAgents ? (
+            <button type="button" className="secondary-action launch-open-agents-link" onClick={onOpenAgents}>
+              <Plug size={14} aria-hidden="true" />
+              接入自定义 Agent / 网关
+            </button>
+          ) : null}
           <button type="button" className="secondary-action" onClick={onClose}>
             取消
           </button>
@@ -11581,6 +12053,9 @@ function WorkerInstallDialog({
             </label>
           ))}
         </div>
+        <p className="worker-auto-cli-note">
+          Worker 启动后会自动检测本机已安装的全部 CLI（Codex / Claude / Antigravity / DSH / Grok / Gemini / Kimi / OpenCode / Pi / Qwen / WorkBuddy）及 ~/.agenthub/adapters 自定义插件。
+        </p>
         {enrollment && (
           <div className="worker-install-output">
             <strong>安装命令</strong>

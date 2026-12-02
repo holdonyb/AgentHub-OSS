@@ -32,7 +32,8 @@ DEFAULT_DISCOVERY_HEAD_BYTES = 131_072
 DEFAULT_DISCOVERY_TAIL_BYTES = 786_432
 DEFAULT_DISCOVERY_CURSOR_TTL_SECONDS = 300
 DEFAULT_DISCOVERY_PUBLICATION_RECONCILE_SECONDS = 3600
-DISCOVERY_CACHE_VERSION = 4
+DISCOVERY_CACHE_VERSION = 5
+MAX_CLAUDE_SUBAGENTS_PER_SESSION = 15
 WINDOWS_ACL_REQUIRED = os.name == "nt"
 DISCOVERY_SENSITIVE_FILE_NAMES = frozenset(
     {
@@ -845,6 +846,55 @@ def reset_discovery_snapshot_cache() -> None:
     _snapshot_cache = None
 
 
+def _is_claude_subagent_path(path: Path) -> bool:
+    lower_parts = [part.lower() for part in path.parts]
+    return (
+        "subagents" in lower_parts
+        and path.stem.lower().startswith("agent-")
+        and path.suffix.lower() == ".jsonl"
+    )
+
+
+def _claude_subagent_has_markers(path: Path) -> bool:
+    if path.with_suffix(".meta.json").is_file():
+        return True
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return False
+    return b'"isSidechain"' in head or b'"agentId"' in head
+
+
+def _recent_claude_subagents_for_dir(
+    subagents_dir: Path,
+    limit: int = MAX_CLAUDE_SUBAGENTS_PER_SESSION,
+) -> list[Path]:
+    if not subagents_dir.is_dir():
+        return []
+    candidates: list[tuple[float, str, Path]] = []
+    try:
+        with os.scandir(subagents_dir) as entries:
+            for entry in entries:
+                name_lower = entry.name.lower()
+                if not (name_lower.startswith("agent-") and name_lower.endswith(".jsonl")):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                candidate_path = Path(entry.path)
+                if not _claude_subagent_has_markers(candidate_path):
+                    continue
+                candidates.append((stat.st_mtime, str(candidate_path).lower(), candidate_path))
+    except OSError:
+        return []
+    candidates.sort(reverse=True)
+    return [item[2] for item in candidates[:limit]]
+
+
 class _RecentSessionIndex:
     def __init__(self) -> None:
         self._states: dict[str, _RootScanState] = {}
@@ -983,12 +1033,17 @@ class _RecentSessionIndex:
         self, root: Path, *, full_scan: bool, probe_limit: int
     ) -> list[_SessionFileRecord]:
         records: list[_SessionFileRecord] = []
+        subagent_groups: dict[str, list[_SessionFileRecord]] = {}
         iterator = _iter_jsonl_paths(root) if full_scan else _probe_recent_jsonl_paths(root, probe_limit)
         for path in iterator:
             lower_parts = [part.lower() for part in path.parts]
-            if "subagents" in lower_parts:
-                continue
+            is_subagent = "subagents" in lower_parts
+            if is_subagent:
+                if not (_is_claude_subagent_path(path) and _claude_subagent_has_markers(path)):
+                    continue
             backend = backend_for_session_path(path)
+            if is_subagent and not backend:
+                backend = "claude"
             if path.name.lower() == "wire.jsonl" and ".kimi" not in lower_parts:
                 continue
             if backend == "kimi" and path.name.lower() == "context.jsonl" and (path.parent / "wire.jsonl").exists():
@@ -999,14 +1054,19 @@ class _RecentSessionIndex:
                 stat = path.stat()
             except OSError:
                 continue
-            records.append(
-                _SessionFileRecord(
-                    backend=backend,
-                    path=path,
-                    mtime=stat.st_mtime,
-                    size=int(stat.st_size),
-                )
+            record = _SessionFileRecord(
+                backend=backend,
+                path=path,
+                mtime=stat.st_mtime,
+                size=int(stat.st_size),
             )
+            if is_subagent:
+                subagent_groups.setdefault(str(path.parent), []).append(record)
+            else:
+                records.append(record)
+        for group_records in subagent_groups.values():
+            group_records.sort(key=lambda item: (item.mtime, str(item.path).lower()), reverse=True)
+            records.extend(group_records[:MAX_CLAUDE_SUBAGENTS_PER_SESSION])
         return records
 
 
@@ -1050,10 +1110,14 @@ def _codex_runtime_index_paths(root: Path, limit: int) -> list[Path]:
             (name for name in ("updated_at_ms", "recency_at_ms", "updated_at", "created_at") if name in columns),
             "rollout_path",
         )
-        rows = connection.execute(
-            f'SELECT rollout_path FROM threads ORDER BY "{order_column}" DESC LIMIT ?',
-            (limit,),
-        ).fetchall()
+        if "source" in columns:
+            query = (
+                "SELECT rollout_path FROM threads "
+                f'ORDER BY CASE WHEN source LIKE \'%subagent%\' THEN 1 ELSE 0 END, "{order_column}" DESC LIMIT ?'
+            )
+        else:
+            query = f'SELECT rollout_path FROM threads ORDER BY "{order_column}" DESC LIMIT ?'
+        rows = connection.execute(query, (limit,)).fetchall()
     except sqlite3.Error:
         return []
     finally:
@@ -1227,10 +1291,18 @@ def _probe_claude_recent_paths(root: Path, limit: int) -> list[Path]:
         seen_paths.add(key)
         results.append(path)
 
+    def append_primary_and_subagents(primary_path: Path) -> None:
+        append(primary_path)
+        sub_dir = primary_path.with_suffix("") / "subagents"
+        for sub_path in _recent_claude_subagents_for_dir(sub_dir, MAX_CLAUDE_SUBAGENTS_PER_SESSION):
+            append(sub_path)
+
     claude_home = _provider_home(root, ".claude")
-    projects_root = claude_home / "projects" if claude_home is not None else root
+    projects_root = claude_home / "projects" if claude_home is not None and root == claude_home else root
+    if claude_home is not None and root == claude_home / "projects":
+        projects_root = root
     history_path = claude_home / "history.jsonl" if claude_home is not None else root.parent / "history.jsonl"
-    if history_path.exists():
+    if history_path.exists() and root == (claude_home / "projects" if claude_home is not None else root):
         seen_sessions: set[str] = set()
         for row in reversed(_bounded_jsonl_rows(history_path)):
             session_id = str(row.get("sessionId") or row.get("session_id") or "").strip()
@@ -1238,15 +1310,37 @@ def _probe_claude_recent_paths(root: Path, limit: int) -> list[Path]:
             if not session_id or not project or session_id in seen_sessions:
                 continue
             seen_sessions.add(session_id)
-            append(projects_root / _claude_project_bucket(project) / f"{session_id}.jsonl")
+            append_primary_and_subagents(projects_root / _claude_project_bucket(project) / f"{session_id}.jsonl")
             if len(results) >= limit:
                 break
     if len(results) < limit:
         for candidate in _bounded_direct_jsonl_paths(root, limit):
-            append(candidate)
+            append_primary_and_subagents(candidate)
             if len(results) >= limit:
                 break
-    return results[:limit]
+    if len(results) < limit:
+        # Also inspect bucket subdirectories (e.g. `.claude/projects/<bucket>/*.jsonl` and `<session>/subagents`)
+        # when history.jsonl is absent or partial.
+        if not history_path.exists():
+            try:
+                subdirs = [Path(entry.path) for entry in os.scandir(root) if entry.is_dir()]
+            except OSError:
+                subdirs = []
+            for subdir in subdirs[:32]:
+                if subdir.name.lower() == "subagents":
+                    for sub_path in _recent_claude_subagents_for_dir(subdir, MAX_CLAUDE_SUBAGENTS_PER_SESSION):
+                        append(sub_path)
+                    continue
+                if (subdir / "subagents").is_dir():
+                    for sub_path in _recent_claude_subagents_for_dir(
+                        subdir / "subagents", MAX_CLAUDE_SUBAGENTS_PER_SESSION
+                    ):
+                        append(sub_path)
+                for candidate in _bounded_direct_jsonl_paths(subdir, limit):
+                    append_primary_and_subagents(candidate)
+                if len(results) >= limit:
+                    break
+    return results[: max(limit, len(results))] if len(results) <= limit * 2 else results[: limit * 2]
 
 
 def _probe_kimi_recent_paths(root: Path, limit: int) -> list[Path]:
@@ -1566,6 +1660,11 @@ def _combined_cache_stat(paths: list[Path]) -> _CacheStat:
 
 def _publication_source(backend: str, path: Path) -> tuple[Path, Any]:
     if backend in {"codex", "claude"}:
+        if backend == "claude" and _is_claude_subagent_path(path):
+            meta_sidecar = path.with_suffix(".meta.json")
+            if meta_sidecar.is_file():
+                return path, _combined_cache_stat([path, meta_sidecar])
+            return path, path.stat()
         stat = path.stat()
         session_id = _codex_session_id_from_path(path) if backend == "codex" else path.stem
         title, source = native_session_title(path, backend, session_id)
@@ -2029,6 +2128,9 @@ def _snapshot(
     fallback_mtime: datetime,
     metadata: dict[str, Any],
     controls: dict[str, Any] | None = None,
+    session_role: str = "primary",
+    parent_session_id: str | None = None,
+    subagent_role: str | None = None,
 ) -> SessionSnapshot:
     workspace_root = normalize_workspace_root(workspace_root)
     sorted_messages = sorted(_dedupe_messages(messages), key=lambda item: item["created_at"])
@@ -2056,6 +2158,9 @@ def _snapshot(
         project_name=project_name_from_root(workspace_root),
         runtime_session_ref=runtime_session_ref,
         status=status,
+        session_role="subagent" if session_role == "subagent" else "primary",
+        parent_session_id=parent_session_id,
+        subagent_role=subagent_role,
         title=display_title,
         display_title=display_title,
         heuristic_title=heuristic_title,
@@ -2111,6 +2216,9 @@ def _opencode_row_value(row: dict[str, Any], *keys: str) -> str:
     return ""
 
 
+_OPENCODE_SUBAGENT_TITLE_RE = re.compile(r"@([A-Za-z0-9_.-]+)\s+subagent", re.IGNORECASE)
+
+
 def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
     session_id = _opencode_row_value(row, "id", "session_id", "sessionId")
     workspace_root = normalize_workspace_root(
@@ -2119,9 +2227,11 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
     if not session_id or not workspace_root:
         return None
     last_activity_at = _timestamp(
-        row.get("updated_at")
+        row.get("time_updated")
+        or row.get("updated_at")
         or row.get("updatedAt")
         or row.get("updated")
+        or row.get("time_created")
         or row.get("created_at")
         or row.get("createdAt")
         or row.get("created"),
@@ -2129,6 +2239,19 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
     )
     title = _opencode_row_value(row, "title", "name") or _fallback_title(workspace_root, "opencode", last_activity_at)
     activity_summary = _opencode_row_value(row, "summary", "description") or "当前空闲"
+    parent_id = _opencode_row_value(row, "parent_id", "parentID", "parentId")
+    agent_value = _opencode_row_value(row, "agent", "subagent_role", "role")
+    title_role_match = _OPENCODE_SUBAGENT_TITLE_RE.search(title)
+    is_subagent = bool(parent_id) or (title_role_match is not None and bool(row.get("is_subagent")))
+    if parent_id:
+        session_role = "subagent"
+        parent_session_id: str | None = parent_id
+        subagent_role: str | None = agent_value or (title_role_match.group(1) if title_role_match else "subagent")
+    else:
+        session_role = "subagent" if is_subagent else "primary"
+        parent_session_id = None
+        subagent_role = (agent_value or "subagent") if is_subagent else None
+
     return SessionSnapshot(
         session_id=session_id,
         backend="opencode",
@@ -2136,6 +2259,9 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
         project_name=project_name_from_root(workspace_root),
         runtime_session_ref=f"opencode/{session_id}",
         status="ready",
+        session_role=session_role,  # type: ignore[arg-type]
+        parent_session_id=parent_session_id,
+        subagent_role=subagent_role,
         title=title,
         display_title=title,
         heuristic_title=title,
@@ -2150,22 +2276,93 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
     )
 
 
+def _discover_opencode_sqlite_sessions(search_roots: list[Path] | None) -> list[SessionSnapshot]:
+    db_candidates: list[Path] = []
+    seen_dbs: set[str] = set()
+
+    def add_db(candidate: Path) -> None:
+        if not candidate.is_file():
+            return
+        key = str(candidate.resolve()).lower()
+        if key not in seen_dbs:
+            seen_dbs.add(key)
+            db_candidates.append(candidate)
+
+    for root in search_roots or []:
+        if root.is_file() and root.name.lower() == "opencode.db":
+            add_db(root)
+        elif root.is_dir():
+            add_db(root / "opencode.db")
+            add_db(root / ".local" / "share" / "opencode" / "opencode.db")
+
+    if not search_roots:
+        home = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home()))
+        add_db(home / ".local" / "share" / "opencode" / "opencode.db")
+
+    snapshots: list[SessionSnapshot] = []
+    seen_ids: set[str] = set()
+    for db_path in db_candidates:
+        conn: sqlite3.Connection | None = None
+        try:
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+            conn.row_factory = sqlite3.Row
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            for table_name in ("session_v2", "session"):
+                if table_name not in tables:
+                    continue
+                cols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()}
+                order_col = next(
+                    (c for c in ("time_updated", "updated_at", "time_created", "created_at") if c in cols),
+                    None,
+                )
+                order_sql = f'ORDER BY "{order_col}" DESC' if order_col else ""
+                rows = conn.execute(f'SELECT * FROM "{table_name}" {order_sql} LIMIT 80').fetchall()
+                for row in rows:
+                    snap = _opencode_snapshot_from_row(dict(row))
+                    if snap is None or snap.session_id in seen_ids:
+                        continue
+                    seen_ids.add(snap.session_id)
+                    snap.runtime_metadata["discovery_source"] = "opencode_db"
+                    snapshots.append(snap)
+        except (OSError, sqlite3.Error):
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    return snapshots
+
+
 def discover_opencode_sessions(search_roots: list[Path] | None = None) -> list[SessionSnapshot]:
+    workspace_roots = _opencode_workspace_roots(search_roots)
+    sessions: list[SessionSnapshot] = []
+    seen: set[str] = set()
+
+    for db_snapshot in _discover_opencode_sqlite_sessions(search_roots):
+        if workspace_roots and not session_within_workspace_roots(db_snapshot.workspace_root, workspace_roots):
+            continue
+        if db_snapshot.session_id in seen:
+            continue
+        seen.add(db_snapshot.session_id)
+        sessions.append(db_snapshot)
+
     try:
         prefix = resolve_backend_executable("opencode", which=shutil.which)
     except RuntimeError:
-        return []
+        prefix = None
     if prefix is None:
-        return []
-    workspace_roots = _opencode_workspace_roots(search_roots)
+        sessions.sort(key=lambda item: item.last_activity_at or datetime.min, reverse=True)
+        return sessions
+
     run_args = (
         ["opencode", "session", "list", "--format", "json"]
         if len(prefix) == 1
         else [*prefix, "session", "list", "--format", "json"]
     )
     child_env = build_sanitized_child_env()
-    sessions: list[SessionSnapshot] = []
-    seen: set[str] = set()
     for root in _opencode_query_roots(search_roots):
         try:
             completed = subprocess.run(
@@ -2246,6 +2443,44 @@ def _kimi_tool_result_text(payload: dict[str, Any]) -> str:
     return "工具结果:" if not detail else f"工具结果:\n{detail[:4000]}"
 
 
+def _extract_codex_subagent_fields(source: dict[str, Any]) -> tuple[str, str | None, str | None]:
+    raw_src = source.get("source")
+    parsed_src: Any = raw_src
+    if isinstance(raw_src, str) and raw_src.strip().startswith("{"):
+        try:
+            parsed_src = json.loads(raw_src)
+        except ValueError:
+            parsed_src = raw_src
+    is_subagent = (
+        (isinstance(parsed_src, dict) and "subagent" in parsed_src)
+        or (isinstance(parsed_src, str) and parsed_src.strip().lower() == "subagent")
+        or bool(source.get("parent_thread_id"))
+        or bool(source.get("attached_thread_parent_id"))
+    )
+    if not is_subagent:
+        return "primary", None, None
+
+    sub_val = parsed_src.get("subagent") if isinstance(parsed_src, dict) else None
+    sub_dict = sub_val if isinstance(sub_val, dict) else {}
+    thread_spawn = sub_dict.get("thread_spawn") if isinstance(sub_dict.get("thread_spawn"), dict) else {}
+    parent_session_id = str(
+        thread_spawn.get("parent_thread_id")
+        or sub_dict.get("parent_thread_id")
+        or source.get("parent_thread_id")
+        or source.get("attached_thread_parent_id")
+        or ""
+    ).strip() or None
+    subagent_role = str(
+        thread_spawn.get("agent_role")
+        or source.get("agent_role")
+        or sub_dict.get("agent_role")
+        or sub_dict.get("other")
+        or (sub_val if isinstance(sub_val, str) else "")
+        or "subagent"
+    ).strip() or "subagent"
+    return "subagent", parent_session_id, subagent_role
+
+
 def _parse_codex_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSnapshot:
     rows = _bounded_jsonl_rows(path)
     fallback_mtime = datetime.fromtimestamp(stat.st_mtime)
@@ -2254,6 +2489,9 @@ def _parse_codex_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSnap
     workspace_root = ""
     messages: list[dict[str, Any]] = []
     explicit_title = ""
+    session_role = "primary"
+    parent_session_id: str | None = None
+    subagent_role: str | None = None
     session_meta_seen = False
     for row in rows:
         row_type = row.get("type")
@@ -2272,6 +2510,7 @@ def _parse_codex_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSnap
                     session_id = candidate_session_id
                 workspace_root = str(source.get("cwd") or source.get("workspace_root") or workspace_root)
                 explicit_title = str(source.get("title") or explicit_title)
+                session_role, parent_session_id, subagent_role = _extract_codex_subagent_fields(source)
                 session_meta_seen = True
             continue
         if row_type == "message":
@@ -2321,6 +2560,9 @@ def _parse_codex_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSnap
         messages=messages,
         fallback_mtime=fallback_mtime,
         metadata={"source": "codex_jsonl", "path": str(path), "explicit_title": explicit_title},
+        session_role=session_role,
+        parent_session_id=parent_session_id,
+        subagent_role=subagent_role,
     )
     saved_title, title_source = native_session_title(path, "codex", session_id)
     if saved_title and (title_source != "codex_db_title" or not explicit_title):
@@ -2342,7 +2584,27 @@ def parse_codex_jsonl(path: Path) -> SessionSnapshot:
 def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSnapshot:
     rows = _bounded_jsonl_rows(path)
     fallback_mtime = datetime.fromtimestamp(stat.st_mtime)
-    session_id = path.stem
+    is_subagent_file = _is_claude_subagent_path(path)
+    path_agent_id = path.stem[len("agent-") :] if path.stem.lower().startswith("agent-") else ""
+    path_root_session_id = (
+        path.parent.parent.name
+        if is_subagent_file and path.parent.parent.name.lower() not in {"projects", ".claude", ""}
+        else ""
+    )
+    meta: dict[str, Any] = {}
+    meta_sidecar_path = path.with_suffix(".meta.json")
+    if meta_sidecar_path.is_file():
+        try:
+            loaded_meta = json.loads(meta_sidecar_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_meta, dict):
+                meta = loaded_meta
+        except (OSError, ValueError):
+            meta = {}
+
+    is_subagent = is_subagent_file
+    root_session_id = path_root_session_id
+    agent_id = path_agent_id
+    session_id = f"{root_session_id}:agent-{agent_id}" if (is_subagent and root_session_id and agent_id) else path.stem
     workspace_root = ""
     inferred_workspace_root = _infer_claude_workspace_root_from_path(path)
     messages: list[dict[str, Any]] = []
@@ -2356,7 +2618,20 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
             title_records.append(row)
             continue
         candidate_session_id = str(row.get("sessionId") or row.get("session_id") or "").strip()
-        if candidate_session_id:
+        row_agent_id = str(row.get("agentId") or "").strip()
+        if row.get("isSidechain") is True and row_agent_id:
+            is_subagent = True
+            if not agent_id:
+                agent_id = row_agent_id
+        if is_subagent:
+            if candidate_session_id and not root_session_id:
+                root_session_id = candidate_session_id
+            effective_root = root_session_id or candidate_session_id or path.parent.name
+            effective_agent = agent_id or row_agent_id or path.stem
+            if effective_agent.lower().startswith("agent-"):
+                effective_agent = effective_agent[len("agent-") :]
+            session_id = f"{effective_root}:agent-{effective_agent}"
+        elif candidate_session_id:
             session_id = candidate_session_id
         candidate_workspace_root = str(row.get("cwd") or row.get("workspace_root") or "").strip()
         if candidate_workspace_root and not workspace_root:
@@ -2414,7 +2689,22 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
         if normalized_workspace_root.casefold().startswith(inferred_prefix):
             workspace_root = inferred_workspace_root
     workspace_root = workspace_root or inferred_workspace_root or str(path.parent)
-    saved_title, title_source = native_session_title(path, "claude", session_id)
+    session_role = "subagent" if is_subagent else "primary"
+    parent_session_id: str | None = None
+    subagent_role: str | None = None
+    if is_subagent:
+        effective_root = root_session_id or path_root_session_id
+        parent_agent_id = str(meta.get("parentAgentId") or "").strip()
+        if parent_agent_id and effective_root:
+            if parent_agent_id.startswith("agent-"):
+                parent_session_id = f"{effective_root}:{parent_agent_id}"
+            else:
+                parent_session_id = f"{effective_root}:agent-{parent_agent_id}"
+        else:
+            parent_session_id = effective_root or None
+        subagent_role = str(meta.get("agentType") or "subagent").strip() or "subagent"
+
+    saved_title, title_source = ("", "") if is_subagent else native_session_title(path, "claude", session_id)
     log_titles: dict[str, str] = {}
     for row in title_records:
         if row.get("sessionId") and row["sessionId"] != session_id:
@@ -2422,6 +2712,7 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
         field = {"custom-title": "customTitle", "ai-title": "aiTitle", "summary": "summary"}[row["type"]]
         if isinstance(row.get(field), str):
             log_titles[field] = row[field].strip()
+    meta_desc = str(meta.get("description") or "").strip() if is_subagent else ""
     for title, source in (
         (log_titles.get("customTitle", ""), "claude_custom_title"),
         (saved_title if title_source == "claude_index_customTitle" else "", title_source),
@@ -2429,6 +2720,7 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
         (saved_title if title_source == "claude_index_aiTitle" else "", title_source),
         (log_titles.get("summary", ""), "claude_summary"),
         (saved_title, title_source),
+        (meta_desc, "claude_subagent_meta_description"),
     ):
         title = native_title_text(title, session_id)
         if title:
@@ -2442,6 +2734,9 @@ def _parse_claude_jsonl_uncached(path: Path, stat: os.stat_result) -> SessionSna
         messages=messages,
         fallback_mtime=fallback_mtime,
         metadata={"source": "claude_jsonl", "path": str(path), "explicit_title": explicit_title, "title_source": title_source},
+        session_role=session_role,
+        parent_session_id=parent_session_id,
+        subagent_role=subagent_role,
     )
     if explicit_title:
         snapshot.heuristic_title = explicit_title
@@ -2551,14 +2846,30 @@ def _parse_kimi_session_uncached(session_dir: Path, stat: Any) -> SessionSnapsho
                 messages.append(item)
 
     controls: dict[str, Any] = {}
+    kimi_metadata: dict[str, Any] = {
+        "source": "kimi_session",
+        "path": str(session_dir),
+        "workdir_hash": workdir_hash,
+    }
+    session_role = "primary"
+    parent_session_id: str | None = None
+    subagent_role: str | None = None
     if state_path.exists():
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
-            approval = state.get("approval") if isinstance(state, dict) else {}
-            if isinstance(approval, dict):
-                controls["yolo"] = bool(approval.get("yolo"))
-            if isinstance(state, dict) and "plan_mode" in state:
-                controls["plan_mode"] = bool(state.get("plan_mode"))
+            if isinstance(state, dict):
+                approval = state.get("approval") if isinstance(state.get("approval"), dict) else {}
+                if isinstance(approval, dict):
+                    controls["yolo"] = bool(approval.get("yolo"))
+                if "plan_mode" in state:
+                    controls["plan_mode"] = bool(state.get("plan_mode"))
+                if isinstance(state.get("dynamic_subagents"), list):
+                    kimi_metadata["dynamic_subagents"] = state["dynamic_subagents"]
+                raw_parent = str(state.get("parent_session_id") or state.get("parentSession") or "").strip()
+                if raw_parent or state.get("is_subagent") is True or str(state.get("origin") or "") == "subagent":
+                    session_role = "subagent"
+                    parent_session_id = raw_parent or None
+                    subagent_role = str(state.get("subagent_role") or state.get("agent_name") or "subagent").strip() or "subagent"
         except (OSError, json.JSONDecodeError):
             controls = {}
 
@@ -2569,8 +2880,11 @@ def _parse_kimi_session_uncached(session_dir: Path, stat: Any) -> SessionSnapsho
         runtime_session_ref=str(session_dir),
         messages=messages,
         fallback_mtime=fallback_mtime,
-        metadata={"source": "kimi_session", "path": str(session_dir), "workdir_hash": workdir_hash},
+        metadata=kimi_metadata,
         controls=controls,
+        session_role=session_role,
+        parent_session_id=parent_session_id,
+        subagent_role=subagent_role,
     )
 
 
@@ -2591,3 +2905,78 @@ def parse_kimi_session(session_dir: Path) -> SessionSnapshot:
         lambda _cache_path, cache_stat: _parse_kimi_session_uncached(session_dir, cache_stat),
         stat=stat,
     )
+
+
+def discover_worker_capabilities(*, bridge_binary: str, windows: bool | None = None) -> dict[str, bool]:
+    """Unified capability probe across Windows, Linux, and macOS workers."""
+    from agenthub_worker.cli_resolver import is_cli_command_available
+    from agenthub_worker.providers import discover_registered_backend_capabilities
+
+    capabilities = discover_registered_backend_capabilities(windows=windows)
+    capabilities[bridge_binary] = is_cli_command_available(bridge_binary, windows=windows)
+    capabilities["file_transfer_v2"] = True
+    capabilities["workspace_snapshot_v1"] = True
+    return capabilities
+
+
+def discover_worker_sessions(
+    search_roots: list[Path],
+    *,
+    opencode_roots: list[Path] | None = None,
+    workspace_roots: list[Path] | None = None,
+    recent_session_files_fn: Any = None,
+    discover_opencode_sessions_fn: Any = None,
+    jsonl_parsers: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Unified session discovery across Windows, Linux, and macOS workers."""
+    from agenthub_worker.adapters.scanners import discover_all_extended_sessions
+
+    effective_workspace_roots = workspace_roots if workspace_roots is not None else opencode_roots
+    files_fn = recent_session_files if recent_session_files_fn is None else recent_session_files_fn
+    opencode_fn = discover_opencode_sessions if discover_opencode_sessions_fn is None else discover_opencode_sessions_fn
+    parsers = {
+        "codex": parse_codex_jsonl,
+        "claude": parse_claude_jsonl,
+        "kimi": lambda p: parse_kimi_session(p.parent),
+    }
+    if jsonl_parsers:
+        parsers.update(jsonl_parsers)
+
+    sessions: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    session_files = files_fn(search_roots)
+    for backend, path, marker in session_publication_candidates(session_files):
+        parser_fn = parsers.get(backend)
+        if parser_fn is None:
+            continue
+        try:
+            session = parser_fn(path).model_dump(mode="json")
+            if not session_within_workspace_roots(str(session.get("workspace_root") or ""), effective_workspace_roots):
+                continue
+            attach_session_publication_marker(session, backend, path, marker=marker)
+            sid = str(session.get("session_id") or "")
+            if sid:
+                seen_keys.add((backend, sid))
+            sessions.append(session)
+        except OSError:
+            continue
+
+    for snapshot in opencode_fn(effective_workspace_roots or search_roots):
+        if not session_within_workspace_roots(snapshot.workspace_root, effective_workspace_roots):
+            continue
+        key = (snapshot.backend, snapshot.session_id)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        sessions.append(snapshot.model_dump(mode="json"))
+
+    for ext_snapshot in discover_all_extended_sessions(search_roots):
+        if not session_within_workspace_roots(ext_snapshot.workspace_root, effective_workspace_roots):
+            continue
+        key = (ext_snapshot.backend, ext_snapshot.session_id)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        sessions.append(ext_snapshot.model_dump(mode="json"))
+
+    return sessions

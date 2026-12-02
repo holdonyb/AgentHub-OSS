@@ -45,7 +45,7 @@ class TurnIn(StrictInput):
 
 class RuntimeIn(StrictInput):
     worker_id: str = Field(min_length=1, max_length=160)
-    backend: Literal["claude", "codex"]
+    backend: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._:-]{0,63}$")
     model: str = Field(default="", max_length=160, pattern=r"^([A-Za-z0-9][A-Za-z0-9._:/-]{0,159})?$")
 
 
@@ -132,12 +132,12 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
             require_worker_inference(db, actor, worker.worker_id)
         except HTTPException:
             continue
-        for backend in loads_json(worker.reachable_backends_json, []):
-            if backend in {"claude", "codex"}:
-                result.append({"worker_id": worker.worker_id, "worker_name": worker.machine_name,
-                    "backend": backend, "status": worker.status if worker.last_heartbeat_at and worker.last_heartbeat_at >= utcnow() - timedelta(seconds=request.app.state.settings.heartbeat_offline_seconds) else "offline",
-                    "supported": inference_supported(worker),
-                    "billing_source": "existing_subscription", "cost": None})
+        from app.services import reachable_agent_backends
+        for backend in reachable_agent_backends(loads_json(worker.reachable_backends_json, [])):
+            result.append({"worker_id": worker.worker_id, "worker_name": worker.machine_name,
+                "backend": backend, "status": worker.status if worker.last_heartbeat_at and worker.last_heartbeat_at >= utcnow() - timedelta(seconds=request.app.state.settings.heartbeat_offline_seconds) else "offline",
+                "supported": inference_supported(worker),
+                "billing_source": "existing_subscription", "cost": None})
     from app.assistant_work import available
     return {"items": result, "api_available": provider_ready(request.app.state.settings),
         "work_available": available(request.app.state.settings)}

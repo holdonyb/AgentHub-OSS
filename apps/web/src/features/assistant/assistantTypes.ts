@@ -42,7 +42,7 @@ export interface AssistantWorkItem {
   steps: { step_id: string; title: string; status: string; session_id: string | null; receipt: import('./JobProgress').CommandReceipt | null }[];
 }
 
-export interface AssistantRuntime { worker_id: string; backend: 'claude' | 'codex'; model?: string }
+export interface AssistantRuntime { worker_id: string; backend: string; model?: string }
 export interface AssistantRuntimeOption extends AssistantRuntime { worker_name: string; status: string; supported: boolean }
 
 export interface AssistantCompanion {

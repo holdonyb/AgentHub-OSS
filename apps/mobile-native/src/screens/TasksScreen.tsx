@@ -41,6 +41,7 @@ import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { RichMarkdown } from './RichMarkdown';
+import { backendLabel, normalizedBackends } from './backendPresentation';
 import { formatLastActivity, taskStatusLabel } from './resourcePresentation';
 
 type TasksApi = Pick<
@@ -282,7 +283,7 @@ export function TasksScreen({
         <View style={styles.metadataRow}>
           <Text style={[styles.status, taskStatusTone(item.status, styles)]}>{taskStatusLabel(item.status)}</Text>
           <Text numberOfLines={1} style={styles.metadataText}>
-            {item.target_worker_id ?? '未指定节点'} · {item.backend ?? '未指定后端'}
+            {item.target_worker_id ?? '未指定节点'} · {item.backend ? backendLabel(item.backend) : '未指定后端'}
           </Text>
         </View>
         <View style={styles.cardFooter}>
@@ -820,7 +821,7 @@ function TaskDetailScreen({
             </Text>
             <Text style={styles.detailTitle}>{task?.title ?? detail.task.title}</Text>
             <Text style={styles.detailMetadata}>
-              {task?.target_worker_id ?? '未指定节点'} · {task?.backend ?? '未指定后端'}
+              {task?.target_worker_id ?? '未指定节点'} · {(task?.backend ?? detail.task.backend) ? backendLabel(task?.backend ?? detail.task.backend) : '未指定后端'}
             </Text>
             <Text style={styles.detailMetadata}>更新于 {formatLastActivity(task?.updated_at ?? detail.task.updated_at)}</Text>
           </View>
@@ -1005,17 +1006,6 @@ function DetailSection({ title, text, onLinkPress }: { title: string; text: stri
       <RichMarkdown onLinkPress={onLinkPress} value={text} />
     </View>
   );
-}
-
-function normalizedBackends(worker: NativeWorkerSummary | null | undefined): string[] {
-  const values = worker?.reachable_backends ?? [];
-  return [...new Set(values.map((value) => value.trim().toLowerCase()).filter(Boolean))];
-}
-
-function backendLabel(backend: string): string {
-  const normalized = backend.trim().toLowerCase();
-  if (normalized === 'opencode') return 'OpenCode';
-  return `${normalized.charAt(0).toUpperCase()}${normalized.slice(1)}`;
 }
 
 function ArtifactRow({

@@ -10,12 +10,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agenthub_worker.cli_resolver import build_sanitized_child_env, resolve_backend_executable
+from agenthub_worker.adapters.gateways import GatewayProfile, discover_gateway_profiles
+from agenthub_worker.adapters.plugins import OpenAdapterPlugin, discover_open_adapter_plugins
+from agenthub_worker.adapters.registry import (
+    NATIVE_ADAPTER_SPECS,
+    probe_native_adapter_auth,
+    probe_native_adapter_models,
+)
+from agenthub_worker.cli_resolver import (
+    build_sanitized_child_env,
+    is_cli_command_available,
+    resolve_backend_executable,
+)
 
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 workers fall back when TOML support is absent.
     tomllib = None  # type: ignore[assignment]
+
+CORE_PROVIDER_KEYS = ("codex", "claude", "kimi", "opencode")
+VALID_AUTH_STATUSES = frozenset({"ready", "auth_required", "handoff_required", "unknown"})
 
 
 def _preferred_claude_interactive_bridge() -> str:
@@ -39,6 +53,11 @@ def _dedupe_models(models: list[dict[str, str]]) -> list[dict[str, str]]:
     return ordered
 
 
+def _normalize_auth_status(raw: Any) -> str:
+    val = str(raw or "unknown").strip()
+    return val if val in VALID_AUTH_STATUSES else "unknown"
+
+
 @dataclass
 class AgentProvider:
     backend: str
@@ -46,6 +65,7 @@ class AgentProvider:
     default_models: list[dict[str, str]] = field(default_factory=list)
     modes: list[dict[str, str]] = field(default_factory=list)
     features: dict[str, Any] = field(default_factory=dict)
+    display_name: str = ""
     _diagnostic_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _diagnostic_cache_at: float = field(default=0.0, init=False, repr=False)
     _diagnostic_cache_ttl_seconds: float = field(default=30.0, init=False, repr=False)
@@ -57,8 +77,8 @@ class AgentProvider:
         except RuntimeError:
             return None
 
-    def is_available(self) -> bool:
-        return self._resolve_command_prefix() is not None
+    def is_available(self, *, windows: bool | None = None) -> bool:
+        return is_cli_command_available(self.executable, which=shutil.which, windows=windows)
 
     def get_diagnostic(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -86,9 +106,9 @@ class AgentProvider:
             version = (completed.stdout or completed.stderr or "").strip()[:240]
         except Exception as exc:  # noqa: BLE001 - diagnostics must not break worker heartbeats
             version = f"version probe failed: {exc}"
-        auth_status = self.auth_status()
+        auth_status = _normalize_auth_status(self.auth_status())
         feature_overrides = self._probe_feature_overrides()
-        diagnostics = {
+        diagnostics: dict[str, Any] = {
             "available": True,
             "path": path,
             "version": version,
@@ -96,6 +116,8 @@ class AgentProvider:
             "feature_overrides": feature_overrides,
             "models": self._probe_models(),
         }
+        if self.display_name:
+            diagnostics["display_name"] = self.display_name
         self._diagnostic_cache = dict(diagnostics)
         self._diagnostic_cache_at = now
         return diagnostics
@@ -105,7 +127,7 @@ class AgentProvider:
         home = Path(home_value)
         probed_status = self._probe_auth_status()
         if probed_status:
-            return probed_status
+            return _normalize_auth_status(probed_status)
         if self.backend == "opencode":
             return "ready" if (home / ".local" / "share" / "opencode" / "auth.json").exists() else "auth_required"
         if self.backend == "kimi":
@@ -117,6 +139,8 @@ class AgentProvider:
             return "ready" if has_credentials else "auth_required"
         if self.backend == "codex":
             return "ready" if (home / ".codex" / "auth.json").exists() else "auth_required"
+        if self.backend in NATIVE_ADAPTER_SPECS:
+            return _normalize_auth_status(probe_native_adapter_auth(self.backend, home=home))
         return "unknown"
 
     def _probe_auth_status(self) -> str | None:
@@ -243,8 +267,10 @@ class AgentProvider:
     def snapshot(self, available: bool | None = None) -> dict[str, Any]:
         is_available = self.is_available() if available is None else available
         diagnostics = self.get_diagnostic() if is_available else {"available": False}
-        auth_status = str(diagnostics.get("auth_status") or "unknown")
+        auth_status = _normalize_auth_status(diagnostics.get("auth_status"))
         features = dict(self.features)
+        if self.display_name and "display_name" not in features:
+            features["display_name"] = self.display_name
         feature_overrides = diagnostics.get("feature_overrides")
         if isinstance(feature_overrides, dict):
             features.update(feature_overrides)
@@ -272,6 +298,8 @@ class AgentProvider:
             return self._probe_opencode_models()
         if self.backend == "claude":
             return self._probe_claude_models()
+        if self.backend in NATIVE_ADAPTER_SPECS:
+            return probe_native_adapter_models(self.backend, self.default_models)
         return self.default_models
 
     def _probe_feature_overrides(self) -> dict[str, Any]:
@@ -439,10 +467,11 @@ def _parse_codex_models_payload(payload: Any) -> list[dict[str, str]]:
     return _dedupe_models(models)
 
 
-PROVIDERS = {
+PROVIDERS: dict[str, AgentProvider] = {
     "codex": AgentProvider(
         backend="codex",
         executable="codex",
+        display_name="OpenAI Codex",
         default_models=_models_from_env("AGENTHUB_CODEX_MODELS", ["gpt-5.4", "gpt-5.4-mini", "gpt-5.2"]),
         modes=[
             {"id": "plan", "label": "Plan", "kind": "reply_mode"},
@@ -471,6 +500,7 @@ PROVIDERS = {
     "claude": AgentProvider(
         backend="claude",
         executable="claude",
+        display_name="Claude Code",
         default_models=_models_from_env("AGENTHUB_CLAUDE_MODELS", ["sonnet", "opus"]),
         modes=[
             {"id": "default", "label": "default", "kind": "permission_mode"},
@@ -494,6 +524,7 @@ PROVIDERS = {
     "kimi": AgentProvider(
         backend="kimi",
         executable="kimi",
+        display_name="Kimi Code",
         default_models=_models_from_env("AGENTHUB_KIMI_MODELS", ["kimi-k2.5"]),
         modes=[
             {"id": "thinking", "label": "thinking", "kind": "thinking"},
@@ -514,6 +545,7 @@ PROVIDERS = {
     "opencode": AgentProvider(
         backend="opencode",
         executable="opencode",
+        display_name="OpenCode",
         default_models=_models_from_env(
             "AGENTHUB_OPENCODE_MODELS",
             ["openai/gpt-5", "anthropic/claude-sonnet-4", "moonshotai/kimi-k2"],
@@ -540,9 +572,116 @@ PROVIDERS = {
     ),
 }
 
+for _spec_id, _spec in NATIVE_ADAPTER_SPECS.items():
+    PROVIDERS[_spec_id] = AgentProvider(
+        backend=_spec.backend,
+        executable=_spec.executable,
+        display_name=_spec.display_name,
+        default_models=list(_spec.default_models),
+        modes=list(_spec.modes),
+        features=dict(_spec.features),
+    )
+
+
+def _gateway_snapshot(profile: GatewayProfile, base_available: bool) -> dict[str, Any]:
+    base_provider = PROVIDERS.get(profile.base_backend)
+    modes = list(base_provider.modes) if base_provider is not None else []
+    base_features = dict(base_provider.features) if base_provider is not None else {}
+    base_features.update(
+        {
+            "display_name": profile.display_name,
+            "gateway": True,
+            "base_backend": profile.base_backend,
+            "source": profile.source,
+        }
+    )
+    diagnostics = profile.public_diagnostics(base_available=base_available)
+    return {
+        "backend": profile.backend,
+        "status": "ready" if base_available else "unavailable",
+        "auth_status": _normalize_auth_status(diagnostics.get("auth_status")),
+        "models": list(profile.models),
+        "modes": modes,
+        "features": base_features,
+        "diagnostics": diagnostics,
+    }
+
+
+def _plugin_snapshot(plugin: OpenAdapterPlugin, available: bool | None = None) -> dict[str, Any]:
+    is_available = plugin.is_available() if available is None else available
+    diagnostics = plugin.public_diagnostics() if is_available else {"available": False, "plugin": True, "protocol": plugin.protocol}
+    return {
+        "backend": plugin.adapter_id,
+        "status": "ready" if is_available else "unavailable",
+        "auth_status": _normalize_auth_status(diagnostics.get("auth_status")),
+        "models": list(plugin.models),
+        "modes": list(plugin.modes),
+        "features": {
+            "display_name": plugin.display_name,
+            "plugin": True,
+            "protocol": plugin.protocol,
+            "interaction_bridge": "compatibility",
+        },
+        "diagnostics": diagnostics,
+    }
+
+
+def discover_registered_backend_capabilities(*, windows: bool | None = None) -> dict[str, bool]:
+    """Probe availability across all built-in CLI adapters, gateway profiles, and open plugins."""
+    capabilities: dict[str, bool] = {}
+    for backend, provider in PROVIDERS.items():
+        capabilities[backend] = provider.is_available(windows=windows)
+
+    gateways = discover_gateway_profiles()
+    for backend_id, profile in gateways.items():
+        if backend_id in capabilities:
+            continue
+        capabilities[backend_id] = bool(capabilities.get(profile.base_backend))
+
+    plugins = discover_open_adapter_plugins()
+    for plugin_id, plugin in plugins.items():
+        if plugin_id in capabilities:
+            continue
+        capabilities[plugin_id] = plugin.is_available()
+
+    return capabilities
+
 
 def provider_snapshots_from_capabilities(capabilities: dict[str, bool]) -> list[dict[str, Any]]:
-    snapshots = []
+    snapshots: list[dict[str, Any]] = []
+    emitted: set[str] = set()
+
+    # Always emit the 4 core providers + any installed/explicitly-reported native CLI adapter
     for backend, provider in PROVIDERS.items():
-        snapshots.append(provider.snapshot(bool(capabilities.get(backend))))
+        is_avail = bool(capabilities.get(backend))
+        if backend in CORE_PROVIDER_KEYS or is_avail or backend in capabilities:
+            snapshots.append(provider.snapshot(is_avail))
+            emitted.add(backend)
+
+    gateways = discover_gateway_profiles()
+    for backend_id, profile in gateways.items():
+        if backend_id in emitted:
+            continue
+        if backend_id in capabilities:
+            base_avail = bool(capabilities.get(backend_id))
+        else:
+            base_provider = PROVIDERS.get(profile.base_backend)
+            base_avail = bool(
+                capabilities.get(profile.base_backend)
+                if profile.base_backend in capabilities
+                else (base_provider.is_available() if base_provider else False)
+            )
+        if base_avail or backend_id in capabilities:
+            snapshots.append(_gateway_snapshot(profile, base_avail))
+            emitted.add(backend_id)
+
+    plugins = discover_open_adapter_plugins()
+    for plugin_id, plugin in plugins.items():
+        if plugin_id in emitted:
+            continue
+        is_avail = bool(capabilities[plugin_id]) if plugin_id in capabilities else plugin.is_available()
+        if is_avail or plugin_id in capabilities:
+            snapshots.append(_plugin_snapshot(plugin, is_avail))
+            emitted.add(plugin_id)
+
     return snapshots

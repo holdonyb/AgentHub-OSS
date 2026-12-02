@@ -107,10 +107,31 @@ def is_workspace_within_roots(
 def default_agent_session_roots(home: str | None = None, *, include_missing: bool = False) -> list[Path]:
     home_value = home or os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home())
     home_path = Path(home_value)
-    candidates = [
+    core_candidates = [
         home_path / ".codex" / "sessions",
         home_path / ".claude" / "projects",
         home_path / ".kimi" / "sessions",
         home_path / ".local" / "share" / "opencode",
     ]
-    return [path for path in candidates if include_missing or path.exists()]
+    extended_candidates = [
+        home_path / ".gemini" / "antigravity-cli",
+        home_path / ".gemini",
+        home_path / ".qwen",
+        home_path / ".dsh",
+        home_path / ".grok" / "sessions",
+        home_path / ".pi" / "agent" / "sessions",
+        home_path / ".codebuddy" / "projects",
+        home_path / ".workbuddy" / "projects",
+    ]
+    if home is None:
+        dsh_env = os.getenv("DSH_HOME", "").strip()
+        if dsh_env:
+            extended_candidates.append(Path(dsh_env))
+        default_sys_home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+        if not default_sys_home or str(home_path).lower() == str(Path(default_sys_home)).lower():
+            extended_candidates.append(Path("E:/dsh-home"))
+    roots = [path for path in core_candidates if include_missing or path.exists()]
+    for path in extended_candidates:
+        if path.exists() and path not in roots:
+            roots.append(path)
+    return roots

@@ -446,7 +446,7 @@ describe('native resource screens', () => {
       await initialRequest.promise;
     });
     expect(renderedText(renderer)).toContain('修复登录问题');
-    expect(renderedText(renderer)).toContain('codex');
+    expect(renderedText(renderer)).toContain('Codex');
     expect(renderedText(renderer)).toContain('worker-main');
     expect(renderedText(renderer)).toContain('待回复');
 

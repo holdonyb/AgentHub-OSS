@@ -105,3 +105,8 @@ export function apiPut<T>(url: string, body: unknown, csrfToken?: string, option
     headers: { ...spaceHeaders(), ...options?.headers, 'Content-Type': 'application/json' },
   }));
 }
+
+export function apiDelete<T>(url: string, csrfToken?: string, options?: RequestOptions): Promise<T> {
+  const request = { ...options, csrfToken: csrfToken ?? options?.csrfToken, headers: { ...spaceHeaders(), ...options?.headers } };
+  return guardAccess(url, client.delete<T>(url, request));
+}

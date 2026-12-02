@@ -57,9 +57,14 @@ const REMOTE_ASSIST_ACTIONABLE_CODES = new Set([
 function accessWasLost(path: string, error: unknown): boolean {
   if (!(error instanceof AgentHubApiError) || path.startsWith('/api/auth/')) return false;
   if (path.startsWith('/api/remote-assist/') && REMOTE_ASSIST_ACTIONABLE_CODES.has(error.code ?? '')) return false;
-  // Missing model-context consent is an actionable preference, not lost access
-  // to the source or account. Keep the draft so the user can enable it and retry.
-  if (['ASSISTANT_CONTEXT_NOT_ALLOWED', 'HANDOFF_CONTEXT_NOT_ALLOWED'].includes(error.code ?? '')) return false;
+  // Missing model-context consent or subordinate subagent authority guardrails
+  // are actionable boundaries, not lost access to the source or account.
+  if ([
+    'ASSISTANT_CONTEXT_NOT_ALLOWED',
+    'HANDOFF_CONTEXT_NOT_ALLOWED',
+    'SUBAGENT_DIRECT_MUTATION_FORBIDDEN',
+    'SUBAGENT_PRIVILEGE_ESCALATION_FORBIDDEN',
+  ].includes(error.code ?? '')) return false;
   if (error.code === 'SPACE_MISMATCH') return true;
   if ([401, 403, 410].includes(error.status)) return true;
   if (error.status !== 404) return false;

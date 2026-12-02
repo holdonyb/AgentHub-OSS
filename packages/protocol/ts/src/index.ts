@@ -50,6 +50,13 @@ export interface WorkerRuntimeSettings {
   heartbeat_interval_seconds: number;
 }
 
+export type BuiltinAgentBackend =
+  | 'codex' | 'claude' | 'kimi' | 'opencode'
+  | 'agy' | 'dsh' | 'grok' | 'gemini' | 'qwen' | 'pi'
+  | 'workbuddy' | 'codebuddy' | 'zai' | 'qcode'
+  | 'cursor' | 'copilot' | 'goose' | 'aider' | 'droid' | 'crush';
+export type OrchestrationAgentProvider = BuiltinAgentBackend | (string & {});
+
 export interface AgentSession {
   session_id: string;
   backend: string;
@@ -60,6 +67,9 @@ export interface AgentSession {
   mode: string;
   runtime_session_ref: string;
   status: 'ready' | 'queued' | 'running' | 'needs_reply' | 'failed' | 'terminated';
+  session_role?: 'primary' | 'subagent';
+  parent_session_id?: string | null;
+  subagent_role?: string | null;
   execution_status?: 'unknown' | 'idle' | 'queued' | 'running' | 'waiting_input' | 'failed' | 'terminated';
   execution_status_source?: string;
   execution_status_seq?: number;
@@ -680,7 +690,6 @@ export interface WorkEvidenceContentV2 {
   content_markdown: string;
 }
 
-export type OrchestrationAgentProvider = 'codex' | 'claude' | 'opencode';
 export type OrchestrationAgentRole = 'planner' | 'implementer' | 'verifier' | 'reviewer';
 export type AgentProfileStatus = 'ready' | 'paused' | 'offline' | 'disabled';
 export type AgentAuthorityCeiling =

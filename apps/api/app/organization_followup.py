@@ -46,7 +46,7 @@ BLOCKED_ATTENTION_NOTES = frozenset({
 class FollowupIn(Mutation):
     enabled: bool
     worker_id: str = Field(default="", max_length=160)
-    backend: Literal["codex", "claude"] = "codex"
+    backend: str = Field(default="codex", min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._:-]{0,63}$")
     model: str = Field(default="", max_length=160, pattern=r"^[A-Za-z0-9._:/-]*$")
     mode: Literal["advisory", "bounded_replan"] = "advisory"
     replan_authority: Literal["read_workspace", "write_workspace"] = "read_workspace"

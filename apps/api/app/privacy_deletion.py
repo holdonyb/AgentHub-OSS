@@ -57,7 +57,15 @@ class DeleteSessionContentIn(BaseModel):
 
 
 def _authorize_deletion(db, actor: Actor, session: AgentSession):
-    from app.core.resource_access import _bound_projects, require_worker_access, require_project_access
+    from app.core.resource_access import (
+        _bound_projects,
+        _member,
+        require_project_access,
+        require_worker_access,
+    )
+    if session.mode == "open_ingest" and not (session.worker_id or "").strip():
+        _member(db, actor, "worker.manage")
+        return
     require_worker_access(db, actor, session.worker_id, "session.control", session.workspace_root)
     require_worker_access(db, actor, session.worker_id, "worker.manage")
     for project_id in _bound_projects(db, str(actor.space_id), session.worker_id, session.workspace_root):

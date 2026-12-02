@@ -2,10 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession, Job } from '@agenthub/protocol';
 import App, {
+  backendLabel,
   isSensitiveWorkspaceFile,
   mergeRevisionedSession,
   mergeTimelineItems,
+  NON_BACKEND_CAPABILITY_KEYS,
   parseApiDate,
+  quoteCliArg,
   stripPlainTitleMarkdown,
   workspaceJobMatchesTarget,
 } from './App';
@@ -3958,7 +3961,7 @@ describe('AgentHub console', () => {
     render(<App />);
 
     expect(await screen.findByText('本机恢复')).toBeInTheDocument();
-    expect(screen.getByText('codex resume --all --include-non-interactive -C "E:/work/AgentHub" "sess-1"')).toBeInTheDocument();
+    expect(screen.getByText("codex resume --all --include-non-interactive -C 'E:/work/AgentHub' 'sess-1'")).toBeInTheDocument();
     expect(screen.getByText(/AgentHub 新建的 Codex 会话/)).toBeInTheDocument();
   });
 
@@ -8897,5 +8900,381 @@ describe('AgentHub console', () => {
       '等你回复：有。白云机场有大巴直达珠海拱北...',
     );
     expect(stripPlainTitleMarkdown('修复 `App.tsx` 与 [说明](https://example.com)')).toBe('修复 App.tsx 与 说明');
+  });
+
+  it('formats canonical multi-CLI, gateway profile, and custom display_name backend labels while filtering non-backend capability keys', () => {
+    expect(backendLabel('codex')).toBe('Codex');
+    expect(backendLabel('claude')).toBe('Claude');
+    expect(backendLabel('agy')).toBe('Antigravity');
+    expect(backendLabel('dsh')).toBe('DSH');
+    expect(backendLabel('grok')).toBe('Grok');
+    expect(backendLabel('gemini')).toBe('Gemini');
+    expect(backendLabel('qwen')).toBe('Qwen Code');
+    expect(backendLabel('pi')).toBe('Pi');
+    expect(backendLabel('workbuddy')).toBe('WorkBuddy');
+    expect(backendLabel('codebuddy')).toBe('CodeBuddy');
+    expect(backendLabel('zai')).toBe('Z.AI');
+    expect(backendLabel('qcode')).toBe('QCode');
+    expect(backendLabel('claude:zai')).toBe('Claude · Z.AI');
+    expect(backendLabel('open:my-bot')).toBe('Open · my-bot');
+    expect(
+      backendLabel('open:sec-bot', [
+        { backend: 'open:sec-bot', features: { display_name: 'Security Sentinel' } },
+      ]),
+    ).toBe('Security Sentinel');
+
+    expect(NON_BACKEND_CAPABILITY_KEYS.has('psmux')).toBe(true);
+    expect(NON_BACKEND_CAPABILITY_KEYS.has('remote_assist_v1')).toBe(true);
+    expect(NON_BACKEND_CAPABILITY_KEYS.has('runtime_events_v1')).toBe(true);
+    expect(NON_BACKEND_CAPABILITY_KEYS.has('agy')).toBe(false);
+  });
+
+  it('supports dynamic multi-CLI provider pills, accurate ProviderSnapshot controls, effort selector, and /login <backend>', async () => {
+    const agySession = {
+      ...sessionPayload.items[0],
+      session_id: 'sess-agy-1',
+      backend: 'agy',
+      title: 'Antigravity 多代理重构',
+      display_title: 'Antigravity 多代理重构',
+    };
+    const multiWorkers = {
+      items: [
+        {
+          ...workersPayload.items[0],
+          reachable_backends: ['codex', 'agy', 'grok', 'gemini', 'dsh', 'claude:zai', 'psmux', 'remote_assist_v1'],
+        },
+      ],
+    };
+    const multiProviders = {
+      items: [
+        ...providersPayload.items,
+        {
+          worker_id: 'win-main',
+          backend: 'agy',
+          status: 'ready',
+          auth_status: 'ready',
+          models: [{ id: 'gemini-3-pro', label: 'Gemini 3 Pro' }],
+          modes: [
+            { id: 'low', label: 'low', kind: 'effort' },
+            { id: 'high', label: 'high', kind: 'effort' },
+          ],
+          features: { effort: true, thinking: true, goal: true },
+          diagnostics: {},
+          fetched_at: '2026-04-26T10:00:00Z',
+          updated_at: '2026-04-26T10:00:00Z',
+        },
+      ],
+    };
+
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1' });
+      }
+      if (url.endsWith('/api/sessions')) return jsonResponse({ items: [agySession] });
+      if (url.endsWith('/api/workers')) return jsonResponse(multiWorkers);
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) return jsonResponse(multiProviders);
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/secrets')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/sess-agy-1/timeline')) return jsonResponse(timelinePayload);
+      if (url.endsWith('/api/providers/win-main/grok/login')) {
+        return jsonResponse({ job: { job_id: 'job-grok-login', kind: 'provider_login', status: 'queued' } });
+      }
+      if (url.endsWith('/api/sessions/start')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        expect(body).toMatchObject({
+          backend: 'agy',
+          controls: { model: 'gemini-3-pro', effort: 'high' },
+        });
+        return jsonResponse({ job: { job_id: 'job-start-agy', kind: 'session_start', status: 'queued' } });
+      }
+      if (url.includes('/api/sync/status')) return jsonResponse({ ...syncStatusPayload, selected_session_id: 'sess-agy-1' });
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Antigravity 多代理重构' })).toBeInTheDocument();
+
+    const filterGroup = screen.getByLabelText('Provider 筛选');
+    expect(within(filterGroup).getByRole('button', { name: 'Antigravity' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Grok' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Gemini' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'DSH' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Claude · Z.AI' })).toBeInTheDocument();
+    expect(within(filterGroup).queryByRole('button', { name: 'psmux' })).not.toBeInTheDocument();
+    expect(within(filterGroup).queryByRole('button', { name: 'remote_assist_v1' })).not.toBeInTheDocument();
+
+    expect(screen.getByText("agy -r 'sess-agy-1'")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /新建会话/ }));
+    const launchDialog = screen.getByRole('dialog', { name: '新建会话' });
+    fireEvent.change(within(launchDialog).getByLabelText('Backend'), { target: { value: 'agy' } });
+    expect(within(launchDialog).getByLabelText('Launch 模型')).toBeInTheDocument();
+    expect(within(launchDialog).getByLabelText('Launch 推理强度')).toBeInTheDocument();
+    expect(within(launchDialog).queryByLabelText('Launch 沙箱')).not.toBeInTheDocument();
+    expect(within(launchDialog).queryByLabelText('Launch 审批')).not.toBeInTheDocument();
+
+    fireEvent.change(within(launchDialog).getByLabelText('Launch 模型'), { target: { value: 'gemini-3-pro' } });
+    fireEvent.change(within(launchDialog).getByLabelText('Launch 推理强度'), { target: { value: 'high' } });
+    fireEvent.change(within(launchDialog).getByLabelText('初始 Prompt'), { target: { value: '启动 Antigravity 深度分析' } });
+    fireEvent.click(within(launchDialog).getByRole('button', { name: '创建会话' }));
+    await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/sessions/start', expect.any(Object)));
+
+    const replyBox = screen.getByLabelText('回复当前会话');
+    fireEvent.change(replyBox, { target: { value: '/login grok' } });
+    fireEvent.submit(replyBox.closest('form')!);
+    await waitFor(() =>
+      expect(globalThis.fetch).toHaveBeenCalledWith('/api/providers/win-main/grok/login', expect.any(Object)),
+    );
+  });
+
+  it('folds subagents under primary sessions by default, preserves parent search hits, and enforces subagent override confirmation', async () => {
+    const primarySession = {
+      ...sessionPayload.items[0],
+      session_id: 'sess-primary-1',
+      title: '主干架构升级',
+      display_title: '主干架构升级',
+      custom_title: null,
+      session_role: 'primary' as const,
+      parent_session_id: null,
+      subagent_role: null,
+      last_activity_at: '2026-04-26T10:10:00Z',
+    };
+    const runningSubagent = {
+      ...sessionPayload.items[0],
+      session_id: 'sess-sub-research',
+      title: '检索协议边界与兼容矩阵',
+      display_title: '检索协议边界与兼容矩阵',
+      custom_title: null,
+      session_role: 'subagent' as const,
+      parent_session_id: 'sess-primary-1',
+      subagent_role: 'research',
+      status: 'running' as const,
+      last_activity_at: '2026-04-26T10:12:00Z',
+    };
+    const idleSubagent = {
+      ...sessionPayload.items[0],
+      session_id: 'sess-sub-guardian',
+      title: '安全沙箱回归核查',
+      display_title: '安全沙箱回归核查',
+      custom_title: null,
+      session_role: 'subagent' as const,
+      parent_session_id: 'sess-primary-1',
+      subagent_role: 'guardian',
+      status: 'ready' as const,
+      last_activity_at: '2026-04-26T10:11:00Z',
+    };
+
+    const subTimeline = {
+      items: [
+        {
+          session_id: 'sess-sub-research',
+          seq: 1,
+          item_type: 'assistant_message',
+          role: 'assistant',
+          text: '已完成协议兼容性扫描。',
+          tool_call_id: null,
+          tool_name: null,
+          status: null,
+          payload: {},
+          created_at: '2026-04-26T10:12:00Z',
+        },
+      ],
+    };
+
+    let subagentInputBody: Record<string, unknown> | null = null;
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({ user: { email: 'owner@example.com', role: 'owner' }, csrf_token: 'csrf-1' });
+      }
+      if (url.endsWith('/api/sessions')) {
+        return jsonResponse({ items: [runningSubagent, idleSubagent, primarySession] });
+      }
+      if (url.endsWith('/api/workers')) return jsonResponse(workersPayload);
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) return jsonResponse(providersPayload);
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/secrets')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/sess-primary-1/timeline')) return jsonResponse(timelinePayload);
+      if (url.endsWith('/api/sessions/sess-sub-research/timeline')) return jsonResponse(subTimeline);
+      if (url.endsWith('/api/sessions/sess-sub-research/input') && init?.method === 'POST') {
+        subagentInputBody = JSON.parse(String(init.body ?? '{}'));
+        return jsonResponse({ job: { job_id: 'job-sub-input', kind: 'session_input', status: 'queued' } });
+      }
+      if (url.includes('/api/sync/status')) {
+        return jsonResponse({ ...syncStatusPayload, selected_session_id: 'sess-primary-1' });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    // Default Inbox view selects & displays the primary session and folds subagents
+    expect(await screen.findByRole('heading', { name: '主干架构升级' })).toBeInTheDocument();
+    const inbox = screen.getByRole('complementary', { name: '会话' });
+    expect(within(inbox).getByText('↳ 2 个子代理 · 1 运行中')).toBeInTheDocument();
+    expect(within(inbox).queryByText('检索协议边界与兼容矩阵')).not.toBeInTheDocument();
+
+    // Searching a subagent keyword keeps its parent primary session visible in Primary filter mode
+    fireEvent.change(screen.getByLabelText('搜索会话'), { target: { value: '兼容矩阵' } });
+    expect(within(inbox).getByText('主干架构升级')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('搜索会话'), { target: { value: '' } });
+
+    // Switching hierarchy filter to Subagents Only shows the 2 subagents
+    fireEvent.click(screen.getByRole('button', { name: '仅子代理' }));
+    expect(within(inbox).getByText('检索协议边界与兼容矩阵')).toBeInTheDocument();
+    expect(within(inbox).queryByText('主干架构升级')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '主会话' }));
+
+    // Subagent Topology Strip on primary session navigates to subagent in 1 click
+    const topology = screen.getByLabelText('子代理协同');
+    expect(within(topology).getByText('子代理协同 (2)')).toBeInTheDocument();
+    fireEvent.click(within(topology).getByRole('button', { name: /[research].*检索协议边界与兼容矩阵/ }));
+
+    expect(await screen.findByRole('heading', { name: '检索协议边界与兼容矩阵' })).toBeInTheDocument();
+    const banner = screen.getByLabelText('子代理权限提示');
+    expect(within(banner).getByText('子代理 · 受限权限')).toBeInTheDocument();
+    expect(within(banner).getByText('research')).toBeInTheDocument();
+
+    // Composer is locked by default while observing a subagent
+    expect(screen.getByText(/当前为只读观察子代理模式/)).toBeInTheDocument();
+    const replyTextarea = screen.getByLabelText('回复当前会话');
+    expect(replyTextarea).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+
+    // Unlocking direct intervention enables composer and sends allow_subagent_override: true
+    fireEvent.click(within(banner).getByRole('button', { name: '直接介入子代理' }));
+    expect(replyTextarea).not.toBeDisabled();
+    fireEvent.change(replyTextarea, { target: { value: '补充检查 AOAP SSE 超时策略' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(subagentInputBody).toEqual({
+        prompt: '补充检查 AOAP SSE 超时策略',
+        allow_subagent_override: true,
+      });
+    });
+
+    // Navigating back to primary session via banner button works and resets override state
+    fireEvent.click(within(banner).getByRole('button', { name: '返回主会话' }));
+    expect(await screen.findByRole('heading', { name: '主干架构升级' })).toBeInTheDocument();
+  });
+
+  it('enforces POSIX CLI quoting, URL-encoded timeline IDs, Space RBAC on OpenAgentModal, and read-only push-only open_ingest composer', async () => {
+    // Finding #11: quoteCliArg escapes single quotes, strips control chars/newlines, and blocks $() / backtick expansion
+    expect(quoteCliArg("$(whoami)`id`\n'quote'")).toBe("'$(whoami)`id` '\\''quote'\\'''");
+
+    const pushOnlySession = {
+      ...sessionPayload.items[0],
+      session_id: 'root:ext-push#1',
+      backend: 'ci-bot',
+      worker_id: '',
+      workspace_root: '',
+      mode: 'open_ingest',
+      session_role: 'primary' as const,
+      status: 'ready' as const,
+      title: '外部流水线推送报告',
+      display_title: '外部流水线推送报告',
+      activity_summary: '已完成安全扫描',
+      last_message: '0 high findings',
+    };
+    const connectorSession = {
+      ...sessionPayload.items[0],
+      session_id: 'oas-conn-1',
+      backend: 'open:cloud-agent',
+      worker_id: '',
+      workspace_root: '',
+      mode: 'open_ingest',
+      session_role: 'primary' as const,
+      status: 'ready' as const,
+      title: '云端连接器对话',
+      display_title: '云端连接器对话',
+      activity_summary: '等待继续提问',
+      last_message: 'Ready via OpenAI-compatible gateway',
+    };
+
+    const requestedUrls: string[] = [];
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/api/auth/me')) {
+        return jsonResponse({
+          user: { id: 'usr-global-admin', email: 'admin@example.com', role: 'admin' },
+          space: { space_id: 'space-op', name: 'Operator Space', slug: 'op', mode: 'team', role: 'operator' },
+          spaces: [{ space_id: 'space-op', name: 'Operator Space', slug: 'op', mode: 'team', role: 'operator' }],
+          csrf_token: 'csrf-op',
+        });
+      }
+      if (url.endsWith('/api/sessions')) {
+        return jsonResponse({ items: [pushOnlySession, connectorSession] });
+      }
+      if (url.endsWith('/api/workers')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/jobs')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/events')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/schedules')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/providers')) {
+        return jsonResponse({
+          items: [
+            {
+              worker_id: 'open-connector',
+              backend: 'open:cloud-agent',
+              status: 'available',
+              auth_status: 'ready',
+              models: [{ id: 'gpt-5', label: 'GPT-5' }],
+              modes: [],
+              features: { display_name: 'Cloud Agent', open_connector: true },
+              diagnostics: { available: true, open_connector: true },
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/permissions')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/secrets')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/sessions/root%3Aext-push%231/timeline')) {
+        return jsonResponse(timelinePayload);
+      }
+      if (url.endsWith('/api/sessions/oas-conn-1/timeline')) {
+        return jsonResponse(timelinePayload);
+      }
+      if (url.endsWith('/api/open-agents/v1/connectors')) {
+        return jsonResponse({ items: [] });
+      }
+      if (url.endsWith('/api/open-agents/v1/spec')) {
+        return jsonResponse({ protocol: 'aoap', version: 'v1' });
+      }
+      if (url.includes('/api/sync/status')) {
+        return jsonResponse({ ...syncStatusPayload, selected_session_id: 'root:ext-push#1' });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '外部流水线推送报告' })).toBeInTheDocument();
+    // Finding #11: initial timeline fetch encoded ':' and '#' in nextSelectedId
+    expect(requestedUrls.some((u) => u.endsWith('/api/sessions/root%3Aext-push%231/timeline'))).toBe(true);
+
+    // Finding #13: push-only open_ingest session disables composer with product hint
+    expect(screen.getByText('该会话由外部智能体主动推送（只读展示）')).toBeInTheDocument();
+    expect(screen.getByLabelText('回复当前会话')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+
+    // Selecting an open:<connector> session enables the reply composer
+    const inbox = screen.getByRole('complementary', { name: '会话' });
+    fireEvent.click(within(inbox).getByText('云端连接器对话'));
+    expect(await screen.findByRole('heading', { name: '云端连接器对话' })).toBeInTheDocument();
+    expect(screen.queryByText('该会话由外部智能体主动推送（只读展示）')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('回复当前会话')).not.toBeDisabled();
+
+    // Finding #11: global admin who is only an 'operator' in activeSpace receives canManage=false in OpenAgentModal
+    fireEvent.click(screen.getAllByRole('button', { name: /开放 Agent 接入/ })[0]);
+    expect(await screen.findByText(/仅空间管理员或所有者可新增与删除开放连接器/)).toBeInTheDocument();
+    expect(screen.queryByRole('form', { name: '新增开放连接器' })).not.toBeInTheDocument();
   });
 });

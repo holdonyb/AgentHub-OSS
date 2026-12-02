@@ -14,7 +14,7 @@ from app.core.secrets import (
     secret_controls_signature,
     secret_value_hash,
 )
-from app.models import AgentSecret, Job, utcnow
+from app.models import AgentSecret, AgentSession, Job, utcnow
 from app.routers.internal import _assert_worker_binding
 from app.schemas import SecretCreateIn, SecretResolveIn
 from app.services import secret_out
@@ -149,6 +149,30 @@ def resolve_worker_secrets(
             status_code=403,
             detail={"message": "File jobs cannot resolve secrets", "code": "SECRET_JOB_KIND_FORBIDDEN"},
         )
+    target_session_id = (job.target_session_id or "").strip()
+    if not target_session_id:
+        raw_payload = loads_json(job.payload_json, {})
+        if isinstance(raw_payload, dict):
+            raw_sid = raw_payload.get("target_session_id") or raw_payload.get("session_id")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                target_session_id = raw_sid.strip()
+    if target_session_id:
+        target_session = (
+            db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == worker.space_id,
+                AgentSession.session_id == target_session_id,
+            )
+            .one_or_none()
+        )
+        if target_session is not None and target_session.session_role == "subagent":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": "Subagent sessions cannot resolve secrets",
+                    "code": "SECRET_SUBAGENT_FORBIDDEN",
+                },
+            )
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Secrets can only be resolved for running jobs", "code": "JOB_NOT_RUNNING"})
     revalidate_job_authorization(db, job)

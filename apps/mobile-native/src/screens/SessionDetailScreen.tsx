@@ -36,6 +36,7 @@ import type {
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceState } from '../ui/ResourceState';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
+import { backendLabel } from './backendPresentation';
 import { formatLastActivity, parseApiDate, sessionActivityAt, sessionStatusLabel } from './resourcePresentation';
 import {
   buildQuestionResponse,
@@ -85,6 +86,7 @@ interface SessionControlsDraft {
   approval_mode: string;
   permission_mode: string;
   interaction_bridge: string;
+  effort: string;
   yolo: boolean;
   thinking: string;
   agent: string;
@@ -228,6 +230,7 @@ function controlsDraftFromSession(session: NativeSessionSummary): SessionControl
     approval_mode: valueFromControls(controls, 'approval_mode'),
     permission_mode: valueFromControls(controls, 'permission_mode'),
     interaction_bridge: valueFromControls(controls, 'interaction_bridge'),
+    effort: valueFromControls(controls, 'effort'),
     yolo: controls?.yolo === true,
     thinking: typeof controls?.thinking === 'boolean' ? String(controls.thinking) : '',
     agent: valueFromControls(controls, 'agent'),
@@ -265,11 +268,14 @@ function controlsSummary(session: NativeSessionSummary) {
 
 function buildControlsPayload(draft: SessionControlsDraft, backend: string): NativeSessionControls {
   const payload: NativeSessionControls = {};
+  const normalizedBackend = backend.trim().toLowerCase();
+  const isClaude = normalizedBackend === 'claude' || normalizedBackend.startsWith('claude:');
   if (draft.model) payload.model = draft.model;
   if (draft.sandbox_mode) payload.sandbox_mode = draft.sandbox_mode;
-  if (backend.toLowerCase() !== 'claude' && draft.approval_mode) payload.approval_mode = draft.approval_mode;
+  if (!isClaude && draft.approval_mode) payload.approval_mode = draft.approval_mode;
   if (draft.permission_mode) payload.permission_mode = draft.permission_mode;
   if (draft.interaction_bridge) payload.interaction_bridge = draft.interaction_bridge;
+  if (draft.effort) payload.effort = draft.effort;
   if (draft.agent) payload.agent = draft.agent;
   if (draft.yolo) payload.yolo = true;
   if (draft.thinking === 'true') payload.thinking = true;
@@ -697,9 +703,11 @@ export function SessionDetailScreen({
   csrfToken,
   canOperate = true,
   canTerminate,
+  childSubagents = [],
   quickReplies = ['继续', 'Implement the plan', '不对，重新来'],
   voiceLanguage = 'zh-CN',
   onBack,
+  onOpenRelatedSession,
   onOpenFile,
   onRequestError,
   focusedPermissionId = null,
@@ -710,9 +718,11 @@ export function SessionDetailScreen({
   csrfToken: string;
   canOperate?: boolean;
   canTerminate: boolean;
+  childSubagents?: NativeSessionSummary[];
   quickReplies?: string[];
   voiceLanguage?: string;
   onBack(): void;
+  onOpenRelatedSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, path: string): void;
   onRequestError?(error: unknown): void;
   focusedPermissionId?: string | null;
@@ -759,6 +769,7 @@ export function SessionDetailScreen({
   const [messageSearchOpen, setMessageSearchOpen] = useState(false);
   const [messageQuery, setMessageQuery] = useState('');
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [subagentOverrideUnlocked, setSubagentOverrideUnlocked] = useState(false);
   const permissionSubmitting = useRef(new Set<string>());
   const listRef = useRef<FlatList<NativeTimelineItem>>(null);
   const lastTimelineKey = useRef<string | null>(null);
@@ -796,13 +807,17 @@ export function SessionDetailScreen({
   });
   const data = resource.data;
   const currentSession = sessionOverride ?? data?.session ?? session;
+  const isSubagentSession = currentSession.session_role === 'subagent';
+  const isSubagentLocked = isSubagentSession && !subagentOverrideUnlocked;
   const replyDisabledReason = !canOperate
     ? '当前账户只有查看权限'
     : currentSession.archived_at
       ? '会话已归档，恢复后才能回复'
       : currentSession.status === 'terminated'
         ? '会话已结束，不能继续发送消息'
-        : null;
+        : isSubagentLocked
+          ? '只读观察子代理模式；点击上方「直接介入子代理」或返回主会话统筹'
+          : null;
   const replyDisabled = Boolean(replyDisabledReason);
   const recoveredJob = data?.jobs.find((job) => job.kind === 'session_input') ?? null;
   const currentJob = sentJob
@@ -852,6 +867,7 @@ export function SessionDetailScreen({
     setMessageSearchOpen(false);
     setMessageQuery('');
     setShowScrollToBottom(false);
+    setSubagentOverrideUnlocked(false);
     showScrollToBottomRef.current = false;
     isNearBottomRef.current = true;
     shouldAutoScrollRef.current = true;
@@ -1053,6 +1069,7 @@ export function SessionDetailScreen({
         {
           prompt,
           reply_mode: replyMode,
+          ...(isSubagentSession && subagentOverrideUnlocked ? { allow_subagent_override: true } : {}),
           ...(attachments.length > 0
             ? {
                 attachments: attachments.map(({ filename, content_type, data_base64 }) => ({
@@ -1474,7 +1491,9 @@ export function SessionDetailScreen({
       <View style={styles.sessionMeta}>
         <View style={styles.metaRow}>
           <View style={styles.backendBadge}>
-            <Text style={styles.backendText}>{currentSession.backend}</Text>
+            <Text style={styles.backendText}>
+              {backendLabel(currentSession.backend, providerSnapshot ? [providerSnapshot] : undefined)}
+            </Text>
           </View>
           <Text style={styles.metaText}>{currentSession.worker_id}</Text>
           <Text style={styles.metaDivider}>·</Text>
@@ -1487,6 +1506,63 @@ export function SessionDetailScreen({
         ) : null}
         <Text style={styles.activityText}>{formatLastActivity(sessionActivityAt(currentSession))}</Text>
       </View>
+      {!isSubagentSession && childSubagents.length > 0 ? (
+        <View accessibilityLabel="子代理协同" style={styles.subagentStrip}>
+          <Text style={styles.subagentStripTitle}>子代理协同 ({childSubagents.length})</Text>
+          <View style={styles.subagentChipWrap}>
+            {childSubagents.map((child) => (
+              <Pressable
+                accessibilityLabel={`查看子代理 ${child.title}`}
+                accessibilityRole="button"
+                key={child.session_id}
+                onPress={() => onOpenRelatedSession?.(child.session_id)}
+                style={({ pressed }) => [styles.subagentChip, pressed && styles.pressed]}
+              >
+                <Text numberOfLines={1} style={styles.subagentChipText}>
+                  [{child.subagent_role || 'subagent'}] {child.title} · {sessionStatusLabel(child.status)}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
+      {isSubagentSession ? (
+        <View accessibilityLabel="子代理权限提示" style={styles.subagentBanner}>
+          <View style={styles.subagentBannerTop}>
+            <View style={styles.subagentAuthorityBadge}>
+              <Text style={styles.subagentAuthorityBadgeText}>子代理 · 受限权限</Text>
+            </View>
+            <Text style={styles.subagentRoleText}>{currentSession.subagent_role || 'subagent'}</Text>
+          </View>
+          <Text style={styles.subagentBannerCopy}>
+            该子代理归属于主会话，工作区、沙箱与密钥权限受主会话严格约束，不会独立推送打扰通知。
+          </Text>
+          <View style={styles.subagentBannerActions}>
+            {currentSession.parent_session_id && onOpenRelatedSession ? (
+              <Pressable
+                accessibilityLabel="返回主会话"
+                accessibilityRole="button"
+                onPress={() => onOpenRelatedSession(currentSession.parent_session_id!)}
+                style={({ pressed }) => [styles.primaryAction, pressed && styles.pressed]}
+              >
+                <Text style={styles.primaryActionText}>返回主会话</Text>
+              </Pressable>
+            ) : null}
+            {canOperate ? (
+              <Pressable
+                accessibilityLabel={subagentOverrideUnlocked ? '收起直接介入' : '直接介入子代理'}
+                accessibilityRole="button"
+                onPress={() => setSubagentOverrideUnlocked((unlocked) => !unlocked)}
+                style={({ pressed }) => [styles.secondaryAction, pressed && styles.pressed]}
+              >
+                <Text style={styles.secondaryActionText}>
+                  {subagentOverrideUnlocked ? '收起直接介入' : '直接介入子代理'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
       {sessionActionNotice ? (
         <View style={styles.sessionActionNotice}>
           <Ionicons color={colors.success} name="checkmark-circle-outline" size={16} />
@@ -2853,6 +2929,44 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
   readerTabTextSelected: { color: colors.accent },
   readerScroll: { paddingBottom: 28 },
   readerBody: { color: colors.text, fontSize: 15, lineHeight: 24 },
+  subagentStrip: {
+    backgroundColor: colors.surfaceMuted,
+    borderColor: colors.borderSoft,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 8,
+    padding: 12,
+  },
+  subagentStripTitle: { color: colors.text, fontSize: 12.5, fontWeight: '700' },
+  subagentChipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  subagentChip: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  subagentChipText: { color: colors.text, fontSize: 12, fontWeight: '600' },
+  subagentBanner: {
+    backgroundColor: colors.warningSoft,
+    borderColor: colors.warning,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 8,
+    padding: 12,
+  },
+  subagentBannerTop: { alignItems: 'center', flexDirection: 'row', gap: 8 },
+  subagentAuthorityBadge: {
+    backgroundColor: colors.surface,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  subagentAuthorityBadgeText: { color: colors.warning, fontSize: 11.5, fontWeight: '700' },
+  subagentRoleText: { color: colors.text, fontSize: 11.5, fontWeight: '600' },
+  subagentBannerCopy: { color: colors.text, fontSize: 12.5, lineHeight: 19 },
+  subagentBannerActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 },
   pressed: { opacity: 0.68 },
   disabled: { opacity: 0.45 },
 }));

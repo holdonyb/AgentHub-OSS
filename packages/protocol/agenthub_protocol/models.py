@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+BACKEND_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 
 
 JobKind = Literal[
@@ -68,7 +72,7 @@ class WorkerRuntimeSettings(BaseModel):
 
 class SessionSnapshot(BaseModel):
     session_id: str
-    backend: Literal["codex", "claude", "kimi", "opencode"]
+    backend: str = Field(min_length=1, max_length=64)
     worker_id: str = ""
     workspace_root: str
     project_name: str
@@ -76,6 +80,9 @@ class SessionSnapshot(BaseModel):
     mode: str = "handoff_required"
     runtime_session_ref: str
     status: str = "ready"
+    session_role: Literal["primary", "subagent"] = "primary"
+    parent_session_id: str | None = Field(default=None, max_length=180)
+    subagent_role: str | None = Field(default=None, max_length=64)
     title: str = ""
     display_title: str = ""
     custom_title: str | None = None
@@ -90,7 +97,19 @@ class SessionSnapshot(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     timeline: list[AgentTimelineItem] = Field(default_factory=list)
 
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _validate_backend_slug(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("backend must be a string")
+        normalized = value.strip().lower()
+        if not BACKEND_SLUG_RE.fullmatch(normalized):
+            raise ValueError(f"Invalid backend identifier: {value!r}")
+        return normalized
+
     def model_post_init(self, __context: Any) -> None:
+        if self.parent_session_id is not None and self.parent_session_id == self.session_id:
+            raise ValueError("parent_session_id cannot equal session_id")
         if self.timeline:
             self.runtime_metadata["timeline"] = [item.model_dump(mode="json") for item in self.timeline]
 
@@ -425,7 +444,7 @@ class WorkStepLeaseListV1(BaseModel):
 class ReassignmentCandidateV1(BaseModel):
     profile_id: str
     display_name: str
-    provider: Literal["codex", "claude", "opencode"]
+    provider: str = Field(min_length=1, max_length=64)
     eligible: bool
     score: int | None
     worker_id: str | None
