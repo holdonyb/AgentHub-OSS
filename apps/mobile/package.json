@@ -1,6 +1,6 @@
 {
   "name": "@agenthub/mobile",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,13 +10,13 @@
     "build:release": "npm run sync && node scripts/build-apk.mjs release"
   },
   "dependencies": {
-    "@capacitor/android": "7.6.2",
+    "@capacitor/android": "7.6.11",
     "@capacitor/app": "^7.1.2",
-    "@capacitor/core": "7.6.2",
+    "@capacitor/core": "7.6.11",
     "@capacitor/local-notifications": "^7.0.6"
   },
   "devDependencies": {
-    "@capacitor/cli": "7.6.2",
+    "@capacitor/cli": "7.6.11",
     "typescript": "^5.9.3",
     "vitest": "3.2.7"
   }

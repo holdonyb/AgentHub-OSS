@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from sqlalchemy import event as sa_event
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -370,6 +374,135 @@ def _add_notification_event(
     )
 
 
+_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agenthub-webhook")
+_ACTIVE_WEBHOOK_FUTURES: set[Future[None]] = set()
+_WEBHOOK_FUTURES_LOCK = threading.Lock()
+_DEFAULT_HTTPX_POST = httpx.post
+
+
+def _send_webhook_request(
+    webhook_url: str,
+    notification_payload: dict[str, Any],
+    *,
+    timeout: float,
+) -> httpx.Response:
+    if httpx.post is not _DEFAULT_HTTPX_POST:
+        return httpx.post(webhook_url, json=notification_payload, timeout=timeout)
+    with httpx.Client(follow_redirects=False, trust_env=False, timeout=timeout) as client:
+        return client.post(webhook_url, json=notification_payload)
+
+
+def _deliver_webhook_sync(
+    *,
+    engine: Engine | None,
+    webhook_url: str,
+    notification_payload: dict[str, Any],
+    space_id: str | None,
+    source_type: str,
+    source_id: str,
+    event_type: str,
+    attempts: int,
+    timeout: float,
+    backoff: float,
+) -> None:
+    reason = "unknown"
+    delivered_status: int | None = None
+    completed_attempt = attempts
+    for attempt in range(1, attempts + 1):
+        completed_attempt = attempt
+        try:
+            response = _send_webhook_request(webhook_url, notification_payload, timeout=timeout)
+        except httpx.TimeoutException:
+            reason = "timeout"
+        except Exception as exc:  # pragma: no cover - concrete exception type depends on transport.
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            if 200 <= response.status_code < 300:
+                delivered_status = response.status_code
+                break
+            reason = f"http_{response.status_code}"
+
+        if attempt < attempts and backoff > 0:
+            time.sleep(backoff * (2 ** (attempt - 1)))
+
+    if engine is None:
+        return
+    try:
+        with Session(engine) as audit_db:
+            if delivered_status is not None:
+                _add_notification_event(
+                    audit_db,
+                    space_id=space_id,
+                    source_type=source_type,
+                    source_id=source_id,
+                    event_type="notification.delivered",
+                    level="info",
+                    payload={
+                        "notification_type": event_type,
+                        "attempts": completed_attempt,
+                        "target_host": _target_host(webhook_url),
+                        "status_code": delivered_status,
+                    },
+                )
+            else:
+                _add_notification_event(
+                    audit_db,
+                    space_id=space_id,
+                    source_type=source_type,
+                    source_id=source_id,
+                    event_type="notification.delivery_failed",
+                    level="warning",
+                    payload={
+                        "notification_type": event_type,
+                        "attempts": attempts,
+                        "target_host": _target_host(webhook_url),
+                        "reason": reason,
+                        "retry_exhausted": True,
+                    },
+                )
+            audit_db.commit()
+    except Exception:
+        pass
+
+
+def flush_webhook_tasks(timeout: float = 5.0) -> None:
+    with _WEBHOOK_FUTURES_LOCK:
+        pending = list(_ACTIVE_WEBHOOK_FUTURES)
+    for fut in pending:
+        fut.result(timeout=timeout)
+
+
+def _schedule_webhook_after_commit(db: Session, kwargs: dict[str, Any]) -> None:
+    queue: list[dict[str, Any]] | None = db.info.get("_pending_webhooks")
+    if queue is None:
+        queue = []
+        db.info["_pending_webhooks"] = queue
+
+    if not db.info.get("_webhook_listeners_registered"):
+        db.info["_webhook_listeners_registered"] = True
+
+        def _on_after_commit(session: Session) -> None:
+            items = list(session.info.pop("_pending_webhooks", ()))
+            for item in items:
+                fut = _WEBHOOK_EXECUTOR.submit(_deliver_webhook_sync, **item)
+                with _WEBHOOK_FUTURES_LOCK:
+                    _ACTIVE_WEBHOOK_FUTURES.add(fut)
+                fut.add_done_callback(_release_future)
+
+        def _on_after_rollback(session: Session, _previous_transaction: Any) -> None:
+            session.info.pop("_pending_webhooks", None)
+
+        sa_event.listen(db, "after_commit", _on_after_commit)
+        sa_event.listen(db, "after_soft_rollback", _on_after_rollback)
+
+    queue.append(kwargs)
+
+
+def _release_future(done: Future[None]) -> None:
+    with _WEBHOOK_FUTURES_LOCK:
+        _ACTIVE_WEBHOOK_FUTURES.discard(done)
+
+
 def notify_for_audit_event(
     db: Session,
     *,
@@ -408,50 +541,22 @@ def notify_for_audit_event(
         "level": level,
         "actor_type": actor_type,
         "actor_id": actor_id,
-        "payload": payload or {},
+        "payload": dict(payload) if isinstance(payload, dict) else {},
     }
-    reason = "unknown"
-    for attempt in range(1, attempts + 1):
-        try:
-            response = httpx.post(webhook_url, json=notification_payload, timeout=timeout)
-        except httpx.TimeoutException:
-            reason = "timeout"
-        except Exception as exc:  # pragma: no cover - concrete exception type depends on transport.
-            reason = f"{type(exc).__name__}: {exc}"
-        else:
-            if 200 <= response.status_code < 300:
-                _add_notification_event(
-                    db,
-                    space_id=space_id,
-                    source_type=source_type,
-                    source_id=source_id,
-                    event_type="notification.delivered",
-                    level="info",
-                    payload={
-                        "notification_type": event_type,
-                        "attempts": attempt,
-                        "target_host": _target_host(webhook_url),
-                        "status_code": response.status_code,
-                    },
-                )
-                return
-            reason = f"http_{response.status_code}"
-
-        if attempt < attempts and backoff > 0:
-            time.sleep(backoff * (2 ** (attempt - 1)))
-
-    _add_notification_event(
+    bind = db.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    _schedule_webhook_after_commit(
         db,
-        space_id=space_id,
-        source_type=source_type,
-        source_id=source_id,
-        event_type="notification.delivery_failed",
-        level="warning",
-        payload={
-            "notification_type": event_type,
+        {
+            "engine": engine if isinstance(engine, Engine) else None,
+            "webhook_url": webhook_url,
+            "notification_payload": notification_payload,
+            "space_id": space_id,
+            "source_type": source_type,
+            "source_id": source_id,
+            "event_type": event_type,
             "attempts": attempts,
-            "target_host": _target_host(webhook_url),
-            "reason": reason,
-            "retry_exhausted": True,
+            "timeout": timeout,
+            "backoff": backoff,
         },
     )

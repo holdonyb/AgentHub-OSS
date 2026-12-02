@@ -1,13 +1,19 @@
 from __future__ import annotations
 
-from app.core.resource_access import revalidate_job_authorization
-
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.json import loads_json
-from app.core.secrets import decrypt_secret_value, encrypt_secret_value, secret_value_hash
+from app.core.resource_access import revalidate_job_authorization
+from app.core.secrets import (
+    assert_secret_controls_authorized,
+    decrypt_secret_value,
+    encrypt_secret_value,
+    has_secret_controls,
+    secret_controls_signature,
+    secret_value_hash,
+)
 from app.models import AgentSecret, Job, utcnow
 from app.routers.internal import _assert_worker_binding
 from app.schemas import SecretCreateIn, SecretResolveIn
@@ -53,12 +59,13 @@ def list_secrets(
 
 
 @router.post("/api/secrets")
-def upsert_secret(payload: SecretCreateIn, db: DbSession, actor: Actor = Depends(require_min_role("admin"))):
-    settings = db.info.get("settings")
-    if settings is None:
-        from app.core.config import get_settings
-
-        settings = get_settings()
+def upsert_secret(
+    payload: SecretCreateIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("admin")),
+):
+    settings = request.app.state.settings
     namespace = _normalize_scope(payload.namespace)
     environment = _normalize_scope(payload.environment)
     name = _normalize_name(payload.name)
@@ -117,13 +124,14 @@ def revoke_secret(secret_id: str, db: DbSession, actor: Actor = Depends(require_
 
 
 @router.post("/api/internal/secrets/resolve")
-def resolve_worker_secrets(payload: SecretResolveIn, db: DbSession, actor: Actor = Depends(require_worker)):
+def resolve_worker_secrets(
+    payload: SecretResolveIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
     worker = _assert_worker_binding(actor, payload.worker_id)
-    settings = db.info.get("settings")
-    if settings is None:
-        from app.core.config import get_settings
-
-        settings = get_settings()
+    settings = request.app.state.settings
     names = {_normalize_name(name) for name in payload.names if name.strip()}
     if not names:
         return {"secrets": {}}
@@ -136,6 +144,11 @@ def resolve_worker_secrets(payload: SecretResolveIn, db: DbSession, actor: Actor
     )
     if job is None:
         raise HTTPException(status_code=404, detail={"message": "Job not found", "code": "JOB_NOT_FOUND"})
+    if job.kind.startswith("file_"):
+        raise HTTPException(
+            status_code=403,
+            detail={"message": "File jobs cannot resolve secrets", "code": "SECRET_JOB_KIND_FORBIDDEN"},
+        )
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Secrets can only be resolved for running jobs", "code": "JOB_NOT_RUNNING"})
     revalidate_job_authorization(db, job)
@@ -155,4 +168,21 @@ def resolve_worker_secrets(payload: SecretResolveIn, db: DbSession, actor: Actor
         )
         .all()
     )
-    return {"secrets": {row.name: decrypt_secret_value(row.value_ciphertext, settings) for row in rows}}
+    resolved = {row.name: decrypt_secret_value(row.value_ciphertext, settings) for row in rows}
+    write_event(
+        db,
+        space_id=worker.space_id,
+        actor_type="worker",
+        actor_id=worker.worker_id,
+        source_type="secret",
+        source_id=job.job_id,
+        event_type="secret.resolve",
+        payload={
+            "job_id": job.job_id,
+            "names": sorted(names),
+            "environment": allowed_environment,
+            "namespace": allowed_namespace,
+        },
+    )
+    db.commit()
+    return {"secrets": resolved}

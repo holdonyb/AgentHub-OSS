@@ -24,6 +24,48 @@ ARCHIVE_NAMES = {
 MANIFEST_NAME = "worker-bundles-manifest.json"
 VERSION_FILE = Path(".runtime/worker-bundle-version.txt")
 DENIED_TOP_LEVEL_PATHS = {".runtime", ".venv"}
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    normalized = (hostname or "").strip().lower()
+    return normalized in LOOPBACK_HOSTS
+
+
+def allow_insecure_http() -> bool:
+    raw = os.environ.get("AGENTHUB_ALLOW_INSECURE_HTTP", "").strip().lower()
+    return raw in {"1", "true", "yes"}
+
+
+def validate_transport_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme in {"", "file"}:
+        return
+    if scheme == "https":
+        if not parsed.hostname:
+            raise RuntimeError(f"Invalid HTTPS update URL: {url}")
+        return
+    if scheme == "http":
+        if is_loopback_host(parsed.hostname) or allow_insecure_http():
+            return
+        raise RuntimeError(
+            f"Insecure HTTP update URL is not allowed ({url}); use HTTPS or set AGENTHUB_ALLOW_INSECURE_HTTP=1"
+        )
+    raise RuntimeError(f"Unsupported update URL scheme '{parsed.scheme}': {url}")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target_url = urllib.parse.urljoin(req.full_url, newurl)
+        source_scheme = urllib.parse.urlparse(req.full_url).scheme.lower()
+        target_scheme = urllib.parse.urlparse(target_url).scheme.lower()
+        if target_scheme not in {"http", "https"}:
+            raise RuntimeError(f"Refusing redirect to unsupported scheme: {target_url}")
+        if source_scheme == "https" and target_scheme != "https":
+            raise RuntimeError(f"Refusing insecure HTTPS->HTTP redirect downgrade: {req.full_url} -> {target_url}")
+        validate_transport_url(target_url)
+        return super().redirect_request(req, fp, code, msg, headers, target_url)
 
 
 def parse_args() -> argparse.Namespace:
@@ -64,16 +106,18 @@ def default_bundle_url(platform: str, manifest_url: str, archive_name: str) -> s
 
 
 def read_url(url: str) -> bytes:
+    validate_transport_url(url)
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme in {"", "file"}:
-        if parsed.scheme == "file":
+    if parsed.scheme.lower() in {"", "file"}:
+        if parsed.scheme.lower() == "file":
             path = Path(urllib.request.url2pathname(parsed.path))
         else:
             path = Path(url)
         return path.read_bytes()
 
     request = urllib.request.Request(url, headers={"User-Agent": "AgentHubWorkerUpdater/1.0"})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    with opener.open(request, timeout=30) as response:
         return response.read()
 
 
@@ -127,9 +171,13 @@ def validate_archive_name(platform: str, archive_name: str) -> str:
 
 
 def safe_relative_path(value: str) -> PurePosixPath:
-    normalized = value.replace("\\", "/").strip("/")
+    if not value or "\x00" in value or value.startswith(("/", "\\")):
+        raise RuntimeError(f"Unsafe bundle path: {value}")
+    if len(value) >= 2 and value[1] == ":" and value[0].isalpha():
+        raise RuntimeError(f"Unsafe bundle path with drive letter: {value}")
+    normalized = value.replace("\\", "/").rstrip("/")
     path = PurePosixPath(normalized)
-    if not normalized or path.is_absolute() or ".." in path.parts:
+    if not normalized or path.is_absolute() or ".." in path.parts or any(":" in part for part in path.parts):
         raise RuntimeError(f"Unsafe bundle path: {value}")
     if path.parts[0] in DENIED_TOP_LEVEL_PATHS:
         raise RuntimeError(f"Refusing to update protected path: {value}")
@@ -149,6 +197,9 @@ def safe_destination(root: Path, member_name: str) -> Path:
 def extract_zip(archive_path: Path, destination: Path) -> None:
     with zipfile.ZipFile(archive_path) as archive:
         for member in archive.infolist():
+            unix_type = (member.external_attr >> 16) & 0o170000
+            if unix_type == 0o120000 or unix_type not in {0, 0o100000, 0o040000}:
+                raise RuntimeError(f"Unsafe zip archive member type: {member.filename}")
             if member.is_dir():
                 safe_destination(destination, member.filename).mkdir(parents=True, exist_ok=True)
                 continue
@@ -161,8 +212,8 @@ def extract_zip(archive_path: Path, destination: Path) -> None:
 def extract_tar(archive_path: Path, destination: Path) -> None:
     with tarfile.open(archive_path, "r:gz") as archive:
         for member in archive.getmembers():
-            if not (member.isfile() or member.isdir()):
-                continue
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"Unsafe tar archive member type: {member.name}")
             target = safe_destination(destination, member.name)
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)

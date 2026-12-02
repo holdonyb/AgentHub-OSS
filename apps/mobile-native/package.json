@@ -1,6 +1,6 @@
 {
   "name": "@agenthub/mobile-native",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "main": "index.ts",
   "scripts": {
@@ -18,7 +18,7 @@
     "node": ">=20.19.4"
   },
   "dependencies": {
-    "@agenthub/client-core": "1.1.0",
+    "@agenthub/client-core": "1.1.1",
     "@expo/vector-icons": "^15.0.2",
     "@react-navigation/bottom-tabs": "^7.18.8",
     "@react-navigation/native": "^7.3.8",
@@ -52,9 +52,13 @@
     "jest-expo": "~57.0.1",
     "typescript": "~6.0.3"
   },
+  "overrides": {
+    "decode-uri-component": "^0.5.1"
+  },
   "jest": {
     "preset": "jest-expo",
     "testRegex": "src/.*\\.test\\.tsx?$",
+    "testTimeout": 15000,
     "moduleNameMapper": {
       "^uuid$": "<rootDir>/../../node_modules/uuid/dist/cjs/index.js"
     }

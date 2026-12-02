@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agenthub_worker.cli_resolver import build_sanitized_child_env, resolve_backend_executable
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 workers fall back when TOML support is absent.
@@ -48,27 +50,37 @@ class AgentProvider:
     _diagnostic_cache_at: float = field(default=0.0, init=False, repr=False)
     _diagnostic_cache_ttl_seconds: float = field(default=30.0, init=False, repr=False)
 
+    def _resolve_command_prefix(self, binary_name: str | None = None) -> list[str] | None:
+        target = binary_name or self.executable
+        try:
+            return resolve_backend_executable(target, which=shutil.which)
+        except RuntimeError:
+            return None
+
     def is_available(self) -> bool:
-        return shutil.which(self.executable) is not None
+        return self._resolve_command_prefix() is not None
 
     def get_diagnostic(self) -> dict[str, Any]:
         now = time.monotonic()
         if self._diagnostic_cache and (now - self._diagnostic_cache_at) < self._diagnostic_cache_ttl_seconds:
             return dict(self._diagnostic_cache)
-        path = shutil.which(self.executable)
-        if path is None:
+        prefix = self._resolve_command_prefix()
+        if prefix is None:
             return {"available": False, "error": f"{self.executable} not found"}
+        path = prefix[-1]
+        run_args = [self.executable, "--version"] if len(prefix) == 1 else [*prefix, "--version"]
         version = ""
         try:
             completed = subprocess.run(
-                [self.executable, "--version"],
+                run_args,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 capture_output=True,
                 timeout=5,
                 check=False,
-                executable=path,
+                executable=prefix[0],
+                env=build_sanitized_child_env(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             version = (completed.stdout or completed.stderr or "").strip()[:240]
@@ -119,17 +131,21 @@ class AgentProvider:
         return None
 
     def _run_auth_probe(self, args: list[str]) -> subprocess.CompletedProcess[str] | None:
-        executable_path = shutil.which(args[0]) if args else None
+        prefix = self._resolve_command_prefix(args[0]) if args else None
+        if args and prefix is None:
+            return None
+        run_args = args if (not prefix or len(prefix) == 1) else [*prefix, *args[1:]]
         try:
             return subprocess.run(
-                args,
+                run_args,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 capture_output=True,
                 timeout=5,
                 check=False,
-                executable=executable_path or None,
+                executable=prefix[0] if prefix else None,
+                env=build_sanitized_child_env(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception:

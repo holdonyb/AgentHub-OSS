@@ -41,6 +41,53 @@ describe('Expo native identifiers', () => {
       },
     });
   });
+
+  it('pins Android network security trust anchors to system CAs while keeping opt-in private/Tailscale HTTP support and omitting unused browsable custom scheme', () => {
+    const buildProps = (appConfig.expo.plugins as unknown[]).find(
+      (entry) => Array.isArray(entry) && entry[0] === 'expo-build-properties',
+    ) as [string, { android?: { usesCleartextTraffic?: boolean } }] | undefined;
+    expect(buildProps?.[1]?.android?.usesCleartextTraffic).toBe(true);
+    expect(appConfig.expo.plugins).toContain('./plugins/withAgentHubAndroidSecurity.cjs');
+
+    const { NETWORK_SECURITY_CONFIG_XML, stripUnusedCustomSchemeIntentFilters } = require(
+      '../../plugins/withAgentHubAndroidSecurity.cjs',
+    ) as {
+      NETWORK_SECURITY_CONFIG_XML: string;
+      stripUnusedCustomSchemeIntentFilters(manifest: Record<string, unknown>): {
+        manifest: {
+          application: Array<{
+            $?: Record<string, string>;
+            activity?: Array<{ 'intent-filter'?: Array<{ data?: Array<{ $?: Record<string, string> }> }> }>;
+          }>;
+        };
+      };
+    };
+
+    const patched = stripUnusedCustomSchemeIntentFilters({
+      manifest: {
+        application: [
+          {
+            $: {},
+            activity: [
+              {
+                'intent-filter': [
+                  { data: [{ $: { 'android:scheme': 'agenthub-native' } }] },
+                  { data: [{ $: { 'android:scheme': 'https' } }] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(patched.manifest.application[0]?.$?.['android:networkSecurityConfig']).toBe(
+      '@xml/network_security_config',
+    );
+    expect(patched.manifest.application[0]?.activity?.[0]?.['intent-filter']).toEqual([
+      { data: [{ $: { 'android:scheme': 'https' } }] },
+    ]);
+    expect(NETWORK_SECURITY_CONFIG_XML).toContain('<certificates src="system" />');
+  });
 });
 
 describe('Expo push configuration', () => {

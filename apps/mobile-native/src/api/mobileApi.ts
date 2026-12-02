@@ -780,6 +780,18 @@ export interface MobileApi {
   getLatestRelease(): Promise<NativeReleaseMetadata>;
 }
 
+export function resolveAbsoluteServerUrl(baseUrl: string, path: string): string {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
+    throw new Error('无效的服务器资源路径');
+  }
+  const baseOrigin = new URL(baseUrl).origin;
+  const resolved = new URL(path, `${baseOrigin}/`);
+  if (resolved.origin !== baseOrigin) {
+    throw new Error('服务器资源地址与当前站点不一致');
+  }
+  return resolved.toString();
+}
+
 export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpaceId?: string | null): MobileApi {
   // Undefined is the legacy server contract; null explicitly has no accessible Space.
   let spaceId = initialSpaceId;
@@ -821,7 +833,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     return { ...auth, user: { ...auth.user, role: role === 'owner' || role === 'admin' || role === 'operator' ? role : 'viewer' } };
   };
   const sessionPath = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessionId)}`;
-  const absoluteServerUrl = (path: string) => new URL(path, `${new URL(baseUrl).origin}/`).toString();
+  const absoluteServerUrl = (path: string) => resolveAbsoluteServerUrl(baseUrl, path);
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
     getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),

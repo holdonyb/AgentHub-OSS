@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: "30 20 * * *"
 
+permissions:
+  contents: read
+
 jobs:
   e1:
     runs-on: ubuntu-latest

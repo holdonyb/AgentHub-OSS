@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 import hashlib
 import json
+import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from agenthub_worker.executor import execute_job
 from agenthub_worker.strict_process import WorkExecutionCancelled, strict_process_supported
 from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
 from agenthub_worker.work_lease import WorkLeaseWatchdog
-from agenthub_worker.paths import normalize_workspace_root
+from agenthub_worker.paths import is_workspace_within_roots, normalize_workspace_root
 from agenthub_worker.providers import provider_snapshots_from_capabilities
 from agenthub_worker.runtime_events import (
     RuntimeConversationIdentity,
@@ -38,6 +39,27 @@ MAX_RUNTIME_TIMELINE_ITEMS = 300
 TRUNCATION_MARKER = "\n\n[AgentHub truncated this item]"
 CONVERSATION_TIMELINE_TYPES = {"user_message", "assistant_message", "reasoning"}
 CONVERSATION_MESSAGE_ROLES = {"user", "assistant"}
+WORKSPACE_SCOPED_JOB_KINDS = frozenset(
+    {
+        "session_start",
+        "session_fork",
+        "session_input",
+        "session_btw",
+        "workspace_snapshot_prepare",
+        "workspace_snapshot_apply",
+        "workspace_prepare",
+        "session_fast_state_refresh",
+        "session_fast_toggle",
+    }
+)
+REQUIRED_ROOT_WORKSPACE_JOB_KINDS = frozenset(
+    {
+        "session_start",
+        "session_fork",
+        "workspace_snapshot_prepare",
+        "workspace_snapshot_apply",
+    }
+)
 
 
 def _preparation_rejection_was_recorded(job: dict[str, Any], error: Exception) -> bool:
@@ -361,17 +383,27 @@ class WorkerRuntime:
             or job.get("workspace_root")
         ):
             raise ValueError("This worker only runs inference for its configured backend")
-        if str(job.get("kind", "")).startswith("file_"):
+        kind = str(job.get("kind") or "")
+        if kind.startswith("file_"):
             # The local worker is an independent boundary, including for queued
             # jobs received from an older server or through schedules.
             requested = str(job.get("workspace_root") or "").strip()
             if not requested or not Path(requested).is_absolute():
                 raise ValueError("File job requires an absolute registered workspace root")
-            root = Path(requested).resolve()
-            if not any(root.is_relative_to(registered.resolve()) for registered in self.workspace_roots):
+            if not is_workspace_within_roots(requested, self.workspace_roots):
                 raise ValueError("Workspace root is not registered for this worker")
             if job.get("worker_id") != self.worker_id:
                 raise ValueError("File job is not bound to this worker")
+        elif kind in WORKSPACE_SCOPED_JOB_KINDS:
+            job_worker_id = str(job.get("worker_id") or "").strip()
+            if job_worker_id and job_worker_id != self.worker_id:
+                raise ValueError("Workspace job is not bound to this worker")
+            if self.workspace_roots:
+                raw_root = str(job.get("workspace_root") or "").strip()
+                if not raw_root and kind in REQUIRED_ROOT_WORKSPACE_JOB_KINDS:
+                    raise ValueError("Workspace job requires a registered workspace root")
+                if raw_root and not is_workspace_within_roots(raw_root, self.workspace_roots):
+                    raise ValueError("Workspace root is not registered for this worker")
         with self._active_jobs_lock:
             cancellation_event = self._work_cancellations.get(str(job["job_id"]))
         if cancellation_event is not None and cancellation_event.is_set():
@@ -618,6 +650,17 @@ class WorkerRuntime:
 
         discovery_roots = self.workspace_roots if self.session_roots is None else self.session_roots
         sessions = self.discover_sessions(discovery_roots)
+        if (
+            self.workspace_roots
+            and os.environ.get("AGENTHUB_DISCOVER_ALL_LOCAL_SESSIONS", "").strip().lower() not in {"1", "true", "yes"}
+        ):
+            sessions = [
+                session
+                for session in sessions
+                if not isinstance(session, dict)
+                or not str(session.get("workspace_root") or "").strip()
+                or is_workspace_within_roots(str(session.get("workspace_root")), self.workspace_roots)
+            ]
         for batch in session_batches(sessions, self.worker_id):
             self.client.publish_sessions(batch)
         timeline_failed_sessions: set[str] = set()

@@ -7,8 +7,10 @@ import { bootstrapSession } from './auth/bootstrapSession';
 import type { AuthRoute } from './auth/authRoute';
 import type { ServerConfig } from './config/serverConfig';
 import { ServerConfigRepository } from './config/serverConfigRepository';
+import { clearRecentFiles } from './features/files/recentFiles';
 import { MainTabs } from './navigation/MainTabs';
-import { currentPushDeviceId, revokeCurrentPushDevice } from './notifications/pushRegistration';
+import { clearNativeNotificationState } from './notifications/nativeNotifications';
+import { clearPushDeviceId, currentPushDeviceId, revokeCurrentPushDevice } from './notifications/pushRegistration';
 import { LoadingScreen } from './screens/LoadingScreen';
 import { LoginScreen } from './screens/LoginScreen';
 import { ServerSetupScreen } from './screens/ServerSetupScreen';
@@ -23,6 +25,14 @@ interface RuntimeState {
 }
 
 const repository = new ServerConfigRepository(expoSecureStore);
+
+async function clearSessionLocalState(): Promise<void> {
+  await Promise.allSettled([
+    clearRecentFiles(),
+    clearNativeNotificationState(),
+    clearPushDeviceId(),
+  ]);
+}
 
 function loginErrorMessage(error: unknown): string {
   if (error instanceof AgentHubApiError && error.status === 401) return '邮箱或密码不正确';
@@ -93,6 +103,7 @@ export default function App() {
   function handleRequestError(error: unknown) {
     if (!(error instanceof AgentHubApiError)
       || !([401, 403, 404, 410].includes(error.status) || error.code === 'SPACE_MISMATCH')) return;
+    void clearSessionLocalState();
     setRuntime((current) => current.config ? {
       route: 'login',
       config: current.config,
@@ -107,9 +118,11 @@ export default function App() {
     try {
       const deviceId = await currentPushDeviceId().catch(() => null);
       await api.logout(runtime.auth.csrf_token, deviceId ?? undefined);
+      await clearSessionLocalState();
       setRuntime({ route: 'login', config: runtime.config, auth: null, error: null });
     } catch (error) {
       if (error instanceof AgentHubApiError && error.status === 401) {
+        await clearSessionLocalState();
         handleRequestError(error);
       } else {
         setRuntime((current) => ({ ...current, error: loginErrorMessage(error) }));
@@ -123,8 +136,11 @@ export default function App() {
     setBusy(true);
     try {
       if (api && runtime.auth) {
+        const deviceId = await currentPushDeviceId().catch(() => null);
         await revokeCurrentPushDevice(api, runtime.auth.csrf_token).catch(() => false);
+        await api.logout(runtime.auth.csrf_token, deviceId ?? undefined).catch(() => undefined);
       }
+      await clearSessionLocalState();
       await repository.clear();
       setRuntime({ route: 'server-setup', config: null, auth: null, error: null });
     } catch (error) {

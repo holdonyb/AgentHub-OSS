@@ -65,7 +65,8 @@ import type {
   Worker,
 } from '@agenthub/protocol';
 import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
-import { invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
+import { clearAgentHubSessionStorage, invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
+export { clearAgentHubSessionStorage } from './accessRecovery';
 import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
 import { clearPrivacyRecoveryForUser } from './privacyRecovery';
@@ -2666,7 +2667,7 @@ const TimelineText = memo(function TimelineText({
     if (!onOpenWorkspaceFile) return;
     const target = event.target instanceof Element ? event.target : null;
     const link = target?.closest('a');
-    const href = link?.getAttribute('href') || '';
+    const href = link?.getAttribute('href') || link?.getAttribute('data-workspace-path') || '';
     if (!href || !onOpenWorkspaceFile(href)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -3364,6 +3365,7 @@ function App() {
   const [accessView, setAccessView] = useState({ generation: 0, blocked: false });
   const onAccessLoss = useCallback(() => {
     stopNativeNotificationService();
+    clearAgentHubSessionStorage();
     setAuthenticatedUser(null);
     // Discard every private controller, including previews and file contents.
     // Repeated denial must not cause an automatic authentication loop.
@@ -5334,6 +5336,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   async function handleLogout() {
     if (user?.id) clearPrivacyRecoveryForUser(user.id);
     if (user?.id) clearAssistantRecovery(user.id);
+    clearAgentHubSessionStorage();
     setAssistantOpen(false); setAssistantVisited(false); setAssistantReading(null);
     setAuthenticatedUser(null, true);
     stopNativeNotificationService();

@@ -10,7 +10,7 @@ from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.job_recovery import recover_stale_running_jobs_for_space
 from app.core.json import dumps_json, loads_json
-from app.core.security import generate_token, hash_token
+from app.core.security import constant_time_equal, generate_token, hash_token
 from app.core.settings_store import default_worker_runtime_defaults, get_worker_runtime_defaults
 from app.core.spaces import ensure_default_space
 from app.models import Worker, WorkerEnrollment, utcnow
@@ -113,7 +113,7 @@ def _upsert_worker(
 def register_worker(payload: WorkerRegisterIn, request: Request, db: DbSession):
     registration_token = request.app.state.settings.worker_registration_token
     bearer = _bearer(request)
-    if registration_token is None or hash_token(bearer) != hash_token(registration_token):
+    if registration_token is None or not constant_time_equal(hash_token(bearer), hash_token(registration_token)):
         raise HTTPException(status_code=403, detail={"message": "Invalid worker registration token", "code": "WORKER_REGISTER_FORBIDDEN"})
 
     space = ensure_default_space(db)

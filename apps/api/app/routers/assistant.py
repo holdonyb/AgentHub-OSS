@@ -64,7 +64,7 @@ def list_threads(request: Request, response: Response, db: DbSession,
 
 @router.post("/threads")
 def create_thread(payload: ThreadIn, response: Response, db: DbSession,
-                  actor: Actor = Depends(require_min_role("viewer"))):
+                  actor: Actor = Depends(require_min_role("operator"))):
     response.headers["Cache-Control"] = "no-store"
     load_delegated_actor(db, str(actor.space_id), actor.actor_id)
     thread = AssistantThread(space_id=actor.space_id, actor_id=actor.actor_id, title=payload.title.strip() or "管家对话")
@@ -82,7 +82,7 @@ def get_thread(thread_id: str, request: Request, response: Response, db: DbSessi
 
 @router.post("/threads/{thread_id}/turns")
 async def turn(thread_id: str, payload: TurnIn, request: Request, response: Response, db: DbSession,
-               actor: Actor = Depends(require_min_role("viewer"))):
+               actor: Actor = Depends(require_min_role("operator"))):
     response.headers["Cache-Control"] = "no-store"
     service.thread_for(db, actor, thread_id)
     if not payload.text.strip():
@@ -145,7 +145,7 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
 
 @router.post("/threads/{thread_id}/turns/{turn_id}/cancel")
 def cancel_turn(thread_id: str, turn_id: str, request: Request, response: Response, db: DbSession,
-                actor: Actor = Depends(require_min_role("viewer"))):
+                actor: Actor = Depends(require_min_role("operator"))):
     from app.assistant_models import AssistantTurn
     from app.assistant_execution_models import AssistantExecution
     from app.models import Job, utcnow

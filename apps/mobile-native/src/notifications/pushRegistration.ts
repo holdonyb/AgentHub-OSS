@@ -1,9 +1,9 @@
 import Constants from 'expo-constants';
 import * as Notifications from 'expo-notifications';
-import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import { AgentHubApiError } from '@agenthub/client-core';
 import type { MobileApi } from '../api/mobileApi';
+import { expoSecureStore } from '../storage/expoSecureStore';
 
 const DEVICE_ID_KEY = 'agenthub.pushDeviceId.v1';
 
@@ -24,10 +24,10 @@ function createDeviceId(platform: 'android' | 'ios'): string {
 }
 
 async function getOrCreateDeviceId(platform: 'android' | 'ios'): Promise<string> {
-  const existing = await SecureStore.getItemAsync(DEVICE_ID_KEY);
+  const existing = await expoSecureStore.getItem(DEVICE_ID_KEY);
   if (existing) return existing;
   const deviceId = createDeviceId(platform);
-  await SecureStore.setItemAsync(DEVICE_ID_KEY, deviceId);
+  await expoSecureStore.setItem(DEVICE_ID_KEY, deviceId);
   return deviceId;
 }
 
@@ -60,7 +60,7 @@ export async function registerCurrentPushDevice(
   } catch (error) {
     if (!(error instanceof AgentHubApiError) || error.status !== 409) throw error;
     deviceId = createDeviceId(Platform.OS);
-    await SecureStore.setItemAsync(DEVICE_ID_KEY, deviceId);
+    await expoSecureStore.setItem(DEVICE_ID_KEY, deviceId);
     await api.upsertPushDevice(
       {
         device_id: deviceId,
@@ -76,12 +76,16 @@ export async function revokeCurrentPushDevice(
   api: PushRegistrationApi,
   csrfToken: string,
 ): Promise<boolean> {
-  const deviceId = await SecureStore.getItemAsync(DEVICE_ID_KEY);
+  const deviceId = await expoSecureStore.getItem(DEVICE_ID_KEY);
   if (!deviceId) return false;
   const result = await api.revokePushDevice(deviceId, csrfToken);
   return result.revoked;
 }
 
 export async function currentPushDeviceId(): Promise<string | null> {
-  return SecureStore.getItemAsync(DEVICE_ID_KEY);
+  return expoSecureStore.getItem(DEVICE_ID_KEY);
+}
+
+export async function clearPushDeviceId(): Promise<void> {
+  await expoSecureStore.deleteItem(DEVICE_ID_KEY);
 }

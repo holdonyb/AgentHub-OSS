@@ -112,7 +112,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if push_dispatcher is not None:
                 push_dispatcher.stop()
 
-    app = FastAPI(title=settings.app_name, lifespan=lifespan)
+    is_production = settings.environment.strip().lower() == "production"
+    app = FastAPI(
+        title=settings.app_name,
+        lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
+    )
     app.state.settings = settings
     app.state.bootstrap_token = settings.bootstrap_token or generate_token("boot")
     if settings.bootstrap_token is None:
@@ -287,7 +294,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Starlette's downstream request consumes the same receive channel.
             # Cache only the already-bounded bytes so validation can read it once.
             request._body = b"".join(chunks)
-        return await call_next(request)
+        response = await call_next(request)
+        if path.startswith(("/api/auth/", "/api/tokens", "/api/invites", "/api/voice/stream-auth")):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     app.include_router(auth.router)
     app.include_router(external_router)

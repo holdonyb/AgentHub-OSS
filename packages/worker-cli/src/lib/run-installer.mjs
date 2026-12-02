@@ -16,9 +16,9 @@ function pushRepeatable(args, key, values) {
   }
 }
 
-function run(command, args) {
+function run(command, args, { spawnImpl = spawn, env = process.env } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: "inherit" });
+    const child = spawnImpl(command, args, { stdio: "inherit", env });
     child.on("error", reject);
     child.on("exit", (code) => {
       if (code === 0) {
@@ -30,7 +30,14 @@ function run(command, args) {
   });
 }
 
-export async function runInstaller({ bundleRoot, plan, options }) {
+export async function runInstaller({ bundleRoot, plan, options }, dependencies = {}) {
+  const baseEnv = dependencies.env ?? process.env;
+  const childEnv = { ...baseEnv };
+  if (options.enrollmentToken) {
+    childEnv.AGENTHUB_ENROLLMENT_TOKEN = options.enrollmentToken;
+  }
+  const runOptions = { spawnImpl: dependencies.spawnImpl ?? spawn, env: childEnv };
+
   if (plan.platform === "windows") {
     const scriptPath = path.join(bundleRoot, "scripts", "install-windows-worker.ps1");
     const args = [
@@ -41,8 +48,6 @@ export async function runInstaller({ bundleRoot, plan, options }) {
       scriptPath,
       "-ApiUrl",
       options.apiUrl,
-      "-EnrollmentToken",
-      options.enrollmentToken,
       "-RepoRoot",
       bundleRoot,
     ];
@@ -65,7 +70,7 @@ export async function runInstaller({ bundleRoot, plan, options }) {
     if (options.startAtLogOn) {
       args.push("-StartAtLogOn");
     }
-    return run("powershell.exe", args);
+    return run("powershell.exe", args, runOptions);
   }
 
   if (plan.platform === "macos") {
@@ -74,8 +79,6 @@ export async function runInstaller({ bundleRoot, plan, options }) {
       scriptPath,
       "--api-url",
       options.apiUrl,
-      "--enrollment-token",
-      options.enrollmentToken,
       "--repo-root",
       bundleRoot,
       "--install-root",
@@ -96,7 +99,7 @@ export async function runInstaller({ bundleRoot, plan, options }) {
     if (options.skipBootstrap) {
       args.push("--skip-bootstrap");
     }
-    return run("bash", args);
+    return run("bash", args, runOptions);
   }
 
   const scriptPath = path.join(bundleRoot, "scripts", "install-linux-worker.sh");
@@ -104,8 +107,6 @@ export async function runInstaller({ bundleRoot, plan, options }) {
     scriptPath,
     "--api-url",
     options.apiUrl,
-    "--enrollment-token",
-    options.enrollmentToken,
     "--repo-root",
     bundleRoot,
     "--worker-manifest-url",
@@ -125,5 +126,5 @@ export async function runInstaller({ bundleRoot, plan, options }) {
   if (options.skipBootstrap) {
     args.push("--skip-bootstrap");
   }
-  return run("bash", args);
+  return run("bash", args, runOptions);
 }

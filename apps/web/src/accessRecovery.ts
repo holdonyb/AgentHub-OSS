@@ -3,6 +3,34 @@ import { AgentHubApiError } from '@agenthub/client-core';
 let generation = 0;
 const listeners = new Set<() => void>();
 
+const PURGED_SESSION_STORAGE_PREFIXES = [
+  'agenthub.assistant.v1:',
+  'agenthub.handoff.v1:',
+  'agenthub.organization.accept.v1:',
+  'agenthub.organization.request.v1:',
+] as const;
+
+const PURGED_SESSION_STORAGE_KEYS = new Set([
+  'agenthub.privacy-pending.v1',
+]);
+
+export function clearAgentHubSessionStorage(): void {
+  try {
+    for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
+      const key = sessionStorage.key(index);
+      if (!key) continue;
+      if (
+        PURGED_SESSION_STORAGE_KEYS.has(key) ||
+        PURGED_SESSION_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))
+      ) {
+        sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Optional browser storage.
+  }
+}
+
 export function subscribeAccessLoss(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };

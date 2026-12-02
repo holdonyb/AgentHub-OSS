@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from app.core.resource_access import require_worker_access, visible_worker_ids
-
-from app.core.resource_access import require_work_resource_access
+from app.core.resource_access import (
+    require_work_resource_access,
+    require_worker_access,
+    visible_project_ids,
+    visible_worker_ids,
+)
 from app.models import AgentGrant
 
 from datetime import datetime
@@ -315,7 +318,7 @@ def get_agent_profile(
 def create_agent_profile(
     payload: AgentProfileCreateIn,
     db: DbSession,
-    actor: Actor = Depends(require_min_role("viewer")),
+    actor: Actor = Depends(require_min_role("operator")),
 ):
     assert actor.space_id is not None and actor.user is not None
     try:
@@ -346,7 +349,7 @@ def update_agent_profile(
     profile_id: str,
     payload: AgentProfileUpdateIn,
     db: DbSession,
-    actor: Actor = Depends(require_min_role("viewer")),
+    actor: Actor = Depends(require_min_role("operator")),
 ):
     assert actor.space_id is not None and actor.user is not None
     try:
@@ -373,6 +376,7 @@ def list_agent_profile_grants(
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     assert actor.space_id is not None and actor.user is not None
+    readable_projects = set(visible_project_ids(db, actor, "project.read"))
     try:
         return {
             "schema": "orchestration.agent-grant-list.v1",
@@ -380,6 +384,7 @@ def list_agent_profile_grants(
                 space_id=actor.space_id,
                 viewer_user_id=actor.user.id,
                 profile_id=profile_id,
+                visible_project_ids=readable_projects,
             ),
         }
     except AgentPoolServiceError as error:
@@ -391,7 +396,7 @@ def create_agent_profile_grant(
     profile_id: str,
     payload: AgentGrantCreateIn,
     db: DbSession,
-    actor: Actor = Depends(require_min_role("viewer")),
+    actor: Actor = Depends(require_min_role("operator")),
 ):
     require_work_resource_access(db, actor, "project", payload.project_id, "agent.use")
     assert actor.space_id is not None and actor.user is not None
@@ -420,7 +425,7 @@ def revoke_agent_grant(
     grant_id: str,
     payload: RevokeGrantIn,
     db: DbSession,
-    actor: Actor = Depends(require_min_role("viewer")),
+    actor: Actor = Depends(require_min_role("operator")),
 ):
     assert actor.space_id is not None and actor.user is not None
     try:
@@ -441,7 +446,7 @@ def revoke_agent_grant(
 @router.post("/agent-grants/{grant_id}/reauthorize")
 def reauthorize_agent_grant(
     grant_id: str, payload: AgentGrantReauthorizeIn, db: DbSession,
-    actor: Actor = Depends(require_min_role("viewer")),
+    actor: Actor = Depends(require_min_role("operator")),
 ):
     grant = db.query(AgentGrant).filter(AgentGrant.space_id == actor.space_id, AgentGrant.grant_id == grant_id).one_or_none()
     if grant is None:
@@ -760,11 +765,13 @@ def preview_work_step_lease_reassignment(
 ):
     require_work_resource_access(db, actor, "lease", lease_id, "work.dispatch")
     assert actor.space_id is not None and actor.user is not None
+    allowed_workers = set(visible_worker_ids(db, actor, "worker.execute"))
     try:
         return WorkStepLeaseService(db).preview_reassignment(
             space_id=actor.space_id,
             viewer_user_id=actor.user.id,
             lease_id=lease_id,
+            allowed_worker_ids=allowed_workers,
         )
     except OrchestrationServiceError as error:
         _raise_lease_service_error(error)

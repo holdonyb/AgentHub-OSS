@@ -1,8 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$ApiUrl,
-    [Parameter(Mandatory = $true)]
-    [string]$EnrollmentToken,
+    [string]$EnrollmentToken = $env:AGENTHUB_ENROLLMENT_TOKEN,
     [string]$WorkerId = $env:COMPUTERNAME,
     [ValidateSet("private", "public_relay")]
     [string]$ConnectionMode = "private",
@@ -22,6 +21,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($EnrollmentToken)) {
+    throw "EnrollmentToken is required (pass -EnrollmentToken or set AGENTHUB_ENROLLMENT_TOKEN)"
+}
+
+function Set-PrivatePathAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath,
+        [switch]$Directory
+    )
+
+    $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $grantSpec = if ($Directory) { "(OI)(CI)F" } else { "F" }
+    $ownerGrant = "*${userSid}:${grantSpec}"
+    $systemGrant = "*S-1-5-18:${grantSpec}"
+    & icacls.exe $LiteralPath /inheritance:r /grant:r $ownerGrant $systemGrant | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply restrictive NTFS ACL to $LiteralPath"
+    }
+}
 
 function Convert-ToEnvValue {
     param([string[]]$Values)
@@ -171,6 +191,7 @@ foreach ($requiredPath in @($pythonPath, $workerPath, $loopPath, $updaterPath)) 
 }
 
 New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
+Set-PrivatePathAcl -LiteralPath $runtimeRoot -Directory
 
 $envValues = @{
     AGENTHUB_API_URL                  = $ApiUrl.Trim()
@@ -189,6 +210,7 @@ $envValues = @{
 }
 
 Write-WorkerEnvFile -Path $envPath -Values $envValues
+Set-PrivatePathAcl -LiteralPath $envPath
 
 . $envPath
 
@@ -203,6 +225,9 @@ if (!$SkipBootstrap) {
     finally {
         Pop-Location
     }
+}
+if (Test-Path -LiteralPath $tokenPath) {
+    Set-PrivatePathAcl -LiteralPath $tokenPath
 }
 
 $useStartupTrigger = $true

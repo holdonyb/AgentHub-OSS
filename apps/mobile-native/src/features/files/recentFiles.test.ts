@@ -1,9 +1,11 @@
 import * as SecureStore from 'expo-secure-store';
-import { addRecentFile, loadRecentFiles } from './recentFiles';
+import { addRecentFile, clearRecentFiles, loadRecentFiles } from './recentFiles';
 
 jest.mock('expo-secure-store', () => ({
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
   getItemAsync: jest.fn(),
   setItemAsync: jest.fn(),
+  deleteItemAsync: jest.fn(),
 }));
 
 beforeEach(() => {
@@ -11,7 +13,7 @@ beforeEach(() => {
   jest.mocked(SecureStore.getItemAsync).mockResolvedValue(null);
 });
 
-it('keeps the newest unique workspace files first', async () => {
+it('keeps the newest unique workspace files first and writes with WHEN_UNLOCKED_THIS_DEVICE_ONLY', async () => {
   jest.mocked(SecureStore.getItemAsync).mockResolvedValue(JSON.stringify([
     { sessionId: 'session-1', path: 'README.md', filename: 'README.md', openedAt: 1 },
     { sessionId: 'session-1', path: 'docs/plan.md', filename: 'plan.md', openedAt: 2 },
@@ -28,10 +30,11 @@ it('keeps the newest unique workspace files first', async () => {
   expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
     'agenthub.recentWorkspaceFiles.v1',
     JSON.stringify(items),
+    { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY },
   );
 });
 
-it('ignores invalid persisted recent file records', async () => {
+it('ignores invalid persisted recent file records and clears storage on logout/server switch', async () => {
   jest.mocked(SecureStore.getItemAsync).mockResolvedValue(JSON.stringify([
     { sessionId: 'session-1', path: 'README.md', filename: 'README.md', openedAt: 1 },
     { sessionId: '', path: 'bad.md', filename: 'bad.md', openedAt: 2 },
@@ -41,4 +44,7 @@ it('ignores invalid persisted recent file records', async () => {
   await expect(loadRecentFiles()).resolves.toEqual([
     { sessionId: 'session-1', path: 'README.md', filename: 'README.md', openedAt: 1 },
   ]);
+
+  await clearRecentFiles();
+  expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('agenthub.recentWorkspaceFiles.v1');
 });

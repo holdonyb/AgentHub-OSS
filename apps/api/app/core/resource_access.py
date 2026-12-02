@@ -5,8 +5,10 @@ Delegations capture grant epochs so revoke/regrant cannot resurrect queued work.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import and_, or_, select
@@ -34,6 +36,22 @@ INFERENCE_ONLY_CREATOR_CAPABILITIES = frozenset({"worker.read", "worker.manage"}
 READ_ACTIONS = frozenset({"project.read", "worker.read", "session.read", "file.read", "file.download"})
 SNAPSHOT_JOB_KINDS = frozenset({"workspace_snapshot_prepare", "workspace_snapshot_apply"})
 RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare", "assistant_inference"}) | SNAPSHOT_JOB_KINDS
+WORKSPACE_ROOT_REQUIRED_JOB_KINDS = frozenset({
+    "session_start",
+    "session_fork",
+    "workspace_snapshot_prepare",
+    "workspace_snapshot_apply",
+})
+TARGET_SESSION_REQUIRED_JOB_KINDS = frozenset({
+    "session_input",
+    "send_input",
+    "session_btw",
+    "session_interrupt",
+    "session_terminate",
+    "session_control",
+    "session_fast_state_refresh",
+    "session_fast_toggle",
+})
 
 
 def _deny(message: str = "Resource access is not granted", *, status: int = 403):
@@ -188,6 +206,57 @@ def _contains_root(parent: str, child: str) -> bool:
     return p_windows == c_windows and c[:len(p)] == p
 
 
+def _worker_allows_workspace_root(worker: Worker, workspace_root: str) -> bool:
+    raw_roots = loads_json(worker.workspace_roots_json, [])
+    if not isinstance(raw_roots, list):
+        return True
+    registered_roots = [root.strip() for root in raw_roots if isinstance(root, str) and root.strip()]
+    if not registered_roots:
+        return True
+    for registered in registered_roots:
+        try:
+            if _contains_root(registered, workspace_root):
+                return True
+        except HTTPException:
+            continue
+    return False
+
+
+def extract_extra_workspace_dirs(controls: Mapping[str, Any] | None) -> list[str]:
+    if controls is None:
+        return []
+    if not isinstance(controls, Mapping):
+        _deny("Invalid session controls", status=400)
+    raw = controls.get("extra_workspace_dirs")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _deny("Invalid extra_workspace_dirs", status=400)
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            _deny("Invalid extra workspace directory", status=400)
+        cleaned.append(item.strip())
+    return cleaned
+
+
+def require_extra_workspace_dirs_access(
+    db: Session,
+    actor: Actor,
+    worker_id: str | None,
+    action: str,
+    controls: Mapping[str, Any] | None,
+) -> list[str]:
+    extra_dirs = extract_extra_workspace_dirs(controls)
+    if not extra_dirs:
+        return []
+    if not worker_id or not worker_id.strip():
+        _deny("Worker is required when extra_workspace_dirs are specified", status=400)
+    for extra_dir in extra_dirs:
+        require_worker_access(db, actor, worker_id.strip(), action, extra_dir)
+    return extra_dirs
+
+
 def _bound_projects(db: Session, space_id: str, worker_id: str, root: str) -> list[str]:
     # Inactive bindings still protect their private roots from falling back to
     # Worker-wide access after unbinding. All overlapping projects must permit it.
@@ -219,6 +288,8 @@ def require_worker_access(db: Session, actor: Actor, worker_id: str, action: str
         _deny(status=404 if action in READ_ACTIONS else 403)
     if workspace_root:
         _path_parts(workspace_root)
+        if not _worker_allows_workspace_root(worker, workspace_root):
+            _deny("Workspace root is not registered for this worker")
         project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
         if project_action in PROJECT_CAPABILITIES:
             for project_id in _bound_projects(db, str(actor.space_id), worker_id, workspace_root):
@@ -534,14 +605,32 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
         else:
             _listing.session(job.target_session_id)
     read_action = "file.read" if job.kind.startswith("file_") else "worker.manage" if job.kind.startswith("provider_") else "session.read"
-    check(require_worker_access, job.worker_id, "worker.execute" if write else read_action, job.workspace_root)
+    parsed_payload = loads_json(job.payload_json, {}) if job.payload_json else {}
+    if not isinstance(parsed_payload, dict):
+        parsed_payload = {}
+    raw_payload_root = parsed_payload.get("workspace_root")
+    effective_root = job.workspace_root or (
+        raw_payload_root.strip() if isinstance(raw_payload_root, str) and raw_payload_root.strip() else None
+    )
+    raw_payload_sid = parsed_payload.get("target_session_id") or parsed_payload.get("session_id")
+    effective_sid = job.target_session_id or (
+        raw_payload_sid.strip() if isinstance(raw_payload_sid, str) and raw_payload_sid.strip() else None
+    )
+    if effective_sid and not job.target_session_id:
+        if _listing is None:
+            require_session_access(db, actor, effective_sid, "session.control" if write else "session.read")
+        else:
+            _listing.session(effective_sid)
+    check(require_worker_access, job.worker_id, "worker.execute" if write else read_action, effective_root)
+    if "extra_workspace_dirs" in (job.payload_json or ""):
+        controls = parsed_payload.get("controls")
+        for extra_dir in extract_extra_workspace_dirs(controls if isinstance(controls, Mapping) else None):
+            check(require_worker_access, job.worker_id, "worker.execute" if write else read_action, extra_dir)
     # Payloads/results may contain file bytes or project data; target Worker
     # metadata permission alone is insufficient to reveal these contents.
     if job.kind.startswith("file_"):
-        check(require_worker_access, job.worker_id, "file.write" if write else "file.read", job.workspace_root)
-    execution = None
-    if job.payload_json and "work_execution" in job.payload_json:
-        execution = loads_json(job.payload_json, {}).get("work_execution")
+        check(require_worker_access, job.worker_id, "file.write" if write else "file.read", effective_root)
+    execution = parsed_payload.get("work_execution") if "work_execution" in (job.payload_json or "") else None
     if isinstance(execution, dict):
         if _listing is not None:
             project_id = _listing.run_project(execution.get("run_id"))
@@ -700,14 +789,43 @@ def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | Non
               "file.write" if job.kind in {"file_write", "file_upload", "file_create", "file_mkdir", "file_rename", "file_delete", "file_transfer_apply"} else
               "file.download" if job.kind in {"file_download", "file_transfer_prepare"} else
               "file.read" if job.kind.startswith("file_") else
-              "session.control" if job.kind in {"session_interrupt", "session_terminate", "session_control"} else
+              "session.control" if job.kind in {"session_interrupt", "session_terminate", "session_control", "session_fast_state_refresh", "session_fast_toggle"} else
               "session.input" if job.kind in {"send_input", "session_input", "session_btw"} else "worker.execute")
-    root = job.workspace_root
+    raw_payload_root = payload.get("workspace_root")
+    payload_root = raw_payload_root.strip() if isinstance(raw_payload_root, str) and raw_payload_root.strip() else None
+    top_root = job.workspace_root.strip() if isinstance(job.workspace_root, str) and job.workspace_root.strip() else None
+    if top_root and payload_root and _path_parts(top_root) != _path_parts(payload_root):
+        _deny("Job workspace_root does not match payload", status=400)
+    root = top_root or payload_root
+
+    raw_payload_sid = payload.get("target_session_id") or payload.get("session_id")
+    payload_sid = raw_payload_sid.strip() if isinstance(raw_payload_sid, str) and raw_payload_sid.strip() else None
+    top_sid = job.target_session_id.strip() if isinstance(job.target_session_id, str) and job.target_session_id.strip() else None
+    if top_sid and payload_sid and top_sid != payload_sid:
+        _deny("Job target_session_id does not match payload", status=400)
+    target_session_id = top_sid or payload_sid
+
+    if job.kind in WORKSPACE_ROOT_REQUIRED_JOB_KINDS and not root:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "WORKSPACE_ROOT_REQUIRED", "message": f"{job.kind} requires workspace_root"},
+        )
+    if job.kind in TARGET_SESSION_REQUIRED_JOB_KINDS and not target_session_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "TARGET_SESSION_REQUIRED", "message": f"{job.kind} requires target_session_id"},
+        )
+    if job.kind.startswith("file_") and not root:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "WORKSPACE_TARGET_REQUIRED", "message": "File jobs require a worker and registered workspace root"},
+        )
+
     source_requirements = []
-    if job.target_session_id:
+    if target_session_id:
         from app.privacy_deletion import guard_session_content
-        guard_session_content(db, actor.space_id, job.target_session_id, lock=True)
-        session = require_session_access(db, actor, job.target_session_id,
+        guard_session_content(db, actor.space_id, target_session_id, lock=True)
+        session = require_session_access(db, actor, target_session_id,
             action if action.startswith("session.") else "session.read")
         if job.kind == "session_fork":
             source_requirements.append(_epoch(require_worker_access(db, actor, session.worker_id,
@@ -721,6 +839,11 @@ def _job_requirements(db: Session, job: Job, actor: Actor, project_id: str | Non
     grant = require_worker_access(db, actor, job.worker_id, action, root)
     requirements = [_epoch(grant, action), *source_requirements]
     projects = _bound_projects(db, str(actor.space_id), job.worker_id, root) if root else []
+    controls = payload.get("controls")
+    extra_dirs = extract_extra_workspace_dirs(controls if isinstance(controls, Mapping) else None)
+    for extra_dir in extra_dirs:
+        require_worker_access(db, actor, job.worker_id, action, extra_dir)
+        projects.extend(_bound_projects(db, str(actor.space_id), job.worker_id, extra_dir))
     if job.kind == "workspace_prepare":
         project_id = payload.get("project_id")
         if not isinstance(project_id, str):
@@ -885,9 +1008,21 @@ def _schedule_job(schedule) -> Job:
     payload = loads_json(schedule.payload_json, {})
     if schedule.job_kind in RESERVED_JOB_KINDS or not isinstance(payload, dict) or "work_execution" in payload:
         _deny("Use the Work execution endpoint")
-    return Job(space_id=schedule.space_id, kind=schedule.job_kind, worker_id=schedule.target_worker_id,
-        target_session_id=payload.get("target_session_id"), workspace_root=payload.get("workspace_root"),
-        payload_json=schedule.payload_json, created_by=schedule.created_by)
+    raw_sid = payload.get("target_session_id") or payload.get("session_id")
+    raw_root = payload.get("workspace_root")
+    return Job(
+        space_id=schedule.space_id,
+        kind=schedule.job_kind,
+        worker_id=schedule.target_worker_id,
+        target_session_id=raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None,
+        workspace_root=raw_root.strip() if isinstance(raw_root, str) and raw_root.strip() else None,
+        payload_json=schedule.payload_json,
+        created_by=schedule.created_by,
+    )
+
+
+def require_schedule_access(db: Session, actor: Actor, schedule, *, write: bool = False) -> None:
+    require_job_access(db, actor, _schedule_job(schedule), write=write)
 
 
 def capture_schedule_authorization(db: Session, schedule, actor: Actor, *, replace: bool = False):

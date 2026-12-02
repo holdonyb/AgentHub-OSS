@@ -3,7 +3,7 @@ export interface ReadingContext {
   source_id?: string;
   session_id?: string;
   title: string;
-  content: string;
+  content?: string;
   selection?: string;
   anchor?: string;
   version?: string;

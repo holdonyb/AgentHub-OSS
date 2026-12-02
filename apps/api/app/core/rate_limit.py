@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 
 from fastapi import Request, Response
@@ -11,12 +11,34 @@ from starlette.responses import JSONResponse
 
 from app.core.config import Settings
 
+MAX_RATE_LIMIT_BUCKETS = 4096
+
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, settings: Settings) -> None:  # type: ignore[no-untyped-def]
         super().__init__(app)
         self.settings = settings
-        self.buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self.buckets: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+
+    def _max_window_seconds(self) -> int:
+        return max(
+            1,
+            self.settings.login_rate_limit_window_seconds,
+            self.settings.mutation_rate_limit_window_seconds,
+            self.settings.runtime_fabric_rate_limit_window_seconds,
+        )
+
+    def _prune_buckets(self, now: float) -> None:
+        max_window = self._max_window_seconds()
+        stale_keys = [
+            bucket_key
+            for bucket_key, timestamps in self.buckets.items()
+            if not timestamps or now - timestamps[-1] > max_window
+        ]
+        for bucket_key in stale_keys:
+            self.buckets.pop(bucket_key, None)
+        while len(self.buckets) >= MAX_RATE_LIMIT_BUCKETS:
+            self.buckets.popitem(last=False)
 
     async def dispatch(
         self,
@@ -30,15 +52,27 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if limit is None:
             return await call_next(request)
 
-        count, window = limit
-        key = (self._client_ip(request), f"{request.method}:{request.url.path}")
+        rule_name, count, window = limit
+        key = (self._client_ip(request), rule_name)
         now = time.monotonic()
-        bucket = self.buckets[key]
-        while bucket and now - bucket[0] > window:
-            bucket.popleft()
+        bucket = self.buckets.get(key)
+        if bucket is not None:
+            while bucket and now - bucket[0] > window:
+                bucket.popleft()
+            if not bucket:
+                self.buckets.pop(key, None)
+                bucket = None
+        if bucket is None:
+            if len(self.buckets) >= MAX_RATE_LIMIT_BUCKETS:
+                self._prune_buckets(now)
+            bucket = deque()
+            self.buckets[key] = bucket
+        else:
+            self.buckets.move_to_end(key)
+
         if len(bucket) >= count:
             retry_after = max(1, math.ceil(window - (now - bucket[0])))
-            if request.url.path.startswith(("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")):
+            if rule_name == "runtime_fabric":
                 return JSONResponse(
                     status_code=429,
                     headers={"Retry-After": str(retry_after)},
@@ -58,35 +92,71 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     def _client_ip(self, request: Request) -> str:
-        # The ASGI server may resolve a trusted proxy chain into request.client.
-        # Never trust a caller-supplied forwarding header in application code.
-        return request.client.host if request.client else "unknown"
+        direct_ip = request.client.host if request.client else "unknown"
+        trusted = {ip.strip() for ip in self.settings.trusted_proxy_ips if ip and ip.strip()}
+        if direct_ip in trusted:
+            forwarded_for = request.headers.get("x-forwarded-for", "")
+            if forwarded_for:
+                hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+                for hop in reversed(hops):
+                    if hop not in trusted:
+                        return hop
+                if hops:
+                    return hops[0]
+        return direct_ip
 
-    def _limit_for(self, request: Request) -> tuple[int, int] | None:
+    def _limit_for(self, request: Request) -> tuple[str, int, int] | None:
         path = request.url.path
-        if request.method == "POST" and path.startswith(
+        method = request.method
+        if method == "POST" and path.startswith(
             ("/api/internal/runtime/v1/", "/api/worker/runtime/v1/")
         ):
             return (
+                "runtime_fabric",
                 self.settings.runtime_fabric_rate_limit_count,
                 self.settings.runtime_fabric_rate_limit_window_seconds,
             )
-        if request.method == "POST" and path in {"/api/auth/login", "/api/invites/accept"}:
-            return (
-                self.settings.login_rate_limit_count,
-                self.settings.login_rate_limit_window_seconds,
-            )
-        if request.method in {"POST", "DELETE"} and (
-            path.startswith("/api/tokens")
-            or path == "/api/jobs"
-            or path == "/api/voice/transcribe"
-            or path == "/api/voice/stream-auth"
-            or path == "/api/voice/turn"
-            or path.endswith("/input")
-            or path == "/api/auth/bootstrap"
-        ):
-            return (
-                self.settings.mutation_rate_limit_count,
-                self.settings.mutation_rate_limit_window_seconds,
-            )
+        if method == "POST":
+            login_rules = {
+                "/api/auth/login": "auth_login",
+                "/api/invites/accept": "invite_accept",
+                "/api/worker/enroll": "worker_enroll",
+                "/api/workers/register": "worker_register",
+                "/oauth/token": "oauth_token",
+                "/oauth/revoke": "oauth_revoke",
+            }
+            if path in login_rules:
+                return (
+                    login_rules[path],
+                    self.settings.login_rate_limit_count,
+                    self.settings.login_rate_limit_window_seconds,
+                )
+            if path.startswith("/api/assistant/threads/") and path.endswith("/turns"):
+                return (
+                    "assistant_turns",
+                    self.settings.mutation_rate_limit_count,
+                    self.settings.mutation_rate_limit_window_seconds,
+                )
+        if method in {"POST", "DELETE"}:
+            mutation_rule: str | None = None
+            if path.startswith("/api/tokens"):
+                mutation_rule = "tokens_mutate"
+            elif path == "/api/jobs":
+                mutation_rule = "jobs_create"
+            elif path == "/api/voice/transcribe":
+                mutation_rule = "voice_transcribe"
+            elif path == "/api/voice/stream-auth":
+                mutation_rule = "voice_stream_auth"
+            elif path == "/api/voice/turn":
+                mutation_rule = "voice_turn"
+            elif path.endswith("/input"):
+                mutation_rule = "session_input"
+            elif path == "/api/auth/bootstrap":
+                mutation_rule = "auth_bootstrap"
+            if mutation_rule is not None:
+                return (
+                    mutation_rule,
+                    self.settings.mutation_rate_limit_count,
+                    self.settings.mutation_rate_limit_window_seconds,
+                )
         return None

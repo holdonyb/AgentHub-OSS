@@ -1328,10 +1328,14 @@ export function SessionDetailScreen({
       onOpenFile?.(session.session_id, value.replace(/\\/g, '/'));
       return;
     }
+    const trimmed = value.trim();
     try {
-      const supported = await Linking.canOpenURL(value);
+      if (!/^https?:\/\//i.test(trimmed)) {
+        throw new Error('仅支持打开 HTTP 或 HTTPS 链接');
+      }
+      const supported = await Linking.canOpenURL(trimmed);
       if (!supported) throw new Error('当前设备无法打开这个链接');
-      await Linking.openURL(value);
+      await Linking.openURL(trimmed);
     } catch (error) {
       onRequestError?.(error);
       setSendError(errorMessage(error));
@@ -1345,10 +1349,14 @@ export function SessionDetailScreen({
       return;
     }
     if (!url) return;
+    const trimmed = url.trim();
     try {
-      const supported = await Linking.canOpenURL(url);
+      if (!/^https?:\/\//i.test(trimmed)) {
+        throw new Error('仅支持打开 HTTP 或 HTTPS 附件链接');
+      }
+      const supported = await Linking.canOpenURL(trimmed);
       if (!supported) throw new Error('当前设备无法打开这个附件链接');
-      await Linking.openURL(url);
+      await Linking.openURL(trimmed);
     } catch (error) {
       onRequestError?.(error);
       setSendError(errorMessage(error));

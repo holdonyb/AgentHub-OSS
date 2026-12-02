@@ -42,14 +42,18 @@ def extract_memory(
     return {"memory": memory_out(memory)}
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.post("/api/memory/query")
 def query_memory(payload: MemoryQueryIn, db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
-    query = f"%{payload.query}%"
+    query = f"%{_escape_like(payload.query)}%"
     rows = (
         db.query(Memory)
         .filter(Memory.space_id == actor.space_id, Memory.created_by == actor.actor_id)
         .filter(Memory.namespace == payload.namespace)
-        .filter(Memory.observation.like(query) if payload.query else True)
+        .filter(Memory.observation.like(query, escape="\\") if payload.query else True)
         .order_by(Memory.created_at.desc())
         .limit(50)
         .all()

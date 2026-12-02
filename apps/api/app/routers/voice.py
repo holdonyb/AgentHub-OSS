@@ -2,19 +2,22 @@ from __future__ import annotations
 
 from app.core.resource_access import require_session_access
 
+import asyncio
+from array import array
 import base64
 import binascii
 import io
 import math
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import ValidationError
 import wave
 
@@ -59,10 +62,11 @@ def _audio_format(payload: VoiceTranscribeIn) -> str:
     raise HTTPException(status_code=400, detail={"message": "Unsupported audio type", "code": "VOICE_TYPE"})
 
 
-def _transcode_audio_to_wav(audio_bytes: bytes, source_format: str) -> bytes:
+def _transcode_audio_to_wav(audio_bytes: bytes, source_format: str, *, max_bytes: int | None = None) -> bytes:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg is required to transcode voice audio")
+    limit_bytes = max_bytes if max_bytes is not None else get_settings().max_voice_audio_bytes
     suffix = source_format if source_format in TRANSCODABLE_AUDIO_FORMATS | DOUBAO_STANDARD_AUDIO_FORMATS else "bin"
     with tempfile.TemporaryDirectory(prefix="agenthub-voice-") as temp_dir:
         input_path = Path(temp_dir) / f"input.{suffix}"
@@ -78,11 +82,15 @@ def _transcode_audio_to_wav(audio_bytes: bytes, source_format: str) -> bytes:
                     "-y",
                     "-i",
                     str(input_path),
+                    "-t",
+                    "600",
                     "-vn",
                     "-ac",
                     "1",
                     "-ar",
                     "16000",
+                    "-fs",
+                    str(limit_bytes + 4096),
                     "-f",
                     "wav",
                     str(output_path),
@@ -97,6 +105,8 @@ def _transcode_audio_to_wav(audio_bytes: bytes, source_format: str) -> bytes:
         if result.returncode != 0 or not output_path.exists():
             error = " ".join((result.stderr or result.stdout or "unknown ffmpeg error").split())
             raise RuntimeError(f"ffmpeg failed to transcode voice audio: {error[:180]}")
+        if output_path.stat().st_size > limit_bytes:
+            raise HTTPException(status_code=413, detail={"message": "Audio is too large", "code": "VOICE_TOO_LARGE"})
         return output_path.read_bytes()
 
 
@@ -124,14 +134,13 @@ def _boost_quiet_wav(audio_bytes: bytes) -> tuple[bytes, float | None]:
     if sample_count <= 0:
         return audio_bytes, None
 
-    peak = 0.0
-    samples: list[int] = []
-    for index in range(0, len(frame_bytes), 2):
-        sample = int.from_bytes(frame_bytes[index : index + 2], "little", signed=True)
-        samples.append(sample)
-        normalized = abs(sample) / 32767
-        if normalized > peak:
-            peak = normalized
+    samples = array("h")
+    samples.frombytes(frame_bytes[: sample_count * 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    max_abs = max(-min(samples), max(samples))
+    peak = max_abs / 32767
     if peak <= 0 or peak >= QUIET_WAV_PEAK_THRESHOLD:
         return audio_bytes, None
 
@@ -139,19 +148,21 @@ def _boost_quiet_wav(audio_bytes: bytes) -> tuple[bytes, float | None]:
     if gain <= 1.05:
         return audio_bytes, None
 
-    boosted = bytearray()
-    for sample in samples:
-        value = int(round(sample * gain))
+    for index in range(len(samples)):
+        value = int(round(samples[index] * gain))
         if value > 32767:
             value = 32767
         elif value < -32768:
             value = -32768
-        boosted.extend(int(value).to_bytes(2, "little", signed=True))
+        samples[index] = value
+
+    if sys.byteorder != "little":
+        samples.byteswap()
 
     output = io.BytesIO()
     with wave.open(output, "wb") as writer:
         writer.setparams(params)
-        writer.writeframes(bytes(boosted))
+        writer.writeframes(samples.tobytes())
     return output.getvalue(), round(20 * math.log10(gain), 1)
 
 
@@ -217,10 +228,16 @@ async def _transcribe_with_config(payload: VoiceTranscribeIn, source_audio_bytes
             model=getattr(settings, "openai_asr_model", "whisper-1"),
         )
         return text, diagnostics
-    audio_bytes, audio_format = _prepare_audio_for_asr(source_audio_bytes, input_format)
+    audio_bytes, audio_format = await asyncio.to_thread(
+        _prepare_audio_for_asr,
+        source_audio_bytes,
+        input_format,
+    )
+    if len(audio_bytes) > settings.max_voice_audio_bytes:
+        raise HTTPException(status_code=413, detail={"message": "Audio is too large", "code": "VOICE_TOO_LARGE"})
     gain_applied_db: float | None = None
     if audio_format == "wav":
-        audio_bytes, gain_applied_db = _boost_quiet_wav(audio_bytes)
+        audio_bytes, gain_applied_db = await asyncio.to_thread(_boost_quiet_wav, audio_bytes)
     diagnostics = _voice_diagnostics(
         payload,
         input_format=input_format,
@@ -635,9 +652,11 @@ async def create_voice_turn(
 
 @router.post("/api/voice/stream-auth", response_model=VoiceStreamAuthOut)
 async def create_voice_stream_auth(
+    response: Response,
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
     source_id = f"voice-stream-{uuid.uuid4().hex}"
     uid = actor.actor_id or "agenthub"
     try:

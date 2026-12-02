@@ -22,6 +22,7 @@ def write_event(
     level: str = "info",
     payload: dict[str, Any] | None = None,
 ) -> Event:
+    payload_data = audit_payload(payload or {}, source_type=source_type, event_type=event_type, level=level)
     event = Event(
         space_id=space_id,
         actor_type=actor_type,
@@ -30,7 +31,7 @@ def write_event(
         source_id=source_id,
         event_type=event_type,
         level=level,
-        payload_json=dumps_json(audit_payload(payload or {}, source_type=source_type, event_type=event_type, level=level)),
+        payload_json=dumps_json(payload_data),
     )
     db.add(event)
     notify_for_audit_event(
@@ -42,7 +43,7 @@ def write_event(
         source_id=source_id,
         event_type=event_type,
         level=level,
-        payload=payload,
+        payload=payload_data,
     )
     return event
 

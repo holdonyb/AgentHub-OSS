@@ -1,6 +1,18 @@
 from __future__ import annotations
 
-from app.core.resource_access import capture_job_authorization, filter_sessions_query, require_session_access, require_worker_access
+from app.core.resource_access import (
+    _path_parts,
+    capture_job_authorization,
+    filter_sessions_query,
+    require_extra_workspace_dirs_access,
+    require_session_access,
+    require_worker_access,
+)
+from app.core.secrets import (
+    assert_secret_controls_authorized,
+    has_secret_controls,
+    secret_controls_signature,
+)
 
 import base64
 import binascii
@@ -620,9 +632,29 @@ def create_session(
     actor: Actor = Depends(require_min_role("operator")),
 ):
     require_worker_access(db, actor, payload.worker_id, "worker.execute", payload.workspace_root)
+    assert_secret_controls_authorized(actor, payload.controls, job_kind="session_start")
+    require_extra_workspace_dirs_access(db, actor, payload.worker_id, "worker.execute", payload.controls)
     existing = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == payload.session_id).one_or_none()
     if existing is not None:
         require_session_access(db, actor, payload.session_id, "session.control")
+        existing_controls = _normalize_controls(loads_json(existing.controls_json, {}), backend=existing.backend)
+        if has_secret_controls(existing_controls) and actor.space_role not in {"admin", "owner"}:
+            incoming_ns = (payload.namespace or "default").strip() or "default"
+            existing_ns = (existing.namespace or "default").strip() or "default"
+            if (
+                payload.worker_id != existing.worker_id
+                or payload.backend.strip().lower() != (existing.backend or "").strip().lower()
+                or _path_parts(payload.workspace_root) != _path_parts(existing.workspace_root)
+                or incoming_ns != existing_ns
+                or (payload.runtime_session_ref or "") != (existing.runtime_session_ref or "")
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "message": "Admin role required to retarget or rescope a session with secret references",
+                        "code": "SECRET_ADMIN_REQUIRED",
+                    },
+                )
     session = upsert_session(db, payload, space_id=actor.space_id)
     write_event(
         db,
@@ -725,6 +757,8 @@ def start_session(
     require_worker_access(db, actor, payload.worker_id, "worker.execute", workspace_root)
     _require_worker_backend_available(db, actor.space_id, payload.worker_id, backend)
     controls = _normalize_controls(payload.controls, backend=backend)
+    assert_secret_controls_authorized(actor, controls, job_kind="session_start")
+    require_extra_workspace_dirs_access(db, actor, payload.worker_id, "worker.execute", controls)
     job = _create_worker_job(
         db=db,
         actor=actor,
@@ -943,11 +977,27 @@ def fork_session(
     namespace = (payload.namespace or session.namespace or "default").strip() or "default"
     require_worker_access(db, actor, worker_id, "worker.execute", workspace_root)
     _require_worker_backend_available(db, actor.space_id, worker_id, backend)
+    existing_controls = _normalize_controls(loads_json(session.controls_json, {}), backend=backend)
     controls = (
         _normalize_controls(payload.controls, backend=backend)
         if payload.controls is not None
-        else _normalize_controls(loads_json(session.controls_json, {}), backend=backend)
+        else existing_controls
     )
+    if payload.controls is not None and secret_controls_signature(controls) != secret_controls_signature(existing_controls):
+        assert_secret_controls_authorized(actor, controls, job_kind="session_fork")
+        if actor.space_role not in {"admin", "owner"}:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "Admin role required to modify secret references", "code": "SECRET_ADMIN_REQUIRED"},
+            )
+    existing_ns = (session.namespace or "default").strip() or "default"
+    if (
+        worker_id != session.worker_id
+        or _path_parts(workspace_root) != _path_parts(session.workspace_root)
+        or namespace != existing_ns
+    ) and has_secret_controls(controls):
+        assert_secret_controls_authorized(actor, controls, job_kind="session_fork")
+    require_extra_workspace_dirs_access(db, actor, worker_id, "worker.execute", controls)
     handoff_context = _session_handoff_context(db, session)
     job = _create_worker_job(
         db=db,
@@ -999,11 +1049,20 @@ def btw_session(
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
     _reject_unsupported_virtual_session(session, action="btw")
     _require_worker_backend(db, session)
+    existing_controls = _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend)
     controls = (
         _normalize_controls(payload.controls, backend=session.backend)
         if payload.controls is not None
-        else _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend)
+        else existing_controls
     )
+    if payload.controls is not None and secret_controls_signature(controls) != secret_controls_signature(existing_controls):
+        assert_secret_controls_authorized(actor, controls, job_kind="session_btw")
+        if actor.space_role not in {"admin", "owner"}:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "Admin role required to modify secret references", "code": "SECRET_ADMIN_REQUIRED"},
+            )
+    require_extra_workspace_dirs_access(db, actor, session.worker_id, "session.input", controls)
     handoff_context = _session_handoff_context(db, session)
     job = _create_worker_job(
         db=db,
@@ -1668,13 +1727,23 @@ def update_session_controls(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    controls = _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    existing_controls = _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend)
+    controls = dict(existing_controls)
+    changes = payload.model_dump(exclude_unset=True)
+    for key, value in changes.items():
         if value is None:
             controls.pop(key, None)
         else:
             controls[key] = value
     controls = _normalize_controls(controls, backend=session.backend)
+    if any(key in changes for key in ("secret_refs", "secret_environment", "secret_namespace")):
+        assert_secret_controls_authorized(actor, controls, job_kind="session_control")
+        if secret_controls_signature(controls) != secret_controls_signature(existing_controls) and actor.space_role not in {"admin", "owner"}:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "Admin role required to modify secret references", "code": "SECRET_ADMIN_REQUIRED"},
+            )
+    require_extra_workspace_dirs_access(db, actor, session.worker_id, "session.control", controls)
     session.controls_json = dumps_json(controls)
     session.updated_at = utcnow()
     write_event(

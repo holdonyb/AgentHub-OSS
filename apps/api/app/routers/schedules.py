@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from app.core.resource_access import filter_schedules_query
-
-from app.core.resource_access import capture_schedule_authorization, require_worker_access, visible_worker_ids, RESERVED_JOB_KINDS
+from app.core.resource_access import (
+    RESERVED_JOB_KINDS,
+    capture_schedule_authorization,
+    filter_schedules_query,
+    require_schedule_access,
+    require_worker_access,
+    visible_worker_ids,
+)
 
 from datetime import timedelta
 
@@ -10,9 +15,12 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
-from app.core.json import dumps_json
+from app.core.json import dumps_json, loads_json
 from app.models import Schedule, utcnow
-from app.schemas import ScheduleCreateIn, SchedulePatchIn
+from app.routers.jobs import _validate_file_job_payload_paths
+from app.core.secrets import assert_secret_controls_authorized
+from app.routers.workspace_files import _require_workspace
+from app.schemas import ScheduleCreateIn, SchedulePatchIn, WorkspaceFileTargetIn
 from app.services import ALLOWED_JOB_KINDS, schedule_out
 
 router = APIRouter()
@@ -31,9 +39,38 @@ def list_schedules(db: DbSession, actor: Actor = Depends(require_min_role("viewe
     return {"items": [schedule_out(schedule) for schedule in schedules]}
 
 
+def _validate_schedule_payload(
+    db: DbSession,
+    actor: Actor,
+    *,
+    job_kind: str,
+    target_worker_id: str | None,
+    body: dict[str, object],
+) -> None:
+    controls = body.get("controls") if isinstance(body.get("controls"), dict) else None
+    assert_secret_controls_authorized(actor, controls, job_kind=job_kind, payload=body)
+    if job_kind.startswith("file_"):
+        raw_root = body.get("workspace_root")
+        workspace_root = raw_root.strip() if isinstance(raw_root, str) and raw_root.strip() else None
+        if not target_worker_id or not workspace_root:
+            raise HTTPException(
+                status_code=400,
+                detail={"message": "File schedules require a worker and registered workspace root", "code": "WORKSPACE_TARGET_REQUIRED"},
+            )
+        _require_workspace(db, actor, WorkspaceFileTargetIn(worker_id=target_worker_id, workspace_root=workspace_root))
+        _validate_file_job_payload_paths(job_kind, body)
+
+
 @router.post("/api/schedules")
 def create_schedule(payload: ScheduleCreateIn, db: DbSession, actor: Actor = Depends(require_min_role("admin"))):
     _validate_job_kind(payload.job_kind)
+    _validate_schedule_payload(
+        db,
+        actor,
+        job_kind=payload.job_kind,
+        target_worker_id=payload.target_worker_id,
+        body=payload.payload,
+    )
     now = utcnow()
     schedule = Schedule(
         space_id=actor.space_id,
@@ -75,7 +112,7 @@ def update_schedule(
     schedule = db.query(Schedule).filter(Schedule.space_id == actor.space_id, Schedule.schedule_id == schedule_id).one_or_none()
     if schedule is None:
         raise HTTPException(status_code=404, detail={"message": "Schedule not found", "code": "SCHEDULE_NOT_FOUND"})
-    require_worker_access(db, actor, str(schedule.target_worker_id or ""), "worker.execute")
+    require_schedule_access(db, actor, schedule, write=True)
     changes = payload.model_dump(exclude_unset=True)
     if "job_kind" in changes:
         _validate_job_kind(str(changes["job_kind"]))
@@ -84,6 +121,14 @@ def update_schedule(
             schedule.payload_json = dumps_json(value or {})
         elif hasattr(schedule, key):
             setattr(schedule, key, value)
+    current_payload = loads_json(schedule.payload_json, {})
+    _validate_schedule_payload(
+        db,
+        actor,
+        job_kind=schedule.job_kind,
+        target_worker_id=schedule.target_worker_id,
+        body=current_payload if isinstance(current_payload, dict) else {},
+    )
     capture_schedule_authorization(db, schedule, actor, replace=True)
     schedule.updated_at = utcnow()
     if schedule.enabled and schedule.next_run_at is None:
@@ -108,6 +153,7 @@ def delete_schedule(schedule_id: str, db: DbSession, actor: Actor = Depends(requ
     schedule = db.query(Schedule).filter(Schedule.space_id == actor.space_id, Schedule.schedule_id == schedule_id).one_or_none()
     if schedule is None:
         raise HTTPException(status_code=404, detail={"message": "Schedule not found", "code": "SCHEDULE_NOT_FOUND"})
+    require_schedule_access(db, actor, schedule, write=True)
     write_event(
         db,
         space_id=actor.space_id,
@@ -117,7 +163,6 @@ def delete_schedule(schedule_id: str, db: DbSession, actor: Actor = Depends(requ
         source_id=schedule.schedule_id,
         event_type="schedule.delete",
     )
-    require_worker_access(db, actor, str(schedule.target_worker_id or ""), "worker.execute")
     db.delete(schedule)
     db.commit()
     return {"ok": True}

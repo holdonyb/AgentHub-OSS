@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiGet } from './api';
-import { subscribeAccessLoss } from './accessRecovery';
+import { clearAgentHubSessionStorage, subscribeAccessLoss } from './accessRecovery';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { cleanups.splice(0).forEach((cleanup) => cleanup()); vi.unstubAllGlobals(); });
@@ -62,5 +62,30 @@ describe('access recovery request boundary', () => {
     resolveLate(new Response(JSON.stringify({ private_text: 'must not reappear' })));
     await lateResult;
     expect(lost).toHaveBeenCalledOnce();
+  });
+
+  it('purges assistant, handoff, organization accept, and privacy recovery sessionStorage keys while preserving unrelated keys', () => {
+    const store = new Map<string, string>([
+      ['agenthub.assistant.v1:user-a:space-a', '{"threadId":"t-1"}'],
+      ['agenthub.handoff.v1:user-a:space-a:sess-1', '{"job_id":"j-1"}'],
+      ['agenthub.organization.accept.v1:user-a:assign-1', 'req-1'],
+      ['agenthub.privacy-pending.v1', '[{"userId":"user-a"}]'],
+      ['agenthub.signed-out.v1', 'complete'],
+    ]);
+    vi.stubGlobal('sessionStorage', {
+      get length() { return store.size; },
+      key: (index: number) => [...store.keys()][index] ?? null,
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+      removeItem: (key: string) => { store.delete(key); },
+    });
+
+    clearAgentHubSessionStorage();
+
+    expect(store.has('agenthub.assistant.v1:user-a:space-a')).toBe(false);
+    expect(store.has('agenthub.handoff.v1:user-a:space-a:sess-1')).toBe(false);
+    expect(store.has('agenthub.organization.accept.v1:user-a:assign-1')).toBe(false);
+    expect(store.has('agenthub.privacy-pending.v1')).toBe(false);
+    expect(store.get('agenthub.signed-out.v1')).toBe('complete');
   });
 });

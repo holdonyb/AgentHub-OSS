@@ -17,7 +17,7 @@ from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_worker
 from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_running_jobs
 from app.core.json import dumps_json, loads_json
-from app.core.secrets import secret_value_hash
+from app.core.secrets import purpose_hmac
 from app.core.session_state import set_session_status
 from app.core.snapshot_job_retry import (
     SNAPSHOT_JOB_MAX_ATTEMPTS,
@@ -153,7 +153,7 @@ def _runtime_limits(request: Request) -> RuntimeFabricLimits:
 
 def _runtime_lease_token_deriver(request: Request):
     settings = request.app.state.settings
-    return lambda material: f"rwl_{secret_value_hash(material, settings)}"
+    return lambda material: f"rwl_{purpose_hmac('runtime-lease:v1', material, settings)}"
 
 
 def _runtime_fabric_advertisement(request: Request) -> dict[str, object]:
@@ -215,14 +215,18 @@ def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
             continue
 
         payload = loads_json(schedule.payload_json, {})
+        if not isinstance(payload, dict):
+            payload = {}
         payload["schedule_id"] = schedule.schedule_id
+        raw_sid = payload.get("target_session_id") or payload.get("session_id")
+        raw_root = payload.get("workspace_root")
         job = Job(
             space_id=worker.space_id,
             kind=schedule.job_kind,
-            target_session_id=payload.get("target_session_id") if isinstance(payload.get("target_session_id"), str) else None,
+            target_session_id=raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None,
             worker_id=schedule.target_worker_id or worker.worker_id,
             backend=schedule.backend,
-            workspace_root=payload.get("workspace_root") if isinstance(payload.get("workspace_root"), str) else None,
+            workspace_root=raw_root.strip() if isinstance(raw_root, str) and raw_root.strip() else None,
             namespace=schedule.namespace,
             payload_json=dumps_json(payload),
             created_by=schedule.created_by,

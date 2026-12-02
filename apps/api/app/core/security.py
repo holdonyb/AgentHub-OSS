@@ -5,10 +5,11 @@ import hmac
 import secrets
 
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 
 _password_hasher = PasswordHasher()
+_DUMMY_PASSWORD_HASH = _password_hasher.hash("agenthub-dummy-timing-guard-password")
 
 
 def hash_password(password: str) -> str:
@@ -18,8 +19,12 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, password_hash: str) -> bool:
     try:
         return _password_hasher.verify(password_hash, password)
-    except VerifyMismatchError:
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
+
+
+def dummy_verify_password(password: str) -> None:
+    verify_password(password, _DUMMY_PASSWORD_HASH)
 
 
 def generate_token(prefix: str) -> str:

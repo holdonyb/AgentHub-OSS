@@ -122,14 +122,28 @@ class AgentPoolService:
         return _profile_payload(profile)
 
     def list_agent_grants(
-        self, *, space_id: str, viewer_user_id: str, profile_id: str | None = None
+        self,
+        *,
+        space_id: str,
+        viewer_user_id: str,
+        profile_id: str | None = None,
+        visible_project_ids: set[str] | None = None,
     ) -> list[dict[str, object]]:
         query = self.db.query(AgentGrant).filter(AgentGrant.space_id == space_id)
+        filter_by_visible_projects = visible_project_ids is not None
         if profile_id is not None:
             profile = self._require_profile(space_id, profile_id)
             if profile.owner_type == "user" and profile.owner_user_id != viewer_user_id:
                 raise AgentPoolServiceError("AGENT_PROFILE_NOT_FOUND")
             query = query.filter(AgentGrant.profile_id == profile_id)
+            filter_by_visible_projects = (
+                visible_project_ids is not None and profile.owner_type == "space"
+            )
+        if filter_by_visible_projects:
+            assert visible_project_ids is not None
+            if not visible_project_ids:
+                return []
+            query = query.filter(AgentGrant.project_id.in_(sorted(visible_project_ids)))
         rows = query.order_by(AgentGrant.created_at.asc(), AgentGrant.grant_id.asc()).all()
         return [_grant_payload(row) for row in rows]
 

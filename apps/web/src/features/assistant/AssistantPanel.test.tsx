@@ -134,20 +134,25 @@ describe('assistant conversation', () => {
     expect(permission).not.toBeChecked();
   });
 
-  it('preserves the original request and draft after an uncertain response, including reload', async () => {
+  it('preserves the original request and draft after an uncertain response without persisting reading.content in sessionStorage', async () => {
     api.apiPost.mockRejectedValueOnce(new Error('network lost'));
     const view = render(<AssistantPanel {...props} readingRequest={reading} />); await ready();
     fireEvent.change(screen.getByLabelText('给管家的消息'), { target: { value: '解释这段。' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByRole('button', { name: '重试原请求' });
     const first = api.apiPost.mock.calls[0][1];
+    expect(first.reading.content).toBe(reading.content);
+    const rawSaved = sessionStorage.getItem(assistantStorageKey('user-a', 'space-a'))!;
+    expect(rawSaved).not.toContain('明确的目标可以避免重复执行');
+    expect(JSON.parse(rawSaved).pending.input.reading).not.toHaveProperty('content');
     expect(screen.getByLabelText('给管家的消息')).toHaveValue('解释这段。');
     expect(screen.getByLabelText('给管家的消息')).toBeDisabled();
     view.unmount(); render(<AssistantPanel {...props} />); await ready();
     expect(screen.getByLabelText('给管家的消息')).toHaveValue('解释这段。');
     fireEvent.click(screen.getByRole('button', { name: '重试原请求' }));
     await screen.findByText('已经阅读，目标与回执需要分别核对。');
-    expect(api.apiPost.mock.calls[1][1]).toEqual(first);
+    const { content: _omitted, ...expectedReadingWithoutContent } = first.reading;
+    expect(api.apiPost.mock.calls[1][1]).toEqual({ ...first, reading: expectedReadingWithoutContent });
   });
 
   it('keeps article selection and source identity in the request', async () => {

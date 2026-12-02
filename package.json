@@ -1,6 +1,6 @@
 {
   "name": "agenthub",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -73,6 +73,8 @@
     },
     "form-data": "4.0.6",
     "tmp": "0.2.7",
-    "vite": "6.4.3"
+    "vite": "6.4.3",
+    "@capacitor/core": "7.6.11",
+    "decode-uri-component": "^0.5.1"
   }
 }

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_worker
-from app.core.security import hash_token
+from app.core.security import constant_time_equal, hash_token
 from app.core.settings_store import get_worker_runtime_defaults
 from app.core.spaces import ensure_default_space
 from app.models import Worker, WorkerEnrollment, utcnow
@@ -69,7 +69,7 @@ def enroll_worker(payload: WorkerEnrollIn, db: DbSession):
         existing_worker is not None
         and (
             not payload.worker_token
-            or existing_worker.token_hash != hash_token(payload.worker_token)
+            or not constant_time_equal(existing_worker.token_hash, hash_token(payload.worker_token))
         )
     ):
         raise HTTPException(
@@ -261,8 +261,13 @@ def resolve_permission_public(
 
 
 @router.post("/api/worker/secrets/resolve")
-def resolve_worker_secrets_public(payload: SecretResolveIn, db: DbSession, actor: Actor = Depends(require_worker)):
-    return resolve_worker_secrets(payload, db=db, actor=actor)
+def resolve_worker_secrets_public(
+    payload: SecretResolveIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_worker),
+):
+    return resolve_worker_secrets(payload, request=request, db=db, actor=actor)
 
 
 @router.post("/api/worker/runtime/v1/open")

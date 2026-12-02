@@ -13,6 +13,7 @@ import tempfile
 import time
 from datetime import datetime
 
+from agenthub_worker.cli_resolver import STRIPPED_AGENTHUB_ENV_KEYS, resolve_windows_shim_command
 from agenthub_worker.codex_app_server import resolve_codex_executable
 
 OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["content", "tool_calls"],
@@ -24,8 +25,18 @@ OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["
 def environment():
     # Native login remains in the runtime's own credential store. Explicit API
     # overrides must not turn an existing-subscription selection into a paid API.
-    removed = {"OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE"}
+    removed = {
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDECODE",
+        *STRIPPED_AGENTHUB_ENV_KEYS,
+    }
     env = {key: value for key, value in os.environ.items() if key.upper() not in removed}
     if env.get("AGENTHUB_ASSISTANT_CODEX_HOME"):
         env["CODEX_HOME"] = env["AGENTHUB_ASSISTANT_CODEX_HOME"]
@@ -53,15 +64,22 @@ def runtime_failure(stdout, stderr):
     return "ASSISTANT_RUNTIME_FAILED: Check native login, quota, model and runtime version"
 
 
+def _command_prefix(executable):
+    if isinstance(executable, (list, tuple)):
+        return [str(part) for part in executable]
+    return resolve_windows_shim_command(str(executable))
+
+
 def command(backend, executable, directory, model):
     if not isinstance(model, str) or (model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", model)):
         raise ValueError("Invalid model identifier")
+    prefix = _command_prefix(executable)
     if backend == "claude":
-        args = [executable, "--print", "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config",
+        args = [*prefix, "--print", "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
             "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
     else:
-        args = [executable, "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+        args = [*prefix, "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
             "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "--json",
             "--output-schema", str(directory / "response.schema.json"), "-o", str(directory / "answer.json")]
         config = {"approval_policy": "never", "web_search": "disabled", "project_doc_max_bytes": 0,
@@ -93,7 +111,8 @@ def claude_executable():
 
 
 def check_subscription(backend, executable, cwd, env):
-    args = [executable, "login", "status"] if backend == "codex" else [executable, "auth", "status", "--json"]
+    prefix = _command_prefix(executable)
+    args = [*prefix, "login", "status"] if backend == "codex" else [*prefix, "auth", "status", "--json"]
     status = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if backend == "codex":

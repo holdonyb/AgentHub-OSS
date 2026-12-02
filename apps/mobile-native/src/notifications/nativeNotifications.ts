@@ -1,6 +1,6 @@
 import * as Notifications from 'expo-notifications';
-import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
+import { expoSecureStore } from '../storage/expoSecureStore';
 
 const STORAGE_KEY = 'agenthub.nativeNotifications.v1';
 const PENDING_STORAGE_KEY = 'agenthub.pendingNotifications.v1';
@@ -55,7 +55,7 @@ interface StagedNotification {
 
 async function readStagedNotifications(): Promise<StagedNotification[]> {
   try {
-    const raw = await SecureStore.getItemAsync(PENDING_STORAGE_KEY);
+    const raw = await expoSecureStore.getItem(PENDING_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as { items?: unknown };
     if (!Array.isArray(parsed.items)) return [];
@@ -70,7 +70,7 @@ async function readStagedNotifications(): Promise<StagedNotification[]> {
 }
 
 async function writeStagedNotifications(items: StagedNotification[]) {
-  await SecureStore.setItemAsync(PENDING_STORAGE_KEY, JSON.stringify({ items }));
+  await expoSecureStore.setItem(PENDING_STORAGE_KEY, JSON.stringify({ items }));
 }
 
 export async function stageNotification(notification: ClaimedNativeNotification): Promise<void> {
@@ -128,7 +128,7 @@ Notifications.setNotificationHandler({
 
 async function readState(): Promise<DeliveryState> {
   try {
-    const raw = await SecureStore.getItemAsync(STORAGE_KEY);
+    const raw = await expoSecureStore.getItem(STORAGE_KEY);
     if (!raw) return { initialized: false, deliveredIds: [] };
     const parsed = JSON.parse(raw) as Partial<DeliveryState>;
     return {
@@ -143,10 +143,17 @@ async function readState(): Promise<DeliveryState> {
 }
 
 async function writeState(deliveredIds: string[]) {
-  await SecureStore.setItemAsync(
+  await expoSecureStore.setItem(
     STORAGE_KEY,
     JSON.stringify({ initialized: true, deliveredIds: deliveredIds.slice(-MAX_DELIVERED_IDS) }),
   );
+}
+
+export async function clearNativeNotificationState(): Promise<void> {
+  await Promise.all([
+    expoSecureStore.deleteItem(STORAGE_KEY),
+    expoSecureStore.deleteItem(PENDING_STORAGE_KEY),
+  ]);
 }
 
 export async function enableNativeNotifications(): Promise<boolean> {

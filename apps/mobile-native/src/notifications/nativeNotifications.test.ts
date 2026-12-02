@@ -1,6 +1,7 @@
 import * as Notifications from 'expo-notifications';
 import * as SecureStore from 'expo-secure-store';
 import {
+  clearNativeNotificationState,
   consumeLastNotificationResponse,
   confirmStagedNotification,
   discardStagedNotification,
@@ -25,8 +26,10 @@ jest.mock('expo-notifications', () => ({
   setNotificationHandler: jest.fn(),
 }));
 jest.mock('expo-secure-store', () => ({
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
   getItemAsync: jest.fn(),
   setItemAsync: jest.fn(),
+  deleteItemAsync: jest.fn(),
 }));
 
 const permissionSignal: NativeNotificationSignal = {
@@ -56,6 +59,7 @@ it('uses the first sync as a baseline without notifying old approvals', async ()
   expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
     'agenthub.nativeNotifications.v1',
     JSON.stringify({ initialized: true, deliveredIds: ['permission:approval-1'] }),
+    { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY },
   );
 });
 
@@ -156,8 +160,12 @@ it('retries only claimed staged notifications and removes them after delivery', 
   expect(SecureStore.setItemAsync).toHaveBeenLastCalledWith(
     'agenthub.pendingNotifications.v1',
     JSON.stringify({ items: [] }),
+    { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY },
   );
   await discardStagedNotification('missing');
+  await clearNativeNotificationState();
+  expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('agenthub.nativeNotifications.v1');
+  expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('agenthub.pendingNotifications.v1');
 });
 
 it('routes a claimed task notification to its Workbench task', async () => {

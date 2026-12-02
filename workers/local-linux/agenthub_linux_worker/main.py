@@ -7,6 +7,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
@@ -85,11 +86,26 @@ def _load_worker_token(path: Path) -> str | None:
 
 def _persist_worker_token(path: Path, token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{token.strip()}\n", encoding="utf-8")
     try:
-        path.chmod(0o600)
+        os.chmod(path.parent, 0o700)
     except OSError:
         pass
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        os.chmod(temporary_path, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(f"{token.strip()}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def _generate_worker_token() -> str:
@@ -240,7 +256,10 @@ def main() -> None:
     )
     client = AgentHubClient(args.api_url, args.worker_id, worker_token, mode=args.connection_mode)
     def discover_worker_sessions(search_roots: list[Path]) -> list[dict]:
-        return discover_sessions(search_roots, opencode_roots=workspace_roots)
+        try:
+            return discover_sessions(search_roots, workspace_roots=workspace_roots, opencode_roots=workspace_roots)
+        except TypeError:
+            return discover_sessions(search_roots)
 
     runtime = WorkerRuntime(
         client=client,

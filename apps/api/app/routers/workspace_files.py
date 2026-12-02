@@ -14,11 +14,13 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from sqlalchemy import func
+
 from app.core.audit import write_event
 from app.core.deps import ROLE_RANK, Actor, DbSession, require_min_role, require_worker
 from app.core.file_transfer_cleanup import cleanup_expired_file_transfers, expire_file_transfer
 from app.core.json import dumps_json, loads_json
-from app.core.secrets import secret_value_hash
+from app.core.secrets import purpose_hmac
 from app.models import FileTransfer, Job, Space, SpaceMembership, User, Worker, utcnow
 from app.schemas import (
     WorkspaceFileCreateIn,
@@ -89,7 +91,33 @@ def _download_ticket_payload(transfer: FileTransfer, expires_at: int) -> str:
 
 
 def _download_ticket_signature(transfer: FileTransfer, expires_at: int, request: Request) -> str:
-    return secret_value_hash(_download_ticket_payload(transfer, expires_at), request.app.state.settings)
+    return purpose_hmac(
+        "file-transfer-ticket:v1",
+        _download_ticket_payload(transfer, expires_at),
+        request.app.state.settings,
+    )
+
+
+def _enforce_active_transfer_quota(db: DbSession, space_id: str | None, *, max_active: int) -> None:
+    now = utcnow()
+    active_count = (
+        db.query(func.count(FileTransfer.id))
+        .filter(
+            FileTransfer.space_id == space_id,
+            FileTransfer.expires_at > now,
+            FileTransfer.status.notin_(("expired", "failed")),
+        )
+        .scalar()
+        or 0
+    )
+    if int(active_count) >= max_active:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": "Too many active file transfers in this space",
+                "code": "TRANSFER_QUOTA_EXCEEDED",
+            },
+        )
 
 
 def transfer_download_ticket(
@@ -385,6 +413,11 @@ def create_workspace_file_transfer(
             status_code=409,
             detail={"message": "Worker does not support streamed file transfers", "code": "TRANSFER_UNSUPPORTED"},
         )
+    _enforce_active_transfer_quota(
+        db,
+        actor.space_id,
+        max_active=request.app.state.settings.max_active_file_transfers_per_space,
+    )
     now = utcnow()
     transfer = FileTransfer(
         space_id=actor.space_id,
@@ -457,6 +490,11 @@ def create_workspace_file_upload_transfer(
     filename = payload.filename.replace("\\", "/").split("/")[-1].strip()
     if not filename or filename in {".", ".."}:
         raise HTTPException(status_code=422, detail={"message": "Invalid filename", "code": "TRANSFER_FILENAME_INVALID"})
+    _enforce_active_transfer_quota(
+        db,
+        actor.space_id,
+        max_active=request.app.state.settings.max_active_file_transfers_per_space,
+    )
     now = utcnow()
     transfer = FileTransfer(
         space_id=actor.space_id,
