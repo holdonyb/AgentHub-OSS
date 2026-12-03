@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAgentModal } from './OpenAgentModal';
+import { AGENT_POOL_PROVIDERS } from '../work-os/AgentPoolPanel';
 
 const jsonResponse = (body: unknown, status = 200) =>
   Promise.resolve(
@@ -224,5 +225,126 @@ describe('OpenAgentModal', () => {
     expect(pythonSnippet).toContain('"session_id": "run-2026-001"');
     expect(pythonSnippet).toContain('"timeline_items": [');
     expect(pythonSnippet).not.toContain('"events"');
+  });
+
+  it('streams live SSE tokens progressively for connector turns and exposes full multi-CLI providers in Agent Pool', async () => {
+    expect(AGENT_POOL_PROVIDERS).toEqual(
+      expect.arrayContaining([
+        'codex',
+        'claude',
+        'agy',
+        'grok',
+        'gemini',
+        'dsh',
+        'qwen',
+        'workbuddy',
+        'codebuddy',
+      ]),
+    );
+
+    const encoder = new TextEncoder();
+    let releaseSecondChunk!: () => void;
+    const secondChunkGate = new Promise<void>((resolve) => {
+      releaseSecondChunk = resolve;
+    });
+    const capturedStreamRequests: Array<{
+      url: string;
+      body: Record<string, unknown>;
+      headers: HeadersInit | undefined;
+    }> = [];
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/open-agents/v1/connectors' && method === 'GET') {
+        return jsonResponse({
+          items: [
+            {
+              connector_id: 'stream-gw',
+              display_name: 'Streaming Gateway',
+              backend_id: 'open:stream-gw',
+              transport: 'http-sse',
+              endpoint_url: 'https://stream.example.com/aoap',
+              status: 'ready',
+            },
+          ],
+        });
+      }
+      if (url === '/api/open-agents/v1/spec' && method === 'GET') {
+        return jsonResponse({ protocol: 'aoap', version: 'v1' });
+      }
+      if (url === '/api/open-agents/v1/connectors/stream-gw/turns/stream' && method === 'POST') {
+        capturedStreamRequests.push({
+          url,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+          headers: init?.headers,
+        });
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode('event: delta\ndata: {"text":"第一段流式"}\n\n'));
+            await secondChunkGate;
+            controller.enqueue(encoder.encode('event: delta\ndata: {"text":" · 第二段完成"}\n\n'));
+            controller.enqueue(
+              encoder.encode(
+                'event: done\ndata: {"session_id":"oas-stream-99","text":"第一段流式 · 第二段完成"}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <OpenAgentModal
+        spaceId="space-stream"
+        csrfToken="csrf-stream"
+        locale="zh-CN"
+        canManage
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('Streaming Gateway')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '测试连接器 Streaming Gateway' }));
+
+    fireEvent.change(screen.getByLabelText('测试消息'), {
+      target: { value: '检查连接器实时流' },
+    });
+    fireEvent.change(screen.getByLabelText('只读工作区机器 ID (可选)'), {
+      target: { value: 'win-dev-1' },
+    });
+    fireEvent.change(screen.getByLabelText('只读工作区路径 (可选)'), {
+      target: { value: 'E:/work/AgentHub' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送流式测试' }));
+
+    // Verify progressive chunk #1 renders BEFORE chunk #2 finishes streaming!
+    await waitFor(() => {
+      expect(screen.getByLabelText('实时流式输出')).toHaveTextContent('第一段流式');
+    });
+    expect(screen.getByLabelText('实时流式输出')).not.toHaveTextContent('第二段完成');
+
+    releaseSecondChunk();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('实时流式输出')).toHaveTextContent('第一段流式 · 第二段完成');
+    });
+    expect(await screen.findByText('会话: oas-stream-99')).toBeInTheDocument();
+    expect(capturedStreamRequests[0]?.body).toEqual({
+      prompt: '检查连接器实时流',
+      workspace_context: {
+        worker_id: 'win-dev-1',
+        workspace_root: 'E:/work/AgentHub',
+      },
+    });
   });
 });

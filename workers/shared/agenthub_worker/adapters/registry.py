@@ -29,6 +29,22 @@ ALLOWED_PERMISSION_MODES = frozenset(
 ALLOWED_SUBAGENT_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan"})
 ALLOWED_GROK_PERMISSION_MODES = ALLOWED_PERMISSION_MODES
 ALLOWED_GEMINI_APPROVAL_MODES = frozenset({"default", "auto_edit", "yolo", "plan"})
+STREAM_JSON_EXECUTABLES = frozenset(
+    {
+        "agy",
+        "grok",
+        "gemini",
+        "qwen",
+        "pi",
+        "claude",
+        "workbuddy",
+        "codebuddy",
+        "cursor-agent",
+        "droid",
+        "mcode",
+        "omp",
+    }
+)
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -832,6 +848,408 @@ def build_native_session_input_command(
     raise ValueError(f"Unsupported native backend: {backend}")
 
 
+def _extract_raw_delta_text(value: Any) -> str:
+    """Extract streaming delta text without stripping boundary whitespace."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        if str(value.get("type") or "").lower() in {"thinking", "thinking_delta", "signature_delta", "input_json_delta"}:
+            return ""
+        for key in ("text", "delta", "content"):
+            candidate = value.get(key)
+            if isinstance(candidate, str):
+                return candidate
+            if isinstance(candidate, dict):
+                nested = _extract_raw_delta_text(candidate)
+                if nested:
+                    return nested
+    return ""
+
+
+def is_stream_json_executable(executable_arg: str) -> bool:
+    stem = Path(str(executable_arg or "").strip()).stem.lower()
+    return stem in STREAM_JSON_EXECUTABLES
+
+
+def upgrade_command_for_streaming(args: list[str]) -> list[str]:
+    """Upgrade a single-shot JSON CLI command to incremental stream-JSON/NDJSON output."""
+    if not args:
+        return list(args)
+    stem = Path(str(args[0] or "").strip()).stem.lower()
+    upgraded = list(args)
+
+    if stem == "claude":
+        has_print = "-p" in upgraded or "--print" in upgraded
+        has_format = "--output-format" in upgraded or any(a.startswith("--output-format=") for a in upgraded)
+        if has_print and not has_format:
+            anchor = "-p" if "-p" in upgraded else "--print"
+            idx = upgraded.index(anchor) + 1
+            insert_tokens = ["--output-format", "stream-json"]
+            if "--verbose" not in upgraded:
+                insert_tokens.append("--verbose")
+            upgraded[idx:idx] = insert_tokens
+        return upgraded
+
+    if stem == "grok":
+        if "--output-format" in upgraded:
+            idx = upgraded.index("--output-format")
+            if idx + 1 < len(upgraded) and upgraded[idx + 1] == "json":
+                upgraded[idx + 1] = "streaming-messages-json"
+                if "--include-partial-messages" not in upgraded:
+                    upgraded.insert(idx + 2, "--include-partial-messages")
+        return upgraded
+
+    if stem in {"gemini", "qwen"}:
+        for flag in ("-o", "--output-format"):
+            if flag in upgraded:
+                idx = upgraded.index(flag)
+                if idx + 1 < len(upgraded) and upgraded[idx + 1] == "json":
+                    upgraded[idx + 1] = "stream-json"
+                    break
+        return upgraded
+
+    if stem in {"agy", "workbuddy", "codebuddy", "cursor-agent", "droid", "mcode"}:
+        if "--output-format" in upgraded:
+            idx = upgraded.index("--output-format")
+            if idx + 1 < len(upgraded) and upgraded[idx + 1] == "json":
+                upgraded[idx + 1] = "stream-json"
+        elif stem in {"workbuddy", "codebuddy"} and ("-p" in upgraded or "--print" in upgraded):
+            anchor = "-p" if "-p" in upgraded else "--print"
+            idx = upgraded.index(anchor) + 1
+            upgraded[idx:idx] = ["--output-format", "stream-json"]
+        return upgraded
+
+    return upgraded
+
+
+def _format_stream_tool_call(tool_name: str, raw_input: Any) -> str:
+    clean_name = str(tool_name or "tool").strip() or "tool"
+    detail = ""
+    if isinstance(raw_input, str) and raw_input.strip():
+        detail = raw_input.strip()
+    elif isinstance(raw_input, dict) and raw_input:
+        parts: list[str] = []
+        for key in ("command", "file_path", "path", "description", "query", "url"):
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(f"{key}: {val.strip()}")
+        if not parts:
+            try:
+                detail = json.dumps(raw_input, ensure_ascii=False, separators=(",", ":"))
+            except (TypeError, ValueError):
+                detail = ""
+        else:
+            detail = "\n".join(parts)
+    return f"调用工具: {clean_name}" if not detail else f"调用工具: {clean_name}\n{detail[:1000]}"
+
+
+class IncrementalCliStreamParser:
+    """Line-by-line incremental parser for stream-JSON, NDJSON, and AOAP JSONL CLI adapters."""
+
+    def __init__(self, *, max_raw_chars: int = 2_000_000) -> None:
+        self.max_raw_chars = max_raw_chars
+        self.raw_lines: list[str] = []
+        self._raw_char_count = 0
+        self.delta_chunks: list[str] = []
+        self._delta_char_count = 0
+        self.latest_snapshot_text: str = ""
+        self.plain_lines: list[str] = []
+        self._plain_char_count = 0
+        self.session_id: str = ""
+        self.error_message: str = ""
+        self._saw_deltas = False
+        self._seen_tool_ids: set[str] = set()
+
+    def _append_plain_line(self, line: str) -> None:
+        if not line or self._plain_char_count >= self.max_raw_chars:
+            return
+        sep_cost = 1 if self.plain_lines else 0
+        remaining = self.max_raw_chars - self._plain_char_count - sep_cost
+        if remaining <= 0:
+            self._plain_char_count = self.max_raw_chars
+            return
+        clipped = line[:remaining]
+        self.plain_lines.append(clipped)
+        self._plain_char_count += sep_cost + len(clipped)
+
+    def _append_delta_chunk(self, piece: str) -> str:
+        if not piece or self._delta_char_count >= self.max_raw_chars:
+            return ""
+        remaining = self.max_raw_chars - self._delta_char_count
+        clipped = piece[:remaining]
+        self.delta_chunks.append(clipped)
+        self._delta_char_count += len(clipped)
+        return clipped
+
+    def current_text(self) -> str:
+        joined_deltas = "".join(self.delta_chunks).strip()
+        if self._saw_deltas and joined_deltas:
+            if len(self.latest_snapshot_text) > len(joined_deltas):
+                return self.latest_snapshot_text
+            return joined_deltas
+        if self.latest_snapshot_text:
+            return self.latest_snapshot_text
+        if joined_deltas:
+            return joined_deltas
+        return "\n".join(self.plain_lines).strip()
+
+    def final_text(self) -> str:
+        raw_joined = "".join(self.raw_lines)
+        current = self.current_text()
+        if current:
+            return current
+        return parse_cli_json_output(raw_joined)
+
+    def _emit_tool_event(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        tool_name: str,
+        tool_call_id: str = "",
+        tool_input: Any = None,
+    ) -> None:
+        clean_id = str(tool_call_id or "").strip()
+        if clean_id and clean_id in self._seen_tool_ids:
+            return
+        if clean_id:
+            self._seen_tool_ids.add(clean_id)
+        clean_name = str(tool_name or "tool").strip() or "tool"
+        events.append(
+            {
+                "kind": "tool_call",
+                "item_type": "tool_call",
+                "role": "system",
+                "tool_name": clean_name,
+                "tool_call_id": clean_id or None,
+                "text": _format_stream_tool_call(clean_name, tool_input),
+                "is_tool_boundary": True,
+                "session_id": self.session_id or None,
+            }
+        )
+
+    def feed_line(self, raw_line: str) -> list[dict[str, Any]]:
+        if self._raw_char_count < self.max_raw_chars:
+            remaining = self.max_raw_chars - self._raw_char_count
+            clipped = raw_line[:remaining]
+            self.raw_lines.append(clipped)
+            self._raw_char_count += len(clipped)
+
+        stripped = raw_line.strip()
+        if not stripped:
+            return []
+        if not stripped.startswith("{"):
+            self._append_plain_line(stripped)
+            return []
+        try:
+            row = json.loads(stripped)
+        except ValueError:
+            self._append_plain_line(stripped)
+            return []
+        if not isinstance(row, dict):
+            return []
+
+        events: list[dict[str, Any]] = []
+        ev_sid = str(row.get("session_id") or row.get("sessionId") or "").strip()
+        if ev_sid:
+            self.session_id = ev_sid
+
+        row_type = str(row.get("type") or row.get("event") or "").strip().lower()
+        if row_type == "error" or row.get("is_error") is True and row_type == "result":
+            err = str(row.get("error") or row.get("message") or row.get("result") or "").strip()
+            if err:
+                self.error_message = err
+            return events
+
+        # Unwrap Anthropic / Claude / Grok `stream_event` wrapper
+        if row_type == "stream_event" and isinstance(row.get("event"), dict):
+            inner = row["event"]
+            inner_type = str(inner.get("type") or "").strip().lower()
+            if inner_type == "content_block_start" and isinstance(inner.get("content_block"), dict):
+                cb = inner["content_block"]
+                if str(cb.get("type") or "").lower() == "tool_use":
+                    self._emit_tool_event(
+                        events,
+                        tool_name=str(cb.get("name") or "tool"),
+                        tool_call_id=str(cb.get("id") or ""),
+                        tool_input=cb.get("input"),
+                    )
+                return events
+            if inner_type == "content_block_delta":
+                piece = _extract_raw_delta_text(inner.get("delta"))
+                if piece:
+                    self._saw_deltas = True
+                    clipped = self._append_delta_chunk(piece)
+                    if clipped:
+                        events.append(
+                            {
+                                "kind": "assistant_delta",
+                                "item_type": "assistant_message",
+                                "role": "assistant",
+                                "delta": clipped,
+                                "text": "".join(self.delta_chunks),
+                                "is_tool_boundary": False,
+                                "session_id": self.session_id or None,
+                            }
+                        )
+                return events
+            return events
+
+        # Direct delta events (AOAP, Pi `--mode json`, Gemini `-o stream-json`, ACP-like NDJSON)
+        if row_type in {"delta", "chunk", "assistant_delta", "agent_message_chunk", "content_block_delta", "message_update"}:
+            source_obj = (
+                row.get("assistantMessageEvent")
+                if row_type == "message_update" and isinstance(row.get("assistantMessageEvent"), dict)
+                else (row.get("delta") if row.get("delta") is not None else row)
+            )
+            if isinstance(source_obj, dict) and str(source_obj.get("type") or "").lower() in {"toolcall_start", "tool_use"}:
+                self._emit_tool_event(
+                    events,
+                    tool_name=str(source_obj.get("toolName") or source_obj.get("name") or "tool"),
+                    tool_call_id=str(source_obj.get("toolCallId") or source_obj.get("id") or ""),
+                )
+                return events
+            piece = _extract_raw_delta_text(source_obj)
+            if not piece and isinstance(row.get("text"), str):
+                piece = row["text"]
+            if piece:
+                self._saw_deltas = True
+                clipped = self._append_delta_chunk(piece)
+                if clipped:
+                    events.append(
+                        {
+                            "kind": "assistant_delta",
+                            "item_type": "assistant_message",
+                            "role": "assistant",
+                            "delta": clipped,
+                            "text": "".join(self.delta_chunks),
+                            "is_tool_boundary": False,
+                            "session_id": self.session_id or None,
+                        }
+                    )
+            return events
+
+        # Gemini / Qwen `-o stream-json` emits `{"type":"message","role":"assistant","content":"...","delta":true}`
+        if row_type in {"message", "assistant", "gemini"} and row.get("delta") is True:
+            if str(row.get("role") or "assistant").lower() != "user":
+                piece = row.get("content") if isinstance(row.get("content"), str) else _extract_raw_delta_text(row)
+                if piece:
+                    self._saw_deltas = True
+                    clipped = self._append_delta_chunk(piece)
+                    if clipped:
+                        events.append(
+                            {
+                                "kind": "assistant_delta",
+                                "item_type": "assistant_message",
+                                "role": "assistant",
+                                "delta": clipped,
+                                "text": "".join(self.delta_chunks),
+                                "is_tool_boundary": False,
+                                "session_id": self.session_id or None,
+                            }
+                        )
+            return events
+
+        # Explicit tool call events
+        if row_type in {"tool_use", "tool_call", "function_call", "tool_execution_start", "action"}:
+            self._emit_tool_event(
+                events,
+                tool_name=str(row.get("tool_name") or row.get("toolName") or row.get("name") or row.get("tool") or "tool"),
+                tool_call_id=str(row.get("tool_id") or row.get("toolCallId") or row.get("call_id") or row.get("id") or ""),
+                tool_input=row.get("parameters") or row.get("input") or row.get("arguments") or row.get("args"),
+            )
+            return events
+
+        if row_type in {"session", "session_started", "init", "system", "tool_result", "tool_execution_end", "user", "user_message"}:
+            return events
+        if str(row.get("role") or "").lower() == "user":
+            return events
+
+        # Whole `assistant` / `message` / `message_end` / `result` events (may also contain `tool_use` blocks!)
+        msg_obj = row.get("message") if isinstance(row.get("message"), dict) else row
+        if str(msg_obj.get("role") or "").lower() == "user":
+            return events
+        msg_content = msg_obj.get("content")
+        if isinstance(msg_content, list):
+            for block in msg_content:
+                if isinstance(block, dict) and str(block.get("type") or "").lower() == "tool_use":
+                    self._emit_tool_event(
+                        events,
+                        tool_name=str(block.get("name") or "tool"),
+                        tool_call_id=str(block.get("id") or ""),
+                        tool_input=block.get("input"),
+                    )
+
+        extracted = _extract_text_value(row)
+        if extracted:
+            prev_text = self.current_text()
+            self.latest_snapshot_text = extracted[: self.max_raw_chars]
+            next_text = self.current_text()
+            if next_text and next_text != prev_text:
+                events.append(
+                    {
+                        "kind": "assistant_message",
+                        "item_type": "assistant_message",
+                        "role": "assistant",
+                        "delta": "",
+                        "text": next_text,
+                        "is_tool_boundary": False,
+                        "session_id": self.session_id or None,
+                    }
+                )
+        return events
+
+
+class ThrottledProgressReporter:
+    """Throttles incremental assistant progress updates (>= min_interval_seconds) while flushing immediately on tool boundaries."""
+
+    def __init__(
+        self,
+        callback: Any,
+        *,
+        min_interval_seconds: float = 0.25,
+        clock: Any = None,
+    ) -> None:
+        self.callback = callback if callable(callback) else None
+        self.min_interval_seconds = max(0.0, float(min_interval_seconds))
+        self.clock = clock or time.monotonic
+        self._last_emit_at: float | None = None
+        self._pending_assistant_event: dict[str, Any] | None = None
+
+    def _invoke(self, event: dict[str, Any], now: float) -> None:
+        if self.callback is None:
+            return
+        self._last_emit_at = now
+        try:
+            self.callback(event)
+        except Exception:
+            pass
+
+    def emit(self, event: dict[str, Any]) -> None:
+        if self.callback is None:
+            return
+        now = float(self.clock())
+        if event.get("is_tool_boundary") is True or event.get("item_type") == "tool_call":
+            if self._pending_assistant_event is not None:
+                pending = self._pending_assistant_event
+                self._pending_assistant_event = None
+                self._invoke(pending, now)
+            self._invoke(event, now)
+            return
+
+        if self._last_emit_at is None or (now - self._last_emit_at) >= self.min_interval_seconds:
+            self._pending_assistant_event = None
+            self._invoke(event, now)
+        else:
+            self._pending_assistant_event = event
+
+    def flush(self) -> None:
+        if self.callback is None or self._pending_assistant_event is None:
+            return
+        pending = self._pending_assistant_event
+        self._pending_assistant_event = None
+        self._invoke(pending, float(self.clock()))
+
+
 def _extract_text_value(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -889,12 +1307,28 @@ def parse_cli_json_output(raw_output: str) -> str:
             continue
         parsed_any_json = True
         row_type = str(row.get("type") or "").lower()
-        if row_type in {"delta", "chunk", "assistant_delta", "content_block_delta", "message_update"}:
-            piece = _extract_text_value(row.get("delta") or row.get("text") or row.get("assistantMessageEvent"))
+        if row_type == "stream_event" and isinstance(row.get("event"), dict):
+            piece = _extract_raw_delta_text(row["event"].get("delta"))
             if piece:
                 deltas.append(piece)
             continue
-        if row.get("role") == "user" or row_type in {"user", "user_message"}:
+        if row_type in {"delta", "chunk", "assistant_delta", "content_block_delta", "message_update"}:
+            source_obj = (
+                row.get("assistantMessageEvent")
+                if row_type == "message_update" and isinstance(row.get("assistantMessageEvent"), dict)
+                else (row.get("delta") if row.get("delta") is not None else row)
+            )
+            piece = _extract_raw_delta_text(source_obj) or _extract_text_value(source_obj)
+            if piece:
+                deltas.append(piece)
+            continue
+        if row_type in {"message", "assistant", "gemini"} and row.get("delta") is True:
+            if str(row.get("role") or "assistant").lower() != "user":
+                piece = row.get("content") if isinstance(row.get("content"), str) else _extract_raw_delta_text(row)
+                if piece:
+                    deltas.append(piece)
+            continue
+        if row.get("role") == "user" or row_type in {"user", "user_message", "system", "init", "session", "tool_use", "tool_call", "tool_result"}:
             continue
         extracted = _extract_text_value(row)
         if extracted:

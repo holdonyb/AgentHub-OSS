@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -25,6 +26,9 @@ import uuid
 import httpx
 
 from agenthub_worker.adapters.registry import (
+    IncrementalCliStreamParser,
+    ThrottledProgressReporter,
+    _format_stream_tool_call,
     _validate_model,
     _validate_session_id,
     _validate_workspace_root_arg,
@@ -36,11 +40,13 @@ from agenthub_worker.cli_resolver import (
     resolve_node_executable,
     resolve_windows_shim_command,
 )
+from agenthub_worker.strict_process import WorkExecutionCancelled
 
 SUPPORTED_PLUGIN_PROTOCOLS = frozenset(
     {"aoap-jsonl", "acp", "stream-json", "plain-text", "openai-chat"}
 )
 _ADAPTER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$")
+MAX_PLUGIN_STREAM_CHARS = 2_000_000
 
 
 class _PluginPrivateEnv:
@@ -480,6 +486,209 @@ def build_plugin_preview_command(
     return [*prefix, prompt]
 
 
+def _terminate_plugin_process(process: subprocess.Popen[Any]) -> None:
+    if os.name == "nt":
+        if process.poll() is not None:
+            return
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            process.kill()
+        return
+
+    killpg = getattr(os, "killpg", None)
+    sigterm = getattr(signal, "SIGTERM", 15)
+    sigkill = getattr(signal, "SIGKILL", 9)
+    terminate_fn = getattr(process, "terminate", None)
+    wait_fn = getattr(process, "wait", None)
+    if process.poll() is None:
+        if callable(killpg):
+            try:
+                killpg(process.pid, sigterm)
+            except (ProcessLookupError, PermissionError, OSError):
+                if callable(terminate_fn):
+                    try:
+                        terminate_fn()
+                    except OSError:
+                        pass
+        elif callable(terminate_fn):
+            try:
+                terminate_fn()
+            except OSError:
+                pass
+        if callable(wait_fn):
+            try:
+                wait_fn(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if callable(killpg):
+        try:
+            killpg(process.pid, sigkill)
+        except (ProcessLookupError, PermissionError, OSError):
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+    elif process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+def _run_streaming_plugin_popen(
+    run_args: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str],
+    timeout_seconds: int,
+    adapter_label: str,
+    stdin_text: str | None = None,
+    on_line: Any = None,
+    cancellation_event: threading.Event | None = None,
+) -> tuple[int, str, str]:
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise WorkExecutionCancelled(f"{adapter_label} execution was cancelled before starting")
+    process = subprocess.Popen(
+        run_args,
+        cwd=cwd if cwd and os.path.isdir(cwd) else None,
+        env=env,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        start_new_session=(os.name != "nt"),
+    )
+    if getattr(process, "stdout", None) is None or getattr(process, "stderr", None) is None:
+        stdout_text, stderr_text = process.communicate(input=stdin_text, timeout=timeout_seconds)
+        if on_line is not None and stdout_text:
+            for raw_line in stdout_text.splitlines(keepends=True):
+                on_line(raw_line)
+        return int(process.returncode or 0), (stdout_text or "")[:MAX_PLUGIN_STREAM_CHARS], stderr_text or ""
+
+    line_queue: queue.Queue[str | None] = queue.Queue()
+    stdout_chunks: list[str] = []
+    stdout_char_count = 0
+    stderr_chunks: list[str] = []
+
+    def _read_stdout() -> None:
+        assert process.stdout is not None
+        try:
+            for raw in process.stdout:
+                line_queue.put(raw)
+        except OSError:
+            pass
+        finally:
+            line_queue.put(None)
+
+    def _read_stderr() -> None:
+        assert process.stderr is not None
+        try:
+            for raw in process.stderr:
+                if len(stderr_chunks) < 400:
+                    stderr_chunks.append(raw)
+        except OSError:
+            pass
+
+    stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    stdin_thread: threading.Thread | None = None
+    if stdin_text is not None and process.stdin is not None:
+        stdin_pipe = process.stdin
+
+        def _write_stdin() -> None:
+            try:
+                stdin_pipe.write(stdin_text)
+                stdin_pipe.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stdin_pipe.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+        stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
+        stdin_thread.start()
+
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    eof = False
+    try:
+        while not eof:
+            if cancellation_event is not None and cancellation_event.is_set():
+                _terminate_plugin_process(process)
+                raise WorkExecutionCancelled(f"{adapter_label} execution was cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_plugin_process(process)
+                detail = "".join(stderr_chunks).strip() or "".join(stdout_chunks).strip()
+                suffix = f": {detail[:1000]}" if detail else ""
+                raise RuntimeError(f"{adapter_label} timed out after {timeout_seconds} seconds{suffix}")
+            try:
+                item = line_queue.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                if process.poll() is not None and line_queue.empty():
+                    break
+                continue
+            if item is None:
+                eof = True
+                break
+            if stdout_char_count < MAX_PLUGIN_STREAM_CHARS:
+                clipped = item[: MAX_PLUGIN_STREAM_CHARS - stdout_char_count]
+                stdout_chunks.append(clipped)
+                stdout_char_count += len(clipped)
+            if callable(on_line):
+                on_line(item)
+        while not line_queue.empty():
+            item = line_queue.get_nowait()
+            if item is not None:
+                if stdout_char_count < MAX_PLUGIN_STREAM_CHARS:
+                    clipped = item[: MAX_PLUGIN_STREAM_CHARS - stdout_char_count]
+                    stdout_chunks.append(clipped)
+                    stdout_char_count += len(clipped)
+                if callable(on_line):
+                    on_line(item)
+        try:
+            process.wait(timeout=max(1.0, min(5.0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired as exc:
+            _terminate_plugin_process(process)
+            raise RuntimeError(f"{adapter_label} timed out after {timeout_seconds} seconds") from exc
+    finally:
+        if process.poll() is None:
+            _terminate_plugin_process(process)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        if getattr(process, "stdin", None) is not None:
+            try:
+                process.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=1)
+        stdout_thread.join(timeout=2)
+        stderr_thread.join(timeout=2)
+
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise WorkExecutionCancelled(f"{adapter_label} execution was cancelled")
+    return int(process.returncode or 0), "".join(stdout_chunks), "".join(stderr_chunks)
+
+
 def _run_aoap_jsonl(
     plugin: OpenAdapterPlugin,
     *,
@@ -491,6 +700,8 @@ def _run_aoap_jsonl(
     controls: dict[str, Any],
     extra_env: Mapping[str, str] | None,
     timeout_seconds: int,
+    progress_callback: Any = None,
+    cancellation_event: threading.Event | None = None,
 ) -> tuple[str, str]:
     prefix = plugin.resolve_command_prefix()
     if prefix is None:
@@ -523,69 +734,32 @@ def _run_aoap_jsonl(
         + "\n"
     )
 
-    completed = subprocess.run(
+    stream_parser = IncrementalCliStreamParser()
+    reporter = ThrottledProgressReporter(progress_callback)
+
+    def _on_line(raw_line: str) -> None:
+        for ev in stream_parser.feed_line(raw_line):
+            reporter.emit(ev)
+
+    returncode, _stdout_text, stderr_text = _run_streaming_plugin_popen(
         run_args,
-        input=request_line,
-        cwd=workspace_root if workspace_root and os.path.isdir(workspace_root) else None,
+        cwd=workspace_root,
         env=child_env,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-        timeout=timeout_seconds,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout_seconds=timeout_seconds,
+        adapter_label=f"AOAP adapter {plugin.adapter_id}",
+        stdin_text=request_line,
+        on_line=_on_line,
+        cancellation_event=cancellation_event,
     )
+    reporter.flush()
 
-    effective_session_id = session_id
-    chunks: list[str] = []
-    final_reply = ""
-    plain_lines: list[str] = []
-    error_message = ""
+    effective_session_id = stream_parser.session_id or session_id
+    error_message = stream_parser.error_message
+    reply_text = stream_parser.final_text()
 
-    for raw_line in (completed.stdout or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if not line.startswith("{"):
-            plain_lines.append(line)
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            plain_lines.append(line)
-            continue
-        if not isinstance(event, dict):
-            continue
-        ev_sid = str(event.get("session_id") or event.get("sessionId") or "").strip()
-        if ev_sid:
-            effective_session_id = ev_sid
-        ev_type = str(event.get("type") or event.get("event") or "").strip().lower()
-        if ev_type == "error":
-            error_message = str(event.get("error") or event.get("message") or "AOAP error").strip()
-            continue
-        if ev_type in {"delta", "chunk", "assistant_delta", "agent_message_chunk"}:
-            piece = str(event.get("text") or event.get("delta") or event.get("content") or "")
-            if piece:
-                chunks.append(piece)
-            continue
-        if ev_type in {"session", "session_started", "init", "tool_call", "action"}:
-            continue
-        for key in ("reply", "result", "text", "content", "message"):
-            val = event.get(key)
-            if isinstance(val, str) and val.strip():
-                final_reply = val.strip()
-                break
-            if isinstance(val, (list, dict)):
-                extracted = parse_cli_json_output(json.dumps(val, ensure_ascii=False))
-                if extracted:
-                    final_reply = extracted
-                    break
-
-    reply_text = final_reply or "".join(chunks).strip() or "\n".join(plain_lines).strip()
-    if completed.returncode != 0:
-        detail = error_message or (completed.stderr or "").strip() or reply_text or "exited without output"
-        raise RuntimeError(f"AOAP adapter {plugin.adapter_id} exited {completed.returncode}: {detail[:1000]}")
+    if returncode != 0:
+        detail = error_message or stderr_text.strip() or reply_text or "exited without output"
+        raise RuntimeError(f"AOAP adapter {plugin.adapter_id} exited {returncode}: {detail[:1000]}")
     if error_message and not reply_text:
         raise RuntimeError(f"AOAP adapter {plugin.adapter_id} error: {error_message[:1000]}")
 
@@ -633,7 +807,11 @@ def _run_acp_stdio(
     controls: dict[str, Any],
     extra_env: Mapping[str, str] | None,
     timeout_seconds: int,
+    progress_callback: Any = None,
+    cancellation_event: threading.Event | None = None,
 ) -> tuple[str, str]:
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise WorkExecutionCancelled(f"ACP adapter {plugin.adapter_id} execution was cancelled before starting")
     prefix = plugin.resolve_command_prefix()
     if prefix is None:
         raise RuntimeError(f"ACP adapter executable not found for {plugin.adapter_id}")
@@ -662,6 +840,7 @@ def _run_acp_stdio(
         errors="replace",
         bufsize=1,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        start_new_session=(os.name != "nt"),
     )
 
     line_queue: queue.Queue[str | None] = queue.Queue()
@@ -686,6 +865,9 @@ def _run_acp_stdio(
 
     deadline = time.monotonic() + max(5.0, float(timeout_seconds))
     chunks: list[str] = []
+    chunks_char_count = 0
+    seen_acp_tools: set[str] = set()
+    reporter = ThrottledProgressReporter(progress_callback)
 
     def _send_rpc(payload: dict[str, Any]) -> None:
         assert process.stdin is not None
@@ -693,12 +875,17 @@ def _run_acp_stdio(
         process.stdin.flush()
 
     def _await_response(expected_id: int) -> dict[str, Any]:
+        nonlocal chunks_char_count
         while True:
+            if cancellation_event is not None and cancellation_event.is_set():
+                _terminate_plugin_process(process)
+                raise WorkExecutionCancelled(f"ACP adapter {plugin.adapter_id} execution was cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                _terminate_plugin_process(process)
                 raise RuntimeError(f"ACP adapter {plugin.adapter_id} timed out waiting for RPC id={expected_id}")
             try:
-                raw_line = line_queue.get(timeout=min(remaining, 1.0))
+                raw_line = line_queue.get(timeout=min(remaining, 0.1))
             except queue.Empty:
                 if process.poll() is not None and line_queue.empty():
                     err = "".join(stderr_chunks).strip()
@@ -726,8 +913,39 @@ def _run_acp_stdio(
                 kind = str(update.get("sessionUpdate") or update.get("type") or "")
                 if kind in {"agent_message_chunk", "assistant_delta", "message_chunk"}:
                     piece = _extract_acp_chunk_text(update)
-                    if piece:
-                        chunks.append(piece)
+                    if piece and chunks_char_count < MAX_PLUGIN_STREAM_CHARS:
+                        clipped = piece[: MAX_PLUGIN_STREAM_CHARS - chunks_char_count]
+                        chunks.append(clipped)
+                        chunks_char_count += len(clipped)
+                        reporter.emit(
+                            {
+                                "kind": "assistant_delta",
+                                "item_type": "assistant_message",
+                                "role": "assistant",
+                                "delta": clipped,
+                                "text": "".join(chunks),
+                                "is_tool_boundary": False,
+                                "session_id": str(params.get("sessionId") or session_id or ""),
+                            }
+                        )
+                elif kind in {"tool_call", "tool_call_update"}:
+                    tc_id = str(update.get("toolCallId") or update.get("id") or "").strip()
+                    if not tc_id or tc_id not in seen_acp_tools:
+                        if tc_id:
+                            seen_acp_tools.add(tc_id)
+                        tc_name = str(update.get("title") or update.get("name") or update.get("toolName") or "tool").strip()
+                        reporter.emit(
+                            {
+                                "kind": "tool_call",
+                                "item_type": "tool_call",
+                                "role": "system",
+                                "tool_name": tc_name,
+                                "tool_call_id": tc_id or None,
+                                "text": _format_stream_tool_call(tc_name, update.get("rawInput") or update.get("input")),
+                                "is_tool_boundary": True,
+                                "session_id": str(params.get("sessionId") or session_id or ""),
+                            }
+                        )
                 continue
 
             if "method" in msg and "id" in msg:
@@ -777,7 +995,7 @@ def _run_acp_stdio(
                 "params": {
                     "protocolVersion": 1,
                     "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
-                    "clientInfo": {"name": "agenthub-worker", "version": "1.3.0"},
+                    "clientInfo": {"name": "agenthub-worker", "version": "1.4.0"},
                 },
             }
         )
@@ -839,6 +1057,7 @@ def _run_acp_stdio(
             }
         )
         prompt_res = _await_response(3)
+        reporter.flush()
         reply_text = "".join(chunks).strip()
         if not reply_text:
             for key in ("text", "reply", "content", "message"):
@@ -861,12 +1080,7 @@ def _run_acp_stdio(
                 process.stdin.close()
         except OSError:
             pass
-        if process.poll() is None:
-            try:
-                process.terminate()
-                process.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                process.kill()
+        _terminate_plugin_process(process)
 
 
 def execute_open_adapter_plugin(
@@ -880,6 +1094,8 @@ def execute_open_adapter_plugin(
     controls: dict[str, Any],
     extra_env: Mapping[str, str] | None = None,
     timeout_seconds: int = 300,
+    progress_callback: Any = None,
+    cancellation_event: threading.Event | None = None,
 ) -> tuple[str, str]:
     """Execute a start or resume turn against an `OpenAdapterPlugin`, returning `(session_id, reply_text)`."""
     effective_sid = str(session_id or "").strip() or str(uuid.uuid4())
@@ -895,6 +1111,8 @@ def execute_open_adapter_plugin(
             controls=controls,
             extra_env=extra_env,
             timeout_seconds=timeout_seconds,
+            progress_callback=progress_callback,
+            cancellation_event=cancellation_event,
         )
     if plugin.protocol == "acp":
         return _run_acp_stdio(
@@ -907,6 +1125,8 @@ def execute_open_adapter_plugin(
             controls=controls,
             extra_env=extra_env,
             timeout_seconds=timeout_seconds,
+            progress_callback=progress_callback,
+            cancellation_event=cancellation_event,
         )
     if plugin.protocol == "openai-chat":
         if not plugin.base_url:
@@ -970,23 +1190,33 @@ def execute_open_adapter_plugin(
         model=model,
     )
     merged_env = {**plugin.subprocess_env(), **(dict(extra_env) if extra_env else {})}
-    completed = subprocess.run(
+    stream_parser = IncrementalCliStreamParser() if plugin.protocol == "stream-json" else None
+    reporter = ThrottledProgressReporter(progress_callback)
+
+    def _on_plugin_line(raw_line: str) -> None:
+        if stream_parser is not None:
+            for ev in stream_parser.feed_line(raw_line):
+                reporter.emit(ev)
+
+    returncode, stdout_text, stderr_text = _run_streaming_plugin_popen(
         cmd,
-        cwd=workspace_root if workspace_root and os.path.isdir(workspace_root) else None,
+        cwd=workspace_root,
         env=build_sanitized_child_env(merged_env),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-        timeout=timeout_seconds,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout_seconds=timeout_seconds,
+        adapter_label=f"Plugin {plugin.adapter_id}",
+        on_line=_on_plugin_line if stream_parser is not None else None,
+        cancellation_event=cancellation_event,
     )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        raise RuntimeError(f"Plugin {plugin.adapter_id} exited {completed.returncode}: {detail[:1000]}")
-    raw_out = (completed.stdout or "").strip()
-    reply_text = parse_cli_json_output(raw_out) if plugin.protocol == "stream-json" else raw_out
+    reporter.flush()
+    if returncode != 0:
+        detail = (stderr_text or stdout_text or "").strip()
+        raise RuntimeError(f"Plugin {plugin.adapter_id} exited {returncode}: {detail[:1000]}")
+    raw_out = stdout_text.strip()
+    reply_text = (
+        stream_parser.final_text()
+        if stream_parser is not None
+        else raw_out
+    )
     record_plugin_session_turn(
         adapter_id=plugin.adapter_id,
         session_id=effective_sid,

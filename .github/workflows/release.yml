@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-web-mobile-workers:
     runs-on: ubuntu-latest
@@ -191,6 +194,49 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist/upload
+
+      - name: Generate desktop updates manifest
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = tag[1:] if tag.startswith("v") else tag
+          upload_root = Path("dist/upload")
+
+          def find_package(pattern: str) -> dict[str, object]:
+              matches = sorted(upload_root.rglob(pattern))
+              if len(matches) != 1:
+                  raise SystemExit(f"Expected exactly 1 match for {pattern}, found {len(matches)}: {matches}")
+              pkg_path = matches[0]
+              digest = hashlib.sha256()
+              with pkg_path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return {
+                  "filename": pkg_path.name,
+                  "sha256": digest.hexdigest(),
+                  "size": pkg_path.stat().st_size,
+              }
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "packages": {
+                  "win-x64": find_package(f"AgentHub-{version}-x64.exe"),
+                  "macos-arm64": find_package(f"AgentHub-{version}-macos-arm64.dmg"),
+                  "macos-x64": find_package(f"AgentHub-{version}-macos-x64.dmg"),
+              },
+          }
+          manifest_path = upload_root / "desktop-updates-manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - name: Generate complete release checksums
         shell: bash

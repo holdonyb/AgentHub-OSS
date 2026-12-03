@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import json
+from typing import Any
 
 from sqlalchemy import MetaData, create_engine, event, inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import NoInspectionAvailable
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -132,22 +135,342 @@ def _ensure_open_agent_profiles_schema(engine: Engine) -> None:
             conn.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
-def _backfill_subagent_sessions(engine: Engine) -> None:
-    inspector = inspect(engine)
-    if "agent_sessions" not in set(inspector.get_table_names()):
+def _extract_codex_backfill_lineage(raw_json: str | None) -> tuple[bool, str | None, str | None]:
+    if not raw_json or "parent_thread_id" not in raw_json:
+        return False, None, None
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return False, None, None
+
+    found_parent: str | None = None
+    found_role: str | None = None
+    has_key = False
+
+    def _walk(node: Any) -> None:
+        nonlocal found_parent, found_role, has_key
+        if isinstance(node, dict):
+            if "parent_thread_id" in node:
+                val = str(node.get("parent_thread_id") or "").strip()
+                if val:
+                    has_key = True
+                    if not found_parent:
+                        found_parent = val
+            if not found_role:
+                role_val = str(node.get("agent_role") or "").strip()
+                if not role_val:
+                    nick = str(node.get("agent_nickname") or "").strip()
+                    apath = str(node.get("agent_path") or "").strip()
+                    leaf = apath.replace("\\", "/").rstrip("/").split("/")[-1].strip() if apath else ""
+                    role_val = f"{nick} ({leaf})" if (nick and leaf and nick != leaf) else (nick or leaf)
+                if role_val:
+                    found_role = role_val[:64]
+            for key, child in node.items():
+                if key in {"messages", "timeline"}:
+                    continue
+                if isinstance(child, str) and "parent_thread_id" in child and child.strip().startswith("{"):
+                    try:
+                        _walk(json.loads(child))
+                    except ValueError:
+                        pass
+                elif isinstance(child, (dict, list)):
+                    _walk(child)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _walk(item)
+
+    _walk(parsed)
+    return has_key, found_parent, found_role
+
+
+SUBAGENT_BACKFILL_MARKER_KEY = "migration:subagent_lineage_backfill_v140"
+
+
+def _resolve_backfill_marker_table(
+    table_names: set[str],
+    inspector: Any,
+) -> tuple[str, set[str]] | None:
+    for candidate in ("setting_entries", "settings"):
+        if candidate not in table_names:
+            continue
+        cols = {col["name"] for col in inspector.get_columns(candidate)}
+        if {"scope_type", "scope_id", "key"}.issubset(cols) and (
+            "value_json" in cols or "value" in cols
+        ):
+            return candidate, cols
+    return None
+
+
+def _is_subagent_backfill_marked_done(
+    conn: Connection,
+    marker_info: tuple[str, set[str]] | None,
+) -> bool:
+    if marker_info is None:
+        return False
+    table_name, cols = marker_info
+    val_col = "value_json" if "value_json" in cols else "value"
+    row = conn.execute(
+        text(
+            f"SELECT {val_col} FROM {table_name} "
+            "WHERE scope_type = 'system' AND scope_id = 'global' AND key = :key LIMIT 1"
+        ),
+        {"key": SUBAGENT_BACKFILL_MARKER_KEY},
+    ).first()
+    return bool(row is not None and str(row[0] or "").strip().strip('"') == "done")
+
+
+def _write_subagent_backfill_marker(
+    conn: Connection,
+    marker_info: tuple[str, set[str]] | None,
+) -> None:
+    if marker_info is None:
         return
-    columns = {column["name"] for column in inspector.get_columns("agent_sessions")}
-    if not {"session_role", "backend", "title", "display_title"}.issubset(columns):
-        return
-    with engine.begin() as conn:
+    from app.models import new_id, utcnow
+
+    table_name, cols = marker_info
+    val_col = "value_json" if "value_json" in cols else "value"
+    stored_val = '"done"' if val_col == "value_json" else "done"
+    now = utcnow()
+    existing = conn.execute(
+        text(
+            f"SELECT 1 FROM {table_name} "
+            "WHERE scope_type = 'system' AND scope_id = 'global' AND key = :key LIMIT 1"
+        ),
+        {"key": SUBAGENT_BACKFILL_MARKER_KEY},
+    ).first()
+    if existing is not None:
+        set_parts = [f"{val_col} = :val"]
+        params: dict[str, Any] = {"key": SUBAGENT_BACKFILL_MARKER_KEY, "val": stored_val}
+        if "updated_at" in cols:
+            set_parts.append("updated_at = :now")
+            params["now"] = now
         conn.execute(
             text(
-                "UPDATE agent_sessions SET session_role = 'subagent' "
+                f"UPDATE {table_name} SET {', '.join(set_parts)} "
+                "WHERE scope_type = 'system' AND scope_id = 'global' AND key = :key"
+            ),
+            params,
+        )
+        return
+
+    insert_cols = ["scope_type", "scope_id", "key", val_col]
+    insert_vals = [":scope_type", ":scope_id", ":key", ":val"]
+    params = {
+        "scope_type": "system",
+        "scope_id": "global",
+        "key": SUBAGENT_BACKFILL_MARKER_KEY,
+        "val": stored_val,
+    }
+    if "id" in cols:
+        insert_cols.insert(0, "id")
+        insert_vals.insert(0, ":id")
+        params["id"] = new_id("set")
+    if "created_at" in cols:
+        insert_cols.append("created_at")
+        insert_vals.append(":now")
+        params["now"] = now
+    if "updated_at" in cols:
+        insert_cols.append("updated_at")
+        insert_vals.append(":now")
+        params["now"] = now
+    conn.execute(
+        text(
+            f"INSERT INTO {table_name} ({', '.join(insert_cols)}) "
+            f"VALUES ({', '.join(insert_vals)})"
+        ),
+        params,
+    )
+
+
+def _collect_subagent_backfill_updates(
+    conn: Connection,
+    columns: set[str],
+) -> list[tuple[str, dict[str, Any]]]:
+    updates: list[tuple[str, dict[str, Any]]] = []
+    if {"id", "title", "display_title"}.issubset(columns):
+        opencode_rows = conn.execute(
+            text(
+                "SELECT id FROM agent_sessions "
                 "WHERE session_role = 'primary' "
-                "AND LOWER(backend) = 'opencode' "
+                "AND backend IN ('opencode', 'OpenCode', 'OPENCODE') "
                 "AND (LOWER(title) LIKE '%(@% subagent)' OR LOWER(display_title) LIKE '%(@% subagent)')"
             )
-        )
+        ).mappings().all()
+        for row in opencode_rows:
+            updates.append(
+                (
+                    "UPDATE agent_sessions SET session_role = 'subagent' WHERE id = :row_id",
+                    {"row_id": row["id"]},
+                )
+            )
+    elif {"title", "display_title"}.issubset(columns):
+        has_opencode = conn.execute(
+            text(
+                "SELECT 1 FROM agent_sessions "
+                "WHERE session_role = 'primary' "
+                "AND backend IN ('opencode', 'OpenCode', 'OPENCODE') "
+                "AND (LOWER(title) LIKE '%(@% subagent)' OR LOWER(display_title) LIKE '%(@% subagent)') "
+                "LIMIT 1"
+            )
+        ).first()
+        if has_opencode is not None:
+            updates.append(
+                (
+                    "UPDATE agent_sessions SET session_role = 'subagent' "
+                    "WHERE session_role = 'primary' "
+                    "AND backend IN ('opencode', 'OpenCode', 'OPENCODE') "
+                    "AND (LOWER(title) LIKE '%(@% subagent)' OR LOWER(display_title) LIKE '%(@% subagent)')",
+                    {},
+                )
+            )
+
+    has_parent_col = "parent_session_id" in columns
+    has_subrole_col = "subagent_role" in columns
+
+    if {"id", "session_id", "runtime_session_ref"}.issubset(columns):
+        select_cols = ["id", "session_id", "runtime_session_ref"]
+        if has_parent_col:
+            select_cols.append("parent_session_id")
+        if has_subrole_col:
+            select_cols.append("subagent_role")
+        buddy_rows = conn.execute(
+            text(
+                f"SELECT {', '.join(select_cols)} FROM agent_sessions "
+                "WHERE session_role = 'primary' "
+                "AND backend IN ("
+                "'claude', 'Claude', 'CLAUDE', "
+                "'codebuddy', 'CodeBuddy', 'CODEBUDDY', "
+                "'workbuddy', 'WorkBuddy', 'WORKBUDDY'"
+                ") "
+                "AND ("
+                "session_id LIKE :sid_pattern "
+                "OR LOWER(runtime_session_ref) LIKE :ref_fwd "
+                "OR LOWER(runtime_session_ref) LIKE :ref_back"
+                ")"
+            ),
+            {
+                "sid_pattern": "%:agent-%",
+                "ref_fwd": "%/subagents/agent-%",
+                "ref_back": "%\\subagents\\agent-%",
+            },
+        ).mappings().all()
+        for row in buddy_rows:
+            sid = str(row["session_id"] or "")
+            rt_ref = str(row["runtime_session_ref"] or "")
+            extracted_parent: str | None = None
+            if ":agent-" in sid:
+                extracted_parent = sid.split(":agent-", 1)[0].strip() or None
+            else:
+                norm_ref = rt_ref.replace("\\", "/")
+                idx = norm_ref.lower().rfind("/subagents/agent-")
+                if idx > 0:
+                    prefix = norm_ref[:idx].rstrip("/")
+                    candidate_parent = prefix.rsplit("/", 1)[-1].strip() if prefix else ""
+                    if candidate_parent and candidate_parent.lower() not in {
+                        "projects",
+                        ".claude",
+                        ".codebuddy",
+                        ".workbuddy",
+                    }:
+                        extracted_parent = candidate_parent
+            if extracted_parent == sid:
+                extracted_parent = None
+            existing_parent = str(row.get("parent_session_id") or "").strip() if has_parent_col else ""
+            existing_role = str(row.get("subagent_role") or "").strip() if has_subrole_col else ""
+            assignments = ["session_role = 'subagent'"]
+            params: dict[str, Any] = {"row_id": row["id"]}
+            if has_parent_col:
+                params["parent_id"] = existing_parent or extracted_parent
+                assignments.append("parent_session_id = :parent_id")
+            if has_subrole_col:
+                params["sub_role"] = existing_role or "subagent"
+                assignments.append("subagent_role = :sub_role")
+            updates.append(
+                (f"UPDATE agent_sessions SET {', '.join(assignments)} WHERE id = :row_id", params)
+            )
+
+    meta_predicates: list[str] = []
+    codex_cols = ["id", "session_id"]
+    if "metadata_json" in columns:
+        codex_cols.append("metadata_json")
+        meta_predicates.append("metadata_json LIKE '%parent_thread_id%'")
+    if "runtime_metadata_json" in columns:
+        codex_cols.append("runtime_metadata_json")
+        meta_predicates.append("runtime_metadata_json LIKE '%parent_thread_id%'")
+    if has_parent_col:
+        codex_cols.append("parent_session_id")
+    if has_subrole_col:
+        codex_cols.append("subagent_role")
+    if "id" in columns and "session_id" in columns and meta_predicates:
+        codex_rows = conn.execute(
+            text(
+                f"SELECT {', '.join(codex_cols)} FROM agent_sessions "
+                "WHERE session_role = 'primary' "
+                "AND backend IN ('codex', 'Codex', 'CODEX') "
+                f"AND ({' OR '.join(meta_predicates)})"
+            )
+        ).mappings().all()
+        for row in codex_rows:
+            sid = str(row["session_id"] or "")
+            matched_meta, parent_meta, role_meta = _extract_codex_backfill_lineage(
+                row.get("metadata_json")
+            )
+            matched_rt, parent_rt, role_rt = _extract_codex_backfill_lineage(
+                row.get("runtime_metadata_json")
+            )
+            if not (matched_meta or matched_rt):
+                continue
+            extracted_parent = parent_meta or parent_rt
+            if extracted_parent == sid:
+                extracted_parent = None
+            extracted_role = role_meta or role_rt or "subagent"
+            existing_parent = str(row.get("parent_session_id") or "").strip() if has_parent_col else ""
+            existing_role = str(row.get("subagent_role") or "").strip() if has_subrole_col else ""
+            assignments = ["session_role = 'subagent'"]
+            params = {"row_id": row["id"]}
+            if has_parent_col:
+                params["parent_id"] = existing_parent or extracted_parent
+                assignments.append("parent_session_id = :parent_id")
+            if has_subrole_col:
+                params["sub_role"] = existing_role or extracted_role
+                assignments.append("subagent_role = :sub_role")
+            updates.append(
+                (f"UPDATE agent_sessions SET {', '.join(assignments)} WHERE id = :row_id", params)
+            )
+    return updates
+
+
+def _backfill_subagent_sessions(target: Engine | Connection) -> None:
+    try:
+        inspector = inspect(target)
+    except NoInspectionAvailable:
+        return
+    table_names = set(inspector.get_table_names())
+    if "agent_sessions" not in table_names:
+        return
+    columns = {column["name"] for column in inspector.get_columns("agent_sessions")}
+    if not {"session_role", "backend"}.issubset(columns):
+        return
+    marker_info = _resolve_backfill_marker_table(table_names, inspector)
+
+    if isinstance(target, Engine):
+        with target.connect() as read_conn:
+            if _is_subagent_backfill_marked_done(read_conn, marker_info):
+                return
+            pending_updates = _collect_subagent_backfill_updates(read_conn, columns)
+        if pending_updates or marker_info is not None:
+            with target.begin() as write_conn:
+                for sql_stmt, stmt_params in pending_updates:
+                    write_conn.execute(text(sql_stmt), stmt_params)
+                _write_subagent_backfill_marker(write_conn, marker_info)
+    else:
+        if _is_subagent_backfill_marked_done(target, marker_info):
+            return
+        pending_updates = _collect_subagent_backfill_updates(target, columns)
+        for sql_stmt, stmt_params in pending_updates:
+            target.execute(text(sql_stmt), stmt_params)
+        _write_subagent_backfill_marker(target, marker_info)
 
 
 def _ensure_timeline_space_constraint(engine: Engine) -> None:
@@ -515,7 +838,6 @@ def reset_database(engine: Engine) -> None:
     isolated_schema_metadata().drop_all(bind=engine)
     isolated_schema_metadata().create_all(bind=engine)
     _ensure_open_agent_profiles_schema(engine)
-    _backfill_subagent_sessions(engine)
     _bootstrap_default_space(engine)
 
 

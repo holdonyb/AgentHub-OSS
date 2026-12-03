@@ -11,10 +11,13 @@ from agenthub_worker.discovery import (
     parse_kimi_session,
     recent_session_files,
 )
+from agenthub_worker.remote_desktop_posix import is_posix_gui_available
 
 
 def discover_capabilities() -> dict[str, bool]:
-    return discover_worker_capabilities(bridge_binary="tmux")
+    capabilities = discover_worker_capabilities(bridge_binary="tmux")
+    capabilities["remote_desktop_v1"] = is_posix_gui_available(platform_name="darwin")
+    return capabilities
 
 
 def discover_sessions(

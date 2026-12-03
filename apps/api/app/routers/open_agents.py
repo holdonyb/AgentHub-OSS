@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import re
 import socket
@@ -8,6 +9,8 @@ from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
@@ -24,18 +27,40 @@ from app.core.deps import (
 )
 from app.core.json import dumps_json, loads_json
 from app.core.resource_access import (
+    _bound_projects,
+    _member,
     _path_parts,
     _worker_allows_workspace_root,
     inference_only_worker,
+    load_delegated_actor,
+    require_project_access,
     require_session_access,
     require_worker_access,
 )
-from app.core.secrets import decrypt_secret_value, encrypt_secret_value, has_secret_controls
+from app.core.secrets import (
+    assert_secret_controls_authorized,
+    decrypt_secret_value,
+    encrypt_secret_value,
+    has_secret_controls,
+)
+from app.core.session_state import set_session_status
 from app.core.spaces import require_space_role, resolve_actor_space
-from app.models import AgentSession, SettingEntry, new_id, utcnow
+from app.models import AgentSession, AgentTimeline, Job, SettingEntry, Worker, new_id, utcnow
 from app.privacy_deletion import guard_session_content
-from app.routers.sessions import _normalize_controls, _workspace_label, upsert_session
-from app.schemas import RuntimeStatus, SessionCreateIn, TimelineItemType, TimelineRole
+from app.routers.sessions import (
+    _active_subagent_bubble_approval,
+    _assert_subagent_controls_ceiling,
+    _clamp_subagent_override_controls,
+    _consume_subagent_bubble_approval_turn,
+    _controls_for_reply_mode,
+    _normalize_controls,
+    _plan_prompt,
+    _reject_subagent_direct_mutation,
+    _reject_unsupported_virtual_session,
+    _workspace_label,
+    upsert_session,
+)
+from app.schemas import ConnectorWorkspaceContextIn, RuntimeStatus, SessionCreateIn, TimelineItemType, TimelineRole
 from app.services import (
     BACKEND_SLUG_RE,
     NON_BACKEND_CAPABILITY_KEYS,
@@ -51,6 +76,7 @@ router = APIRouter(prefix="/api/open-agents/v1", tags=["open-agents"])
 CONNECTOR_KEY_PREFIX = "open_agent_connector:"
 CONNECTOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,179}$")
+MAX_CONNECTOR_RESPONSE_BYTES = 2 * 1024 * 1024
 ConnectorTransport = Literal["http-sse", "openai-chat", "webhook"]
 
 BLOCKED_NETWORKS = (
@@ -474,7 +500,132 @@ def _parse_connector_response_text(transport: str, raw_text: str, content_type: 
     return stripped
 
 
-def execute_open_agent_connector_turn(
+class OpenAgentConnectorTurnIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1, max_length=32_000)
+    session_id: str | None = Field(default=None, max_length=180)
+    title: str | None = Field(default=None, max_length=240)
+    project_name: str | None = Field(default=None, max_length=240)
+    namespace: str = Field(default="default", min_length=1, max_length=120)
+    reply_mode: Literal["direct", "plan"] = "direct"
+    allow_subagent_override: bool = False
+    allow_subagent_direct: bool = False
+    controls: dict[str, Any] = Field(default_factory=dict)
+    workspace_context: ConnectorWorkspaceContextIn | None = None
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_optional_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if not SESSION_ID_RE.fullmatch(normalized):
+            raise ValueError("Invalid session_id")
+        return normalized
+
+
+def resolve_authorized_workspace_context(
+    db: DbSession,
+    actor: Actor,
+    workspace_context: ConnectorWorkspaceContextIn | dict[str, Any] | None,
+) -> dict[str, str] | None:
+    if workspace_context is None:
+        return None
+    if isinstance(workspace_context, ConnectorWorkspaceContextIn):
+        worker_id = workspace_context.worker_id.strip()
+        workspace_root = workspace_context.workspace_root.strip()
+    elif isinstance(workspace_context, dict):
+        worker_id = str(workspace_context.get("worker_id") or "").strip()
+        workspace_root = str(workspace_context.get("workspace_root") or "").strip()
+    else:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "RESOURCE_ACCESS_DENIED", "message": "Invalid workspace_context"},
+        )
+    if not worker_id or not workspace_root:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "RESOURCE_ACCESS_DENIED",
+                "message": "worker_id and workspace_root are required for workspace_context",
+            },
+        )
+    try:
+        require_worker_access(db, actor, worker_id, "file.read")
+        _path_parts(workspace_root)
+    except HTTPException as exc:
+        if exc.status_code in {400, 403, 404}:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "RESOURCE_ACCESS_DENIED",
+                    "message": "Unauthorized workspace_context for worker or workspace_root",
+                },
+            ) from exc
+        raise
+    worker = db.scalar(
+        select(Worker).where(
+            Worker.space_id == actor.space_id,
+            Worker.worker_id == worker_id,
+        )
+    )
+    if worker is None or not _worker_allows_workspace_root(worker, workspace_root):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "RESOURCE_ACCESS_DENIED",
+                "message": "Workspace root is not authorized on this worker",
+            },
+        )
+    for project_id in _bound_projects(db, str(actor.space_id), worker_id, workspace_root):
+        try:
+            require_project_access(db, actor, project_id, "file.read")
+        except HTTPException as exc:
+            if exc.status_code in {403, 404}:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "RESOURCE_ACCESS_DENIED",
+                        "message": "Unauthorized project workspace_root",
+                    },
+                ) from exc
+            raise
+    return {
+        "project_name": _workspace_label(workspace_root),
+        "workspace_root": workspace_root,
+    }
+
+
+def _extract_sse_line_delta(raw_line: str) -> tuple[str | None, str | None]:
+    line = raw_line.strip()
+    if not line.startswith("data:"):
+        return None, None
+    data_part = line[5:].strip()
+    if not data_part or data_part == "[DONE]":
+        return None, None
+    try:
+        ev = loads_json(data_part, None)
+    except Exception:
+        ev = None
+    if isinstance(ev, dict):
+        choices = ev.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta") or choices[0].get("message") or {}
+            if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                return delta["content"], None
+        ev_type = str(ev.get("type") or "").lower()
+        if ev_type in {"delta", "chunk", "assistant_delta"} and isinstance(ev.get("text"), str):
+            return ev["text"], None
+        for key in ("reply", "result", "text", "content", "message"):
+            if isinstance(ev.get(key), str) and ev[key].strip():
+                return None, ev[key].strip()
+        return None, None
+    return data_part, None
+
+
+def _prepare_connector_http_request(
     connector: dict[str, Any],
     *,
     settings: Settings,
@@ -482,7 +633,9 @@ def execute_open_agent_connector_turn(
     prompt: str,
     history: list[dict[str, str]] | None = None,
     controls: dict[str, Any] | None = None,
-) -> str:
+    workspace_context: dict[str, str] | None = None,
+    stream: bool = False,
+) -> tuple[str, str, dict[str, str], dict[str, Any], dict[str, Any]]:
     is_production = settings.environment.strip().lower() == "production"
     allow_local_dev = bool(connector.get("allow_local_dev", False)) and not is_production
     endpoint_url = str(connector.get("endpoint_url") or "").strip()
@@ -503,7 +656,7 @@ def execute_open_agent_connector_turn(
     ip_host = f"[{pinned_ip}]" if ":" in pinned_ip and not pinned_ip.startswith("[") else pinned_ip
     default_port = 443 if scheme == "https" else 80
     pinned_netloc = f"{ip_host}:{port}" if port != default_port else ip_host
-    bracketed_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    bracketed_host = f"[{host}]" if ":" in host and not bracketed_host_already(host) else host
     host_header = f"{bracketed_host}:{port}" if port != default_port else bracketed_host
     pinned_target_url = urlunsplit((scheme, pinned_netloc, path, parsed.query, ""))
 
@@ -511,7 +664,7 @@ def execute_open_agent_connector_turn(
         "Host": host_header,
         "Content-Type": "application/json",
     }
-    if transport == "http-sse":
+    if transport == "http-sse" or stream:
         headers["Accept"] = "text/event-stream, application/json"
 
     ciphertext = str(connector.get("api_key_ciphertext") or "").strip()
@@ -531,12 +684,36 @@ def execute_open_agent_connector_turn(
         for item in (history or [])
         if str(item.get("content") or "").strip()
     ]
+    safe_ws_meta = (
+        {
+            "project_name": str(workspace_context["project_name"]),
+            "workspace_root": str(workspace_context["workspace_root"]),
+        }
+        if isinstance(workspace_context, dict)
+        and workspace_context.get("project_name")
+        and workspace_context.get("workspace_root")
+        else None
+    )
 
     if transport == "openai-chat":
+        system_messages: list[dict[str, str]] = []
+        if safe_ws_meta is not None:
+            system_messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Authorized read-only workspace context: "
+                        f"project_name={safe_ws_meta['project_name']}, "
+                        f"workspace_root={safe_ws_meta['workspace_root']}"
+                    ),
+                }
+            )
         body: dict[str, Any] = {
             "model": chosen_model,
-            "messages": [*prior_messages, {"role": "user", "content": prompt}],
+            "messages": [*system_messages, *prior_messages, {"role": "user", "content": prompt}],
         }
+        if stream:
+            body["stream"] = True
     elif transport == "http-sse":
         body = {
             "protocol": "aoap.v1",
@@ -546,6 +723,7 @@ def execute_open_agent_connector_turn(
             "model": chosen_model,
             "prompt": prompt,
             "controls": ctrl,
+            **({"system_context": {"workspace": safe_ws_meta}} if safe_ws_meta is not None else {}),
         }
     else:
         body = {
@@ -555,6 +733,7 @@ def execute_open_agent_connector_turn(
             "backend": str(connector.get("backend_id") or ""),
             "model": chosen_model,
             "prompt": prompt,
+            **({"system_context": {"workspace": safe_ws_meta}} if safe_ws_meta is not None else {}),
         }
 
     is_ip_literal_host = False
@@ -564,6 +743,33 @@ def execute_open_agent_connector_turn(
     except ValueError:
         is_ip_literal_host = False
     extensions = {"sni_hostname": host} if scheme == "https" and not is_ip_literal_host else {}
+    return transport, pinned_target_url, headers, body, extensions
+
+
+def bracketed_host_already(host: str) -> bool:
+    return host.startswith("[")
+
+
+def execute_open_agent_connector_turn(
+    connector: dict[str, Any],
+    *,
+    settings: Settings,
+    session_id: str,
+    prompt: str,
+    history: list[dict[str, str]] | None = None,
+    controls: dict[str, Any] | None = None,
+    workspace_context: dict[str, str] | None = None,
+) -> str:
+    transport, pinned_target_url, headers, body, extensions = _prepare_connector_http_request(
+        connector,
+        settings=settings,
+        session_id=session_id,
+        prompt=prompt,
+        history=history,
+        controls=controls,
+        workspace_context=workspace_context,
+        stream=False,
+    )
     try:
         with httpx.Client(follow_redirects=False, trust_env=False, timeout=30.0) as client:
             request = client.build_request(
@@ -573,7 +779,41 @@ def execute_open_agent_connector_turn(
                 json=body,
                 extensions=extensions,
             )
-            response = client.send(request)
+            response = client.send(request, stream=True)
+            try:
+                if 300 <= response.status_code < 400:
+                    raise HTTPException(
+                        status_code=502,
+                        detail={
+                            "code": "OPEN_AGENT_REDIRECT_BLOCKED",
+                            "message": "Open Agent connector redirects are not allowed",
+                        },
+                    )
+                if response.status_code >= 400:
+                    raise HTTPException(
+                        status_code=502,
+                        detail={
+                            "code": "OPEN_AGENT_UPSTREAM_ERROR",
+                            "message": f"Open Agent connector returned HTTP {response.status_code}",
+                        },
+                    )
+                content_type = response.headers.get("content-type", "")
+                raw_buf = bytearray()
+                for byte_chunk in response.iter_bytes():
+                    if not byte_chunk:
+                        continue
+                    if len(raw_buf) + len(byte_chunk) > MAX_CONNECTOR_RESPONSE_BYTES:
+                        raise HTTPException(
+                            status_code=502,
+                            detail={
+                                "code": "OPEN_AGENT_RESPONSE_TOO_LARGE",
+                                "message": "Open Agent connector response exceeded maximum size of 2 MiB",
+                            },
+                        )
+                    raw_buf.extend(byte_chunk)
+                raw_text = bytes(raw_buf).decode("utf-8", errors="replace")
+            finally:
+                response.close()
     except httpx.HTTPError as exc:
         safe_detail = redact_url_for_error(str(exc))[:240]
         raise HTTPException(
@@ -584,27 +824,10 @@ def execute_open_agent_connector_turn(
             },
         ) from exc
 
-    if 300 <= response.status_code < 400:
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "code": "OPEN_AGENT_REDIRECT_BLOCKED",
-                "message": "Open Agent connector redirects are not allowed",
-            },
-        )
-    if response.status_code >= 400:
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "code": "OPEN_AGENT_UPSTREAM_ERROR",
-                "message": f"Open Agent connector returned HTTP {response.status_code}",
-            },
-        )
-
     reply_text = _parse_connector_response_text(
         transport,
-        response.text,
-        response.headers.get("content-type", ""),
+        raw_text,
+        content_type,
     )
     return reply_text or ("Webhook delivered" if transport == "webhook" else "Completed.")
 
@@ -906,6 +1129,519 @@ def delete_open_agent_connector(
     )
     db.commit()
     return {"deleted": True, "connector_id": normalized_id}
+
+
+def _sse_frame(event_name: str, data: dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {dumps_json(jsonable_encoder(data))}\n\n"
+
+
+@router.post("/connectors/{connector_id}/turns/stream")
+def stream_open_agent_connector_turn(
+    connector_id: str,
+    payload: OpenAgentConnectorTurnIn,
+    request: Request,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+) -> StreamingResponse:
+    normalized_id = connector_id.strip().lower()
+    if not CONNECTOR_ID_RE.fullmatch(normalized_id):
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "OPEN_AGENT_CONNECTOR_NOT_FOUND", "message": "Connector not found"},
+        )
+    setting_key = f"{CONNECTOR_KEY_PREFIX}{normalized_id}"
+    entry = (
+        db.query(SettingEntry)
+        .filter(
+            SettingEntry.scope_type == "space",
+            SettingEntry.scope_id == str(actor.space_id),
+            SettingEntry.key == setting_key,
+        )
+        .one_or_none()
+    )
+    if entry is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "OPEN_AGENT_CONNECTOR_NOT_FOUND", "message": "Connector not found"},
+        )
+    connector = loads_json(entry.value_json, {})
+    if not isinstance(connector, dict) or not bool(connector.get("enabled", True)):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "OPEN_AGENT_CONNECTOR_DISABLED", "message": "Connector is disabled"},
+        )
+
+    backend_id = str(connector.get("backend_id") or f"open:{normalized_id}").strip().lower()
+    raw_prompt = payload.prompt.strip()
+    if not raw_prompt:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "PROMPT_EMPTY", "message": "Prompt cannot be empty"},
+        )
+
+    authorized_ws_ctx = resolve_authorized_workspace_context(
+        db, actor, payload.workspace_context
+    )
+    normalized_payload_controls = _normalize_controls(payload.controls, backend=backend_id)
+    controls = _controls_for_reply_mode(
+        backend_id,
+        normalized_payload_controls,
+        payload.reply_mode,
+    )
+
+    target_sid = payload.session_id or new_id("oas")
+    existing_session = db.scalar(
+        select(AgentSession).where(
+            AgentSession.space_id == actor.space_id,
+            AgentSession.session_id == target_sid,
+        )
+    )
+    session_existed = existing_session is not None
+    history_msgs: list[dict[str, str]] = []
+    explicit_override = bool(payload.allow_subagent_override or payload.allow_subagent_direct)
+
+    if existing_session is not None:
+        existing_session = require_session_access(db, actor, target_sid, "session.input")
+        if (existing_session.backend or "").strip().lower() != backend_id:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "SESSION_BACKEND_MISMATCH",
+                    "message": "Session backend does not match this Open Agent connector",
+                },
+            )
+        if (existing_session.worker_id or "").strip():
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "SESSION_WORKER_MISMATCH",
+                    "message": "Session is bound to a local Worker rather than an Open Connector",
+                },
+            )
+        _reject_unsupported_virtual_session(existing_session, action="session_input")
+        if existing_session.session_role == "subagent":
+            _assert_subagent_controls_ceiling(payload.controls)
+            _assert_subagent_controls_ceiling(normalized_payload_controls)
+            if not explicit_override and _active_subagent_bubble_approval(existing_session) is None:
+                _reject_subagent_direct_mutation(existing_session, db=db)
+        assert_secret_controls_authorized(actor, controls, job_kind="session_input")
+    else:
+        assert_secret_controls_authorized(actor, controls, job_kind="session_input")
+        _member(db, actor, "session.input")
+        guard_session_content(db, actor.space_id, target_sid, lock=False)
+
+    settings = request.app.state.settings
+    is_production = settings.environment.strip().lower() == "production"
+    resolve_and_verify_public_endpoint(
+        str(connector.get("endpoint_url") or "").strip(),
+        allow_local_dev=bool(connector.get("allow_local_dev", False)) and not is_production,
+        is_production=is_production,
+    )
+
+    if existing_session is not None:
+        if existing_session.session_role == "subagent":
+            bubble_approval: dict[str, object] | None = None
+            if not explicit_override:
+                bubble_approval = _consume_subagent_bubble_approval_turn(existing_session, db=db)
+            bubble_write_flag = (
+                bool(bubble_approval.get("allow_workspace_write"))
+                if bubble_approval is not None and payload.reply_mode != "plan"
+                else (False if bubble_approval is not None else None)
+            )
+            merged_existing_controls = _normalize_controls(
+                {**loads_json(existing_session.controls_json, {}), **controls},
+                backend=existing_session.backend,
+            )
+            controls = _clamp_subagent_override_controls(
+                db,
+                existing_session,
+                merged_existing_controls,
+                allow_workspace_write=bubble_write_flag,
+            )
+        history_rows = (
+            db.query(AgentTimeline)
+            .filter(
+                AgentTimeline.space_id == existing_session.space_id,
+                AgentTimeline.session_id == existing_session.session_id,
+                AgentTimeline.item_type.in_(["user_message", "assistant_message"]),
+            )
+            .order_by(AgentTimeline.seq.asc())
+            .all()
+        )[-20:]
+        history_msgs = [
+            {
+                "role": row.role or ("assistant" if row.item_type == "assistant_message" else "user"),
+                "content": row.text,
+            }
+            for row in history_rows
+            if (row.text or "").strip()
+        ]
+        if existing_session.session_role == "subagent" and not explicit_override:
+            db.commit()
+
+    turn_prompt = (
+        _plan_prompt(raw_prompt, backend_id)
+        if payload.reply_mode == "plan"
+        else raw_prompt
+    )
+    transport, pinned_target_url, req_headers, req_body, req_extensions = _prepare_connector_http_request(
+        connector,
+        settings=settings,
+        session_id=target_sid,
+        prompt=turn_prompt,
+        history=history_msgs,
+        controls=controls,
+        workspace_context=authorized_ws_ctx,
+        stream=True,
+    )
+
+    space_id_snapshot = actor.space_id
+    actor_id_snapshot = actor.actor_id
+    connector_display_name = str(connector.get("display_name") or normalized_id)[:240]
+    title_snapshot = (payload.title or "").strip() or raw_prompt[:120]
+    project_snapshot = (
+        (payload.project_name or "").strip()
+        or (authorized_ws_ctx["project_name"] if authorized_ws_ctx else "")
+        or connector_display_name
+    )
+    namespace_snapshot = payload.namespace.strip() or "default"
+    reply_mode_snapshot = payload.reply_mode
+    session_factory = request.app.state.SessionLocal
+
+    # Release any SQLite transaction/write-lock BEFORE opening the outbound httpx stream.
+    db.rollback()
+
+    def _iter_sse():
+        chunks: list[str] = []
+        final_override_text = ""
+        stream_failed = False
+        http_client: httpx.Client | None = None
+        upstream_response: httpx.Response | None = None
+        try:
+            http_client = httpx.Client(follow_redirects=False, trust_env=False, timeout=30.0)
+            outbound_request = http_client.build_request(
+                "POST",
+                pinned_target_url,
+                headers=req_headers,
+                json=req_body,
+                extensions=req_extensions,
+            )
+            upstream_response = http_client.send(outbound_request, stream=True)
+            if 300 <= upstream_response.status_code < 400:
+                stream_failed = True
+                yield _sse_frame(
+                    "error",
+                    {
+                        "code": "OPEN_AGENT_REDIRECT_BLOCKED",
+                        "message": "Open Agent connector redirects are not allowed",
+                    },
+                )
+            elif upstream_response.status_code >= 400:
+                stream_failed = True
+                yield _sse_frame(
+                    "error",
+                    {
+                        "code": "OPEN_AGENT_UPSTREAM_ERROR",
+                        "message": f"Open Agent connector returned HTTP {upstream_response.status_code}",
+                    },
+                )
+            else:
+                content_type = upstream_response.headers.get("content-type", "")
+                is_sse_upstream = "text/event-stream" in content_type.lower()
+                total_upstream_bytes = 0
+                if is_sse_upstream:
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    line_buf = ""
+                    emitted_bytes = 0
+                    for byte_chunk in upstream_response.iter_bytes():
+                        if not byte_chunk:
+                            continue
+                        total_upstream_bytes += len(byte_chunk)
+                        if total_upstream_bytes > MAX_CONNECTOR_RESPONSE_BYTES:
+                            stream_failed = True
+                            yield _sse_frame(
+                                "error",
+                                {
+                                    "code": "OPEN_AGENT_RESPONSE_TOO_LARGE",
+                                    "message": "Open Agent connector response exceeded maximum size of 2 MiB",
+                                },
+                            )
+                            break
+                        line_buf += decoder.decode(byte_chunk, final=False)
+                        while "\n" in line_buf:
+                            raw_line, line_buf = line_buf.split("\n", 1)
+                            piece, final_candidate = _extract_sse_line_delta(raw_line)
+                            if piece:
+                                emitted_bytes += len(piece.encode("utf-8", errors="replace"))
+                                if emitted_bytes > MAX_CONNECTOR_RESPONSE_BYTES:
+                                    stream_failed = True
+                                    yield _sse_frame(
+                                        "error",
+                                        {
+                                            "code": "OPEN_AGENT_RESPONSE_TOO_LARGE",
+                                            "message": "Open Agent connector response exceeded maximum size of 2 MiB",
+                                        },
+                                    )
+                                    break
+                                chunks.append(piece)
+                                yield _sse_frame("delta", {"text": piece})
+                            elif final_candidate:
+                                final_override_text = final_candidate
+                        if stream_failed:
+                            break
+                    if not stream_failed:
+                        line_buf += decoder.decode(b"", final=True)
+                        if line_buf.strip():
+                            piece, final_candidate = _extract_sse_line_delta(line_buf)
+                            if piece:
+                                chunks.append(piece)
+                                yield _sse_frame("delta", {"text": piece})
+                            elif final_candidate:
+                                final_override_text = final_candidate
+                        if not chunks and final_override_text:
+                            if len(final_override_text.encode("utf-8", errors="replace")) > MAX_CONNECTOR_RESPONSE_BYTES:
+                                stream_failed = True
+                                yield _sse_frame(
+                                    "error",
+                                    {
+                                        "code": "OPEN_AGENT_RESPONSE_TOO_LARGE",
+                                        "message": "Open Agent connector response exceeded maximum size of 2 MiB",
+                                    },
+                                )
+                            else:
+                                chunks.append(final_override_text)
+                                yield _sse_frame("delta", {"text": final_override_text})
+                else:
+                    raw_buf = bytearray()
+                    for byte_chunk in upstream_response.iter_bytes():
+                        if not byte_chunk:
+                            continue
+                        if len(raw_buf) + len(byte_chunk) > MAX_CONNECTOR_RESPONSE_BYTES:
+                            stream_failed = True
+                            yield _sse_frame(
+                                "error",
+                                {
+                                    "code": "OPEN_AGENT_RESPONSE_TOO_LARGE",
+                                    "message": "Open Agent connector response exceeded maximum size of 2 MiB",
+                                },
+                            )
+                            break
+                        raw_buf.extend(byte_chunk)
+                    if not stream_failed:
+                        raw_text = bytes(raw_buf).decode("utf-8", errors="replace")
+                        parsed_reply = _parse_connector_response_text(transport, raw_text, content_type)
+                        effective = parsed_reply or ("Webhook delivered" if transport == "webhook" else "Completed.")
+                        chunks.append(effective)
+                        yield _sse_frame("delta", {"text": effective})
+        except httpx.HTTPError as exc:
+            stream_failed = True
+            safe_detail = redact_url_for_error(str(exc))[:240]
+            yield _sse_frame(
+                "error",
+                {
+                    "code": "OPEN_AGENT_UPSTREAM_STREAM_ERROR",
+                    "message": f"Open Agent stream interrupted: {safe_detail or type(exc).__name__}",
+                },
+            )
+        finally:
+            if upstream_response is not None:
+                upstream_response.close()
+            if http_client is not None:
+                http_client.close()
+
+        if stream_failed:
+            return
+
+        completed_text = "".join(chunks).strip() or final_override_text or (
+            "Webhook delivered" if transport == "webhook" else "Completed."
+        )
+
+        try:
+            with session_factory() as write_db:
+                live_actor = load_delegated_actor(write_db, str(space_id_snapshot), actor_id_snapshot)
+                now = utcnow()
+                if session_existed:
+                    session_row = require_session_access(write_db, live_actor, target_sid, "session.input")
+                    if (session_row.backend or "").strip().lower() != backend_id:
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "SESSION_BACKEND_MISMATCH",
+                                "message": "Session backend does not match this Open Agent connector",
+                            },
+                        )
+                    if (session_row.worker_id or "").strip():
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "SESSION_WORKER_MISMATCH",
+                                "message": "Session is bound to a local Worker rather than an Open Connector",
+                            },
+                        )
+                else:
+                    _member(write_db, live_actor, "session.input")
+                    guard_session_content(write_db, space_id_snapshot, target_sid, lock=True)
+                    session_in = SessionCreateIn(
+                        session_id=target_sid,
+                        backend=backend_id,
+                        worker_id="",
+                        workspace_root="",
+                        project_name=project_snapshot,
+                        namespace=namespace_snapshot,
+                        mode="open_ingest",
+                        runtime_session_ref=f"{backend_id}/{target_sid}"[:240],
+                        status="ready",
+                        session_role="primary",
+                        title=title_snapshot,
+                        display_title=title_snapshot,
+                        heuristic_title=title_snapshot,
+                        activity_summary=completed_text[:400],
+                        last_message=completed_text,
+                        last_activity_at=now,
+                        last_role="assistant",
+                        controls=controls,
+                        metadata={
+                            "source": "aoap.connector.v1",
+                            "connector_id": normalized_id,
+                            **({"workspace_context": authorized_ws_ctx} if authorized_ws_ctx else {}),
+                        },
+                    )
+                    session_row = upsert_session(write_db, session_in, space_id=space_id_snapshot)
+
+                job = Job(
+                    space_id=space_id_snapshot,
+                    kind="session_input" if session_existed else "session_start",
+                    target_session_id=session_row.session_id,
+                    worker_id="open-connector",
+                    backend=session_row.backend,
+                    workspace_root="",
+                    namespace=session_row.namespace,
+                    status="succeeded",
+                    payload_json=dumps_json(
+                        {
+                            "prompt": turn_prompt,
+                            "raw_prompt": raw_prompt,
+                            "reply_mode": reply_mode_snapshot,
+                            "controls": controls,
+                            **({"workspace_context": authorized_ws_ctx} if authorized_ws_ctx else {}),
+                        }
+                    ),
+                    result_text=completed_text,
+                    claimed_at=now,
+                    completed_at=now,
+                    created_by=actor_id_snapshot,
+                )
+                write_db.add(job)
+                write_db.flush()
+
+                saved_timeline = upsert_timeline_items(
+                    write_db,
+                    session_row.session_id,
+                    [
+                        {
+                            "item_type": "user_message",
+                            "role": "user",
+                            "text": raw_prompt,
+                            "status": "completed",
+                            "payload": {
+                                "source": "open_connector_stream",
+                                "job_id": job.job_id,
+                                "reply_mode": reply_mode_snapshot,
+                            },
+                        },
+                        {
+                            "item_type": "assistant_message",
+                            "role": "assistant",
+                            "text": completed_text,
+                            "status": "completed",
+                            "payload": {
+                                "source": "open_connector_stream",
+                                "connector_id": normalized_id,
+                                "job_id": job.job_id,
+                            },
+                        },
+                    ],
+                    space_id=space_id_snapshot,
+                )
+                set_session_status(session_row, "ready", source="job", at=now)
+                session_row.last_message = completed_text
+                session_row.last_role = "assistant"
+                session_row.activity_summary = completed_text[:400]
+                session_row.last_activity_at = now
+                session_row.updated_at = now
+                sync_session_from_timeline(write_db, session_row)
+
+                write_event(
+                    write_db,
+                    space_id=space_id_snapshot,
+                    actor_type="user",
+                    actor_id=actor_id_snapshot,
+                    source_type="session",
+                    source_id=session_row.session_id,
+                    event_type="open_agent.connector.turn_stream",
+                    payload={
+                        "connector_id": normalized_id,
+                        "backend": session_row.backend,
+                        "job_id": job.job_id,
+                    },
+                )
+                write_db.commit()
+                assistant_item = saved_timeline[-1] if saved_timeline else None
+                done_payload: dict[str, Any] = {
+                    "connector_id": normalized_id,
+                    "session_id": session_row.session_id,
+                    "job_id": job.job_id,
+                    "text": completed_text,
+                    "session": session_out(session_row),
+                }
+                if assistant_item is not None:
+                    done_payload["timeline_item"] = timeline_item_out(assistant_item)
+        except HTTPException as exc:
+            detail = exc.detail
+            if isinstance(detail, dict):
+                err_code = str(detail.get("code") or f"HTTP_{exc.status_code}")
+                err_msg = str(detail.get("message") or "Session persistence rejected")
+            else:
+                err_code = f"HTTP_{exc.status_code}"
+                err_msg = str(detail or "Session persistence rejected")
+            yield _sse_frame("error", {"code": err_code, "message": err_msg})
+            return
+
+        yield _sse_frame("done", done_payload)
+
+    from starlette.concurrency import iterate_in_threadpool
+
+    sync_gen = _iter_sse()
+
+    def _safe_close_sync_gen() -> None:
+        try:
+            sync_gen.close()
+        except ValueError:
+            # Threadpool worker is still returning from next(sync_gen); GC/thread exit will finalize.
+            pass
+
+    async def _aiter_sse():
+        try:
+            async for frame in iterate_in_threadpool(sync_gen):
+                yield frame
+        finally:
+            _safe_close_sync_gen()
+
+    class _DeterministicStreamingResponse(StreamingResponse):
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                _safe_close_sync_gen()
+
+    return _DeterministicStreamingResponse(
+        _aiter_sse(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 def _assert_no_parent_cycle(

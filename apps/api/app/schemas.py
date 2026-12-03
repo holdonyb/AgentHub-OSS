@@ -801,6 +801,7 @@ class SessionRenameIn(BaseModel):
 
 class SessionControlsIn(BaseModel):
     model: str | None = None
+    mode: str | None = None
     approval_mode: str | None = None
     sandbox_mode: str | None = None
     permission_mode: str | None = None
@@ -826,11 +827,27 @@ class SessionAttachmentIn(BaseModel):
     data_base64: str = Field(min_length=1, max_length=24_000_000)
 
 
+class ConnectorWorkspaceContextIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worker_id: str = Field(min_length=1, max_length=160)
+    workspace_root: str = Field(min_length=1, max_length=4096)
+
+
+class SubagentBubbleApprovalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subagent_session_id: str = Field(min_length=1, max_length=180)
+    scope: Literal["single_turn", "ttl_15m"] = "single_turn"
+    allow_workspace_write: bool = False
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class SessionInputIn(BaseModel):
     prompt: str = ""
     reply_mode: Literal["direct", "plan"] = "direct"
     allow_subagent_override: bool = False
+    allow_subagent_direct: bool = False
     attachments: list[SessionAttachmentIn] = Field(default_factory=list)
+    workspace_context: ConnectorWorkspaceContextIn | None = None
 
 
 class SessionStartIn(BaseModel):
@@ -842,6 +859,7 @@ class SessionStartIn(BaseModel):
     prompt: str = Field(min_length=1)
     title: str | None = Field(default=None, max_length=160)
     controls: dict[str, Any] = Field(default_factory=dict)
+    workspace_context: ConnectorWorkspaceContextIn | None = None
 
     @model_validator(mode="after")
     def _validate_worker_fields(self) -> "SessionStartIn":

@@ -1,10 +1,13 @@
 """On-demand Remote Assistance session supervisor for AgentHub workers."""
 from __future__ import annotations
 
+import base64
+import ctypes
 import hashlib
+import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -14,15 +17,405 @@ import time
 from typing import Any
 from urllib.parse import quote
 
-from agenthub_worker.ahrf_protocol import (
-    CODEC_JPEG,
-    FLAG_CURSOR_VISIBLE,
-    FLAG_INPUT_ENABLED,
-    KIND_KEYFRAME_FULL,
-    AhrfTile,
-    pack_ahrf_frame,
-)
+from agenthub_worker.remote_desktop_posix import is_posix_gui_available, run_posix_desktop_session
 from agenthub_worker.ws_client import WebSocketError, WebSocketTimeoutError, connect_websocket, http_url_to_ws_url
+
+MAX_REMOTE_DROP_BYTES = 50 * 1024 * 1024
+MAX_INFLIGHT_FILE_DROPS = 4
+STALE_INFLIGHT_DROP_SECONDS = 600.0
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{idx}" for idx in range(10)),
+    *(f"LPT{idx}" for idx in range(10)),
+})
+
+
+def sanitize_worker_drop_filename(raw_name: str | None) -> str:
+    """Defense-in-depth filename validator on the receiving Worker."""
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("File name is empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+        raise ValueError("File name contains control characters")
+    if raw_name.endswith((".", " ")):
+        raise ValueError("File name cannot end with dot or space")
+    name = raw_name.strip()
+    if not name or len(name) > 200 or name in {".", ".."}:
+        raise ValueError("Invalid file name")
+    if any(ch in name for ch in ("/", "\\", ":", "<", ">", '"', "|", "?", "*")):
+        raise ValueError("File name contains forbidden path or stream characters")
+    if PurePosixPath(name).name != name or PureWindowsPath(name).name != name:
+        raise ValueError("Only basename is allowed")
+    stem = name.split(".", 1)[0].strip().upper()
+    if not stem or stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("Reserved device name is forbidden")
+    return name
+
+
+def _win32_desktop_name(user32: Any, hdesk: int) -> str:
+    if not hdesk:
+        return ""
+    needed = ctypes.c_ulong(0)
+    user32.GetUserObjectInformationW(ctypes.c_void_p(hdesk), 2, None, 0, ctypes.byref(needed))
+    if needed.value == 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(int(needed.value // 2) + 4)
+    ok = user32.GetUserObjectInformationW(
+        ctypes.c_void_p(hdesk),
+        2,
+        buf,
+        needed.value,
+        ctypes.byref(needed),
+    )
+    return (buf.value or "") if ok else ""
+
+
+def is_local_desktop_locked_or_secure() -> bool:
+    """Return True if the host desktop is currently locked or on Winlogon / secure desktop."""
+    override = (os.environ.get("AGENTHUB_REMOTE_DROP_DESKTOP_LOCKED") or "").strip().lower()
+    if override in {"1", "true", "yes"}:
+        return True
+    if override in {"0", "false", "no"}:
+        return False
+
+    if os.name == "nt":
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            user32.GetThreadDesktop.restype = ctypes.c_void_p
+            user32.OpenInputDesktop.restype = ctypes.c_void_p
+            tid = kernel32.GetCurrentThreadId()
+            thread_desk = user32.GetThreadDesktop(tid)
+            thread_name = _win32_desktop_name(user32, thread_desk)
+            if thread_name.lower().startswith("exebox-"):
+                return False
+            if thread_name.lower() in {"winlogon", "screensaver"}:
+                return True
+            h_input = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+            if not h_input:
+                # Only treat missing input desktop as Winlogon/UAC when running inside interactive Default desktop
+                return thread_name.lower() == "default"
+            try:
+                input_name = _win32_desktop_name(user32, h_input).strip().lower()
+                return input_name in {"winlogon", "screensaver"}
+            finally:
+                user32.CloseDesktop(ctypes.c_void_p(h_input))
+        except Exception:  # noqa: BLE001
+            return False
+
+    if sys.platform.startswith("linux"):
+        xdg_sid = (os.environ.get("XDG_SESSION_ID") or "").strip()
+        if xdg_sid and shutil.which("loginctl"):
+            try:
+                res = subprocess.run(
+                    ["loginctl", "show-session", xdg_sid, "-p", "LockedHint"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if "LockedHint=yes" in (res.stdout or ""):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    return False
+
+
+class _InFlightDrop:
+    def __init__(
+        self,
+        transfer_id: str,
+        safe_name: str,
+        part_path: Path,
+        fd: int,
+        *,
+        now: float | None = None,
+    ) -> None:
+        self.transfer_id = transfer_id
+        self.safe_name = safe_name
+        self.part_path = part_path
+        self.stream = os.fdopen(fd, "wb")
+        self.digest = hashlib.sha256()
+        self.size_bytes = 0
+        self.expected_seq = 0
+        ts = time.monotonic() if now is None else float(now)
+        self.created_mono = ts
+        self.updated_mono = ts
+        self.closed = False
+
+    def cleanup(self) -> None:
+        if not self.closed:
+            self.closed = True
+            try:
+                self.stream.close()
+            except OSError:
+                pass
+        try:
+            self.part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class RemoteFileDropManager:
+    """Receives bounded chunks and atomically commits files to ~/Downloads/AgentHub-RemoteDrop."""
+
+    def __init__(
+        self,
+        *,
+        drop_dir: Path | None = None,
+        is_locked_fn=is_local_desktop_locked_or_secure,
+        clock=time.monotonic,
+    ) -> None:
+        self._explicit_drop_dir = drop_dir
+        self._is_locked_fn = is_locked_fn
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._inflight: dict[str, _InFlightDrop] = {}
+
+    def _resolve_drop_dir(self) -> Path:
+        if self._explicit_drop_dir is not None:
+            base = self._explicit_drop_dir
+        else:
+            env_dir = (os.environ.get("AGENTHUB_REMOTE_DROP_DIR") or "").strip()
+            base = Path(env_dir) if env_dir else (Path.home() / "Downloads" / "AgentHub-RemoteDrop")
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+        return base.resolve()
+
+    def clear_all(self) -> None:
+        with self._lock:
+            items = list(self._inflight.values())
+            self._inflight.clear()
+        for item in items:
+            item.cleanup()
+
+    def begin(self, transfer_id: str, file_name: Any) -> dict[str, Any] | None:
+        if self._is_locked_fn():
+            return {
+                "type": "file_drop_result",
+                "transfer_id": transfer_id,
+                "ok": False,
+                "code": "REMOTE_ASSIST_DESKTOP_LOCKED",
+                "message": "远端桌面已处于锁屏或 Winlogon 安全桌面，已拒绝接收文件",
+            }
+        try:
+            safe_name = sanitize_worker_drop_filename(file_name)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "type": "file_drop_result",
+                "transfer_id": transfer_id,
+                "ok": False,
+                "code": "INVALID_FILE_DROP",
+                "message": f"无法创建临时接收文件: {exc}",
+            }
+
+        now = float(self._clock())
+        stale_entries: list[_InFlightDrop] = []
+        old_same_id: _InFlightDrop | None = None
+        over_limit = False
+        with self._lock:
+            stale_ids = [
+                tid
+                for tid, item in self._inflight.items()
+                if (now - item.updated_mono) > STALE_INFLIGHT_DROP_SECONDS
+            ]
+            for tid in stale_ids:
+                popped = self._inflight.pop(tid, None)
+                if popped is not None:
+                    stale_entries.append(popped)
+            old_same_id = self._inflight.pop(transfer_id, None)
+            if len(self._inflight) >= MAX_INFLIGHT_FILE_DROPS:
+                over_limit = True
+
+        for stale in stale_entries:
+            stale.cleanup()
+        if old_same_id is not None:
+            old_same_id.cleanup()
+        if over_limit:
+            return {
+                "type": "file_drop_result",
+                "transfer_id": transfer_id,
+                "ok": False,
+                "code": "TOO_MANY_INFLIGHT_DROPS",
+                "message": f"并发文件传输数已达上限（最多 {MAX_INFLIGHT_FILE_DROPS} 个），请稍后重试",
+            }
+
+        try:
+            drop_dir = self._resolve_drop_dir()
+            part_path = drop_dir / f".part-{transfer_id}.tmp"
+            part_path.unlink(missing_ok=True)
+            fd = os.open(part_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.chmod(part_path, 0o600)
+            except OSError:
+                pass
+            entry = _InFlightDrop(transfer_id, safe_name, part_path, fd, now=now)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "type": "file_drop_result",
+                "transfer_id": transfer_id,
+                "ok": False,
+                "code": "INVALID_FILE_DROP",
+                "message": f"无法创建临时接收文件: {exc}",
+            }
+
+        raced_limit = False
+        replaced: _InFlightDrop | None = None
+        with self._lock:
+            replaced = self._inflight.pop(transfer_id, None)
+            if len(self._inflight) >= MAX_INFLIGHT_FILE_DROPS:
+                raced_limit = True
+            else:
+                self._inflight[transfer_id] = entry
+        if replaced is not None:
+            replaced.cleanup()
+        if raced_limit:
+            entry.cleanup()
+            return {
+                "type": "file_drop_result",
+                "transfer_id": transfer_id,
+                "ok": False,
+                "code": "TOO_MANY_INFLIGHT_DROPS",
+                "message": f"并发文件传输数已达上限（最多 {MAX_INFLIGHT_FILE_DROPS} 个），请稍后重试",
+            }
+        return None
+
+    def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        mtype = str(msg.get("type") or "")
+        transfer_id = str(msg.get("transfer_id") or "").strip()
+        if not transfer_id or not all(ch.isalnum() or ch in "-_" for ch in transfer_id):
+            return None
+
+        if mtype == "file_drop_abort":
+            with self._lock:
+                dropped = self._inflight.pop(transfer_id, None)
+            if dropped is not None:
+                dropped.cleanup()
+            return None
+
+        if mtype == "file_drop_begin":
+            return self.begin(transfer_id, msg.get("file_name"))
+
+        if mtype == "file_drop_chunk":
+            with self._lock:
+                entry = self._inflight.get(transfer_id)
+            if entry is None:
+                return None
+            try:
+                seq = int(msg.get("seq", -1))
+                if seq != entry.expected_seq:
+                    raise ValueError("Out-of-order file chunk")
+                raw = base64.b64decode(str(msg.get("data_b64") or ""), validate=True)
+                if entry.size_bytes + len(raw) > MAX_REMOTE_DROP_BYTES:
+                    raise ValueError("File exceeds 50 MB limit")
+                entry.stream.write(raw)
+                entry.digest.update(raw)
+                entry.size_bytes += len(raw)
+                entry.expected_seq += 1
+                entry.updated_mono = float(self._clock())
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    popped = self._inflight.pop(transfer_id, None)
+                if popped is not None:
+                    popped.cleanup()
+                return {
+                    "type": "file_drop_result",
+                    "transfer_id": transfer_id,
+                    "ok": False,
+                    "code": "FILE_DROP_WRITE_FAILED",
+                    "message": str(exc),
+                }
+            return None
+
+        if mtype == "file_drop_commit":
+            with self._lock:
+                entry = self._inflight.pop(transfer_id, None)
+            if entry is None:
+                return {
+                    "type": "file_drop_result",
+                    "transfer_id": transfer_id,
+                    "ok": False,
+                    "code": "FILE_DROP_NOT_FOUND",
+                    "message": "未找到对应的文件传输上下文",
+                }
+            try:
+                if self._is_locked_fn():
+                    entry.cleanup()
+                    return {
+                        "type": "file_drop_result",
+                        "transfer_id": transfer_id,
+                        "ok": False,
+                        "code": "REMOTE_ASSIST_DESKTOP_LOCKED",
+                        "message": "远端桌面已处于锁屏或 Winlogon 安全桌面，已拒绝落盘文件",
+                    }
+                expected_size = int(msg.get("size_bytes", -1))
+                expected_sha = str(msg.get("expected_sha256") or "").strip().lower()
+                entry.stream.flush()
+                try:
+                    os.fsync(entry.stream.fileno())
+                except OSError:
+                    pass
+                entry.stream.close()
+                entry.closed = True
+
+                actual_sha = entry.digest.hexdigest()
+                if entry.size_bytes != expected_size or not hmac.compare_digest(actual_sha, expected_sha):
+                    entry.cleanup()
+                    return {
+                        "type": "file_drop_result",
+                        "transfer_id": transfer_id,
+                        "ok": False,
+                        "code": "FILE_DROP_CHECKSUM_MISMATCH",
+                        "message": "文件完整性校验未通过",
+                    }
+
+                drop_dir = self._resolve_drop_dir()
+                ts_prefix = time.strftime("%Y%m%d-%H%M%S")
+                candidate = (drop_dir / f"{ts_prefix}-{entry.safe_name}").resolve()
+                counter = 1
+                while candidate.exists():
+                    candidate = (drop_dir / f"{ts_prefix}-{counter}-{entry.safe_name}").resolve()
+                    counter += 1
+                if candidate.parent != drop_dir:
+                    entry.cleanup()
+                    return {
+                        "type": "file_drop_result",
+                        "transfer_id": transfer_id,
+                        "ok": False,
+                        "code": "INVALID_FILE_NAME",
+                        "message": "非法文件路径",
+                    }
+
+                os.replace(entry.part_path, candidate)
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass
+                return {
+                    "type": "file_drop_result",
+                    "transfer_id": transfer_id,
+                    "ok": True,
+                    "file_name": entry.safe_name,
+                    "saved_path": str(candidate),
+                    "size_bytes": entry.size_bytes,
+                    "sha256": actual_sha,
+                }
+            except Exception as exc:  # noqa: BLE001
+                entry.cleanup()
+                return {
+                    "type": "file_drop_result",
+                    "transfer_id": transfer_id,
+                    "ok": False,
+                    "code": "FILE_DROP_COMMIT_FAILED",
+                    "message": f"保存文件失败: {exc}",
+                }
+
+        return None
 
 
 def _repo_root() -> Path:
@@ -177,6 +570,7 @@ class RemoteAssistSupervisor:
         self._stop_event = threading.Event()
         self._standby_thread: threading.Thread | None = None
         self._standby_ws: Any = None
+        self.file_drop_manager = RemoteFileDropManager()
 
     def supported(self) -> bool:
         if self.inference_only:
@@ -215,6 +609,7 @@ class RemoteAssistSupervisor:
             self._active.clear()
         for runner in runners:
             runner.stop()
+        self.file_drop_manager.clear_all()
 
     def apply_directives(self, directives: Any) -> None:
         if not self.supported() or not isinstance(directives, list):
@@ -286,6 +681,10 @@ class RemoteAssistSupervisor:
                             self._stop_session(sid)
                     elif mtype == "enable_system_bridge":
                         self._trigger_windows_system_bridge_install()
+                    elif isinstance(mtype, str) and mtype.startswith("file_drop_"):
+                        reply = self.file_drop_manager.handle_message(msg)
+                        if reply is not None:
+                            ws.send_text(json.dumps(reply, ensure_ascii=False))
             except (WebSocketError, OSError, ValueError):
                 pass
             finally:
@@ -295,6 +694,7 @@ class RemoteAssistSupervisor:
                     except Exception:  # noqa: BLE001
                         pass
                     self._standby_ws = None
+                self.file_drop_manager.clear_all()
             if self._stop_event.wait(backoff):
                 break
             backoff = min(15.0, backoff * 1.8)
@@ -424,10 +824,8 @@ class RemoteAssistSupervisor:
 
             if os.name == "nt":
                 self._run_windows_session(sid, ws_url, mode, actor, show_banner)
-            elif sys.platform == "darwin":
-                self._run_macos_session(sid, ws_url, mode)
             else:
-                self._run_linux_session(sid, ws_url, mode)
+                self._run_posix_session(sid, ws_url, mode)
         except Exception as exc:  # noqa: BLE001
             print(f"AgentHub remote assist session {sid} stopped: {exc}", file=sys.stderr)
         finally:
@@ -516,158 +914,35 @@ class RemoteAssistSupervisor:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _run_macos_session(self, sid: str, ws_url: str, mode: str) -> None:
+    def _run_posix_session(self, sid: str, ws_url: str, mode: str) -> None:
         stop_evt = threading.Event()
-        ws = connect_websocket(ws_url, connect_timeout=10.0, trust_env=bool(getattr(self.client, "trust_env", False)))
-        with self._lock:
-            if sid not in self._active or self._active[sid].stopped:
-                ws.close()
-                return
-            self._active[sid] = _ActiveSessionRunner(sid, lambda: (stop_evt.set(), ws.close()))
-
-        try:
-            ws.send_text(
-                json.dumps(
-                    {
-                        "type": "hello",
-                        "monitors": [{"index": 0, "name": "macOS Display", "width": 1920, "height": 1080, "primary": True}],
-                        "desktop_name": "Aqua",
-                        "capabilities": {
-                            "uac_secure_desktop": False,
-                            "send_sas": False,
-                            "input_control": False,
-                            "laser_pointer": True,
-                            "clipboard": False,
-                        },
-                    }
-                )
-            )
-            seq = 0
-            with tempfile.TemporaryDirectory(prefix="agenthub-mac-screen-") as tmp:
-                shot = Path(tmp) / "frame.jpg"
-                while not stop_evt.is_set() and not self._stop_event.is_set():
-                    res = subprocess.run(["/usr/sbin/screencapture", "-x", "-t", "jpg", str(shot)], check=False, timeout=5)
-                    if res.returncode != 0 or not shot.is_file():
-                        ws.send_text(
-                            json.dumps(
-                                {
-                                    "type": "error",
-                                    "code": "MACOS_SCREEN_RECORDING_DENIED",
-                                    "message": "请在 macOS 系统设置 → 隐私与安全性 → 录屏 中允许 AgentHub Worker",
-                                }
-                            )
-                        )
-                        break
-                    data = shot.read_bytes()
-                    seq += 1
-                    flags = FLAG_CURSOR_VISIBLE | (FLAG_INPUT_ENABLED if mode in {"unattended", "control"} else 0)
-                    pkt = pack_ahrf_frame(
-                        kind=KIND_KEYFRAME_FULL,
-                        flags=flags,
-                        monitor_index=0,
-                        frame_seq=seq,
-                        screen_w=1920,
-                        screen_h=1080,
-                        capture_ts_ms=int(time.monotonic() * 1000) & 0xFFFFFFFF,
-                        tiles=[AhrfTile(x=0, y=0, w=1920, h=1080, codec=CODEC_JPEG, payload=data)],
-                    )
-                    ws.send_binary(pkt)
-                    _drain_fallback_ws_messages(ws, stop_evt, 0.12)
-        finally:
-            ws.close()
-
-    def _run_linux_session(self, sid: str, ws_url: str, mode: str) -> None:
-        stop_evt = threading.Event()
-        ws = connect_websocket(ws_url, connect_timeout=10.0, trust_env=bool(getattr(self.client, "trust_env", False)))
-        with self._lock:
-            if sid not in self._active or self._active[sid].stopped:
-                ws.close()
-                return
-            self._active[sid] = _ActiveSessionRunner(sid, lambda: (stop_evt.set(), ws.close()))
-
-        try:
-            display = os.environ.get("DISPLAY", "").strip()
-            ffmpeg_bin = shutil.which("ffmpeg")
-            if not display or not ffmpeg_bin:
-                ws.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "code": "HEADLESS_NO_DISPLAY",
-                            "message": "该 Linux 节点当前运行在无图形界面的服务器模式（Headless），无物理屏幕可采集",
-                        }
-                    )
-                )
-                stop_evt.wait(2.0)
-                return
-
-            ws.send_text(
-                json.dumps(
-                    {
-                        "type": "hello",
-                        "monitors": [{"index": 0, "name": display, "width": 1920, "height": 1080, "primary": True}],
-                        "desktop_name": "X11",
-                        "capabilities": {
-                            "uac_secure_desktop": False,
-                            "send_sas": False,
-                            "input_control": False,
-                            "laser_pointer": True,
-                            "clipboard": False,
-                        },
-                    }
-                )
-            )
-            seq = 0
-            while not stop_evt.is_set() and not self._stop_event.is_set():
-                proc = subprocess.run(
-                    [ffmpeg_bin, "-loglevel", "error", "-f", "x11grab", "-i", display, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                if proc.returncode != 0 or not proc.stdout:
-                    break
-                seq += 1
-                pkt = pack_ahrf_frame(
-                    kind=KIND_KEYFRAME_FULL,
-                    flags=FLAG_CURSOR_VISIBLE | (FLAG_INPUT_ENABLED if mode in {"unattended", "control"} else 0),
-                    monitor_index=0,
-                    frame_seq=seq,
-                    screen_w=1920,
-                    screen_h=1080,
-                    capture_ts_ms=int(time.monotonic() * 1000) & 0xFFFFFFFF,
-                    tiles=[AhrfTile(x=0, y=0, w=1920, h=1080, codec=CODEC_JPEG, payload=proc.stdout)],
-                )
-                ws.send_binary(pkt)
-                _drain_fallback_ws_messages(ws, stop_evt, 0.10)
-        finally:
-            ws.close()
-
-
-def _drain_fallback_ws_messages(ws: Any, stop_evt: threading.Event, wait_seconds: float) -> None:
-    deadline = time.monotonic() + max(0.01, wait_seconds)
-    while not stop_evt.is_set():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        try:
-            kind, payload = ws.recv(timeout=min(remaining, 0.05))
-        except WebSocketTimeoutError:
-            continue
-        except WebSocketError:
-            stop_evt.set()
-            return
-        if kind == "close":
-            stop_evt.set()
-            return
-        if kind == "text" and isinstance(payload, str):
+        trust_env = bool(getattr(self.client, "trust_env", False))
+        if not is_posix_gui_available():
+            ws = connect_websocket(ws_url, connect_timeout=10.0, trust_env=trust_env)
             try:
-                parsed = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(parsed, dict) and parsed.get("type") == "ping":
-                try:
-                    ws.send_text(json.dumps({"type": "pong", "client_ts": parsed.get("client_ts")}))
-                except WebSocketError:
-                    stop_evt.set()
-                    return
+                err_code = "MACOS_NO_GUI_SESSION" if sys.platform == "darwin" else "HEADLESS_NO_DISPLAY"
+                err_msg = (
+                    "当前 macOS 节点未登录图形桌面会话，无法开启远程桌面"
+                    if sys.platform == "darwin"
+                    else "该 Linux 节点当前运行在无图形界面的服务器模式（Headless），无物理屏幕可采集"
+                )
+                ws.send_text(json.dumps({"type": "error", "code": err_code, "message": err_msg}))
+                stop_evt.wait(1.5)
+            finally:
+                ws.close()
+            return
+
+        def _register_stop(stop_fn) -> bool:
+            with self._lock:
+                if sid not in self._active or self._active[sid].stopped:
+                    return False
+                self._active[sid] = _ActiveSessionRunner(sid, stop_fn)
+                return True
+
+        run_posix_desktop_session(
+            ws_url,
+            mode=mode,
+            stop_event=stop_evt,
+            trust_env=trust_env,
+            register_stop_cb=_register_stop,
+        )

@@ -32,8 +32,11 @@ DEFAULT_DISCOVERY_HEAD_BYTES = 131_072
 DEFAULT_DISCOVERY_TAIL_BYTES = 786_432
 DEFAULT_DISCOVERY_CURSOR_TTL_SECONDS = 300
 DEFAULT_DISCOVERY_PUBLICATION_RECONCILE_SECONDS = 3600
-DISCOVERY_CACHE_VERSION = 5
+DISCOVERY_CACHE_VERSION = 6
 MAX_CLAUDE_SUBAGENTS_PER_SESSION = 15
+HISTORICAL_SUBAGENTS_META_KEY = "historical_subagents_reconciled_v6"
+HISTORICAL_CODEX_SUBAGENT_SCAN_LIMIT = 1000
+HISTORICAL_CLAUDE_SUBAGENT_SCAN_LIMIT = 500
 WINDOWS_ACL_REQUIRED = os.name == "nt"
 DISCOVERY_SENSITIVE_FILE_NAMES = frozenset(
     {
@@ -145,6 +148,7 @@ class _SnapshotCache:
         self._initialized = False
         self._acl_identity: str | None = None
         self._acl_secured_paths: set[str] = set()
+        self._memory_meta: dict[str, str] = {}
 
     @staticmethod
     def _is_corruption_error(error: sqlite3.DatabaseError) -> bool:
@@ -435,8 +439,63 @@ foreach ($requiredSid in $allowedSids) {
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS discovery_cache_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         connection.commit()
         self._initialized = True
+
+    def get_meta(self, key: str) -> str | None:
+        try:
+            with self._lock:
+                connection = self._connect()
+                try:
+                    self._ensure_schema(connection)
+                    row = connection.execute(
+                        "SELECT value FROM discovery_cache_meta WHERE key = ?",
+                        (key,),
+                    ).fetchone()
+                finally:
+                    connection.close()
+                    self._secure_cache_files()
+        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            return self._memory_meta.get(key)
+        if row is None:
+            return self._memory_meta.get(key)
+        val = str(row["value"])
+        self._memory_meta[key] = val
+        return val
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._memory_meta[key] = value
+        updated_at = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._lock:
+                connection = self._connect()
+                try:
+                    self._ensure_schema(connection)
+                    connection.execute(
+                        """
+                        INSERT INTO discovery_cache_meta(key, value, updated_at)
+                        VALUES(?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                            value = excluded.value,
+                            updated_at = excluded.updated_at
+                        """,
+                        (key, value, updated_at),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+                    self._secure_cache_files()
+        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            return
 
     def load(self, path: Path, backend: str, stat: os.stat_result) -> SessionSnapshot | None:
         try:
@@ -821,6 +880,7 @@ foreach ($requiredSid in $allowedSids) {
         with self._lock:
             self._initialized = False
             self._acl_secured_paths.clear()
+            self._memory_meta.clear()
             self._discard_cache_files()
 
 
@@ -2451,9 +2511,12 @@ def _extract_codex_subagent_fields(source: dict[str, Any]) -> tuple[str, str | N
             parsed_src = json.loads(raw_src)
         except ValueError:
             parsed_src = raw_src
+    thread_source = str(source.get("thread_source") or "").strip().lower()
+    parsed_src_str = parsed_src.strip().lower() if isinstance(parsed_src, str) else ""
     is_subagent = (
-        (isinstance(parsed_src, dict) and "subagent" in parsed_src)
-        or (isinstance(parsed_src, str) and parsed_src.strip().lower() == "subagent")
+        (isinstance(parsed_src, dict) and ("subagent" in parsed_src or "guardian_review" in parsed_src))
+        or parsed_src_str in {"subagent", "guardian_review"}
+        or thread_source in {"subagent", "guardian_review"}
         or bool(source.get("parent_thread_id"))
         or bool(source.get("attached_thread_parent_id"))
     )
@@ -2470,14 +2533,57 @@ def _extract_codex_subagent_fields(source: dict[str, Any]) -> tuple[str, str | N
         or source.get("attached_thread_parent_id")
         or ""
     ).strip() or None
-    subagent_role = str(
+
+    explicit_role = str(
         thread_spawn.get("agent_role")
         or source.get("agent_role")
         or sub_dict.get("agent_role")
-        or sub_dict.get("other")
-        or (sub_val if isinstance(sub_val, str) else "")
+        or ""
+    ).strip()
+    fallback_identity = ""
+    if not explicit_role:
+        nickname = str(
+            thread_spawn.get("agent_nickname")
+            or sub_dict.get("agent_nickname")
+            or source.get("agent_nickname")
+            or ""
+        ).strip()
+        raw_agent_path = str(
+            thread_spawn.get("agent_path")
+            or sub_dict.get("agent_path")
+            or source.get("agent_path")
+            or ""
+        ).strip()
+        path_leaf = (
+            raw_agent_path.replace("\\", "/").rstrip("/").split("/")[-1].strip()
+            if raw_agent_path
+            else ""
+        )
+        if nickname and path_leaf and nickname != path_leaf:
+            fallback_identity = f"{nickname} ({path_leaf})"
+        else:
+            fallback_identity = nickname or path_leaf
+
+    guardian_role = (
+        "guardian_review"
+        if (
+            thread_source == "guardian_review"
+            or parsed_src_str == "guardian_review"
+            or (isinstance(parsed_src, dict) and "guardian_review" in parsed_src)
+        )
+        else ""
+    )
+    subagent_role = (
+        str(
+            explicit_role
+            or fallback_identity
+            or sub_dict.get("other")
+            or (sub_val if isinstance(sub_val, str) else "")
+            or guardian_role
+            or "subagent"
+        ).strip()
         or "subagent"
-    ).strip() or "subagent"
+    )[:64]
     return "subagent", parent_session_id, subagent_role
 
 
@@ -2919,6 +3025,171 @@ def discover_worker_capabilities(*, bridge_binary: str, windows: bool | None = N
     return capabilities
 
 
+def _scandir_jsonl_files_bounded(roots: list[Path], max_files: int, *, claude_subagents_only: bool = False) -> list[Path]:
+    found: list[Path] = []
+    seen_files: set[str] = set()
+    visited_dirs: set[str] = set()
+    stack: list[Path] = list(reversed(roots))
+    while stack and len(found) < max_files:
+        current = stack.pop()
+        norm_dir = str(current).replace("\\", "/").rstrip("/").lower()
+        if not norm_dir or norm_dir in visited_dirs:
+            continue
+        visited_dirs.add(norm_dir)
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        subdirs: list[Path] = []
+        files: list[Path] = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name.lower() not in DISCOVERY_PRUNED_DIRS:
+                        subdirs.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".jsonl"):
+                    candidate = Path(entry.path)
+                    if claude_subagents_only and not _is_claude_subagent_path(candidate):
+                        continue
+                    files.append(candidate)
+            except OSError:
+                continue
+        files.sort(key=lambda p: str(p).lower(), reverse=True)
+        for file_path in files:
+            key = str(file_path).lower()
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            found.append(file_path)
+            if len(found) >= max_files:
+                break
+        subdirs.sort(key=lambda p: str(p).lower())
+        stack.extend(subdirs)
+    return found
+
+
+def _codex_first_line_has_subagent_marker(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            first_line = handle.readline(65_536)
+    except OSError:
+        return False
+    return any(
+        marker in first_line
+        for marker in (
+            b"subagent",
+            b"parent_thread_id",
+            b"attached_thread_parent_id",
+            b"guardian_review",
+        )
+    )
+
+
+def _discover_historical_subagents_once(
+    search_roots: list[Path],
+    *,
+    effective_workspace_roots: list[Path] | None,
+    parsers: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not search_roots:
+        return []
+    cache = _get_snapshot_cache()
+    raw_meta = cache.get_meta(HISTORICAL_SUBAGENTS_META_KEY)
+    reconciled_roots: set[str] = set()
+    if raw_meta:
+        try:
+            decoded = json.loads(raw_meta)
+            if isinstance(decoded, dict) and isinstance(decoded.get("roots"), list):
+                reconciled_roots = {str(item) for item in decoded["roots"]}
+            elif isinstance(decoded, list):
+                reconciled_roots = {str(item) for item in decoded}
+            else:
+                return []
+        except (ValueError, TypeError):
+            return []
+
+    existing_roots = [root for root in search_roots if root.exists()]
+    if not existing_roots:
+        return []
+    pending_roots = [
+        root
+        for root in existing_roots
+        if normalize_workspace_root(str(root)).casefold() not in reconciled_roots
+    ]
+    if not pending_roots:
+        return []
+
+    codex_scan_roots: list[Path] = []
+    claude_scan_roots: list[Path] = []
+    for root in pending_roots:
+        backend = backend_for_session_path(root)
+        if backend == "codex":
+            codex_scan_roots.append((root / "sessions") if (root / "sessions").is_dir() else root)
+        elif backend == "claude":
+            claude_scan_roots.append((root / "projects") if (root / "projects").is_dir() else root)
+        else:
+            if (root / ".codex" / "sessions").is_dir():
+                codex_scan_roots.append(root / ".codex" / "sessions")
+            if (root / ".claude" / "projects").is_dir():
+                claude_scan_roots.append(root / ".claude" / "projects")
+
+    discovered: list[dict[str, Any]] = []
+    codex_parser = parsers.get("codex", parse_codex_jsonl)
+    claude_parser = parsers.get("claude", parse_claude_jsonl)
+
+    if codex_scan_roots and codex_parser is not None:
+        for path in _scandir_jsonl_files_bounded(codex_scan_roots, HISTORICAL_CODEX_SUBAGENT_SCAN_LIMIT):
+            if not _codex_first_line_has_subagent_marker(path):
+                continue
+            try:
+                snapshot = codex_parser(path)
+            except OSError:
+                continue
+            if snapshot.session_role != "subagent":
+                continue
+            session_dict = snapshot.model_dump(mode="json")
+            if not session_within_workspace_roots(str(session_dict.get("workspace_root") or ""), effective_workspace_roots):
+                continue
+            try:
+                attach_session_publication_marker(session_dict, "codex", path)
+            except OSError:
+                pass
+            discovered.append(session_dict)
+
+    if claude_scan_roots and claude_parser is not None:
+        for path in _scandir_jsonl_files_bounded(
+            claude_scan_roots,
+            HISTORICAL_CLAUDE_SUBAGENT_SCAN_LIMIT,
+            claude_subagents_only=True,
+        ):
+            if not _claude_subagent_has_markers(path):
+                continue
+            try:
+                snapshot = claude_parser(path)
+            except OSError:
+                continue
+            if snapshot.session_role != "subagent":
+                continue
+            session_dict = snapshot.model_dump(mode="json")
+            if not session_within_workspace_roots(str(session_dict.get("workspace_root") or ""), effective_workspace_roots):
+                continue
+            try:
+                attach_session_publication_marker(session_dict, "claude", path)
+            except OSError:
+                pass
+            discovered.append(session_dict)
+
+    updated_roots = sorted(
+        reconciled_roots | {normalize_workspace_root(str(root)).casefold() for root in pending_roots}
+    )
+    cache.set_meta(
+        HISTORICAL_SUBAGENTS_META_KEY,
+        json.dumps({"reconciled": True, "roots": updated_roots}, separators=(",", ":")),
+    )
+    return discovered
+
+
 def discover_worker_sessions(
     search_roots: list[Path],
     *,
@@ -2978,5 +3249,17 @@ def discover_worker_sessions(
             continue
         seen_keys.add(key)
         sessions.append(ext_snapshot.model_dump(mode="json"))
+
+    for hist_session in _discover_historical_subagents_once(
+        search_roots,
+        effective_workspace_roots=effective_workspace_roots,
+        parsers=parsers,
+    ):
+        backend_name = str(hist_session.get("backend") or "")
+        sid = str(hist_session.get("session_id") or "")
+        if not backend_name or not sid or (backend_name, sid) in seen_keys:
+            continue
+        seen_keys.add((backend_name, sid))
+        sessions.append(hist_session)
 
     return sessions

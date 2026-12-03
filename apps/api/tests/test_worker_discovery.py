@@ -1647,3 +1647,264 @@ def test_windows_discovery_skips_claude_subagent_jsonl_duplicates(tmp_path: Path
     sessions = discover_windows_sessions([claude_root])
 
     assert [session["session_id"] for session in sessions] == ["parent-session"]
+
+
+def test_codex_subagent_fields_extract_guardian_review_nickname_and_agent_path() -> None:
+    assert discovery.DISCOVERY_CACHE_VERSION == 6
+
+    role1, parent1, subrole1 = discovery._extract_codex_subagent_fields(
+        {
+            "id": "sub-1",
+            "thread_source": "guardian_review",
+            "parent_thread_id": "parent-thread-1",
+        }
+    )
+    assert (role1, parent1, subrole1) == ("subagent", "parent-thread-1", "guardian_review")
+
+    role2, parent2, subrole2 = discovery._extract_codex_subagent_fields(
+        {
+            "id": "sub-2",
+            "source": {
+                "subagent": {
+                    "thread_spawn": {
+                        "parent_thread_id": "parent-thread-2",
+                        "agent_role": None,
+                        "agent_path": "/root/renderer_port",
+                    }
+                }
+            },
+        }
+    )
+    assert (role2, parent2, subrole2) == ("subagent", "parent-thread-2", "renderer_port")
+
+    role3, parent3, subrole3 = discovery._extract_codex_subagent_fields(
+        {
+            "id": "sub-3",
+            "source": {
+                "subagent": {
+                    "thread_spawn": {
+                        "parent_thread_id": "parent-thread-3",
+                        "agent_role": "",
+                        "agent_nickname": "Tesla",
+                        "agent_path": "/root/renderer_port",
+                    }
+                }
+            },
+        }
+    )
+    assert (role3, parent3, subrole3) == ("subagent", "parent-thread-3", "Tesla (renderer_port)")
+
+
+def test_historical_subagent_one_time_reconciliation_outside_recent_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_path = tmp_path / "runtime" / "discovery-cache.sqlite3"
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_SNAPSHOT_DB", str(cache_path))
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_PUBLICATION_SCOPE", "private|https://example.test|worker-hist")
+    monkeypatch.setenv("AGENTHUB_DISCOVERY_MAX_FILES", "2")
+    discovery.reset_discovery_snapshot_cache()
+    discovery.reset_recent_session_index()
+
+    home = tmp_path / "home"
+    codex_root = home / ".codex" / "sessions"
+    claude_bucket = home / ".claude" / "projects" / "E--Work-AgentHub"
+    codex_root.mkdir(parents=True)
+    claude_bucket.mkdir(parents=True)
+
+    # Old historical subagents with very old mtime (outside top-2 window!)
+    old_codex_sub = codex_root / "2024" / "01" / "01" / "rollout-2024-01-01T00-00-00-hist-codex-sub.jsonl"
+    old_codex_sub.parent.mkdir(parents=True)
+    old_codex_sub.write_text(
+        json.dumps(
+            {
+                "timestamp": "2024-01-01T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "hist-codex-sub",
+                    "cwd": "E:/Work/AgentHub",
+                    "thread_source": "guardian_review",
+                    "parent_thread_id": "hist-codex-parent",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(old_codex_sub, (1_600_000_001, 1_600_000_001))
+
+    old_claude_sub = claude_bucket / "hist-claude-parent" / "subagents" / "agent-hist99.jsonl"
+    old_claude_sub.parent.mkdir(parents=True)
+    old_claude_sub.write_text(
+        json.dumps(
+            {
+                "sessionId": "hist-claude-parent",
+                "isSidechain": True,
+                "agentId": "hist99",
+                "cwd": "E:/Work/AgentHub",
+                "type": "assistant",
+                "message": {"role": "assistant", "content": "Historical audit complete"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(old_claude_sub, (1_600_000_002, 1_600_000_002))
+
+    # Create 3 newer primary codex & claude sessions so top-2 window excludes old subagents
+    for idx in range(3):
+        p_codex = codex_root / f"rollout-2026-12-01T00-00-0{idx}-recent-codex-{idx}.jsonl"
+        p_codex.write_text(
+            json.dumps({"type": "session", "id": f"recent-codex-{idx}", "cwd": "E:/Work/AgentHub"}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(p_codex, (1_750_000_000 + idx, 1_750_000_000 + idx))
+
+        p_claude = claude_bucket / f"recent-claude-{idx}.jsonl"
+        p_claude.write_text(
+            json.dumps(
+                {"sessionId": f"recent-claude-{idx}", "cwd": "E:/Work/AgentHub", "type": "summary", "summary": "Recent"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.utime(p_claude, (1_750_000_100 + idx, 1_750_000_100 + idx))
+
+    monkeypatch.setattr(discovery, "discover_opencode_sessions", lambda _r=None: [])
+    first_batch = discovery.discover_worker_sessions([codex_root, home / ".claude" / "projects"])
+    by_id = {s["session_id"]: s for s in first_batch}
+
+    assert "hist-codex-sub" in by_id
+    assert by_id["hist-codex-sub"]["session_role"] == "subagent"
+    assert by_id["hist-codex-sub"]["parent_session_id"] == "hist-codex-parent"
+    assert by_id["hist-codex-sub"]["subagent_role"] == "guardian_review"
+
+    assert "hist-claude-parent:agent-hist99" in by_id
+    assert by_id["hist-claude-parent:agent-hist99"]["session_role"] == "subagent"
+    assert by_id["hist-claude-parent:agent-hist99"]["parent_session_id"] == "hist-claude-parent"
+
+    discovery.mark_session_publications(first_batch)
+    assert discovery._get_snapshot_cache().get_meta(discovery.HISTORICAL_SUBAGENTS_META_KEY) is not None
+
+    # Second pass does NOT rescan historical subagents once marker is set
+    second_batch = discovery.discover_worker_sessions([codex_root, home / ".claude" / "projects"])
+    assert second_batch == []
+
+
+def test_database_backfill_subagent_sessions_for_claude_buddy_and_codex(tmp_path: Path) -> None:
+    from sqlalchemy import create_engine, text
+    from app.core.database import _backfill_subagent_sessions, init_database
+
+    db_path = tmp_path / "backfill-subagents.db"
+    engine = create_engine(f"sqlite+pysqlite:///{db_path.as_posix()}", future=True)
+    try:
+        init_database(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO spaces (space_id, name, slug, mode, created_at) "
+                    "VALUES ('spc_bf', 'BF', 'bf', 'private', CURRENT_TIMESTAMP)"
+                )
+            )
+            rows = [
+                (
+                    "ses_c1",
+                    "root-claude-1:agent-a123",
+                    "claude",
+                    "/home/u/.claude/projects/repo/agent-a123.jsonl",
+                    "{}",
+                    "{}",
+                ),
+                (
+                    "ses_cb1",
+                    "legacy-cb-agent-id",
+                    "codebuddy",
+                    r"E:\Users\u\.codebuddy\projects\repo\cb-parent-99\subagents\agent-99.jsonl",
+                    "{}",
+                    "{}",
+                ),
+                (
+                    "ses_wb1",
+                    "wb-parent-7:agent-w7",
+                    "workbuddy",
+                    "/Users/u/.workbuddy/projects/repo/wb-parent-7/subagents/agent-w7.jsonl",
+                    "{}",
+                    "{}",
+                ),
+                (
+                    "ses_cx1",
+                    "codex-child-1",
+                    "codex",
+                    "/home/u/.codex/sessions/rollout-1.jsonl",
+                    json.dumps(
+                        {
+                            "source": {
+                                "subagent": {
+                                    "thread_spawn": {
+                                        "parent_thread_id": "codex-parent-1",
+                                        "agent_nickname": "Tesla",
+                                        "agent_path": "/root/renderer_port",
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                    "{}",
+                ),
+                (
+                    "ses_cx_pri",
+                    "codex-primary-1",
+                    "codex",
+                    "/home/u/.codex/sessions/rollout-pri.jsonl",
+                    "{}",
+                    json.dumps({"messages": [{"role": "user", "text": "grep parent_thread_id in code"}]}),
+                ),
+            ]
+            for rid, sid, backend, rt_ref, meta_j, rt_meta_j in rows:
+                conn.execute(
+                    text(
+                        "INSERT INTO agent_sessions ("
+                        "id, space_id, session_id, backend, worker_id, workspace_root, project_name, "
+                        "namespace, mode, runtime_session_ref, status, session_role, "
+                        "execution_status, execution_status_source, execution_status_seq, "
+                        "attention_status, attention_reason, attention_revision, "
+                        "title, display_title, heuristic_title, activity_summary, last_message, last_role, "
+                        "controls_json, runtime_metadata_json, metadata_json, created_at, updated_at"
+                        ") VALUES ("
+                        ":id, 'spc_bf', :sid, :backend, 'w1', 'E:/work', 'Repo', "
+                        "'default', 'direct_reply', :rt_ref, 'ready', 'primary', "
+                        "'idle', 'legacy', 1, 'none', '', 0, "
+                        "'t', 't', 't', '', '', 'assistant', "
+                        "'{}', :rt_meta_j, :meta_j, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                    ),
+                    {
+                        "id": rid,
+                        "sid": sid,
+                        "backend": backend,
+                        "rt_ref": rt_ref,
+                        "meta_j": meta_j,
+                        "rt_meta_j": rt_meta_j,
+                    },
+                )
+            _backfill_subagent_sessions(conn)
+
+        with engine.connect() as conn:
+            fetched = {
+                row["id"]: dict(row)
+                for row in conn.execute(
+                    text("SELECT id, session_role, parent_session_id, subagent_role FROM agent_sessions")
+                ).mappings()
+            }
+        assert fetched["ses_c1"]["session_role"] == "subagent"
+        assert fetched["ses_c1"]["parent_session_id"] == "root-claude-1"
+        assert fetched["ses_cb1"]["session_role"] == "subagent"
+        assert fetched["ses_cb1"]["parent_session_id"] == "cb-parent-99"
+        assert fetched["ses_wb1"]["session_role"] == "subagent"
+        assert fetched["ses_wb1"]["parent_session_id"] == "wb-parent-7"
+        assert fetched["ses_cx1"]["session_role"] == "subagent"
+        assert fetched["ses_cx1"]["parent_session_id"] == "codex-parent-1"
+        assert fetched["ses_cx1"]["subagent_role"] == "Tesla (renderer_port)"
+        # Primary session whose message text merely mentions "parent_thread_id" stays primary!
+        assert fetched["ses_cx_pri"]["session_role"] == "primary"
+        assert fetched["ses_cx_pri"]["parent_session_id"] is None
+    finally:
+        engine.dispose()

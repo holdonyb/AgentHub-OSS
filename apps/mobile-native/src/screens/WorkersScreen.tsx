@@ -1,10 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useState, type ReactNode } from 'react';
 import { FlatList, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { isRemoteDesktopWorkerEligible, type MobileRemoteAssistApi } from '../api';
 import type { MobileApi, NativeProviderSnapshot, NativeWorkerSummary } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
+import { RemoteAssistModal } from './RemoteAssistModal';
 import {
   formatLastActivity,
   workerCapabilityLabels,
@@ -12,7 +14,8 @@ import {
 } from './resourcePresentation';
 
 type WorkersApi = Pick<MobileApi, 'listProviderSnapshots' | 'listWorkers'> &
-  Partial<Pick<MobileApi, 'loginProvider' | 'logoutProvider'>>;
+  Partial<Pick<MobileApi, 'loginProvider' | 'logoutProvider' | 'me'>> &
+  Partial<MobileRemoteAssistApi>;
 
 export function WorkersScreen({
   api,
@@ -31,22 +34,41 @@ export function WorkersScreen({
   const resource = useAsyncResource(loadWorkers, { onError: onRequestError });
   const workers = resource.data ?? [];
   const [selectedWorker, setSelectedWorker] = useState<NativeWorkerSummary | null>(null);
+  const [assistTarget, setAssistTarget] = useState<{
+    worker: NativeWorkerSummary;
+    mode: 'view' | 'unattended';
+  } | null>(null);
 
   if (selectedWorker) {
     return (
-      <WorkerDetailScreen
-        api={api}
-        canManage={canManage}
-        csrfToken={csrfToken}
-        onBack={() => setSelectedWorker(null)}
-        onRequestError={onRequestError}
-        worker={selectedWorker}
-      />
+      <>
+        <WorkerDetailScreen
+          api={api}
+          canManage={canManage}
+          csrfToken={csrfToken}
+          onBack={() => setSelectedWorker(null)}
+          onOpenRemoteAssist={(mode) => setAssistTarget({ worker: selectedWorker, mode })}
+          onRequestError={onRequestError}
+          worker={selectedWorker}
+        />
+        <RemoteAssistModal
+          api={api}
+          canUnattended={canManage}
+          csrfToken={csrfToken}
+          initialMode={assistTarget?.mode ?? 'view'}
+          onClose={() => setAssistTarget(null)}
+          onRequestError={onRequestError}
+          visible={assistTarget !== null}
+          worker={assistTarget?.worker ?? null}
+        />
+      </>
     );
   }
 
   function renderWorker({ item }: { item: NativeWorkerSummary }) {
     const capabilities = workerCapabilityLabels(item.reachable_backends, item.capabilities);
+    const label = item.machine_name || item.worker_id;
+    const remoteDesktopReady = isRemoteDesktopWorkerEligible(item) && item.status !== 'offline';
     return (
       <Pressable
         accessibilityLabel={`查看节点 ${item.machine_name || item.worker_id}`}
@@ -86,6 +108,30 @@ export function WorkersScreen({
           <Text style={styles.heartbeat}>最近心跳 {formatLastActivity(item.last_heartbeat_at)}</Text>
           <Ionicons color={colors.muted} name="chevron-forward" size={18} />
         </View>
+        {remoteDesktopReady ? (
+          <View style={styles.remoteActionRow}>
+            <Pressable
+              accessibilityLabel={`看屏排查 ${label}`}
+              accessibilityRole="button"
+              onPress={() => setAssistTarget({ worker: item, mode: 'view' })}
+              style={({ pressed }) => [styles.remoteViewButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={colors.accent} name="desktop-outline" size={15} />
+              <Text style={styles.remoteViewText}>看屏排查</Text>
+            </Pressable>
+            {canManage ? (
+              <Pressable
+                accessibilityLabel={`应急接管 ${label}`}
+                accessibilityRole="button"
+                onPress={() => setAssistTarget({ worker: item, mode: 'unattended' })}
+                style={({ pressed }) => [styles.remoteTakeoverButton, pressed && styles.pressed]}
+              >
+                <Ionicons color="#ffffff" name="flash-outline" size={15} />
+                <Text style={styles.remoteTakeoverText}>应急接管</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
       </Pressable>
     );
   }
@@ -138,6 +184,16 @@ export function WorkersScreen({
           renderItem={renderWorker}
         />
       )}
+      <RemoteAssistModal
+        api={api}
+        canUnattended={canManage}
+        csrfToken={csrfToken}
+        initialMode={assistTarget?.mode ?? 'view'}
+        onClose={() => setAssistTarget(null)}
+        onRequestError={onRequestError}
+        visible={assistTarget !== null}
+        worker={assistTarget?.worker ?? null}
+      />
     </View>
   );
 }
@@ -148,6 +204,7 @@ function WorkerDetailScreen({
   csrfToken,
   worker,
   onBack,
+  onOpenRemoteAssist,
   onRequestError,
 }: {
   api: WorkersApi;
@@ -155,6 +212,7 @@ function WorkerDetailScreen({
   csrfToken: string;
   worker: NativeWorkerSummary;
   onBack(): void;
+  onOpenRemoteAssist(mode: 'view' | 'unattended'): void;
   onRequestError?(error: unknown): void;
 }) {
   const styles = useStyles();
@@ -212,6 +270,30 @@ function WorkerDetailScreen({
           <Text selectable style={styles.detailIdentifier}>{worker.worker_id}</Text>
           <Text style={styles.detailMetadata}>{worker.os}{worker.worker_version ? ` · ${worker.worker_version}` : ''}</Text>
           <Text style={styles.detailMetadata}>最近心跳 {formatLastActivity(worker.last_heartbeat_at)}</Text>
+          {isRemoteDesktopWorkerEligible(worker) && worker.status !== 'offline' ? (
+            <View style={styles.remoteActionRow}>
+              <Pressable
+                accessibilityLabel={`看屏排查 ${worker.machine_name || worker.worker_id}`}
+                accessibilityRole="button"
+                onPress={() => onOpenRemoteAssist('view')}
+                style={({ pressed }) => [styles.remoteViewButton, pressed && styles.pressed]}
+              >
+                <Ionicons color={colors.accent} name="desktop-outline" size={15} />
+                <Text style={styles.remoteViewText}>看屏排查</Text>
+              </Pressable>
+              {canManage ? (
+                <Pressable
+                  accessibilityLabel={`应急接管 ${worker.machine_name || worker.worker_id}`}
+                  accessibilityRole="button"
+                  onPress={() => onOpenRemoteAssist('unattended')}
+                  style={({ pressed }) => [styles.remoteTakeoverButton, pressed && styles.pressed]}
+                >
+                  <Ionicons color="#ffffff" name="flash-outline" size={15} />
+                  <Text style={styles.remoteTakeoverText}>应急接管</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
         </View>
         <DetailSection title="可用后端">
           <View style={styles.capabilities}>
@@ -381,6 +463,31 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
   providerNotice: { color: colors.success, fontSize: 12, lineHeight: 18 },
   providerAction: { alignItems: 'center', alignSelf: 'flex-start', borderColor: colors.accent, borderRadius: 6, borderWidth: 1, justifyContent: 'center', marginTop: 4, minHeight: 36, paddingHorizontal: 12 },
   providerActionText: { color: colors.accent, fontSize: 12, fontWeight: '600' },
+  remoteActionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
+  remoteViewButton: {
+    alignItems: 'center',
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+    borderRadius: 8,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 5,
+    justifyContent: 'center',
+    minHeight: 36,
+    paddingHorizontal: 12,
+  },
+  remoteViewText: { color: colors.accent, fontSize: 12.5, fontWeight: '700' },
+  remoteTakeoverButton: {
+    alignItems: 'center',
+    backgroundColor: colors.accent,
+    borderRadius: 8,
+    flexDirection: 'row',
+    gap: 5,
+    justifyContent: 'center',
+    minHeight: 36,
+    paddingHorizontal: 12,
+  },
+  remoteTakeoverText: { color: '#ffffff', fontSize: 12.5, fontWeight: '700' },
   disabled: { opacity: 0.45 },
   pressed: { opacity: 0.65 },
 }));

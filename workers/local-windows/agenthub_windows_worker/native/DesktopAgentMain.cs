@@ -32,7 +32,15 @@ namespace AgentHubDesktop
         private static volatile int _exitCode;
         private static volatile int _selectedMonitorIndex;
         private static volatile bool _forceKeyframe = true;
-        private static volatile string _qualityProfile = "sharp_text";
+        private static volatile string _qualityMode = "auto";
+        private static volatile string _effectiveQuality = "sharp";
+        private static volatile bool _fullFrameTiles;
+        private static volatile int _currentStreamWidth = 1920;
+        private static volatile int _currentStreamHeight = 1080;
+        private static readonly Stopwatch _sessionClock = Stopwatch.StartNew();
+        private static readonly long[] _sentSeqRing = new long[64];
+        private static readonly uint[] _sentTsRing = new uint[64];
+        private static long _ackRttMs = -1L;
         private static long _lastSentSeq;
         private static long _lastAckedSeq;
         private static long _lastFrameSentTickMs;
@@ -337,12 +345,68 @@ namespace AgentHubDesktop
             return res == DialogResult.Yes ? 10 : 11;
         }
 
-        private static string NormalizeQualityProfile(string raw)
+        private static string NormalizeQualityMode(string raw)
         {
             string p = (raw ?? "").Trim().ToLowerInvariant();
-            if (p == "smooth" || p == "smooth_motion") return "smooth_motion";
-            if (p == "auto" || p == "balanced") return "auto";
-            return "sharp_text";
+            if (p == "smooth" || p == "smooth_motion") return "smooth";
+            if (p == "sharp" || p == "sharp_text") return "sharp";
+            return "auto";
+        }
+
+        private static string ResolveEffectiveQuality(string mode, string currentEffective, long rttMs)
+        {
+            if (mode == "sharp") return "sharp";
+            if (mode == "smooth") return "smooth";
+            if (rttMs < 0L) return currentEffective == "smooth" ? "smooth" : "sharp";
+            if (rttMs >= 220L) return "smooth";
+            if (rttMs < 120L) return "sharp";
+            return currentEffective == "smooth" ? "smooth" : "sharp";
+        }
+
+        private static void RecordSentFrameTimestamp(uint seq, uint captureTsMs)
+        {
+            int slot = (int)(seq & 63u);
+            Interlocked.Exchange(ref _sentSeqRing[slot], (long)seq);
+            _sentTsRing[slot] = captureTsMs;
+        }
+
+        private static void UpdateAckRtt(long ackSeq, object rawCaptureTs)
+        {
+            uint nowTs = unchecked((uint)_sessionClock.ElapsedMilliseconds);
+            bool hasSample = false;
+            long sampleMs = 0L;
+            if (rawCaptureTs != null)
+            {
+                try
+                {
+                    uint capTs = unchecked((uint)Convert.ToInt64(rawCaptureTs));
+                    sampleMs = (long)unchecked((uint)(nowTs - capTs));
+                    hasSample = true;
+                }
+                catch { }
+            }
+            if (!hasSample && ackSeq > 0)
+            {
+                int slot = (int)(ackSeq & 63L);
+                if (Interlocked.Read(ref _sentSeqRing[slot]) == ackSeq)
+                {
+                    uint sentTs = _sentTsRing[slot];
+                    sampleMs = (long)unchecked((uint)(nowTs - sentTs));
+                    hasSample = true;
+                }
+            }
+            if (!hasSample || sampleMs < 0L || sampleMs > 30000L) return;
+
+            long prev = Interlocked.Read(ref _ackRttMs);
+            long smoothed = prev < 0L ? sampleMs : (long)Math.Round(prev * 0.65 + sampleMs * 0.35);
+            Interlocked.Exchange(ref _ackRttMs, smoothed);
+
+            string nextEff = ResolveEffectiveQuality(_qualityMode, _effectiveQuality, smoothed);
+            if (nextEff != _effectiveQuality)
+            {
+                _effectiveQuality = nextEff;
+                _forceKeyframe = true;
+            }
         }
 
         private static void EnqueueOutbound(BlockingCollection<OutboundMessage> outbox, OutboundMessage msg)
@@ -563,10 +627,11 @@ namespace AgentHubDesktop
             BlockingCollection<OutboundMessage> outbox,
             CancellationTokenSource cts)
         {
-            Stopwatch clock = Stopwatch.StartNew();
             uint frameSeq = 0;
             int activeMonIdx = -1;
+            string activeQualityTier = "sharp";
             Bitmap captureBmp = null;
+            Bitmap scaledBmp = null;
             byte[] prevRaw = null;
             byte[] scratchRaw = null;
             ulong pendingPolishMask = 0UL;
@@ -601,22 +666,59 @@ namespace AgentHubDesktop
 
                         int targetIdx = Math.Max(0, Math.Min(monitors.Count - 1, _selectedMonitorIndex));
                         MonitorDescriptor mon = monitors[targetIdx];
+                        string tier = ResolveEffectiveQuality(_qualityMode, _effectiveQuality, Interlocked.Read(ref _ackRttMs));
+                        _effectiveQuality = tier;
+                        bool isSmooth = tier == "smooth";
+                        bool fullFrameOnly = _fullFrameTiles;
+                        int streamW = isSmooth ? Math.Max(64, (int)Math.Round(mon.Width * 0.65)) : mon.Width;
+                        int streamH = isSmooth ? Math.Max(64, (int)Math.Round(mon.Height * 0.65)) : mon.Height;
+                        _currentStreamWidth = streamW;
+                        _currentStreamHeight = streamH;
+
                         if (targetIdx != activeMonIdx || captureBmp == null || captureBmp.Width != mon.Width || captureBmp.Height != mon.Height)
                         {
                             if (captureBmp != null) captureBmp.Dispose();
                             captureBmp = new Bitmap(mon.Width, mon.Height, PixelFormat.Format32bppRgb);
+                            if (scaledBmp != null) { scaledBmp.Dispose(); scaledBmp = null; }
                             prevRaw = null;
                             scratchRaw = null;
                             pendingPolishMask = 0UL;
                             syntheticRenderedOnce = false;
                             activeMonIdx = targetIdx;
+                            activeQualityTier = tier;
+                            _forceKeyframe = true;
+                        }
+                        else if (tier != activeQualityTier)
+                        {
+                            if (scaledBmp != null) { scaledBmp.Dispose(); scaledBmp = null; }
+                            prevRaw = null;
+                            scratchRaw = null;
+                            pendingPolishMask = 0UL;
+                            activeQualityTier = tier;
                             _forceKeyframe = true;
                         }
 
-                        long nowMs = clock.ElapsedMilliseconds;
+                        if (isSmooth && (scaledBmp == null || scaledBmp.Width != streamW || scaledBmp.Height != streamH))
+                        {
+                            if (scaledBmp != null) scaledBmp.Dispose();
+                            scaledBmp = new Bitmap(streamW, streamH, PixelFormat.Format32bppRgb);
+                            prevRaw = null;
+                            scratchRaw = null;
+                        }
+
+                        long nowMs = _sessionClock.ElapsedMilliseconds;
+                        long lastSentMs = Interlocked.Read(ref _lastFrameSentTickMs);
+                        long minIntervalMs = isSmooth ? 66L : (fullFrameOnly ? 84L : 16L);
+                        if (!_forceKeyframe && lastSentMs > 0 && (nowMs - lastSentMs) < minIntervalMs)
+                        {
+                            int sleepMs = (int)Math.Max(4L, Math.Min(25L, minIntervalMs - (nowMs - lastSentMs)));
+                            Thread.Sleep(sleepMs);
+                            continue;
+                        }
+
                         Interlocked.Exchange(ref _lastSentSeq, frameSeq);
                         long inFlight = (long)frameSeq - Interlocked.Read(ref _lastAckedSeq);
-                        if (inFlight >= 2 && (nowMs - Interlocked.Read(ref _lastFrameSentTickMs)) < 450)
+                        if (inFlight >= 2 && (nowMs - lastSentMs) < 450)
                         {
                             Thread.Sleep(6);
                             continue;
@@ -641,8 +743,10 @@ namespace AgentHubDesktop
                         ci.cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(Win32Native.CURSORINFO));
                         bool hasCursor = !syntheticTestPattern && Win32Native.GetCursorInfo(ref ci);
                         bool cursorVis = syntheticTestPattern || (hasCursor && ((ci.flags & Win32Native.CURSOR_SHOWING) != 0));
-                        int relCursorX = syntheticTestPattern ? (mon.Width / 2) : (hasCursor ? (ci.ptScreenPos.X - mon.Left) : 0);
-                        int relCursorY = syntheticTestPattern ? (mon.Height / 2) : (hasCursor ? (ci.ptScreenPos.Y - mon.Top) : 0);
+                        int physCursorX = syntheticTestPattern ? (mon.Width / 2) : (hasCursor ? (ci.ptScreenPos.X - mon.Left) : 0);
+                        int physCursorY = syntheticTestPattern ? (mon.Height / 2) : (hasCursor ? (ci.ptScreenPos.Y - mon.Top) : 0);
+                        int relCursorX = isSmooth ? (int)Math.Round(physCursorX * (double)streamW / Math.Max(1, mon.Width)) : physCursorX;
+                        int relCursorY = isSmooth ? (int)Math.Round(physCursorY * (double)streamH / Math.Max(1, mon.Height)) : physCursorY;
 
                         byte flags = 0;
                         if (cursorVis) flags |= AhrfWriter.FlagCursorVisible;
@@ -650,67 +754,99 @@ namespace AgentHubDesktop
                         if (uacNeeded) flags |= AhrfWriter.FlagUacElevationNeeded;
                         if (allowInput && !uacNeeded && (!isSecure || allowSecureDesktop)) flags |= AhrfWriter.FlagInputEnabled;
 
-                        string profile = _qualityProfile;
-                        long jpegQ = profile == "sharp_text" ? 88L : (profile == "smooth_motion" ? 76L : 82L);
+                        long jpegQ = isSmooth ? 52L : 82L;
 
                         if (bitBltOk)
                         {
+                            Bitmap activeBmp = captureBmp;
+                            if (isSmooth && scaledBmp != null)
+                            {
+                                using (Graphics gs = Graphics.FromImage(scaledBmp))
+                                {
+                                    gs.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                                    gs.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                                    gs.DrawImage(captureBmp, new Rectangle(0, 0, streamW, streamH), new Rectangle(0, 0, mon.Width, mon.Height), GraphicsUnit.Pixel);
+                                }
+                                activeBmp = scaledBmp;
+                            }
+
+                            uint capTsU32 = unchecked((uint)nowMs);
                             if (_forceKeyframe)
                             {
                                 _forceKeyframe = false;
-                                ComputeDirtyGridMask(captureBmp, ref prevRaw, ref scratchRaw, true);
-                                pendingPolishMask = profile == "smooth_motion" ? 0UL : ulong.MaxValue;
+                                ComputeDirtyGridMask(activeBmp, ref prevRaw, ref scratchRaw, true);
+                                pendingPolishMask = (isSmooth || fullFrameOnly) ? 0UL : ulong.MaxValue;
                                 lastMotionTickMs = nowMs;
 
-                                byte[] fullJpg = EncodeRegion(captureBmp, new Rectangle(0, 0, mon.Width, mon.Height), false, jpegQ);
+                                byte[] fullJpg = EncodeRegion(activeBmp, new Rectangle(0, 0, streamW, streamH), false, jpegQ);
                                 frameSeq++;
+                                RecordSentFrameTimestamp(frameSeq, capTsU32);
                                 Interlocked.Exchange(ref _lastFrameSentTickMs, nowMs);
                                 byte[] pkt = AhrfWriter.Pack(
                                     AhrfWriter.KindKeyframeFull, flags, (byte)targetIdx, frameSeq,
-                                    mon.Width, mon.Height, relCursorX, relCursorY, (uint)nowMs,
-                                    new List<EncodedTile> { new EncodedTile { X = 0, Y = 0, W = (ushort)mon.Width, H = (ushort)mon.Height, Codec = AhrfWriter.CodecJpeg, Data = fullJpg } });
+                                    streamW, streamH, relCursorX, relCursorY, capTsU32,
+                                    new List<EncodedTile> { new EncodedTile { X = 0, Y = 0, W = (ushort)streamW, H = (ushort)streamH, Codec = AhrfWriter.CodecJpeg, Data = fullJpg } });
                                 EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
                                 lastCursorX = relCursorX; lastCursorY = relCursorY; lastCursorVis = cursorVis;
                             }
                             else
                             {
-                                ulong dirtyMask = ComputeDirtyGridMask(captureBmp, ref prevRaw, ref scratchRaw, false);
+                                ulong dirtyMask = ComputeDirtyGridMask(activeBmp, ref prevRaw, ref scratchRaw, false);
                                 if (dirtyMask != 0UL)
                                 {
-                                    List<Rectangle> rects = MergeMaskToRects(dirtyMask, mon.Width, mon.Height);
-                                    List<EncodedTile> tiles = new List<EncodedTile>(rects.Count);
-                                    bool smallSharpUpdate = profile == "sharp_text" && rects.Count <= 2 && (rects[0].Width * rects[0].Height) <= (mon.Width * mon.Height / 8);
-                                    foreach (Rectangle r in rects)
+                                    if (fullFrameOnly)
                                     {
-                                        byte[] encoded = EncodeRegion(captureBmp, r, smallSharpUpdate, jpegQ);
-                                        tiles.Add(new EncodedTile
+                                        pendingPolishMask = 0UL;
+                                        lastMotionTickMs = nowMs;
+                                        byte[] fullJpg = EncodeRegion(activeBmp, new Rectangle(0, 0, streamW, streamH), false, jpegQ);
+                                        frameSeq++;
+                                        RecordSentFrameTimestamp(frameSeq, capTsU32);
+                                        Interlocked.Exchange(ref _lastFrameSentTickMs, nowMs);
+                                        byte[] pkt = AhrfWriter.Pack(
+                                            AhrfWriter.KindKeyframeFull, flags, (byte)targetIdx, frameSeq,
+                                            streamW, streamH, relCursorX, relCursorY, capTsU32,
+                                            new List<EncodedTile> { new EncodedTile { X = 0, Y = 0, W = (ushort)streamW, H = (ushort)streamH, Codec = AhrfWriter.CodecJpeg, Data = fullJpg } });
+                                        EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
+                                        lastCursorX = relCursorX; lastCursorY = relCursorY; lastCursorVis = cursorVis;
+                                    }
+                                    else
+                                    {
+                                        List<Rectangle> rects = MergeMaskToRects(dirtyMask, streamW, streamH);
+                                        List<EncodedTile> tiles = new List<EncodedTile>(rects.Count);
+                                        bool smallSharpUpdate = !isSmooth && rects.Count <= 2 && (rects[0].Width * rects[0].Height) <= (streamW * streamH / 8);
+                                        foreach (Rectangle r in rects)
                                         {
-                                            X = (ushort)r.X, Y = (ushort)r.Y, W = (ushort)r.Width, H = (ushort)r.Height,
-                                            Codec = smallSharpUpdate ? AhrfWriter.CodecPng : AhrfWriter.CodecJpeg,
-                                            Data = encoded
-                                        });
+                                            byte[] encoded = EncodeRegion(activeBmp, r, smallSharpUpdate, jpegQ);
+                                            tiles.Add(new EncodedTile
+                                            {
+                                                X = (ushort)r.X, Y = (ushort)r.Y, W = (ushort)r.Width, H = (ushort)r.Height,
+                                                Codec = smallSharpUpdate ? AhrfWriter.CodecPng : AhrfWriter.CodecJpeg,
+                                                Data = encoded
+                                            });
+                                        }
+                                        if (!smallSharpUpdate && !isSmooth)
+                                        {
+                                            pendingPolishMask |= dirtyMask;
+                                        }
+                                        lastMotionTickMs = nowMs;
+                                        frameSeq++;
+                                        RecordSentFrameTimestamp(frameSeq, capTsU32);
+                                        Interlocked.Exchange(ref _lastFrameSentTickMs, nowMs);
+                                        byte[] pkt = AhrfWriter.Pack(
+                                            AhrfWriter.KindDirtyTiles, flags, (byte)targetIdx, frameSeq,
+                                            streamW, streamH, relCursorX, relCursorY, capTsU32, tiles);
+                                        EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
+                                        lastCursorX = relCursorX; lastCursorY = relCursorY; lastCursorVis = cursorVis;
                                     }
-                                    if (!smallSharpUpdate && profile != "smooth_motion")
-                                    {
-                                        pendingPolishMask |= dirtyMask;
-                                    }
-                                    lastMotionTickMs = nowMs;
-                                    frameSeq++;
-                                    Interlocked.Exchange(ref _lastFrameSentTickMs, nowMs);
-                                    byte[] pkt = AhrfWriter.Pack(
-                                        AhrfWriter.KindDirtyTiles, flags, (byte)targetIdx, frameSeq,
-                                        mon.Width, mon.Height, relCursorX, relCursorY, (uint)nowMs, tiles);
-                                    EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
-                                    lastCursorX = relCursorX; lastCursorY = relCursorY; lastCursorVis = cursorVis;
                                 }
-                                else if (pendingPolishMask != 0UL && (nowMs - lastMotionTickMs) >= 150)
+                                else if (!isSmooth && !fullFrameOnly && pendingPolishMask != 0UL && (nowMs - lastMotionTickMs) >= 150)
                                 {
-                                    List<Rectangle> rects = MergeMaskToRects(pendingPolishMask, mon.Width, mon.Height);
+                                    List<Rectangle> rects = MergeMaskToRects(pendingPolishMask, streamW, streamH);
                                     pendingPolishMask = 0UL;
                                     List<EncodedTile> tiles = new List<EncodedTile>(rects.Count);
                                     foreach (Rectangle r in rects)
                                     {
-                                        byte[] png = EncodeRegion(captureBmp, r, true, 100L);
+                                        byte[] png = EncodeRegion(activeBmp, r, true, 100L);
                                         tiles.Add(new EncodedTile
                                         {
                                             X = (ushort)r.X, Y = (ushort)r.Y, W = (ushort)r.Width, H = (ushort)r.Height,
@@ -718,10 +854,11 @@ namespace AgentHubDesktop
                                         });
                                     }
                                     frameSeq++;
+                                    RecordSentFrameTimestamp(frameSeq, capTsU32);
                                     Interlocked.Exchange(ref _lastFrameSentTickMs, nowMs);
                                     byte[] pkt = AhrfWriter.Pack(
                                         AhrfWriter.KindLosslessPolish, flags, (byte)targetIdx, frameSeq,
-                                        mon.Width, mon.Height, relCursorX, relCursorY, (uint)nowMs, tiles);
+                                        streamW, streamH, relCursorX, relCursorY, capTsU32, tiles);
                                     EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
                                     lastCursorX = relCursorX; lastCursorY = relCursorY; lastCursorVis = cursorVis;
                                 }
@@ -729,7 +866,7 @@ namespace AgentHubDesktop
                                 {
                                     byte[] pkt = AhrfWriter.Pack(
                                         AhrfWriter.KindCursorOnly, flags, (byte)targetIdx, frameSeq,
-                                        mon.Width, mon.Height, relCursorX, relCursorY, (uint)nowMs, null);
+                                        streamW, streamH, relCursorX, relCursorY, capTsU32, null);
                                     EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
                                     lastCursorX = relCursorX; lastCursorY = relCursorY; lastCursorVis = cursorVis;
                                 }
@@ -740,17 +877,18 @@ namespace AgentHubDesktop
                             flags |= AhrfWriter.FlagUacElevationNeeded;
                             byte[] pkt = AhrfWriter.Pack(
                                 AhrfWriter.KindCursorOnly, flags, (byte)targetIdx, frameSeq,
-                                mon.Width, mon.Height, 0, 0, (uint)nowMs, null);
+                                streamW, streamH, 0, 0, unchecked((uint)nowMs), null);
                             EnqueueOutbound(outbox, new OutboundMessage { IsBinary = true, BinaryPayload = pkt });
                             Thread.Sleep(250);
                             continue;
                         }
 
-                        Thread.Sleep(16);
+                        Thread.Sleep(isSmooth ? 20 : 16);
                     }
                 }
                 finally
                 {
+                    if (scaledBmp != null) scaledBmp.Dispose();
                     if (captureBmp != null) captureBmp.Dispose();
                 }
             }
@@ -785,14 +923,17 @@ namespace AgentHubDesktop
 
                         if (type == "mouse_move")
                         {
-                            InputInjector.MoveMouse(mon, GetDouble(evt, "nx", 0.5), GetDouble(evt, "ny", 0.5));
+                            InputInjector.MoveMouse(
+                                mon,
+                                GetNormalizedCoord(evt, "nx", "x", _currentStreamWidth, 0.5),
+                                GetNormalizedCoord(evt, "ny", "y", _currentStreamHeight, 0.5));
                         }
                         else if (type == "mouse_button")
                         {
                             InputInjector.MouseButton(
                                 mon,
-                                GetDouble(evt, "nx", 0.5),
-                                GetDouble(evt, "ny", 0.5),
+                                GetNormalizedCoord(evt, "nx", "x", _currentStreamWidth, 0.5),
+                                GetNormalizedCoord(evt, "ny", "y", _currentStreamHeight, 0.5),
                                 Convert.ToString(evt.ContainsKey("button") ? evt["button"] : "left"),
                                 Convert.ToString(evt.ContainsKey("action") ? evt["action"] : "down"));
                         }
@@ -800,8 +941,8 @@ namespace AgentHubDesktop
                         {
                             InputInjector.MouseWheel(
                                 mon,
-                                GetDouble(evt, "nx", 0.5),
-                                GetDouble(evt, "ny", 0.5),
+                                GetNormalizedCoord(evt, "nx", "x", _currentStreamWidth, 0.5),
+                                GetNormalizedCoord(evt, "ny", "y", _currentStreamHeight, 0.5),
                                 GetInt(evt, "delta_x", 0),
                                 GetInt(evt, "delta_y", 0));
                         }
@@ -858,6 +999,9 @@ namespace AgentHubDesktop
                     using (MemoryStream ms = new MemoryStream())
                     {
                         WebSocketReceiveResult res;
+                        WebSocketMessageType firstMessageType = WebSocketMessageType.Binary;
+                        bool hasFirstFrame = false;
+                        bool oversized = false;
                         do
                         {
                             res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).ConfigureAwait(false);
@@ -867,10 +1011,30 @@ namespace AgentHubDesktop
                                 cts.Cancel();
                                 return;
                             }
+                            if (!hasFirstFrame)
+                            {
+                                firstMessageType = res.MessageType;
+                                hasFirstFrame = true;
+                            }
                             ms.Write(buf, 0, res.Count);
                         } while (!res.EndOfMessage && ms.Length < 262144);
 
-                        if (res.MessageType != WebSocketMessageType.Text) continue;
+                        if (ms.Length >= 262144 && !res.EndOfMessage)
+                        {
+                            oversized = true;
+                            while (!res.EndOfMessage && ws.State == WebSocketState.Open && !cts.IsCancellationRequested)
+                            {
+                                res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).ConfigureAwait(false);
+                                if (res.MessageType == WebSocketMessageType.Close)
+                                {
+                                    _stopping = true;
+                                    cts.Cancel();
+                                    return;
+                                }
+                            }
+                        }
+
+                        if (oversized || ms.Length > 262144 || firstMessageType != WebSocketMessageType.Text) continue;
                         string text = Encoding.UTF8.GetString(ms.ToArray());
                         Dictionary<string, object> evt;
                         try { evt = json.Deserialize<Dictionary<string, object>>(text); }
@@ -883,6 +1047,8 @@ namespace AgentHubDesktop
                             long seq = Convert.ToInt64(evt["frame_seq"]);
                             long prev = Interlocked.Read(ref _lastAckedSeq);
                             if (seq > prev) Interlocked.Exchange(ref _lastAckedSeq, seq);
+                            object rawCapTs = evt.ContainsKey("capture_ts_ms") ? evt["capture_ts_ms"] : null;
+                            UpdateAckRtt(seq, rawCapTs);
                             continue;
                         }
                         if (type == "ping")
@@ -905,14 +1071,37 @@ namespace AgentHubDesktop
                             _forceKeyframe = true;
                             continue;
                         }
-                        if (type == "set_quality" || type == "set_profile")
+                        if (type == "quality_mode" || type == "set_quality" || type == "set_profile")
                         {
-                            string rawProfile = evt.ContainsKey("profile")
-                                ? Convert.ToString(evt["profile"])
-                                : (evt.ContainsKey("quality")
-                                    ? Convert.ToString(evt["quality"])
-                                    : (evt.ContainsKey("mode") ? Convert.ToString(evt["mode"]) : "sharp_text"));
-                            _qualityProfile = NormalizeQualityProfile(rawProfile);
+                            string rawMode = type == "quality_mode"
+                                ? (evt.ContainsKey("mode") ? Convert.ToString(evt["mode"]) : "auto")
+                                : (evt.ContainsKey("profile")
+                                    ? Convert.ToString(evt["profile"])
+                                    : (evt.ContainsKey("quality")
+                                        ? Convert.ToString(evt["quality"])
+                                        : (evt.ContainsKey("mode") ? Convert.ToString(evt["mode"]) : "auto")));
+                            string norm = NormalizeQualityMode(rawMode);
+                            _qualityMode = norm;
+                            string nextEff = ResolveEffectiveQuality(norm, _effectiveQuality, Interlocked.Read(ref _ackRttMs));
+                            if (nextEff != _effectiveQuality)
+                            {
+                                _effectiveQuality = nextEff;
+                                _forceKeyframe = true;
+                            }
+                            continue;
+                        }
+                        if (type == "client_profile")
+                        {
+                            if (evt.ContainsKey("full_frame_tiles") && evt["full_frame_tiles"] != null)
+                            {
+                                bool nextFull = false;
+                                try { nextFull = Convert.ToBoolean(evt["full_frame_tiles"]); } catch { }
+                                if (nextFull != _fullFrameTiles)
+                                {
+                                    _fullFrameTiles = nextFull;
+                                    _forceKeyframe = true;
+                                }
+                            }
                             continue;
                         }
 
@@ -940,6 +1129,21 @@ namespace AgentHubDesktop
         {
             if (!d.ContainsKey(k) || d[k] == null) return defVal;
             try { return Convert.ToDouble(d[k]); } catch { return defVal; }
+        }
+
+        private static double GetNormalizedCoord(Dictionary<string, object> d, string normKey, string pixelKey, int streamSpan, double defVal)
+        {
+            if (d.ContainsKey(normKey) && d[normKey] != null)
+            {
+                return Math.Max(0.0, Math.Min(1.0, GetDouble(d, normKey, defVal)));
+            }
+            if (d.ContainsKey(pixelKey) && d[pixelKey] != null)
+            {
+                double px = GetDouble(d, pixelKey, 0.0);
+                double denom = Math.Max(1.0, (double)(streamSpan - 1));
+                return Math.Max(0.0, Math.Min(1.0, px / denom));
+            }
+            return defVal;
         }
 
         private static int GetInt(Dictionary<string, object> d, string k, int defVal)

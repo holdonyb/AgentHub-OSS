@@ -20,7 +20,24 @@ export interface AgentPoolPanelProps {
   onOpenEnvironments?: () => void;
 }
 const roles: OrchestrationAgentRole[] = ['planner', 'implementer', 'verifier', 'reviewer'];
-const providers: OrchestrationAgentProvider[] = [...CANONICAL_BACKEND_ORDER];
+const FEATURED_AGENT_POOL_PROVIDERS = [
+  'codex',
+  'claude',
+  'agy',
+  'grok',
+  'gemini',
+  'dsh',
+  'qwen',
+  'workbuddy',
+  'codebuddy',
+] as const;
+export const AGENT_POOL_PROVIDERS: OrchestrationAgentProvider[] = [
+  ...new Set<OrchestrationAgentProvider>([
+    ...FEATURED_AGENT_POOL_PROVIDERS,
+    ...CANONICAL_BACKEND_ORDER,
+  ]),
+];
+const providers: OrchestrationAgentProvider[] = AGENT_POOL_PROVIDERS;
 const CUSTOM_PROVIDER_VALUE = '__custom__';
 const statuses: AgentProfileStatus[] = ['ready', 'paused', 'offline', 'disabled'];
 type Translate = (cn: string, en: string, tw: string) => string;

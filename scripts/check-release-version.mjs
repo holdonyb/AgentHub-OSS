@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findVersionMismatches, versionFromReleaseTag } from './release-version.mjs';
+import { verifyUpdatesHtml } from './sync-updates-page.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -62,6 +63,12 @@ const entries = [
 const mismatches = findVersionMismatches(expectedVersion, entries);
 if (mismatches.length > 0) {
   throw new Error(`Release versions are not aligned:\n${mismatches.map((item) => `- ${item}`).join('\n')}`);
+}
+
+const updatesHtml = await readText('apps/web/public/updates/index.html');
+const updatesErrors = verifyUpdatesHtml(updatesHtml, expectedVersion);
+if (updatesErrors.length > 0) {
+  throw new Error(`Updates page is not aligned:\n${updatesErrors.map((item) => `- ${item}`).join('\n')}`);
 }
 
 const releaseTag = process.env.AGENTHUB_RELEASE_TAG?.trim();
