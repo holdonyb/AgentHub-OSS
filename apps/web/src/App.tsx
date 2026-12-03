@@ -8077,6 +8077,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             <Bell size={17} />
             {unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount}</span>}
           </button>
+          {user?.id && activeSpace && canOperate(user) ? (
+            <button
+              className="icon-button"
+              type="button"
+              disabled={workOsBusy}
+              onClick={() => openRemoteAssist({ workerId: selectedWorker && !isInferenceOnlyWorker(selectedWorker) ? selectedWorker.worker_id : undefined })}
+            >
+              <Monitor size={17} />{pickLocale(locale, '远端桌面', 'Remote Desktop', '遠端桌面')}
+            </button>
+          ) : null}
           <button className="icon-button" type="button" disabled={workOsBusy || !user} onClick={() => setOpenAgentModalOpen(true)}>
             <Plug size={17} />{pickLocale(locale, '开放 Agent 接入', 'Open Agents', '開放 Agent 接入')}
           </button>
