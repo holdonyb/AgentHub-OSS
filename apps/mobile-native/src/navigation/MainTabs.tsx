@@ -6,7 +6,6 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Linking,
   Modal,
   Pressable,
   ScrollView,
@@ -31,7 +30,8 @@ import { WorkersScreen } from '../screens/WorkersScreen';
 import { TeamScreen } from '../screens/TeamScreen';
 import { palette, createThemedStyles, useThemeColors } from '../ui/theme';
 import { applyThemePreference, readThemePreference, saveThemePreference, type NativeThemeMode } from '../ui/themePreference';
-import { presentReleaseStatus } from './releasePresentation';
+import { isSafeExternalUrl, openSafeExternalUrl, resolveClientDownloadUrl } from './openSafeExternalUrl';
+import { compareVersions, presentReleaseStatus } from './releasePresentation';
 import { parseQuickReplies, quickRepliesText, workerDefaultsText } from './settingsPresentation';
 import { nativeTabs, type NativeTabKey } from './tabDefinitions';
 
@@ -55,6 +55,9 @@ export function ProfileScreen({
   onOpenSession,
   onOpenTask,
   onOpenTeam,
+  release: controlledRelease,
+  releaseBusy: controlledReleaseBusy,
+  onCheckRelease,
 }: {
   api: Pick<
     MobileApi,
@@ -63,6 +66,9 @@ export function ProfileScreen({
   csrfToken: string;
   user: NativeUser;
   onOpenTeam?(): void;
+  release?: NativeReleaseMetadata | null;
+  releaseBusy?: boolean;
+  onCheckRelease?(): Promise<NativeReleaseMetadata | null | void>;
   serverUrl: string;
   busy: boolean;
   error: string | null;
@@ -87,9 +93,15 @@ export function ProfileScreen({
   const [notifications, setNotifications] = useState<NativeNotificationRecord[]>([]);
   const [inboxBusy, setInboxBusy] = useState(false);
   const [inboxError, setInboxError] = useState<string | null>(null);
-  const [release, setRelease] = useState<NativeReleaseMetadata | null>(null);
-  const [releaseBusy, setReleaseBusy] = useState(false);
+  const [localRelease, setLocalRelease] = useState<NativeReleaseMetadata | null>(null);
+  const [localReleaseBusy, setLocalReleaseBusy] = useState(false);
+  const isControlledRelease = controlledRelease !== undefined || Boolean(onCheckRelease);
+  const release = controlledRelease !== undefined ? controlledRelease : localRelease;
+  const releaseBusy = controlledReleaseBusy ?? localReleaseBusy;
   const currentVersion = Constants.expoConfig?.version ?? '未知';
+  const directDownloadUrl = (release?.downloadUrl && isSafeExternalUrl(release.downloadUrl))
+    ? release.downloadUrl
+    : resolveClientDownloadUrl(serverUrl);
   const releaseStatus = release
     ? presentReleaseStatus(currentVersion, release.version, release.source)
     : { action: 'check' as const, detail: '尚未检查更新', latestLabel: '等待检查' };
@@ -116,19 +128,20 @@ export function ProfileScreen({
   }, [loadSettings]);
 
   useEffect(() => {
+    if (isControlledRelease) return;
     let active = true;
-    setReleaseBusy(true);
+    setLocalReleaseBusy(true);
     void api.getLatestRelease()
       .then((latest) => {
-        if (active) setRelease(latest);
+        if (active) setLocalRelease(latest);
       })
       .finally(() => {
-        if (active) setReleaseBusy(false);
+        if (active) setLocalReleaseBusy(false);
       });
     return () => {
       active = false;
     };
-  }, [api]);
+  }, [api, isControlledRelease]);
 
   async function loadInbox() {
     setInboxBusy(true);
@@ -224,15 +237,19 @@ export function ProfileScreen({
       ];
 
   async function handleReleaseAction() {
-    setReleaseBusy(true);
+    if (release && releaseStatus.action === 'download' && directDownloadUrl) {
+      await openSafeExternalUrl(directDownloadUrl);
+      return;
+    }
+    if (onCheckRelease) {
+      await onCheckRelease();
+      return;
+    }
+    setLocalReleaseBusy(true);
     try {
-      if (release && releaseStatus.action === 'download') {
-        await Linking.openURL(release.downloadUrl);
-        return;
-      }
-      setRelease(await api.getLatestRelease());
+      setLocalRelease(await api.getLatestRelease());
     } finally {
-      setReleaseBusy(false);
+      setLocalReleaseBusy(false);
     }
   }
 
@@ -402,6 +419,17 @@ export function ProfileScreen({
             </Pressable>
           </View>
           <Text style={styles.settingHint}>{releaseStatus.detail}</Text>
+          {directDownloadUrl ? (
+            <Pressable
+              accessibilityLabel="下载最新客户端"
+              accessibilityRole="button"
+              onPress={() => void openSafeExternalUrl(directDownloadUrl)}
+              style={({ pressed }) => [styles.inlineAction, pressed && styles.buttonPressed]}
+            >
+              <Ionicons color={colors.accent} name="download-outline" size={16} />
+              <Text style={styles.inlineActionText}>下载最新客户端</Text>
+            </Pressable>
+          ) : null}
         </View>
         {error ? <Text style={styles.error}>{error}</Text> : null}
         <View style={styles.accountActions}>
@@ -486,9 +514,49 @@ export function MainTabs({
   onLogout,
   onChangeServer,
 }: MainTabsProps) {
+  const styles = useStyles();
   const colors = useThemeColors();
   const insets = useSafeAreaInsets();
   const bottomPadding = Math.max(insets.bottom, 8);
+  const currentVersion = Constants.expoConfig?.version ?? '1.4.1';
+  const [release, setRelease] = useState<NativeReleaseMetadata | null>(null);
+  const [releaseBusy, setReleaseBusy] = useState(false);
+  const [dismissedReleaseVersion, setDismissedReleaseVersion] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const checkRelease = useCallback(async () => {
+    setReleaseBusy(true);
+    try {
+      const latest = await api.getLatestRelease();
+      if (mountedRef.current) setRelease(latest);
+      return latest;
+    } catch {
+      return null;
+    } finally {
+      if (mountedRef.current) setReleaseBusy(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void checkRelease();
+  }, [checkRelease]);
+
+  const bannerDownloadUrl = (release?.downloadUrl && isSafeExternalUrl(release.downloadUrl))
+    ? release.downloadUrl
+    : resolveClientDownloadUrl(serverUrl);
+  const showUpdateBanner = Boolean(
+    release?.version
+      && (compareVersions(release.version, currentVersion) ?? 0) > 0
+      && dismissedReleaseVersion !== release.version
+      && bannerDownloadUrl,
+  );
   const colorScheme = useColorScheme();
   const dark = colorScheme === 'dark';
   const navigationTheme = useMemo(
@@ -561,6 +629,29 @@ export function MainTabs({
   );
   return (
     <NavigationContainer ref={navigationRef} theme={navigationTheme}>
+      {showUpdateBanner && release?.version ? (
+        <View style={[styles.topUpdateBanner, { paddingTop: Math.max(insets.top, 8) }]}>
+          <Text numberOfLines={1} style={styles.topUpdateText}>{`发现新版本 ${release.version}`}</Text>
+          <View style={styles.topUpdateActions}>
+            <Pressable
+              accessibilityLabel="下载最新客户端"
+              accessibilityRole="button"
+              onPress={() => void openSafeExternalUrl(bannerDownloadUrl)}
+              style={({ pressed }) => [styles.topUpdateButton, pressed && styles.buttonPressed]}
+            >
+              <Text style={styles.topUpdateButtonText}>下载最新客户端</Text>
+            </Pressable>
+            <Pressable
+              accessibilityLabel="关闭更新提示"
+              accessibilityRole="button"
+              onPress={() => setDismissedReleaseVersion(release.version)}
+              style={({ pressed }) => [styles.topUpdateDismiss, pressed && styles.buttonPressed]}
+            >
+              <Text style={styles.topUpdateDismissText}>×</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
       <Tab.Navigator
         screenOptions={({ route }) => {
           const definition = nativeTabs.find((tab) => tab.key === route.name)!;
@@ -644,6 +735,7 @@ export function MainTabs({
                     csrfToken={csrfToken}
                     error={error}
                     onChangeServer={onChangeServer}
+                    onCheckRelease={checkRelease}
                     notificationEnabled={notificationGuard.enabled}
                     notificationPendingCount={notificationGuard.pendingCount}
                     notificationSyncing={notificationGuard.syncing}
@@ -653,6 +745,8 @@ export function MainTabs({
                     onOpenTask={openNotificationTask}
                     onOpenTeam={() => setTeamOpen(true)}
                     onRefreshNotifications={notificationGuard.refresh}
+                    release={release}
+                    releaseBusy={releaseBusy}
                     serverUrl={serverUrl}
                     user={user}
                   />
@@ -810,6 +904,35 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
   notificationStatus: { color: colors.accent, fontSize: 11, fontWeight: '700' },
   notificationStatusRead: { color: colors.muted },
   notificationBody: { color: colors.muted, fontSize: 12, lineHeight: 18 },
+  topUpdateBanner: {
+    alignItems: 'center',
+    backgroundColor: colors.accentSoft,
+    borderBottomColor: colors.accent,
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    gap: 10,
+    justifyContent: 'space-between',
+    paddingBottom: 8,
+    paddingHorizontal: 16,
+  },
+  topUpdateText: { color: colors.text, flex: 1, fontSize: 13, fontWeight: '600' },
+  topUpdateActions: { alignItems: 'center', flexDirection: 'row', gap: 8 },
+  topUpdateButton: {
+    alignItems: 'center',
+    backgroundColor: colors.accent,
+    borderRadius: 8,
+    justifyContent: 'center',
+    minHeight: 32,
+    paddingHorizontal: 10,
+  },
+  topUpdateButtonText: { color: colors.onAccent, fontSize: 12, fontWeight: '700' },
+  topUpdateDismiss: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 32,
+    minWidth: 32,
+  },
+  topUpdateDismissText: { color: colors.muted, fontSize: 18, fontWeight: '700', lineHeight: 20 },
   dismissButton: { alignItems: 'center', justifyContent: 'center', minHeight: 36, paddingHorizontal: 3 },
   dismissButtonText: { color: colors.muted, fontSize: 12, fontWeight: '700' },
   buttonPressed: { opacity: 0.65 },

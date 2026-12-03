@@ -447,9 +447,16 @@ export interface NativeReleaseMetadata {
 }
 
 export const NATIVE_ANDROID_APK_PATH = '/downloads/agenthub-native-android-release.apk';
+export const SERVER_RELEASE_MANIFEST_PATH = '/downloads/desktop/desktop-updates-manifest.json';
 export const AGENTHUB_LATEST_RELEASE_URL = 'https://github.com/holdonyb/AgentHub-OSS/releases/latest';
 const AGENTHUB_GITHUB_LATEST_RELEASE_API =
   'https://api.github.com/repos/holdonyb/AgentHub-OSS/releases/latest';
+
+interface ServerReleaseManifestPayload {
+  version?: unknown;
+  tag?: unknown;
+  published_at?: unknown;
+}
 
 interface GitHubReleaseAsset {
   name?: unknown;
@@ -477,12 +484,55 @@ function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
+function extractHttpServerOrigin(url: string | undefined): string | null {
+  if (!url || !/^https?:\/\//i.test(url.trim())) return null;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeReleaseTag(rawVersion: string | null): string | null {
+  if (!rawVersion) return null;
+  const trimmed = rawVersion.trim();
+  if (!/^v?\d+\.\d+\.\d+/i.test(trimmed)) return null;
+  return /^v/i.test(trimmed) ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
 export async function getLatestReleaseMetadata(
   fetcher?: FetchLike,
   serverDownloadUrl?: string,
 ): Promise<NativeReleaseMetadata> {
   const request: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
   const fallbackDownloadUrl = serverDownloadUrl ?? NATIVE_ANDROID_APK_PATH;
+  const serverOrigin = extractHttpServerOrigin(serverDownloadUrl);
+  if (serverOrigin) {
+    try {
+      const manifestResponse = await request(`${serverOrigin}${SERVER_RELEASE_MANIFEST_PATH}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (manifestResponse.ok) {
+        const payload = await manifestResponse.json() as ServerReleaseManifestPayload;
+        const normalizedVer = normalizeReleaseTag(
+          asNonEmptyString(payload.tag) ?? asNonEmptyString(payload.version),
+        );
+        if (normalizedVer) {
+          return {
+            version: normalizedVer,
+            publishedAt: asNonEmptyString(payload.published_at),
+            releaseUrl: `${serverOrigin}/updates/`,
+            downloadUrl: fallbackDownloadUrl,
+            source: 'server',
+          };
+        }
+      }
+    } catch {
+      // Fall through to GitHub release API when server manifest is unavailable.
+    }
+  }
   try {
     const response = await request(AGENTHUB_GITHUB_LATEST_RELEASE_API, {
       headers: { Accept: 'application/vnd.github+json' },
@@ -490,6 +540,7 @@ export async function getLatestReleaseMetadata(
     if (!response.ok) return releaseFallback(fallbackDownloadUrl);
     const payload = await response.json() as GitHubReleasePayload;
     const assets = Array.isArray(payload.assets) ? payload.assets as GitHubReleaseAsset[] : [];
+    void assets;
     return {
       version: asNonEmptyString(payload.tag_name),
       publishedAt: asNonEmptyString(payload.published_at),

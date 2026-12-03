@@ -1,5 +1,10 @@
 import type { FetchLike } from '@agenthub/client-core';
-import { createMobileApi, resolveAbsoluteServerUrl } from './mobileApi';
+import {
+  createMobileApi,
+  getLatestReleaseMetadata,
+  resolveAbsoluteServerUrl,
+  SERVER_RELEASE_MANIFEST_PATH,
+} from './mobileApi';
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return {
@@ -542,6 +547,7 @@ describe('mobile API', () => {
       )
       .mockResolvedValueOnce(jsonResponse({ preferences: { theme_mode: 'dark' } }))
       .mockResolvedValueOnce(jsonResponse({ items: [{ worker_id: 'worker-1', backend: 'codex', status: 'ready' }] }))
+      .mockResolvedValueOnce(jsonResponse({}, 404))
       .mockResolvedValueOnce(
         jsonResponse({
           tag_name: 'v1.2.0',
@@ -611,6 +617,11 @@ describe('mobile API', () => {
     expect(fetcher).toHaveBeenNthCalledWith(8, 'https://agenthub.example.com/api/providers', { credentials: 'include' });
     expect(fetcher).toHaveBeenNthCalledWith(
       9,
+      `https://agenthub.example.com${SERVER_RELEASE_MANIFEST_PATH}`,
+      expect.objectContaining({ headers: expect.objectContaining({ Accept: 'application/json' }) }),
+    );
+    expect(fetcher).toHaveBeenNthCalledWith(
+      10,
       'https://api.github.com/repos/holdonyb/AgentHub-OSS/releases/latest',
       expect.objectContaining({ headers: expect.objectContaining({ Accept: 'application/vnd.github+json' }) }),
     );
@@ -638,7 +649,7 @@ describe('mobile API', () => {
     );
   });
 
-  it('uses the stable native APK link when GitHub release metadata cannot be read', async () => {
+  it('uses the stable native APK link when both server manifest and GitHub release metadata fail', async () => {
     const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>(async () => jsonResponse({}, 503));
     const api = createMobileApi('https://agenthub.example.com', fetcher);
 
@@ -649,6 +660,81 @@ describe('mobile API', () => {
       downloadUrl: 'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
       source: 'server',
     });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      `https://agenthub.example.com${SERVER_RELEASE_MANIFEST_PATH}`,
+      expect.objectContaining({ headers: expect.objectContaining({ Accept: 'application/json' }) }),
+    );
+    expect(fetcher).toHaveBeenNthCalledWith(
+      2,
+      'https://api.github.com/repos/holdonyb/AgentHub-OSS/releases/latest',
+      expect.objectContaining({ headers: expect.objectContaining({ Accept: 'application/vnd.github+json' }) }),
+    );
+  });
+
+  it('resolves the release version from the zero-auth domestic server manifest without hitting GitHub', async () => {
+    const fetcher = jest
+      .fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          version: '1.4.1',
+          published_at: '2026-12-03T05:00:00Z',
+        }),
+      );
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+
+    await expect(api.getLatestRelease()).resolves.toEqual({
+      version: 'v1.4.1',
+      publishedAt: '2026-12-03T05:00:00Z',
+      releaseUrl: 'https://agenthub.example.com/updates/',
+      downloadUrl: 'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
+      source: 'server',
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledWith(
+      `https://agenthub.example.com${SERVER_RELEASE_MANIFEST_PATH}`,
+      expect.objectContaining({ headers: expect.objectContaining({ Accept: 'application/json' }) }),
+    );
+  });
+
+  it('falls back cleanly to GitHub release API when the server manifest returns 404 or relative URL is passed', async () => {
+    const fetcher = jest
+      .fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({}, 404))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          tag_name: 'v1.4.1',
+          html_url: 'https://github.com/holdonyb/AgentHub-OSS/releases/tag/v1.4.1',
+          published_at: '2026-12-03T05:00:00Z',
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          tag_name: 'v1.4.1',
+          html_url: 'https://github.com/holdonyb/AgentHub-OSS/releases/tag/v1.4.1',
+          published_at: '2026-12-03T05:00:00Z',
+        }),
+      );
+
+    await expect(
+      getLatestReleaseMetadata(fetcher, 'https://agenthub.example.com/downloads/agenthub-native-android-release.apk'),
+    ).resolves.toEqual({
+      version: 'v1.4.1',
+      publishedAt: '2026-12-03T05:00:00Z',
+      releaseUrl: 'https://github.com/holdonyb/AgentHub-OSS/releases/tag/v1.4.1',
+      downloadUrl: 'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
+      source: 'github',
+    });
+
+    await expect(getLatestReleaseMetadata(fetcher)).resolves.toEqual({
+      version: 'v1.4.1',
+      publishedAt: '2026-12-03T05:00:00Z',
+      releaseUrl: 'https://github.com/holdonyb/AgentHub-OSS/releases/tag/v1.4.1',
+      downloadUrl: '/downloads/agenthub-native-android-release.apk',
+      source: 'github',
+    });
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
   it('loads a session thread and its pending interactions through encoded paths', async () => {

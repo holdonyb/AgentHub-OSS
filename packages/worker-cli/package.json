@@ -1,6 +1,6 @@
 {
   "name": "agenthub-worker",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "AgentHub worker installer and diagnostics CLI",
   "type": "module",
   "license": "MIT",

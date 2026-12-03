@@ -1827,6 +1827,47 @@ function apkDownloadUrl(channel: AndroidDownloadChannelKey) {
   return new URL(path, window.location.origin).toString();
 }
 
+function isSafeExternalDownloadUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function parseClientSemverParts(raw: string | null | undefined): [number, number, number] | null {
+  if (!raw) return null;
+  const match = raw.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/i);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), match[3] !== undefined ? Number(match[3]) : 0];
+}
+
+function isNewerClientSemver(
+  latestVersion: string | null | undefined,
+  installedVersion: string | null | undefined,
+): boolean {
+  const latest = parseClientSemverParts(latestVersion);
+  const installed = parseClientSemverParts(installedVersion);
+  if (!latest || !installed) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (latest[index]! !== installed[index]!) return latest[index]! > installed[index]!;
+  }
+  return false;
+}
+
+function normalizeClientVersionNumber(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const match = raw.trim().match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i);
+  return match?.[1] ?? null;
+}
+
 function apkSizeFromHeaders(headers: Headers) {
   const contentRange = headers.get('content-range');
   const rangeSize = contentRange?.match(/\/(\d+)$/)?.[1];
@@ -5135,6 +5176,73 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
   }, [voiceInteractionMode]);
 
+  const [loginLatestVersion, setLoginLatestVersion] = useState<string | null>(null);
+  const [loginCheckingUpdate, setLoginCheckingUpdate] = useState(false);
+
+  const checkLoginClientManifest = useCallback(async () => {
+    if (typeof globalThis.fetch !== 'function') return null;
+    setLoginCheckingUpdate(true);
+    try {
+      const response = await fetch('/downloads/desktop/desktop-updates-manifest.json', {
+        cache: 'no-store',
+      });
+      if (!response || !response.ok) return null;
+      const payload = (await response.json()) as { version?: unknown; tag?: unknown };
+      const parsed = normalizeClientVersionNumber(
+        typeof payload?.version === 'string' && payload.version.trim()
+          ? payload.version
+          : typeof payload?.tag === 'string'
+            ? payload.tag
+            : null,
+      );
+      if (parsed) {
+        setLoginLatestVersion(parsed);
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      setLoginCheckingUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (loadState !== 'login') return undefined;
+    if (localSignOutReason() === 'failed' || Boolean(getStoredSpaceId())) return undefined;
+    if (typeof globalThis.fetch !== 'function') return undefined;
+    let cancelled = false;
+    setLoginCheckingUpdate(true);
+    void Promise.resolve(
+      fetch('/downloads/desktop/desktop-updates-manifest.json', { cache: 'no-store' }),
+    )
+      .then(async (response) => {
+        if (cancelled || !response || !response.ok) return;
+        const payload = (await response.json()) as { version?: unknown; tag?: unknown };
+        const parsed = normalizeClientVersionNumber(
+          typeof payload?.version === 'string' && payload.version.trim()
+            ? payload.version
+            : typeof payload?.tag === 'string'
+              ? payload.tag
+              : null,
+        );
+        if (!cancelled && parsed) {
+          setLoginLatestVersion(parsed);
+        }
+      })
+      .catch(() => {
+        // Ignore offline or unmocked manifest errors cleanly on the login screen.
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoginCheckingUpdate(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadState]);
+
   useEffect(() => {
     let active = true;
     const signedOut = localSignOutReason();
@@ -5979,11 +6087,15 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       return;
     }
     if (result.startsWith('failed:')) {
-      window.open(url, '_blank', 'noopener,noreferrer');
+      if (isSafeExternalDownloadUrl(url)) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
       setNotice(`系统下载启动失败，已打开 APK 下载地址：${result.replace(/^failed:/, '')}`);
       return;
     }
-    window.open(url, '_blank', 'noopener,noreferrer');
+    if (isSafeExternalDownloadUrl(url)) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
     setNotice('已打开 APK 下载地址');
   }
 
@@ -7742,15 +7854,39 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   if (loadState === 'login') {
+    const isCapacitorAndroid = Boolean(window.AgentHubAndroid);
+    const installedAndroidVersion = isCapacitorAndroid ? nativeAppVersion() : null;
+    const hasAndroidUpdate = Boolean(
+      isCapacitorAndroid
+        && loginLatestVersion
+        && installedAndroidVersion?.name
+        && isNewerClientSemver(loginLatestVersion, installedAndroidVersion.name),
+    );
     return (
       <main className="login-shell">
-        <section className="login-intro"><div className="login-wordmark"><AgentHubBrandMark size={32} />AgentHub</div><span className="login-eyebrow">YOUR AGENTS. YOUR WORKSPACE.</span><h1>{pickLocale(locale, '让每一份工作，\n都有清晰的进展。', 'A clear view of\nevery agent at work.')}</h1><p>{pickLocale(locale, '连接你的机器，与 Agent 协作。会话、任务和交付物，在一个工作区里井然有序。', 'Connect your machines and work with your agents. Sessions, tasks and deliverables, together in one workspace.')}</p><div className="login-providers"><span>Codex</span><span>Claude</span><span>Kimi</span><span>OpenCode</span></div></section>
+        <section className="login-intro"><div className="login-wordmark"><AgentHubBrandMark size={32} />AgentHub</div><span className="login-eyebrow">YOUR AGENTS. YOUR WORKSPACE.</span><h1>{pickLocale(locale, '让每一份工作，\n都有清晰的进展。', 'A clear view of\nevery agent at work.')}</h1><p>{pickLocale(locale, '连接你的机器，与 Agent 协作。会话、任务和交付物，在一个工作区里井然有序。', 'Connect your machines and work with your agents. Sessions, tasks and deliverables, together in one workspace.')}</p><div className="login-providers"><span>Codex</span><span>Claude</span><span>Antigravity</span><span>Grok</span><span>DeepSeek</span><span>Gemini</span><span>AOAP</span></div></section>
         <form className="login-panel" onSubmit={handleLogin}>
           <div className="brand-row">
             <AgentHubBrandMark size={24} />
             <span>AgentHub</span>
           </div>
           <div className="login-welcome"><h2>{pickLocale(locale, '欢迎回来', 'Welcome back')}</h2><p>{pickLocale(locale, '登录并继续你的工作', 'Sign in to continue your work')}</p></div>
+          {hasAndroidUpdate && loginLatestVersion ? (
+            <div className="login-update-banner" role="region" aria-label={pickLocale(locale, '客户端更新提示', 'Client update available')}>
+              <div className="login-update-banner-copy">
+                <strong>{pickLocale(locale, `发现新版本 v${loginLatestVersion}`, `New version v${loginLatestVersion}`)}</strong>
+                <span>{pickLocale(locale, '无需登录即可直接下载覆盖安装', 'Download and install directly without signing in')}</span>
+              </div>
+              <button
+                type="button"
+                className="login-update-banner-btn"
+                onClick={() => handleDownloadApk('webview')}
+              >
+                <Download size={15} />
+                {pickLocale(locale, '立即下载更新', 'Update now')}
+              </button>
+            </div>
+          ) : null}
           <label>
             {pickLocale(locale, '邮箱', 'Email')}
             <input name="email" type="email" autoComplete="email" required />
@@ -7760,6 +7896,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             <input name="password" type="password" autoComplete="current-password" required />
           </label>
           {authError ? <p className="login-error" role="alert">{authError}</p> : null}
+          {isCapacitorAndroid && notice ? <p className="login-update-notice" role="status">{notice}</p> : null}
           {getStoredSpaceId() ? (
             <button type="button" onClick={() => { clearActiveSpace(); window.location.reload(); }}>
               {pickLocale(locale, '返回默认空间', 'Return to default space')}
@@ -7769,6 +7906,53 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             <LogIn size={17} />
             {signingIn ? pickLocale(locale, '正在登录…', 'Signing in…') : pickLocale(locale, '登录', 'Sign in')}
           </button>
+          <div className="login-update-footer">
+            {isCapacitorAndroid ? (
+              <>
+                <span className="login-update-meta">
+                  {installedAndroidVersion
+                    ? pickLocale(
+                        locale,
+                        `当前版本 v${installedAndroidVersion.name.replace(/^v/i, '')}${loginLatestVersion && !hasAndroidUpdate ? ' · 已是最新版' : ''}`,
+                        `Current v${installedAndroidVersion.name.replace(/^v/i, '')}${loginLatestVersion && !hasAndroidUpdate ? ' · Up to date' : ''}`,
+                      )
+                    : pickLocale(locale, 'Android 客户端支持免登录下载更新', 'Update Android client without signing in')}
+                </span>
+                <div className="login-update-footer-actions">
+                  <button
+                    type="button"
+                    className="login-secondary-btn"
+                    aria-label={pickLocale(locale, '检查更新', 'Check updates')}
+                    disabled={loginCheckingUpdate}
+                    onClick={() => void checkLoginClientManifest()}
+                  >
+                    <RefreshCw className={loginCheckingUpdate ? 'spin-icon' : ''} size={14} />
+                    {loginCheckingUpdate
+                      ? pickLocale(locale, '检查中…', 'Checking…')
+                      : pickLocale(locale, '检查更新', 'Check updates')}
+                  </button>
+                  <button
+                    type="button"
+                    className="login-secondary-btn"
+                    onClick={() => handleDownloadApk('webview')}
+                  >
+                    <Download size={14} />
+                    {pickLocale(locale, '下载最新客户端', 'Download latest client')}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <a className="login-client-download-link" href="/updates/">
+                <span className="login-client-download-label">
+                  <Download size={15} />
+                  {pickLocale(locale, '下载最新客户端', 'Download latest client')}
+                </span>
+                {loginLatestVersion ? (
+                  <span className="login-version-badge">{`v${loginLatestVersion}`}</span>
+                ) : null}
+              </a>
+            )}
+          </div>
         </form>
       </main>
     );
@@ -8077,6 +8261,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             <Bell size={17} />
             {unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount}</span>}
           </button>
+          {user?.id && activeSpace && canOperate(user) ? (
+            <button
+              className="icon-button"
+              type="button"
+              disabled={workOsBusy}
+              onClick={() => openRemoteAssist({ workerId: selectedWorker && !isInferenceOnlyWorker(selectedWorker) ? selectedWorker.worker_id : undefined })}
+            >
+              <Monitor size={17} />{pickLocale(locale, '远端桌面', 'Remote Desktop', '遠端桌面')}
+            </button>
+          ) : null}
           <button className="icon-button" type="button" disabled={workOsBusy || !user} onClick={() => setOpenAgentModalOpen(true)}>
             <Plug size={17} />{pickLocale(locale, '开放 Agent 接入', 'Open Agents', '開放 Agent 接入')}
           </button>
