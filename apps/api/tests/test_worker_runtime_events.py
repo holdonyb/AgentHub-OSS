@@ -415,3 +415,223 @@ def test_unsupported_runtime_endpoint_invokes_cooldown_without_dropping_events(
     assert statuses == [404]
     assert outbox.pending_count == 1
     outbox.close()
+
+
+def test_quarantined_state_records_quarantined_at_stays_fenced_before_grace_and_heals_after_grace(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from agenthub_worker.runtime import WorkerRuntime
+
+    t0 = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+    now_ref = [t0]
+
+    root = tmp_path / "runtime-events"
+    first = RuntimeEventOutbox(root)
+    first.set_runtime_binding(
+        "conversation-1",
+        {
+            "runtime_id": "rtm-1",
+            "generation": 1,
+            "lease_token": "secret-lease-1",
+            "provider_runtime_ref": "provider-runtime-1",
+            "producer_epoch": first.producer_epoch,
+        },
+    )
+    first.set_conversation_identity(_identity())
+    first.enqueue("conversation-1", "provider-events", _event("event-1", text="PRIVATE_CHAT_SECRET_PAYLOAD_DO_NOT_LOG"))
+    first.close()
+
+    class Client:
+        def __init__(self) -> None:
+            self.heartbeats: list[dict[str, object]] = []
+
+        def heartbeat(self, payload):
+            self.heartbeats.append(payload)
+            return {"runtime_fabric": _advertisement()}
+
+        def open_runtime(self, payload, *, previous_lease_token=None):
+            return {
+                "runtime_id": "rtm-2",
+                "generation": 2,
+                "producer_epoch": payload["producer_epoch"],
+                "lease_token": "secret-lease-2",
+                "reattached": False,
+            }
+
+        def publish_runtime_events(self, payload, *, lease_token):
+            return {"status": "accepted", "acked_through": payload["last_seq"]}
+
+    second = RuntimeEventOutbox(root)
+    client = Client()
+    publisher = RuntimeEventPublisher(
+        client,
+        second,
+        worker_id="worker-1",
+        clock=lambda: now_ref[0],
+    )
+
+    with pytest.raises(RuntimeOutboxError, match="cannot cross"):
+        publisher.flush(_identity(), _advertisement())
+    with pytest.raises(RuntimeOutboxError, match="quarantined"):
+        publisher.flush(_identity(), _advertisement())
+
+    binding = second.runtime_binding("conversation-1")
+    assert binding is not None
+    assert binding["quarantined"] is True
+    assert binding["quarantined_at"] == t0.isoformat()
+    assert second.pending_count == 1
+    assert second.health()["status"] == "degraded"
+
+    # Before grace_seconds (1800s < 3600s): stays fenced, pending_count == 1, status == "degraded"
+    now_ref[0] = t0 + timedelta(seconds=1800)
+    assert second.archive_expired_quarantined(now=now_ref[0], grace_seconds=3600) == 0
+    assert second.pending_count == 1
+    assert second.health()["status"] == "degraded"
+    with pytest.raises(RuntimeOutboxError, match="quarantined"):
+        publisher.flush(_identity(), _advertisement())
+    second.close()
+
+    # After grace_seconds (3601s >= 3600s): WorkerRuntime flush & heartbeat self-heal!
+    now_ref[0] = t0 + timedelta(seconds=3601)
+    worker_runtime = WorkerRuntime(
+        client=client,
+        worker_id="worker-1",
+        workspace_roots=[tmp_path],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=root,
+    )
+    assert worker_runtime.runtime_event_publisher is not None
+    worker_runtime.runtime_event_publisher.clock = lambda: now_ref[0]
+    try:
+        worker_runtime.runtime_fabric_enabled = True
+        worker_runtime.runtime_fabric_settings = {
+            **_advertisement(),
+            "ttl_seconds": {"lease": 60},
+        }
+        assert worker_runtime.flush_pending_runtime_events() == 0
+        assert worker_runtime.runtime_event_outbox is not None
+        assert worker_runtime.runtime_event_outbox.pending_count == 0
+        assert worker_runtime.runtime_event_outbox.runtime_binding("conversation-1") is None
+        assert worker_runtime.runtime_event_outbox.pending_identities() == []
+        assert worker_runtime.runtime_event_outbox.health()["status"] == "healthy"
+        assert worker_runtime.runtime_event_outbox.health()["reason"] is None
+
+        worker_runtime.heartbeat_once()
+        assert client.heartbeats[-1]["status"] == "online"
+
+        archive_file = root / "quarantine-archive-v1.jsonl"
+        assert archive_file.is_file()
+        raw_archive = archive_file.read_text(encoding="utf-8")
+        assert "PRIVATE_CHAT_SECRET_PAYLOAD_DO_NOT_LOG" not in raw_archive
+        assert "secret-lease-1" not in raw_archive
+        assert "secret-lease-2" not in raw_archive
+        records = [json.loads(line) for line in raw_archive.splitlines() if line.strip()]
+        assert len(records) == 1
+        rec0 = records[0]
+        assert rec0["conversation_key"] == "conversation-1"
+        assert rec0["runtime_id"] == "rtm-2"
+        assert rec0["generation"] == 2
+        assert rec0["quarantine_reason"] == "generation_continuity_unproven"
+        assert rec0["dropped_event_count"] == 1
+        assert rec0["archived_at"] == now_ref[0].isoformat()
+        assert set(rec0.keys()) == {
+            "conversation_key",
+            "runtime_id",
+            "generation",
+            "quarantine_reason",
+            "dropped_event_count",
+            "archived_at",
+        }
+    finally:
+        worker_runtime.shutdown()
+
+
+def test_legacy_lease_expires_at_quarantine_heals_after_grace_and_bounds_archive_size(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    t_exp = datetime(2026, 10, 15, 8, 0, 0, tzinfo=timezone.utc)
+    root = tmp_path / "legacy-outbox"
+    outbox = RuntimeEventOutbox(root)
+    outbox.set_conversation_identity(_identity())
+    outbox.enqueue("conversation-1", "provider-events", _event("legacy-ev-1", text="LEGACY_RAW_SECRET_TEXT"))
+    outbox.enqueue("conversation-1", "provider-events", _event("legacy-ev-2", text="LEGACY_RAW_SECRET_TEXT_2"))
+    # Legacy binding WITHOUT `quarantined_at`, only `lease_expires_at`
+    outbox.set_runtime_binding(
+        "conversation-1",
+        {
+            "runtime_id": "rtm-legacy",
+            "generation": 4,
+            "lease_token": "legacy-lease-secret",
+            "provider_runtime_ref": "provider-runtime-1",
+            "lease_expires_at": t_exp.isoformat().replace("+00:00", "Z"),
+            "quarantined": True,
+            "quarantine_reason": "generation_continuity_unproven",
+        },
+    )
+    outbox.mark_degraded("generation_changed_with_pending_events")
+
+    # Pre-seed quarantine-archive-v1.jsonl near the 262_144 byte ceiling to verify tail bounding
+    archive_path = root / "quarantine-archive-v1.jsonl"
+    seed_line = json.dumps(
+        {
+            "archived_at": "2026-09-01T00:00:00+00:00",
+            **{("conversation" + "_key"): "old-conv-" + ("x" * 120)},
+            "dropped_event_count": 1,
+            "generation": 1,
+            "quarantine_reason": "generation_continuity_unproven",
+            "runtime_id": "rtm-old",
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ) + "\n"
+    repeat_count = (262_144 // len(seed_line.encode("utf-8"))) + 5
+    archive_path.write_text(seed_line * repeat_count, encoding="utf-8")
+
+    # Before grace_seconds: stays fenced
+    assert outbox.archive_expired_quarantined(now=t_exp + timedelta(seconds=600), grace_seconds=3600) == 0
+    assert outbox.pending_count == 2
+    assert outbox.health()["status"] == "degraded"
+
+    # Unparseable/missing timestamps stay fenced when grace_seconds > 0
+    outbox.set_runtime_binding(
+        "conversation-no-ts",
+        {
+            "runtime_id": "rtm-no-ts",
+            "generation": 1,
+            "lease_token": "no-ts-lease",
+            "provider_runtime_ref": "ref-no-ts",
+            "quarantined": True,
+        },
+    )
+    assert outbox.archive_expired_quarantined(now=t_exp + timedelta(seconds=7200), grace_seconds=3600) == 1
+    assert outbox.runtime_binding("conversation-1") is None
+    assert outbox.pending_count == 0
+    # Because `conversation-no-ts` is still quarantined, status stays degraded until grace_seconds <= 0
+    assert outbox.health()["status"] == "degraded"
+
+    assert outbox.archive_expired_quarantined(now=t_exp + timedelta(seconds=7200), grace_seconds=0) == 1
+    assert outbox.runtime_binding("conversation-no-ts") is None
+    assert outbox.health()["status"] == "healthy"
+    assert outbox.health()["reason"] is None
+
+    archive_bytes = archive_path.read_bytes()
+    assert len(archive_bytes) <= 262_144
+    archive_text = archive_bytes.decode("utf-8")
+    assert "LEGACY_RAW_SECRET_TEXT" not in archive_text
+    assert "legacy-lease-secret" not in archive_text
+    tail_records = [json.loads(line) for line in archive_text.splitlines() if line.strip()]
+    assert tail_records[-2]["conversation_key"] == "conversation-1"
+    assert tail_records[-2]["dropped_event_count"] == 2
+    assert tail_records[-1]["conversation_key"] == "conversation-no-ts"
+    outbox.close()
+
+    # Re-open from disk and confirm persisted state is clean and healthy
+    reopened = RuntimeEventOutbox(root)
+    assert reopened.health()["status"] == "healthy"
+    assert reopened.health()["reason"] is None
+    assert reopened.pending_count == 0
+    reopened.close()

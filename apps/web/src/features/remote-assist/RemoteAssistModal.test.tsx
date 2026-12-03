@@ -190,15 +190,20 @@ describe('RemoteAssistModal', () => {
 
     expect(await screen.findByText('无人值守控制中')).toBeInTheDocument();
     expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
-      type: 'set_quality',
-      profile: 'sharp_text',
+      type: 'quality_mode',
+      mode: 'auto',
     });
 
-    // Switch quality profile and verify canonical `profile` field.
-    fireEvent.change(screen.getByLabelText('画质模式'), { target: { value: 'smooth_motion' } });
+    // Switch quality mode via segmented pill (`自动` / `代码无损` / `弱网流畅`) and verify canonical `quality_mode` payload.
+    fireEvent.click(screen.getByRole('button', { name: '弱网流畅' }));
     expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
-      type: 'set_quality',
-      profile: 'smooth_motion',
+      type: 'quality_mode',
+      mode: 'smooth',
+    });
+    fireEvent.click(screen.getByRole('button', { name: '代码无损' }));
+    expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
+      type: 'quality_mode',
+      mode: 'sharp',
     });
 
     // Emit a LOSSLESS_POLISH frame on Winlogon/UAC secure desktop + uacElevationNeeded flag.
@@ -410,6 +415,7 @@ describe('RemoteAssistModal', () => {
 
     expect(await screen.findByText('看屏排查（只读）')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '系统热键' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '传文件' })).not.toBeInTheDocument();
 
     const canvas = screen.getByLabelText('远端桌面画面');
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
@@ -677,5 +683,110 @@ describe('RemoteAssistModal', () => {
       ),
     );
     expect(await screen.findByRole('button', { name: '已发送启用请求' })).toBeDisabled();
+  });
+
+  it('supports drag-and-drop and toolbar file transfer in control/unattended mode with SHA-256 toast and blocks >50 MB', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        file_name: '修复补丁.zip',
+        saved_path: 'C:/Users/dev/Downloads/AgentHub-RemoteDrop/20261203-082000-修复补丁.zip',
+        size_bytes: 1024,
+        sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      mockedGet.mockImplementation(async (url) => {
+        if (url === '/api/remote-assist/step-up/status') {
+          return { verified: true, expires_at: '2099-01-01T00:00:00Z' };
+        }
+        if (url.startsWith('/api/remote-assist/sessions')) {
+          return { items: [] };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      mockedPost.mockImplementation(async (url) => {
+        if (url === '/api/remote-assist/sessions') {
+          return makeSession({ mode: 'unattended', state: 'active' });
+        }
+        if (url === '/api/remote-assist/sessions/ra-session-1/ws-ticket') {
+          return {
+            ticket: 'ticket-drop-1',
+            expires_in_seconds: 30,
+            client_mode: 'controller',
+            ws_path: '/api/remote-assist/ws/ra-session-1',
+          };
+        }
+        if (url === '/api/remote-assist/sessions/ra-session-1/stop') {
+          return { stopped: true };
+        }
+        throw new Error(`Unexpected POST ${url}`);
+      });
+
+      render(
+        <RemoteAssistModal
+          open
+          spaceId="space-1"
+          csrfToken="csrf-tok"
+          locale="zh-CN"
+          userRole="owner"
+          userEmail="owner@example.com"
+          workers={sampleWorkers}
+          initialWorkerId="win-pj-redmi"
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: '连接无人值守桌面' }));
+      await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+      const ws = MockWebSocket.instances[0];
+      act(() => {
+        ws.openNow();
+      });
+
+      const sendFileBtn = await screen.findByRole('button', { name: '传文件' });
+      expect(sendFileBtn).not.toBeDisabled();
+
+      // Drag enter displays dropzone overlay, drop uploads file and shows SHA-256 + path toast!
+      const canvas = screen.getByLabelText('远端桌面画面');
+      const stageShell = canvas.closest('.ra-stage-shell') as HTMLElement;
+      fireEvent.dragEnter(stageShell, { dataTransfer: { types: ['Files'] } });
+      expect(await screen.findByText('释放鼠标即可投递文件到远端电脑')).toBeInTheDocument();
+
+      const patchFile = new File(['patch-bytes'], '修复补丁.zip', { type: 'application/zip' });
+      fireEvent.drop(stageShell, { dataTransfer: { types: ['Files'], files: [patchFile] } });
+
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/remote-assist/sessions/ra-session-1/files',
+        expect.objectContaining({
+          method: 'POST',
+          credentials: 'include',
+          headers: expect.objectContaining({
+            'X-CSRF-Token': 'csrf-tok',
+            'X-AgentHub-Space': 'space-1',
+            'X-File-Name': encodeURIComponent('修复补丁.zip'),
+          }),
+          body: patchFile,
+        }),
+      );
+      expect(await screen.findByText('已投递「修复补丁.zip」')).toBeInTheDocument();
+      expect(screen.getByText(/AgentHub-RemoteDrop.*SHA-256 e3b0c44298fc/)).toBeInTheDocument();
+
+      // Oversized > 50 MB file is rejected client-side before sending network upload.
+      const fileInput = screen.getByLabelText('选择要投递的文件');
+      const hugeFile = new File(['x'], 'huge.iso', { type: 'application/octet-stream' });
+      Object.defineProperty(hugeFile, 'size', { value: 50 * 1024 * 1024 + 10 });
+      fireEvent.change(fileInput, { target: { files: [hugeFile] } });
+      expect(await screen.findByText(/超过 50 MB 上限/)).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
   });
 });

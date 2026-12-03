@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import time
 import hashlib
+import inspect
 import json
 import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import threading
 from typing import Any, Protocol
+from uuid import uuid4
 
 import httpx
 
@@ -21,6 +24,7 @@ from agenthub_worker.work_lease import WorkLeaseWatchdog
 from agenthub_worker.paths import is_workspace_within_roots, normalize_workspace_root
 from agenthub_worker.providers import provider_snapshots_from_capabilities
 from agenthub_worker.remote_assist import RemoteAssistSupervisor
+from agenthub_worker.remote_desktop_posix import is_posix_gui_available
 from agenthub_worker.runtime_events import (
     RuntimeConversationIdentity,
     RuntimeEventOutbox,
@@ -358,7 +362,26 @@ class WorkerRuntime:
             raise RuntimeError("Runtime preparation requires negotiated Runtime Fabric and a durable outbox")
         return self.runtime_event_publisher.prepare(identity)
 
+    def _sweep_expired_quarantined_outbox(self) -> int:
+        if self.runtime_event_outbox is None:
+            return 0
+        now = (
+            self.runtime_event_publisher.clock()
+            if self.runtime_event_publisher is not None and callable(getattr(self.runtime_event_publisher, "clock", None))
+            else None
+        )
+        try:
+            return self.runtime_event_outbox.archive_expired_quarantined(now=now)
+        except Exception as exc:  # noqa: BLE001 - outbox sweep must never crash worker loop
+            print(
+                f"AgentHub Runtime Fabric quarantine sweep deferred: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            return 0
+
     def flush_pending_runtime_events(self) -> int:
+        if self.runtime_event_outbox is not None:
+            self._sweep_expired_quarantined_outbox()
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None or self.runtime_event_outbox is None:
             return 0
         flushed = 0
@@ -443,10 +466,109 @@ class WorkerRuntime:
             cancellation_event = self._work_cancellations.get(str(job["job_id"]))
         if cancellation_event is not None and cancellation_event.is_set():
             raise WorkExecutionCancelled("Work lease is unavailable or expired; execution refused")
-        kwargs = {"cancellation_event": cancellation_event} if cancellation_event is not None else {}
+        kwargs: dict[str, Any] = {"cancellation_event": cancellation_event} if cancellation_event is not None else {}
         report_progress = getattr(self.client, "report_job_progress", None)
         if callable(report_progress):
             report_progress(job, "executing")
+
+        target_sid = str(job.get("target_session_id") or "").strip()
+        backend_name = str(job.get("backend") or "cli").strip().lower() or "cli"
+        publish_timeline_fn = getattr(self.client, "publish_timeline", None)
+        last_job_touch = [time.monotonic()]
+        stream_revision = [0]
+        tool_counter = [0]
+        stream_identity: RuntimeConversationIdentity | None = None
+        if (
+            kind == "session_input"
+            and target_sid
+            and backend_name != "codex"
+            and self.runtime_fabric_enabled
+            and "timeline.item.v1" in self._runtime_aware_client.runtime_fabric_supported_schemas
+        ):
+            digest = hashlib.sha256(f"{backend_name}\0default\0{target_sid}".encode("utf-8")).hexdigest()
+            stream_identity = RuntimeConversationIdentity(
+                conversation_key=f"{backend_name}:{digest}",
+                provider=backend_name,
+                provider_scope_ref="default",
+                provider_conversation_ref=f"{backend_name}_ref_{digest}",
+                provider_runtime_ref=f"{backend_name}_ref_{digest}",
+                compat_session_id=target_sid,
+                adapter_name="cli-stream-json",
+                adapter_version="1",
+            )
+
+        def _live_progress_callback(update: dict[str, Any]) -> None:
+            now_mono = time.monotonic()
+            if callable(report_progress) and (now_mono - last_job_touch[0]) >= 10.0:
+                last_job_touch[0] = now_mono
+                try:
+                    report_progress(job, "executing")
+                except Exception:
+                    pass
+            if kind == "session_input" and target_sid:
+                item_type = str(update.get("item_type") or "")
+                text_val = str(update.get("text") or "").strip()
+                if item_type == "tool_call" and text_val and callable(publish_timeline_fn):
+                    try:
+                        publish_timeline_fn(
+                            target_sid,
+                            [
+                                {
+                                    "item_type": "tool_call",
+                                    "role": "system",
+                                    "text": text_val[:MAX_TOOL_MESSAGE_CHARS],
+                                    "tool_name": update.get("tool_name"),
+                                    "tool_call_id": update.get("tool_call_id"),
+                                    "status": "completed",
+                                    "payload": {"source": "cli_stream"},
+                                }
+                            ],
+                            replace=False,
+                        )
+                    except Exception:
+                        pass
+                if stream_identity is not None and text_val:
+                    try:
+                        if item_type == "tool_call":
+                            tool_counter[0] += 1
+                            provider_item_id = f"{job.get('job_id')}:tool:{tool_counter[0]}"[:320]
+                            rev = 0
+                        else:
+                            provider_item_id = f"{job.get('job_id')}:assistant"[:320]
+                            rev = stream_revision[0]
+                            stream_revision[0] += 1
+                        self.queue_runtime_event(
+                            stream_identity,
+                            "timeline",
+                            {
+                                "event_id": str(uuid4()),
+                                "provider_event_id": None,
+                                "event_type": "timeline.item",
+                                "source": "provider_structured",
+                                "payload_schema": "timeline.item.v1",
+                                "observed_at": datetime.now(timezone.utc).isoformat(),
+                                "payload": {
+                                    "provider_item_id": provider_item_id,
+                                    "provider_revision": rev,
+                                    "text": text_val[:MAX_CONVERSATION_MESSAGE_CHARS],
+                                },
+                            },
+                        )
+                        self.flush_runtime_events(stream_identity)
+                    except Exception:
+                        pass
+
+        try:
+            sig = inspect.signature(execute_job)
+            accepts_progress = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "progress_callback"
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_progress = False
+        if accepts_progress:
+            kwargs["progress_callback"] = _live_progress_callback
+
         try:
             result = execute_job(
                 job, client=self._runtime_aware_client, worker_id=self.worker_id,
@@ -568,15 +690,17 @@ class WorkerRuntime:
                 from agenthub_worker.remote_assist import windows_system_bridge_ready
 
                 advertised_capabilities["remote_assist_v1"] = True
-                advertised_capabilities["remote_desktop_v1"] = (
-                    os.name == "nt"
-                    or sys.platform == "darwin"
-                    or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-                )
+                if "remote_desktop_v1" in capabilities:
+                    advertised_capabilities["remote_desktop_v1"] = bool(capabilities["remote_desktop_v1"])
+                else:
+                    advertised_capabilities["remote_desktop_v1"] = (
+                        True if os.name == "nt" else is_posix_gui_available()
+                    )
                 if os.name == "nt":
                     advertised_capabilities["remote_uac_bridge_v1"] = windows_system_bridge_ready(self.worker_id)
         if self.runtime_event_outbox is not None:
             advertised_capabilities["runtime_events_v1"] = True
+            self._sweep_expired_quarantined_outbox()
         outbox_degraded = (
             self.runtime_event_outbox is not None
             and self.runtime_event_outbox.health()["status"] == "degraded"

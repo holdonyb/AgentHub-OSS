@@ -15,6 +15,25 @@ from uuid import uuid4
 
 
 STATE_VERSION = 1
+MAX_QUARANTINE_ARCHIVE_BYTES = 262_144
+QUARANTINE_DEGRADED_REASONS = frozenset(
+    {
+        "generation_continuity_unproven",
+        "generation_changed_with_pending_events",
+    }
+)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 class RuntimeOutboxError(RuntimeError):
@@ -107,6 +126,7 @@ class RuntimeEventOutbox:
         self.bounds = bounds
         self.state_path = self.root / "outbox-v1.json"
         self.lock_path = self.root / "outbox-v1.lock"
+        self.quarantine_archive_path = self.root / "quarantine-archive-v1.jsonl"
         self.root.mkdir(parents=True, exist_ok=True)
         try:
             self.root.chmod(0o700)
@@ -360,6 +380,133 @@ class RuntimeEventOutbox:
         except (OSError, RuntimeOutboxError):
             return
         self._state = candidate
+
+    @_synchronized
+    def archive_expired_quarantined(
+        self,
+        *,
+        now: datetime | None = None,
+        grace_seconds: int = 3600,
+    ) -> int:
+        if self._closed:
+            raise RuntimeOutboxError("Runtime outbox is closed")
+        if self._read_only:
+            return 0
+        effective_now = now if now is not None else datetime.now(timezone.utc)
+        if effective_now.tzinfo is None:
+            effective_now = effective_now.replace(tzinfo=timezone.utc)
+        else:
+            effective_now = effective_now.astimezone(timezone.utc)
+
+        bindings = self._state.get("bindings", {})
+        expired_keys: list[str] = []
+        for key in sorted(bindings):
+            binding = bindings.get(key)
+            if not isinstance(binding, dict) or binding.get("quarantined") is not True:
+                continue
+            ts = _parse_iso_utc(binding.get("quarantined_at")) or _parse_iso_utc(binding.get("lease_expires_at"))
+            if grace_seconds <= 0:
+                expired_keys.append(key)
+            elif ts is not None and (effective_now - ts).total_seconds() >= grace_seconds:
+                expired_keys.append(key)
+
+        candidate = deepcopy(self._state)
+        audit_records: list[dict[str, Any]] = []
+        archived_at_iso = effective_now.isoformat()
+        for key in expired_keys:
+            binding = candidate["bindings"].get(key) or {}
+            matching_entries = [
+                entry for entry in candidate["entries"] if entry.get("conversation_key") == key
+            ]
+            for entry in matching_entries:
+                stream_id = str(entry.get("stream_id") or "")
+                if stream_id:
+                    candidate["streams"].pop(self._stream_key(key, stream_id), None)
+            candidate["entries"] = [
+                entry for entry in candidate["entries"] if entry.get("conversation_key") != key
+            ]
+            candidate["bindings"].pop(key, None)
+            if not any(entry.get("conversation_key") == key for entry in candidate["entries"]):
+                candidate["identities"].pop(key, None)
+            audit_records.append(
+                {
+                    "conversation_key": str(key),
+                    "runtime_id": binding.get("runtime_id"),
+                    "generation": binding.get("generation"),
+                    "quarantine_reason": str(
+                        binding.get("quarantine_reason") or "generation_continuity_unproven"
+                    ),
+                    "dropped_event_count": len(matching_entries),
+                    "archived_at": archived_at_iso,
+                }
+            )
+
+        remaining_quarantined = any(
+            isinstance(binding, dict) and binding.get("quarantined") is True
+            for binding in candidate["bindings"].values()
+        )
+        archived_count = len(expired_keys)
+        should_heal_degraded = not remaining_quarantined and (
+            archived_count > 0 or self._degraded_reason in QUARANTINE_DEGRADED_REASONS
+        )
+        if archived_count == 0 and not should_heal_degraded:
+            return 0
+
+        if audit_records:
+            self._append_quarantine_archive(audit_records)
+        if should_heal_degraded:
+            candidate["degraded_reason"] = None
+        self._persist_candidate(candidate)
+        if should_heal_degraded:
+            self._degraded_reason = None
+        return archived_count
+
+    def _append_quarantine_archive(self, records: list[dict[str, Any]]) -> None:
+        existing_lines: list[bytes] = []
+        if self.quarantine_archive_path.is_file():
+            try:
+                raw_existing = self.quarantine_archive_path.read_bytes()
+                existing_lines = [line + b"\n" for line in raw_existing.splitlines() if line.strip()]
+            except OSError:
+                existing_lines = []
+        for record in records:
+            encoded_line = _canonical_bytes(record) + b"\n"
+            if len(encoded_line) <= MAX_QUARANTINE_ARCHIVE_BYTES:
+                existing_lines.append(encoded_line)
+        total_bytes = sum(len(line) for line in existing_lines)
+        while total_bytes > MAX_QUARANTINE_ARCHIVE_BYTES and existing_lines:
+            removed = existing_lines.pop(0)
+            total_bytes -= len(removed)
+        payload = b"".join(existing_lines)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.root,
+                prefix=".quarantine-archive-v1-",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                temp_path = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                temp_path.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(temp_path, self.quarantine_archive_path)
+            temp_path = None
+            try:
+                self.quarantine_archive_path.chmod(0o600)
+            except OSError:
+                pass
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @_synchronized
     def close(self) -> None:
@@ -679,6 +826,7 @@ class RuntimeEventPublisher:
         if previous is not None and opened.get("reattached") is not True:
             binding["quarantined"] = True
             binding["quarantine_reason"] = "generation_continuity_unproven"
+            binding["quarantined_at"] = self.clock().isoformat()
             self.outbox.set_runtime_binding(identity.conversation_key, binding)
             self.outbox.mark_degraded("generation_changed_with_pending_events")
             raise RuntimeOutboxError("Pending Runtime events cannot cross an unproven generation")

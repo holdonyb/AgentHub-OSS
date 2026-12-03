@@ -13,6 +13,7 @@ import tempfile
 import time
 from datetime import datetime
 
+from agenthub_worker.adapters.gateways import GatewayProfile, discover_gateway_profiles
 from agenthub_worker.cli_resolver import (
     STRIPPED_AGENTHUB_ENV_KEYS,
     resolve_backend_executable,
@@ -25,10 +26,60 @@ OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["
         "items": {"type": "object", "additionalProperties": False, "required": ["id", "name", "arguments"],
             "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "string"}}}}}}
 
+DIRECT_INFERENCE_BACKENDS = frozenset(
+    {
+        "codex",
+        "claude",
+        "agy",
+        "grok",
+        "gemini",
+        "dsh",
+        "qwen",
+        "workbuddy",
+        "codebuddy",
+    }
+)
 
-def environment():
+DSH_DISABLED_MANAGER_PLUGINS = (
+    "session-persistence-jsonl",
+    "code-runtime",
+    "tool-bash",
+    "tool-pwsh",
+    "tool-jobs",
+    "tool-fs",
+    "tool-fs-search",
+    "tool-str-replace-editor",
+    "tool-subagent",
+    "tool-subagent-fork",
+    "tool-subagent-control",
+    "tool-subagent-list-agents",
+    "tool-subagent-report",
+    "tool-workflow",
+    "tool-web",
+    "tool-skill",
+    "tool-todo",
+    "tool-goal",
+    "tool-ralph",
+)
+
+
+def resolve_inference_target(backend: str) -> tuple[str | None, GatewayProfile | None]:
+    cleaned = str(backend or "").strip().lower()
+    if not cleaned:
+        return None, None
+    if cleaned in DIRECT_INFERENCE_BACKENDS:
+        return cleaned, None
+    gateways = discover_gateway_profiles()
+    profile = gateways.get(cleaned)
+    if profile is not None and profile.base_backend in {"claude", "gemini"}:
+        return profile.base_backend, profile
+    return None, None
+
+
+def environment(gateway: GatewayProfile | None = None):
     # Native login remains in the runtime's own credential store. Explicit API
-    # overrides must not turn an existing-subscription selection into a paid API.
+    # overrides must not turn an existing-subscription selection into a paid API,
+    # except when an explicit virtual gateway profile injects its isolated env in memory.
     removed = {
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
@@ -39,11 +90,20 @@ def environment():
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDECODE",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_GENAI_USE_VERTEXAI",
         *STRIPPED_AGENTHUB_ENV_KEYS,
     }
     env = {key: value for key, value in os.environ.items() if key.upper() not in removed}
     if env.get("AGENTHUB_ASSISTANT_CODEX_HOME"):
         env["CODEX_HOME"] = env["AGENTHUB_ASSISTANT_CODEX_HOME"]
+    env["DSH_PERMISSION_MODE"] = "read-only"
+    if gateway is not None:
+        if gateway.base_backend == "gemini":
+            env.pop("GOOGLE_API_KEY", None)
+        env.update(gateway.subprocess_env())
     return env
 
 
@@ -74,20 +134,95 @@ def _command_prefix(executable):
     return resolve_windows_shim_command(str(executable))
 
 
+def _write_dsh_manager_patch(directory: Path, model: str, prompt_text: str | None = None) -> Path:
+    lines: list[str] = [
+        "- id: sandbox-policy",
+        "  config:",
+        '    mode: "read-only"',
+    ]
+    for plugin_id in DSH_DISABLED_MANAGER_PLUGINS:
+        lines.extend([f"- id: {plugin_id}", "  disabled: true"])
+    if model:
+        if "/" in model:
+            prov, mod = model.split("/", 1)
+            lines.extend(
+                [
+                    "- id: agent-default-model",
+                    "  config:",
+                    f"    provider: {json.dumps(prov)}",
+                    f"    model: {json.dumps(mod)}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "- id: agent-default-model",
+                    "  config:",
+                    f"    model: {json.dumps(model)}",
+                ]
+            )
+    if prompt_text is not None:
+        schema_suffix = (
+            "\n\nRespond ONLY with a single raw JSON object (no markdown fences, no commentary) "
+            "conforming strictly to this JSON Schema: "
+            + json.dumps(OUTPUT_SCHEMA, separators=(",", ":"))
+        )
+        lines.extend(
+            [
+                "- id: headless-runner",
+                "  config:",
+                f"    task: {json.dumps(prompt_text + schema_suffix, ensure_ascii=False)}",
+            ]
+        )
+    patch_path = directory / "dsh-manager-patch.yml"
+    patch_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(patch_path, 0o600)
+    except OSError:
+        pass
+    return patch_path
+
+
+def _normalize_command_backend(backend: str) -> str:
+    cleaned = str(backend or "").strip().lower()
+    if ":" in cleaned:
+        base, _slug = cleaned.split(":", 1)
+        if base in {"claude", "gemini"}:
+            return base
+    if cleaned in {"zai", "qcode"}:
+        return "claude"
+    return cleaned
+
+
 def command(backend, executable, directory, model):
     if not isinstance(model, str) or (model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", model)):
         raise ValueError("Invalid model identifier")
+    effective_backend = _normalize_command_backend(backend)
     prefix = _command_prefix(executable)
-    if backend == "claude":
+    schema_text = json.dumps(OUTPUT_SCHEMA)
+    if effective_backend == "claude":
         args = [*prefix, "--print", "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
-            "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
-    elif backend == "agy":
+            "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", schema_text]
+    elif effective_backend in {"workbuddy", "codebuddy"}:
+        args = [*prefix, "-p", "--tools", "", "--no-session-persistence",
+            "--permission-mode", "plan", "--output-format", "json", "--json-schema", schema_text]
+    elif effective_backend == "agy":
         args = [*prefix, "-p", "--disable-slash-commands", "--sandbox", "--mode", "plan",
-            "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
-    elif backend == "grok":
+            "--output-format", "json", "--json-schema", schema_text]
+    elif effective_backend == "grok":
         args = [*prefix, "--disable-web-search", "--no-subagents", "--tools", "", "--permission-mode", "plan",
-            "--output-format", "json", "--json-schema", json.dumps(OUTPUT_SCHEMA)]
+            "--output-format", "json", "--json-schema", schema_text]
+    elif effective_backend in {"gemini", "qwen"}:
+        args = [*prefix]
+        if effective_backend == "gemini":
+            args.append("--skip-trust")
+        args.extend(["--approval-mode", "plan", "--allowed-mcp-server-names", "", "-e", "", "-o", "json"])
+    elif effective_backend == "dsh":
+        patch_file = directory / "dsh-manager-patch.yml"
+        if not patch_file.is_file():
+            _write_dsh_manager_patch(directory, model)
+        args = [*prefix, "--profile", "headless", "--patch", str(patch_file)]
     else:
         args = [*prefix, "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
             "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "--json",
@@ -102,11 +237,20 @@ def command(backend, executable, directory, model):
             "features.goals": False}
         for key, value in config.items():
             args.extend(["-c", key + "=" + json.dumps(value)])
-    if model:
-        args.extend(["-m" if backend == "grok" else "--model", model])
-    if backend == "grok":
+    if model and effective_backend != "dsh":
+        args.extend(["-m" if effective_backend in {"grok", "gemini", "qwen"} else "--model", model])
+    if effective_backend == "grok":
         args.extend(["--prompt-file", str(directory / "prompt.json")])
-    elif backend == "codex":
+    elif effective_backend in {"gemini", "qwen"}:
+        schema_instruction = (
+            "Respond ONLY with a single raw JSON object (no markdown fences, no commentary) "
+            "conforming strictly to this JSON Schema: "
+            + json.dumps(OUTPUT_SCHEMA, separators=(",", ":"))
+        )
+        args.extend(["-p", schema_instruction])
+    elif effective_backend == "dsh":
+        args.append("manager-inference")
+    elif effective_backend == "codex":
         args.append("-")
     return args
 
@@ -141,39 +285,125 @@ def check_subscription(backend, executable, cwd, env):
         raise RuntimeError("ASSISTANT_SUBSCRIPTION_LOGIN_REQUIRED: Sign in to the selected native subscription on this computer")
 
 
+def _parse_json_object_from_text(raw_text: str) -> dict:
+    cleaned = str(raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+        cleaned = cleaned.strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    first_brace = cleaned.find("{")
+    last_brace = cleaned.rfind("}")
+    if first_brace >= 0 and last_brace > first_brace:
+        parsed = json.loads(cleaned[first_brace : last_brace + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("Invalid native inference response")
+
+
+def _parse_stdout_inference_envelope(raw_bytes: bytes) -> tuple[dict, object]:
+    if len(raw_bytes) > 2_000_000:
+        raise ValueError("Assistant response exceeds the supported size")
+    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    envelope = _parse_json_object_from_text(text)
+    if "content" in envelope and "tool_calls" in envelope and isinstance(envelope.get("tool_calls"), list):
+        return envelope, envelope.get("usage")
+    usage = envelope.get("usage") or envelope.get("stats")
+    if isinstance(envelope.get("structured_output"), dict):
+        return envelope["structured_output"], usage
+    for key in ("result", "response", "reply", "output", "text", "content"):
+        candidate = envelope.get(key)
+        if isinstance(candidate, dict) and "content" in candidate and "tool_calls" in candidate:
+            return candidate, usage
+        if isinstance(candidate, str) and candidate.strip():
+            return _parse_json_object_from_text(candidate), usage
+    raise ValueError("Invalid native inference response")
+
+
+def _normalize_tool_calls(calls: list) -> list[dict]:
+    normalized: list[dict] = []
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            continue
+        fn_block = call.get("function") if isinstance(call.get("function"), dict) else None
+        raw_name = call.get("name") if call.get("name") is not None else (fn_block.get("name") if fn_block else None)
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name = raw_name.strip()
+        raw_id = call.get("id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            call_id = raw_id.strip()
+        elif isinstance(raw_id, (int, float)) and not isinstance(raw_id, bool):
+            call_id = f"call_{int(raw_id)}"
+        else:
+            call_id = f"call_{index + 1}"
+        raw_args = call["arguments"] if "arguments" in call else (fn_block.get("arguments") if fn_block else None)
+        if isinstance(raw_args, str):
+            arguments = raw_args
+        elif raw_args is None:
+            arguments = "{}"
+        elif isinstance(raw_args, (dict, list, int, float, bool)):
+            arguments = json.dumps(raw_args, ensure_ascii=False, separators=(",", ":"))
+        else:
+            continue
+        normalized.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }
+        )
+    return normalized
+
+
 def execute(job, client):
-    payload, backend = job.get("payload", {}), job.get("backend")
-    if backend not in {"codex", "claude", "agy", "grok"} or payload.get("schema") != "assistant-inference.v1" or client is None:
+    payload, raw_backend = job.get("payload", {}), str(job.get("backend") or "").strip().lower()
+    base_backend, gateway = resolve_inference_target(raw_backend)
+    if base_backend is None or payload.get("schema") != "assistant-inference.v1" or client is None:
         raise ValueError("Invalid assistant inference request")
-    if backend == "codex":
+    if base_backend == "codex":
         executable = resolve_codex_executable()
-    elif backend == "claude":
-        executable = claude_executable()
+    elif base_backend == "claude":
+        executable = claude_executable() or resolve_backend_executable("claude")
     else:
-        executable = resolve_backend_executable(backend)
+        executable = resolve_backend_executable(base_backend)
     if not executable:
         raise RuntimeError("ASSISTANT_RUNTIME_MISSING: Install the selected native runtime")
-    # Put context on stdin, never the process command line or a repository file.
+    model = str(payload.get("model") or "")
+    if not isinstance(model, str) or (model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", model)):
+        raise ValueError("Invalid model identifier")
+    # Put context on stdin (or 0o600 temp file inside isolated manager tempdir), never the process command line or a repository file.
     prompt = json.dumps({"instruction": "You are the inference engine for AgentHub. Follow the supplied system messages. "
         "Do not use local tools. Return either an answer or tool_calls for the server to authorize and execute. "
         "Tool arguments must be encoded as JSON strings. Only names in available_tools are valid.",
         "messages": payload.get("messages"), "available_tools": payload.get("tools", [])}, ensure_ascii=False)
     if len(prompt.encode()) > 256000:
         raise ValueError("Assistant context exceeds the supported size")
-    env = environment()
+    env = environment(gateway)
     attempt = datetime.fromisoformat(str(job.get("claimed_at", "")).replace("Z", "+00:00")).replace(tzinfo=None).isoformat(timespec="microseconds") + "Z"
     with tempfile.TemporaryDirectory(prefix="agenthub-manager-") as temporary:
         directory = Path(temporary)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
         (directory / "response.schema.json").write_text(json.dumps(OUTPUT_SCHEMA), encoding="utf-8")
-        if backend == "grok":
+        if base_backend == "grok":
             (directory / "prompt.json").write_text(prompt, encoding="utf-8")
-        if backend in {"codex", "claude"}:
-            check_subscription(backend, executable, temporary, env)
+        elif base_backend == "dsh":
+            _write_dsh_manager_patch(directory, model, prompt_text=prompt)
+        if gateway is None and base_backend in {"codex", "claude"}:
+            check_subscription(base_backend, executable, temporary, env)
         if not client.assistant_lease(job["job_id"], attempt):
             raise RuntimeError("ASSISTANT_CANCELLED: Request is no longer authorized")
         with tempfile.TemporaryFile() as input_file, tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             input_file.write(prompt.encode()); input_file.seek(0)
-            process = subprocess.Popen(command(backend, executable, directory, str(payload.get("model") or "")),
+            process = subprocess.Popen(command(raw_backend, executable, directory, model),
                 cwd=temporary, env=env, stdin=input_file, stdout=output, stderr=errors,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
             deadline = time.monotonic() + min(180, max(1, int(payload.get("timeout_seconds", 180))))
@@ -206,7 +436,7 @@ def execute(job, client):
                     from agenthub_worker.executor import _terminate_process_tree
                     _terminate_process_tree(process)
                     process.wait(timeout=5)
-            if backend == "codex":
+            if base_backend == "codex":
                 with (directory / "answer.json").open("rb") as answer_file:
                     answer = answer_file.read(2_000_001)
                 if len(answer) > 2_000_000:
@@ -215,13 +445,25 @@ def execute(job, client):
                 usage = None
             else:
                 output.seek(0)
-                envelope = json.loads(output.read(2_000_001))
-                raw = envelope.get("structured_output") or json.loads(envelope.get("result", "{}"))
-                usage = envelope.get("usage")
+                raw, usage = _parse_stdout_inference_envelope(output.read(2_000_001))
         content, calls = raw.get("content", ""), raw.get("tool_calls", [])
         if not isinstance(content, str) or not isinstance(calls, list) or len(content) > 20000 or len(calls) > 4:
             raise ValueError("Invalid native inference response")
-        return json.dumps({"message": {"role": "assistant", "content": content, "tool_calls": [
-            {"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in calls]},
-            "source": {"kind": "existing_subscription", "backend": backend, "worker_id": job["worker_id"],
-                "model": payload.get("model") or None, "cost": None}, "usage": usage}, ensure_ascii=False)
+        return json.dumps(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": _normalize_tool_calls(calls),
+                },
+                "source": {
+                    "kind": "existing_subscription",
+                    "backend": raw_backend,
+                    "worker_id": job["worker_id"],
+                    "model": payload.get("model") or None,
+                    "cost": None,
+                },
+                "usage": usage,
+            },
+            ensure_ascii=False,
+        )

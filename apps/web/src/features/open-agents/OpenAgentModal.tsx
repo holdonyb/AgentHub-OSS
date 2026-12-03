@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Check, Copy, Globe, Plug, Plus, RefreshCw, TerminalSquare, Trash2, X } from 'lucide-react';
+import { Check, Copy, Globe, Play, Plug, Plus, RefreshCw, Send, TerminalSquare, Trash2, X } from 'lucide-react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { apiDelete, apiGet, apiPost } from '../../api';
 import { pickLocale, type LocaleCode } from '../../i18n';
@@ -207,8 +207,17 @@ export function OpenAgentModal({
   const [snippetLang, setSnippetLang] = useState<IngestSnippetLang>('curl');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const [testingConnectorId, setTestingConnectorId] = useState<string | null>(null);
+  const [testPrompt, setTestPrompt] = useState('你好，请简要返回当前连接状态。');
+  const [testWorkerId, setTestWorkerId] = useState('');
+  const [testWorkspaceRoot, setTestWorkspaceRoot] = useState('');
+  const [streamingTurn, setStreamingTurn] = useState(false);
+  const [streamedText, setStreamedText] = useState('');
+  const [streamSessionId, setStreamSessionId] = useState<string | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+
   const dialogRef = useRef<HTMLElement>(null);
-  const busy = saving || Boolean(deletingId);
+  const busy = saving || Boolean(deletingId) || streamingTurn;
   const spaceHeaders = useMemo<Record<string, string>>(() => {
     const headers: Record<string, string> = {};
     if (spaceId) headers['X-AgentHub-Space'] = spaceId;
@@ -367,6 +376,145 @@ export function OpenAgentModal({
     }, 1800);
   };
 
+  const handleStreamConnectorTurn = async (event: FormEvent<HTMLFormElement>, item: OpenAgentConnector) => {
+    event.preventDefault();
+    const id = connectorIdentifier(item);
+    const cleanedPrompt = testPrompt.trim();
+    if (!id || !cleanedPrompt || busy) return;
+
+    const trimmedWorker = testWorkerId.trim();
+    const trimmedRoot = testWorkspaceRoot.trim();
+    if ((trimmedWorker && !trimmedRoot) || (!trimmedWorker && trimmedRoot)) {
+      setStreamError(
+        tr(
+          '关联只读工作区上下文时，请同时填写机器 ID 与工作区路径。',
+          'Provide both Worker ID and workspace path when attaching workspace context.',
+          '關聯唯讀工作區內容時，請同時填寫機器 ID 與工作區路徑。',
+        ),
+      );
+      return;
+    }
+
+    setStreamingTurn(true);
+    setStreamError(null);
+    setStreamedText('');
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...spaceHeaders,
+      };
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+
+      const body: Record<string, unknown> = { prompt: cleanedPrompt };
+      if (streamSessionId) body.session_id = streamSessionId;
+      if (trimmedWorker && trimmedRoot) {
+        body.workspace_context = {
+          worker_id: trimmedWorker,
+          workspace_root: trimmedRoot,
+        };
+      }
+
+      const response = await fetch(
+        `/api/open-agents/v1/connectors/${encodeURIComponent(id)}/turns/stream`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify(body),
+        },
+      );
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`;
+        try {
+          const errPayload = (await response.json()) as { detail?: { message?: string } | string };
+          if (typeof errPayload?.detail === 'string') message = errPayload.detail;
+          else if (errPayload?.detail?.message) message = errPayload.detail.message;
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        throw new Error(message);
+      }
+
+      const processSseFrame = (rawFrame: string) => {
+        const lines = rawFrame.split(/\r?\n/);
+        let eventType = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventType = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const rawData = dataLines.join('\n');
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+        if (eventType === 'delta') {
+          const piece = typeof parsed?.text === 'string' ? parsed.text : rawData;
+          if (piece) {
+            setStreamedText((current) => current + piece);
+          }
+        } else if (eventType === 'done' && parsed) {
+          if (typeof parsed.session_id === 'string' && parsed.session_id) {
+            setStreamSessionId(parsed.session_id);
+          }
+          if (typeof parsed.text === 'string' && parsed.text) {
+            setStreamedText((current) => current || String(parsed.text));
+          }
+        } else if (eventType === 'error') {
+          const errMsg =
+            typeof parsed?.message === 'string' && parsed.message
+              ? parsed.message
+              : tr('流式连接中断，请稍后重试。', 'Stream interrupted.', '流式連線中斷，請稍後重試。');
+          setStreamError(errMsg);
+        }
+      };
+
+      if (response.body?.getReader) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            if (frame.trim()) processSseFrame(frame);
+            boundary = buffer.indexOf('\n\n');
+          }
+        }
+        buffer += decoder.decode().replace(/\r\n/g, '\n');
+        if (buffer.trim()) {
+          for (const frame of buffer.split('\n\n')) {
+            if (frame.trim()) processSseFrame(frame);
+          }
+        }
+      } else {
+        const fullText = (await response.text()).replace(/\r\n/g, '\n');
+        for (const frame of fullText.split('\n\n')) {
+          if (frame.trim()) processSseFrame(frame);
+        }
+      }
+    } catch (err) {
+      setStreamError(
+        err instanceof Error && err.message
+          ? err.message
+          : tr('流式测试请求失败，请检查接口连通性。', 'Failed to stream connector turn.', '流式測試請求失敗，請檢查介面連通性。'),
+      );
+    } finally {
+      setStreamingTurn(false);
+    }
+  };
+
   const cliManifestText = useMemo(() => buildCliAdapterManifest(cliProtocol), [cliProtocol]);
   const ingestSnippetText = useMemo(
     () => buildIngestSnippet(snippetLang, window.location.origin, spaceId),
@@ -518,27 +666,139 @@ export function OpenAgentModal({
                       </div>
                     </div>
                     {canManage ? (
-                      <button
-                        type="button"
-                        className="open-agents-delete-btn"
-                        disabled={busy}
-                        aria-label={tr(
-                          `删除连接器 ${item.display_name}`,
-                          `Delete connector ${item.display_name}`,
-                          `刪除連線器 ${item.display_name}`,
-                        )}
-                        onClick={() => void handleDeleteConnector(item)}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                        {deletingId === id
-                          ? tr('删除中…', 'Deleting…', '刪除中…')
-                          : tr('删除', 'Delete', '刪除')}
-                      </button>
+                      <div className="open-agents-card-actions">
+                        <button
+                          type="button"
+                          className="open-agents-secondary-btn"
+                          disabled={busy}
+                          aria-expanded={testingConnectorId === id}
+                          aria-label={tr(
+                            `测试连接器 ${item.display_name}`,
+                            `Test connector ${item.display_name}`,
+                            `測試連線器 ${item.display_name}`,
+                          )}
+                          onClick={() => {
+                            if (testingConnectorId === id) {
+                              setTestingConnectorId(null);
+                            } else {
+                              setTestingConnectorId(id);
+                              setStreamError(null);
+                              setStreamedText('');
+                              setStreamSessionId(null);
+                            }
+                          }}
+                        >
+                          <Play size={13} aria-hidden="true" />
+                          {testingConnectorId === id
+                            ? tr('收起测试', 'Close Test', '收起測試')
+                            : tr('流式测试', 'Stream Test', '流式測試')}
+                        </button>
+                        <button
+                          type="button"
+                          className="open-agents-delete-btn"
+                          disabled={busy}
+                          aria-label={tr(
+                            `删除连接器 ${item.display_name}`,
+                            `Delete connector ${item.display_name}`,
+                            `刪除連線器 ${item.display_name}`,
+                          )}
+                          onClick={() => void handleDeleteConnector(item)}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                          {deletingId === id
+                            ? tr('删除中…', 'Deleting…', '刪除中…')
+                            : tr('删除', 'Delete', '刪除')}
+                        </button>
+                      </div>
                     ) : null}
                   </article>
                 );
               })}
             </div>
+
+            {canManage && testingConnectorId ? (() => {
+              const targetConnector = connectors.find((candidate) => connectorIdentifier(candidate) === testingConnectorId);
+              if (!targetConnector) return null;
+              return (
+                <form
+                  className="open-agents-form open-agents-stream-panel"
+                  aria-label={tr('流式对话测试', 'Live Stream Test', '流式對話測試')}
+                  onSubmit={(event) => void handleStreamConnectorTurn(event, targetConnector)}
+                >
+                  <div className="open-agents-stream-head">
+                    <h3>
+                      {tr(
+                        `实时流式调试 · ${targetConnector.display_name}`,
+                        `Live SSE Stream · ${targetConnector.display_name}`,
+                        `即時流式除錯 · ${targetConnector.display_name}`,
+                      )}
+                    </h3>
+                    {streamSessionId ? (
+                      <span className="open-agents-code-pill">
+                        {tr('会话', 'Session', '會話')}: {streamSessionId}
+                      </span>
+                    ) : null}
+                  </div>
+                  <fieldset disabled={busy}>
+                    <div className="open-agents-grid">
+                      <label>
+                        {tr('测试消息', 'Test Prompt', '測試訊息')}
+                        <input
+                          aria-label={tr('测试消息', 'Test Prompt', '測試訊息')}
+                          value={testPrompt}
+                          onChange={(event) => setTestPrompt(event.target.value)}
+                          placeholder={tr('输入指令验证实时 SSE 流式响应…', 'Send a test prompt…', '輸入指令驗證即時 SSE 流式回應…')}
+                        />
+                      </label>
+                      <label>
+                        {tr('只读工作区机器 ID (可选)', 'Workspace Worker ID (optional)', '唯讀工作區機器 ID（選填）')}
+                        <input
+                          aria-label={tr('只读工作区机器 ID (可选)', 'Workspace Worker ID (optional)', '唯讀工作區機器 ID（選填）')}
+                          value={testWorkerId}
+                          onChange={(event) => setTestWorkerId(event.target.value)}
+                          placeholder="worker-1"
+                        />
+                      </label>
+                      <label>
+                        {tr('只读工作区路径 (可选)', 'Read-Only Workspace Root (optional)', '唯讀工作區路徑（選填）')}
+                        <input
+                          aria-label={tr('只读工作区路径 (可选)', 'Read-Only Workspace Root (optional)', '唯讀工作區路徑（選填）')}
+                          value={testWorkspaceRoot}
+                          onChange={(event) => setTestWorkspaceRoot(event.target.value)}
+                          placeholder="E:/work/project"
+                        />
+                      </label>
+                    </div>
+                    <div className="open-agents-form-actions">
+                      <button type="submit" className="open-agents-primary-btn" disabled={busy || !testPrompt.trim()}>
+                        <Send size={14} aria-hidden="true" />
+                        {streamingTurn
+                          ? tr('正在流式生成…', 'Streaming…', '正在流式生成…')
+                          : tr('发送流式测试', 'Send Stream Turn', '傳送流式測試')}
+                      </button>
+                    </div>
+                  </fieldset>
+                  {streamError ? <p className="open-agents-alert" role="alert">{streamError}</p> : null}
+                  {streamingTurn || streamedText ? (
+                    <div className="open-agents-stream-output-wrap">
+                      <span className="open-agents-hint">
+                        {streamingTurn
+                          ? tr('正在实时接收增量输出…', 'Receiving live SSE tokens…', '正在即時接收增量輸出…')
+                          : tr('流式回复已完成并同步至会话时间线', 'Stream completed and persisted to session timeline', '流式回覆已完成並同步至會話時間軸')}
+                      </span>
+                      <pre
+                        className="open-agents-code-block open-agents-stream-output"
+                        role="log"
+                        aria-live="polite"
+                        aria-label={tr('实时流式输出', 'Live stream output', '即時流式輸出')}
+                      >
+                        <code>{streamedText}</code>
+                      </pre>
+                    </div>
+                  ) : null}
+                </form>
+              );
+            })() : null}
 
             {canManage ? (
               <form

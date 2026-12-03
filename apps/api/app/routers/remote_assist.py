@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import hashlib
 import json
 import math
+from pathlib import PurePosixPath, PureWindowsPath
 import threading
 import time
+import re
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
@@ -66,9 +71,63 @@ MAX_WORKER_BINARY_BYTES = 4 * 1024 * 1024
 MAX_WORKER_TEXT_BYTES = 96 * 1024
 MAX_CLIENT_TEXT_BYTES = 96_000
 MAX_CLIENT_CONTROL_BYTES = 8_192
+MAX_FILE_DROP_BYTES = 50 * 1024 * 1024
+FILE_DROP_CHUNK_BYTES = 256 * 1024
+DEFAULT_FILE_DROP_TIMEOUT_SECONDS = 30.0
 WATCHDOG_INTERVAL_SECONDS = 0.35
 
 AHRF_MAGIC = b"AHRF"
+VALID_QUALITY_MODES = frozenset({"auto", "sharp", "smooth"})
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{idx}" for idx in range(10)),
+    *(f"LPT{idx}" for idx in range(10)),
+})
+
+
+def sanitize_remote_drop_filename(raw_name: str | None) -> str:
+    """Strictly validate and normalize a remote file-drop basename."""
+    if not isinstance(raw_name, str) or not raw_name:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "File name is required"},
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "File name contains control characters"},
+        )
+    if raw_name.endswith((".", " ")):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "File name cannot end with a dot or space"},
+        )
+    name = raw_name.strip()
+    if not name or len(name) > 200 or name in {".", ".."}:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "Invalid file name"},
+        )
+    if any(ch in name for ch in ("/", "\\", ":", "<", ">", '"', "|", "?", "*")):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "File name contains forbidden path or stream characters"},
+        )
+    if PurePosixPath(name).name != name or PureWindowsPath(name).name != name:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "Only a single basename is permitted"},
+        )
+    stem = name.split(".", 1)[0].strip().upper()
+    if not stem or stem in WINDOWS_RESERVED_DEVICE_NAMES:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_FILE_NAME", "message": "Reserved system device names are forbidden"},
+        )
+    return name
 
 WORKER_ALLOWED_TEXT_TYPES = frozenset({
     "hello",
@@ -222,6 +281,11 @@ class RemoteAssistHub:
         self._rooms: dict[str, _RelayRoom] = {}
         self._standby: dict[tuple[str, str], set[_StandbyConn]] = {}
         self._requested_ttl_minutes: dict[str, int] = {}
+        self._pending_file_drops: dict[
+            str,
+            tuple[str, str, str, asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]],
+        ] = {}
+        self.file_drop_timeout_seconds: float = DEFAULT_FILE_DROP_TIMEOUT_SECONDS
 
     def remember_requested_ttl(self, assist_session_id: str, ttl_minutes: int) -> None:
         with self._lock:
@@ -386,6 +450,107 @@ class RemoteAssistHub:
             if room is not None and not room.closed:
                 room.is_secure_desktop = bool(is_secure)
 
+    def is_room_secure_desktop(self, assist_session_id: str) -> bool:
+        with self._lock:
+            room = self._rooms.get(assist_session_id)
+            return bool(room is not None and not room.closed and room.is_secure_desktop)
+
+    def pick_file_drop_target(
+        self,
+        space_id: str,
+        worker_id: str,
+        assist_session_id: str = "",
+    ) -> tuple[Literal["standby"], _StandbyConn] | None:
+        _ = assist_session_id
+        with self._lock:
+            standby_group = self._standby.get((space_id, worker_id))
+            if standby_group:
+                for conn in standby_group:
+                    if not conn.stop_event.is_set():
+                        return ("standby", conn)
+            return None
+
+    async def send_file_drop_message(
+        self,
+        target_kind: Literal["standby", "room"],
+        target: _StandbyConn | _RoomParticipant,
+        payload: dict[str, Any],
+    ) -> None:
+        running = asyncio.get_running_loop()
+        if target_kind == "standby":
+            assert isinstance(target, _StandbyConn)
+            if running is target.loop:
+                await asyncio.wait_for(target.queue.put(payload), timeout=10.0)
+            else:
+                fut = asyncio.run_coroutine_threadsafe(target.queue.put(payload), target.loop)
+                await asyncio.wait_for(asyncio.wrap_future(fut), timeout=10.0)
+            return
+
+        assert isinstance(target, _RoomParticipant)
+        serialized = ("text", json.dumps(payload, ensure_ascii=False))
+        if running is target.loop:
+            await asyncio.wait_for(target.queue.put(serialized), timeout=10.0)
+        else:
+            fut2 = asyncio.run_coroutine_threadsafe(target.queue.put(serialized), target.loop)
+            await asyncio.wait_for(asyncio.wrap_future(fut2), timeout=10.0)
+
+    def register_file_drop(
+        self,
+        transfer_id: str,
+        space_id: str,
+        worker_id: str,
+        assist_session_id: str,
+    ) -> asyncio.Future[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        with self._lock:
+            self._pending_file_drops[transfer_id] = (space_id, worker_id, assist_session_id, loop, fut)
+        return fut
+
+    def pop_file_drop(self, transfer_id: str) -> None:
+        with self._lock:
+            self._pending_file_drops.pop(transfer_id, None)
+
+    def resolve_file_drop(
+        self,
+        *,
+        space_id: str | None = None,
+        worker_id: str | None = None,
+        assist_session_id: str | None = None,
+        payload: dict[str, Any],
+    ) -> None:
+        transfer_id = str(payload.get("transfer_id") or "").strip()
+        if not transfer_id:
+            return
+        with self._lock:
+            entry = self._pending_file_drops.get(transfer_id)
+            if entry is None:
+                return
+            exp_space, exp_worker, exp_sid, loop, fut = entry
+            if space_id is not None and exp_space != space_id:
+                return
+            if worker_id is not None and exp_worker != worker_id:
+                return
+            if assist_session_id is not None and exp_sid != assist_session_id:
+                return
+            self._pending_file_drops.pop(transfer_id, None)
+
+        def _complete() -> None:
+            if not fut.done():
+                fut.set_result(payload)
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _complete()
+        else:
+            try:
+                loop.call_soon_threadsafe(_complete)
+            except RuntimeError:
+                pass
+
     def list_viewer_participants(self, assist_session_id: str) -> list[_RoomParticipant]:
         with self._lock:
             room = self._rooms.get(assist_session_id)
@@ -457,10 +622,17 @@ class RemoteAssistHub:
         with self._lock:
             session_ids = list(self._rooms.keys())
             standby_conns = [conn for group in self._standby.values() for conn in group]
+            pending_drops = list(self._pending_file_drops.values())
             self._standby.clear()
             self._requested_ttl_minutes.clear()
+            self._pending_file_drops.clear()
         for sid in session_ids:
             self.terminate_session(sid, code=1001)
+        for _sp, _wk, _sid, drop_loop, drop_fut in pending_drops:
+            try:
+                drop_loop.call_soon_threadsafe(drop_fut.cancel)
+            except RuntimeError:
+                pass
         for conn in standby_conns:
             try:
                 conn.loop.call_soon_threadsafe(conn.stop_event.set)
@@ -1194,6 +1366,445 @@ def update_remote_assist_clipboard(
     return serialized
 
 
+def _extract_multipart_boundary(content_type: str) -> bytes:
+    for segment in content_type.split(";")[1:]:
+        part = segment.strip()
+        if part.lower().startswith("boundary="):
+            val = part.split("=", 1)[1].strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1]
+            if val and len(val) <= 200:
+                return val.encode("latin-1", errors="strict")
+    raise HTTPException(
+        status_code=400,
+        detail={"code": "INVALID_MULTIPART", "message": "Missing multipart boundary"},
+    )
+
+
+def _parse_multipart_file_payload(
+    raw_body: bytes | bytearray,
+    boundary: bytes,
+) -> tuple[str | None, memoryview]:
+    delimiter = b"--" + boundary
+    delim_len = len(delimiter)
+    pos = raw_body.find(delimiter)
+    if pos < 0:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "FILE_REQUIRED", "message": "Multipart upload requires a file field"},
+        )
+
+    mv = memoryview(raw_body)
+    found_file_view: memoryview | None = None
+    found_filename: str | None = None
+    explicit_name_field: str | None = None
+
+    while True:
+        part_start = pos + delim_len
+        if raw_body[part_start : part_start + 2] == b"--":
+            break
+        next_delim = raw_body.find(delimiter, part_start)
+        if next_delim < 0:
+            break
+
+        s = part_start
+        e = next_delim
+        if e - s >= 2 and raw_body[s : s + 2] == b"\r\n":
+            s += 2
+        elif e - s >= 1 and raw_body[s : s + 1] == b"\n":
+            s += 1
+        if e - s >= 2 and raw_body[e - 2 : e] == b"\r\n":
+            e -= 2
+        elif e - s >= 1 and raw_body[e - 1 : e] == b"\n":
+            e -= 1
+
+        pos = next_delim
+
+        sep_idx = raw_body.find(b"\r\n\r\n", s, e)
+        sep_len = 4
+        if sep_idx < 0:
+            sep_idx = raw_body.find(b"\n\n", s, e)
+            sep_len = 2
+        if sep_idx < 0:
+            continue
+
+        header_text = bytes(mv[s:sep_idx]).decode("utf-8", errors="replace")
+        body_view = mv[sep_idx + sep_len : e]
+        disp_line = ""
+        for hline in header_text.splitlines():
+            if hline.lower().startswith("content-disposition:"):
+                disp_line = hline
+                break
+        if not disp_line:
+            body_view.release()
+            continue
+
+        name_match = re.search(r'(?:^|;)\s*name="([^"]*)"', disp_line, flags=re.IGNORECASE)
+        field_name = name_match.group(1) if name_match else ""
+        fn_star = re.search(r"(?:^|;)\s*filename\*=UTF-8''([^;\r\n]+)", disp_line, flags=re.IGNORECASE)
+        fn_plain = re.search(r'(?:^|;)\s*filename="([^"]*)"', disp_line, flags=re.IGNORECASE)
+        part_filename: str | None = None
+        if fn_star:
+            part_filename = unquote(fn_star.group(1).strip())
+        elif fn_plain:
+            part_filename = fn_plain.group(1)
+
+        if part_filename is not None or field_name == "file":
+            if found_file_view is None:
+                found_file_view = body_view
+                found_filename = part_filename
+            else:
+                body_view.release()
+        elif field_name in {"file_name", "filename"} and not explicit_name_field:
+            explicit_name_field = bytes(body_view).decode("utf-8", errors="replace")
+            body_view.release()
+        else:
+            body_view.release()
+
+    mv.release()
+    if found_file_view is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "FILE_REQUIRED", "message": "Multipart upload requires a file field"},
+        )
+    return (explicit_name_field or found_filename), found_file_view
+def _extract_header_filename(request: Request) -> str | None:
+    raw_header = request.headers.get("x-file-name")
+    if raw_header is not None:
+        return unquote(raw_header)
+    query_name = request.query_params.get("file_name")
+    if query_name is not None:
+        return query_name
+    return None
+
+
+@router.post("/api/remote-assist/sessions/{assist_session_id}/files")
+async def upload_remote_assist_file(
+    assist_session_id: str,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: HumanCookieActor,
+):
+    response.headers["Cache-Control"] = "no-store"
+    assert actor.space_id is not None
+    hub = get_remote_assist_hub(request.app)
+    _expire_stale_sessions(db, space_id=actor.space_id, hub=hub)
+    session = _get_space_assist_session(db, str(actor.space_id), assist_session_id)
+
+    if session.mode not in {"unattended", "control"}:
+        db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "REMOTE_ASSIST_FILE_DROP_FORBIDDEN",
+                "message": "File transfer is forbidden in view-only sessions",
+            },
+        )
+    if session.initiator_user_id != actor.actor_id:
+        db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "REMOTE_ASSIST_FORBIDDEN",
+                "message": "Only the active session controller can transfer files",
+            },
+        )
+
+    now = utcnow()
+    if session.state != "active" or session.expires_at <= now:
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "REMOTE_ASSIST_NOT_ACTIVE",
+                "message": "Remote assistance session is not active",
+            },
+        )
+
+    required_action = (
+        "worker.remote_unattended" if session.mode == "unattended" else "worker.remote_control"
+    )
+    grant = require_worker_access(db, actor, session.worker_id, required_action)
+    if (
+        not _check_session_authorization_live(db, session, now)
+        or grant.worker_grant_id != session.grant_id
+        or grant.version != session.grant_version
+    ):
+        session.state = "stopped"
+        session.stopped_at = now
+        session.stop_reason = "grant_revoked_or_expired"
+        db.commit()
+        hub.terminate_session(session.assist_session_id, code=4403)
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "RESOURCE_ACCESS_DENIED",
+                "message": "Worker grant is no longer active for this remote assistance session",
+            },
+        )
+
+    if hub.is_room_secure_desktop(session.assist_session_id):
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "REMOTE_ASSIST_DESKTOP_LOCKED",
+                "message": "远端桌面当前处于锁屏或 Winlogon 安全桌面，无法投递文件",
+            },
+        )
+
+    space_id = str(actor.space_id)
+    actor_id = actor.actor_id
+    worker_id = session.worker_id
+    sid = session.assist_session_id
+    db.commit()
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    is_multipart = content_type.startswith("multipart/form-data")
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl.isdigit():
+        cl_val = int(raw_cl)
+        max_wire = MAX_FILE_DROP_BYTES + (2 * 1024 * 1024 if is_multipart else 0)
+        if cl_val > max_wire:
+            raise HTTPException(
+                status_code=413,
+                detail={"code": "FILE_TOO_LARGE", "message": "File exceeds maximum allowed size of 50 MB"},
+            )
+
+    target_pair = hub.pick_file_drop_target(space_id, worker_id, sid)
+    if target_pair is None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "REMOTE_ASSIST_WORKER_OFFLINE",
+                "message": "目标机器远控通道未连接，无法投递文件",
+            },
+        )
+    target_kind, target_conn = target_pair
+    transfer_id = uuid4().hex
+    digest = hashlib.sha256()
+    total_bytes = 0
+    chunk_seq = 0
+    drop_started = False
+
+    async def _abort_remote_drop() -> None:
+        if not drop_started:
+            return
+        try:
+            await hub.send_file_drop_message(
+                target_kind,
+                target_conn,
+                {"type": "file_drop_abort", "transfer_id": transfer_id},
+            )
+        except Exception:
+            pass
+
+    result_future = hub.register_file_drop(transfer_id, space_id, worker_id, sid)
+    try:
+        if is_multipart:
+            raw_content_type = request.headers.get("content-type") or ""
+            boundary = _extract_multipart_boundary(raw_content_type)
+            mp_wire_limit = MAX_FILE_DROP_BYTES + 2 * 1024 * 1024
+            mp_buf = bytearray()
+            async for raw_chunk in request.stream():
+                if not raw_chunk:
+                    continue
+                if len(mp_buf) + len(raw_chunk) > mp_wire_limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "code": "FILE_TOO_LARGE",
+                            "message": "File exceeds maximum allowed size of 50 MB",
+                        },
+                    )
+                mp_buf.extend(raw_chunk)
+
+            mp_filename, file_view = _parse_multipart_file_payload(mp_buf, boundary)
+            try:
+                if len(file_view) > MAX_FILE_DROP_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "code": "FILE_TOO_LARGE",
+                            "message": "File exceeds maximum allowed size of 50 MB",
+                        },
+                    )
+                safe_name = sanitize_remote_drop_filename(mp_filename or _extract_header_filename(request))
+
+                await hub.send_file_drop_message(
+                    target_kind,
+                    target_conn,
+                    {
+                        "type": "file_drop_begin",
+                        "transfer_id": transfer_id,
+                        "assist_session_id": sid,
+                        "file_name": safe_name,
+                    },
+                )
+                drop_started = True
+
+                total_bytes = len(file_view)
+                digest.update(file_view)
+                for offset in range(0, total_bytes, FILE_DROP_CHUNK_BYTES):
+                    chunk_view = file_view[offset : offset + FILE_DROP_CHUNK_BYTES]
+                    try:
+                        data_b64 = base64.b64encode(chunk_view).decode("ascii")
+                    finally:
+                        chunk_view.release()
+                    await hub.send_file_drop_message(
+                        target_kind,
+                        target_conn,
+                        {
+                            "type": "file_drop_chunk",
+                            "transfer_id": transfer_id,
+                            "seq": chunk_seq,
+                            "data_b64": data_b64,
+                        },
+                    )
+                    chunk_seq += 1
+            finally:
+                file_view.release()
+                del mp_buf
+        else:
+            safe_name = sanitize_remote_drop_filename(_extract_header_filename(request))
+            await hub.send_file_drop_message(
+                target_kind,
+                target_conn,
+                {
+                    "type": "file_drop_begin",
+                    "transfer_id": transfer_id,
+                    "assist_session_id": sid,
+                    "file_name": safe_name,
+                },
+            )
+            drop_started = True
+
+            pending_buf = bytearray()
+            async for raw_chunk in request.stream():
+                if not raw_chunk:
+                    continue
+                total_bytes += len(raw_chunk)
+                if total_bytes > MAX_FILE_DROP_BYTES:
+                    await _abort_remote_drop()
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "code": "FILE_TOO_LARGE",
+                            "message": "File exceeds maximum allowed size of 50 MB",
+                        },
+                    )
+                digest.update(raw_chunk)
+                pending_buf.extend(raw_chunk)
+                while len(pending_buf) >= FILE_DROP_CHUNK_BYTES:
+                    slice_bytes = bytes(pending_buf[:FILE_DROP_CHUNK_BYTES])
+                    del pending_buf[:FILE_DROP_CHUNK_BYTES]
+                    await hub.send_file_drop_message(
+                        target_kind,
+                        target_conn,
+                        {
+                            "type": "file_drop_chunk",
+                            "transfer_id": transfer_id,
+                            "seq": chunk_seq,
+                            "data_b64": base64.b64encode(slice_bytes).decode("ascii"),
+                        },
+                    )
+                    chunk_seq += 1
+            if pending_buf:
+                await hub.send_file_drop_message(
+                    target_kind,
+                    target_conn,
+                    {
+                        "type": "file_drop_chunk",
+                        "transfer_id": transfer_id,
+                        "seq": chunk_seq,
+                        "data_b64": base64.b64encode(bytes(pending_buf)).decode("ascii"),
+                    },
+                )
+                chunk_seq += 1
+
+        expected_sha256 = digest.hexdigest()
+        await hub.send_file_drop_message(
+            target_kind,
+            target_conn,
+            {
+                "type": "file_drop_commit",
+                "transfer_id": transfer_id,
+                "assist_session_id": sid,
+                "file_name": safe_name,
+                "chunk_count": chunk_seq,
+                "size_bytes": total_bytes,
+                "expected_sha256": expected_sha256,
+            },
+        )
+
+        try:
+            worker_reply = await asyncio.wait_for(
+                result_future,
+                timeout=max(0.5, float(hub.file_drop_timeout_seconds)),
+            )
+        except TimeoutError as exc:
+            await _abort_remote_drop()
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "code": "REMOTE_ASSIST_FILE_DROP_TIMEOUT",
+                    "message": "等待目标机器确认文件落盘超时",
+                },
+            ) from exc
+    finally:
+        hub.pop_file_drop(transfer_id)
+
+    if worker_reply.get("ok") is not True:
+        err_code = str(worker_reply.get("code") or "REMOTE_ASSIST_FILE_DROP_FAILED")
+        err_msg = str(worker_reply.get("message") or "目标机器拒绝接收文件")
+        status_code = 409 if "LOCK" in err_code.upper() or "SECURE" in err_code.upper() else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": err_code, "message": err_msg},
+        )
+
+    final_sha256 = str(worker_reply.get("sha256") or expected_sha256).strip().lower()
+    final_size = int(worker_reply.get("size_bytes") if worker_reply.get("size_bytes") is not None else total_bytes)
+    saved_path = str(worker_reply.get("saved_path") or "")
+    final_name = str(worker_reply.get("file_name") or safe_name)
+
+    live_session = (
+        db.query(RemoteAssistSession)
+        .filter(
+            RemoteAssistSession.space_id == space_id,
+            RemoteAssistSession.assist_session_id == sid,
+        )
+        .one_or_none()
+    )
+    if live_session is not None:
+        live_session.last_activity_at = utcnow()
+    write_event(
+        db,
+        space_id=space_id,
+        actor_type="user",
+        actor_id=actor_id,
+        source_type="worker",
+        source_id=worker_id,
+        event_type="remote_assist.file_transfer",
+        payload={
+            "action": "remote_assist.file_transfer",
+            "assist_session_id": sid,
+            "worker_id": worker_id,
+            "file_name": final_name,
+            "size_bytes": final_size,
+            "sha256": final_sha256,
+        },
+    )
+    db.commit()
+    return {
+        "file_name": final_name,
+        "saved_path": saved_path,
+        "size_bytes": final_size,
+        "sha256": final_sha256,
+    }
+
+
 @router.post("/api/remote-assist/workers/{worker_id}/enable-system-bridge")
 def enable_worker_system_bridge(
     worker_id: str,
@@ -1759,9 +2370,6 @@ def _verify_room_or_revoke_sync(
 def _origin_allowed(websocket: WebSocket) -> bool:
     settings = websocket.app.state.settings
     origin = websocket.headers.get("origin")
-    is_prod = settings.environment.strip().lower() == "production"
-    if is_prod and not origin:
-        return False
     if not origin:
         return True
     normalized_origin = origin.strip().rstrip("/").lower()
@@ -1835,7 +2443,7 @@ async def worker_remote_assist_standby_ws(websocket: WebSocket) -> None:
             if msg.get("type") == "websocket.disconnect":
                 break
             raw_text = msg.get("text")
-            if isinstance(raw_text, str) and len(raw_text) <= 8_192:
+            if isinstance(raw_text, str) and len(raw_text) <= 16_384:
                 try:
                     parsed = json.loads(raw_text)
                 except ValueError:
@@ -1844,6 +2452,8 @@ async def worker_remote_assist_standby_ws(websocket: WebSocket) -> None:
                     msg_type = parsed.get("type")
                     if msg_type == "ping":
                         _enqueue_dict_nowait(conn.queue, {"type": "pong", "ts": parsed.get("ts")})
+                    elif msg_type == "file_drop_result":
+                        hub.resolve_file_drop(space_id=space_id, worker_id=worker_id, payload=parsed)
                     elif msg_type == "sync":
                         with SessionLocal() as db:
                             w = (
@@ -1915,6 +2525,9 @@ def _route_worker_message(
         if snapshot is not None and snapshot[0] is not None:
             snapshot[0].send_frame("text", json.dumps({"type": "pong", "ts": parsed.get("ts")}))
         return
+    if msg_type == "file_drop_result":
+        hub.resolve_file_drop(assist_session_id=assist_session_id, payload=parsed)
+        return
     if not isinstance(msg_type, str) or msg_type not in WORKER_ALLOWED_TEXT_TYPES:
         return
 
@@ -1981,6 +2594,30 @@ def _route_client_message(
     if msg_type in CLIENT_ALWAYS_ALLOWED_TYPES:
         if worker is not None:
             worker.send_frame("text", raw_text)
+        return
+
+    if msg_type == "quality_mode":
+        mode_val = parsed.get("mode")
+        if isinstance(mode_val, str) and mode_val in VALID_QUALITY_MODES:
+            if worker is not None:
+                worker.send_frame(
+                    "text",
+                    json.dumps({"type": "quality_mode", "mode": mode_val}, separators=(",", ":")),
+                )
+        return
+
+    if msg_type == "client_profile":
+        full_frame_tiles = parsed.get("full_frame_tiles")
+        client_tag = parsed.get("client")
+        if isinstance(full_frame_tiles, bool):
+            out_profile: dict[str, Any] = {
+                "type": "client_profile",
+                "full_frame_tiles": full_frame_tiles,
+            }
+            if isinstance(client_tag, str) and 0 < len(client_tag) <= 64:
+                out_profile["client"] = client_tag
+            if worker is not None:
+                worker.send_frame("text", json.dumps(out_profile, separators=(",", ":")))
         return
 
     if msg_type == "pointer_laser":

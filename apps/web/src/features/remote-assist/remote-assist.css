@@ -840,6 +840,132 @@
   pointer-events: none;
 }
 
+.ra-hidden-file-input {
+  display: none;
+}
+
+.ra-quality-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: rgba(15, 23, 42, 0.45);
+  gap: 2px;
+}
+
+:root:not([data-theme='dark']) .ra-quality-pill {
+  border-color: var(--ah-border);
+  background: var(--ah-surface-soft);
+}
+
+.ra-quality-pill-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms var(--ah-ease-out), color 140ms var(--ah-ease-out);
+}
+
+.ra-quality-pill-btn:hover {
+  background: rgba(110, 178, 255, 0.14);
+}
+
+.ra-quality-pill-btn.is-active {
+  background: var(--ah-accent);
+  color: var(--ah-accent-contrast);
+}
+
+.ra-file-drop-toast {
+  position: absolute;
+  bottom: 18px;
+  right: 18px;
+  z-index: 38;
+  max-width: min(460px, calc(100vw - 36px));
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #eaf0f7;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ra-file-drop-toast.is-success {
+  border-color: var(--ah-status-success);
+}
+
+.ra-file-drop-toast.is-error {
+  border-color: var(--ah-status-failed);
+  background: var(--ah-status-failed-bg);
+  color: var(--ah-status-failed);
+}
+
+.ra-file-drop-toast-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ra-file-drop-toast-copy strong {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ra-file-drop-toast-copy span {
+  font-family: var(--ah-font-mono);
+  font-size: 11px;
+  opacity: 0.86;
+  word-break: break-all;
+}
+
+.ra-dropzone-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 40;
+  border-radius: 16px;
+  border: 2px dashed var(--ah-accent);
+  background: rgba(10, 18, 32, 0.78);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.ra-dropzone-card {
+  padding: 24px 30px;
+  border-radius: 14px;
+  background: rgba(20, 29, 44, 0.95);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.ra-dropzone-card strong {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.ra-dropzone-card span {
+  font-size: 12.5px;
+  color: #9fb0c7;
+}
+
 @media (max-width: 780px) {
   .ra-mode-grid,
   .ra-field-row {

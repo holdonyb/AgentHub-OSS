@@ -5,13 +5,16 @@ import binascii
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import mimetypes
 import os
 from pathlib import Path
+import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -33,6 +36,12 @@ from agenthub_worker.adapters import (
     parse_cli_json_output,
 )
 from agenthub_worker.adapters.plugins import aoap_sessions_dir
+from agenthub_worker.adapters.registry import (
+    IncrementalCliStreamParser,
+    ThrottledProgressReporter,
+    is_stream_json_executable,
+    upgrade_command_for_streaming,
+)
 from agenthub_worker.cli_resolver import (
     build_sanitized_child_env,
     resolve_backend_executable,
@@ -60,7 +69,7 @@ from agenthub_worker.paths import (
     normalize_workspace_root,
     project_name_from_root,
 )
-from agenthub_worker.strict_process import run_strict_process
+from agenthub_worker.strict_process import WorkExecutionCancelled, run_strict_process
 from agenthub_worker.task_workspace import finalize_task_result, prepare_task_workspace
 from agenthub_worker.workspace_materialization import (
     WorkspaceMaterializationMode,
@@ -2096,6 +2105,43 @@ def _prepare_attempt_workspace_job(
     }
 
 
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _invoke_backend_runner(
+    runner: Any,
+    args: list[str],
+    cwd: str,
+    timeout_seconds: int,
+    *,
+    output_file: str | None = None,
+    env: dict[str, str] | None = None,
+    progress_callback: Any = None,
+    cancellation_event: threading.Event | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {"output_file": output_file}
+    if env is not None:
+        kwargs["env"] = env
+    if progress_callback is not None and _callable_accepts_kwarg(runner, "progress_callback"):
+        kwargs["progress_callback"] = progress_callback
+    if cancellation_event is not None and _callable_accepts_kwarg(runner, "cancellation_event"):
+        kwargs["cancellation_event"] = cancellation_event
+    return runner(args, cwd, timeout_seconds, **kwargs)
+
+
 def _execute_session_start(
     job: dict[str, Any],
     *,
@@ -2103,6 +2149,8 @@ def _execute_session_start(
     worker_id: str,
     registered_workspace_roots: tuple[Path, ...] | None = None,
     attempt_materialization_root: Path | None = None,
+    cancellation_event: threading.Event | None = None,
+    progress_callback: Any = None,
 ) -> str:
     initial_payload = _payload(job)
     initial_workspace_root = str(job.get("workspace_root") or "").strip()
@@ -2195,6 +2243,8 @@ def _execute_session_start(
                 controls=controls,
                 extra_env=secret_env,
                 timeout_seconds=timeout_seconds,
+                progress_callback=progress_callback,
+                cancellation_event=cancellation_event,
             )
             aoap_snaps = [
                 snap.model_dump(mode="json")
@@ -2235,10 +2285,17 @@ def _execute_session_start(
                 output_file=output_file,
                 env=process_env if process_env else None,
             )
-        elif process_env:
-            cli_output = _run_backend_command(args, workspace_root, timeout_seconds, output_file=output_file, env=process_env)
         else:
-            cli_output = _run_backend_command(args, workspace_root, timeout_seconds, output_file=output_file)
+            cli_output = _invoke_backend_runner(
+                _run_backend_command,
+                args,
+                workspace_root,
+                timeout_seconds,
+                output_file=output_file,
+                env=process_env if process_env else None,
+                progress_callback=progress_callback,
+                cancellation_event=cancellation_event,
+            )
         created = _poll_created_session(
             before,
             roots=roots,
@@ -2310,6 +2367,8 @@ def _execute_session_btw(
     *,
     client: Any | None,
     registered_workspace_roots: tuple[Path, ...] | None = None,
+    cancellation_event: threading.Event | None = None,
+    progress_callback: Any = None,
 ) -> str:
     backend = str(job.get("backend") or "").lower()
     workspace_root = _validate_workspace_arg(str(job.get("workspace_root") or ".").strip() or ".")
@@ -2390,6 +2449,8 @@ def _execute_session_btw(
                 controls=controls,
                 extra_env=secret_env,
                 timeout_seconds=timeout_seconds,
+                progress_callback=progress_callback,
+                cancellation_event=cancellation_event,
             )
             return reply_text
         if backend == "codex":
@@ -2400,9 +2461,16 @@ def _execute_session_btw(
                 output_file=output_file,
                 env=process_env,
             )
-        if process_env:
-            return _run_backend_command(args, workspace_root, timeout_seconds, output_file=output_file, env=process_env)
-        return _run_backend_command(args, workspace_root, timeout_seconds, output_file=output_file)
+        return _invoke_backend_runner(
+            _run_backend_command,
+            args,
+            workspace_root,
+            timeout_seconds,
+            output_file=output_file,
+            env=process_env if process_env else None,
+            progress_callback=progress_callback,
+            cancellation_event=cancellation_event,
+        )
     finally:
         if output_file:
             Path(output_file).unlink(missing_ok=True)
@@ -2576,15 +2644,60 @@ def _build_codex_native_plan_fallback_prompt(job: dict[str, Any]) -> str:
 
 
 def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
     if os.name == "nt":
+        if process.poll() is not None:
+            return
         try:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         except (OSError, subprocess.TimeoutExpired):
             process.kill()
         return
-    process.kill()
+
+    killpg = getattr(os, "killpg", None)
+    sigterm = getattr(signal, "SIGTERM", 15)
+    sigkill = getattr(signal, "SIGKILL", 9)
+    terminate_fn = getattr(process, "terminate", None)
+    wait_fn = getattr(process, "wait", None)
+    if process.poll() is None:
+        if callable(killpg):
+            try:
+                killpg(process.pid, sigterm)
+            except (ProcessLookupError, PermissionError, OSError):
+                if callable(terminate_fn):
+                    try:
+                        terminate_fn()
+                    except OSError:
+                        pass
+        elif callable(terminate_fn):
+            try:
+                terminate_fn()
+            except OSError:
+                pass
+        if callable(wait_fn):
+            try:
+                wait_fn(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if callable(killpg):
+        try:
+            killpg(process.pid, sigkill)
+        except (ProcessLookupError, PermissionError, OSError):
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+    elif process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
 
 
 def _run_backend_command(
@@ -2597,7 +2710,10 @@ def _run_backend_command(
     require_terminal_output: bool = False,
     cancellation_event: threading.Event | None = None,
     strict_workspace: _StrictWorkWorkspace | None = None,
+    progress_callback: Any = None,
 ) -> str:
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise WorkExecutionCancelled("Work execution was cancelled before starting")
     if args[0] == "codex":
         codex_executable = resolve_codex_executable()
         if codex_executable is None:
@@ -2609,8 +2725,11 @@ def _run_backend_command(
         prefix = resolve_backend_executable(args[0], which=shutil.which)
         if prefix is None:
             raise RuntimeError(f"Backend CLI not found: {args[0]}")
-    run_args = [*prefix, *args[1:]]
+    streaming_cli = not require_terminal_output and is_stream_json_executable(args[0])
+    effective_args = upgrade_command_for_streaming(args) if streaming_cli else args
+    run_args = [*prefix, *effective_args[1:]]
     child_env = build_sanitized_child_env(env)
+    stream_parser: IncrementalCliStreamParser | None = None
     if require_terminal_output:
         strict_cwd = strict_workspace.validate() if strict_workspace is not None else str(_strict_work_directory(Path(cwd))[0])
         if strict_workspace is not None and Path(cwd) != strict_workspace.resolved:
@@ -2633,22 +2752,142 @@ def _run_backend_command(
             errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            start_new_session=(os.name != "nt"),
         )
-        try:
-            stdout, stderr = process.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired as exc:
-            _terminate_process_tree(process)
+        if getattr(process, "stdout", None) is None or getattr(process, "stderr", None) is None:
             try:
-                stdout, stderr = process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                stdout, stderr = "", ""
-            captured_file_output = _read_output_file(output_file)
-            output = _combined_process_output(subprocess.CompletedProcess(run_args, process.returncode or -1, stdout, stderr))
-            detail = (output or captured_file_output).strip()
-            suffix = f": {detail[:2000]}" if detail else ""
-            raise RuntimeError(f"{args[0]} timed out after {timeout_seconds} seconds{suffix}") from exc
-        completed = subprocess.CompletedProcess(run_args, process.returncode or 0, stdout, stderr)
+                stdout, stderr = process.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired as exc:
+                _terminate_process_tree(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                captured_file_output = _read_output_file(output_file)
+                output = _combined_process_output(
+                    subprocess.CompletedProcess(run_args, process.returncode or -1, stdout, stderr)
+                )
+                detail = (output or captured_file_output).strip()
+                suffix = f": {detail[:2000]}" if detail else ""
+                raise RuntimeError(f"{args[0]} timed out after {timeout_seconds} seconds{suffix}") from exc
+            completed = subprocess.CompletedProcess(run_args, process.returncode or 0, stdout, stderr)
+        else:
+            line_queue: queue.Queue[str | None] = queue.Queue()
+            stdout_chunks: list[str] = []
+            stderr_chunks: list[str] = []
+            stdout_char_count = 0
+            stderr_char_count = 0
+            stream_parser = IncrementalCliStreamParser() if streaming_cli else None
+            reporter = ThrottledProgressReporter(progress_callback)
+
+            def _read_stdout_pipe() -> None:
+                assert process.stdout is not None
+                try:
+                    for raw_line in process.stdout:
+                        line_queue.put(raw_line)
+                except OSError:
+                    pass
+                finally:
+                    line_queue.put(None)
+
+            def _read_stderr_pipe() -> None:
+                nonlocal stderr_char_count
+                assert process.stderr is not None
+                try:
+                    for raw_line in process.stderr:
+                        if stderr_char_count < 256_000:
+                            stderr_chunks.append(raw_line)
+                            stderr_char_count += len(raw_line)
+                except OSError:
+                    pass
+
+            stdout_thread = threading.Thread(target=_read_stdout_pipe, daemon=True)
+            stderr_thread = threading.Thread(target=_read_stderr_pipe, daemon=True)
+            stdout_thread.start()
+            stderr_thread.start()
+
+            deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+            eof = False
+            try:
+                while not eof:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        _terminate_process_tree(process)
+                        raise WorkExecutionCancelled("Work execution was cancelled; CLI stopped")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _terminate_process_tree(process)
+                        stdout_thread.join(timeout=1)
+                        stderr_thread.join(timeout=1)
+                        stdout_so_far = "".join(stdout_chunks)
+                        stderr_so_far = "".join(stderr_chunks)
+                        captured_file_output = _read_output_file(output_file)
+                        output = _combined_process_output(
+                            subprocess.CompletedProcess(
+                                run_args, process.returncode or -1, stdout_so_far, stderr_so_far
+                            )
+                        )
+                        detail = (output or captured_file_output).strip()
+                        suffix = f": {detail[:2000]}" if detail else ""
+                        raise RuntimeError(f"{args[0]} timed out after {timeout_seconds} seconds{suffix}")
+                    try:
+                        item = line_queue.get(timeout=min(0.1, remaining))
+                    except queue.Empty:
+                        if process.poll() is not None and line_queue.empty():
+                            break
+                        continue
+                    if item is None:
+                        eof = True
+                        break
+                    if stdout_char_count < 2_000_000:
+                        clipped_item = item[: 2_000_000 - stdout_char_count]
+                        stdout_chunks.append(clipped_item)
+                        stdout_char_count += len(clipped_item)
+                    if stream_parser is not None:
+                        for ev in stream_parser.feed_line(item):
+                            reporter.emit(ev)
+                while not line_queue.empty():
+                    item = line_queue.get_nowait()
+                    if item is not None:
+                        if stdout_char_count < 2_000_000:
+                            clipped_item = item[: 2_000_000 - stdout_char_count]
+                            stdout_chunks.append(clipped_item)
+                            stdout_char_count += len(clipped_item)
+                        if stream_parser is not None:
+                            for ev in stream_parser.feed_line(item):
+                                reporter.emit(ev)
+                try:
+                    process.wait(timeout=max(0.5, min(5.0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired as exc:
+                    _terminate_process_tree(process)
+                    stdout_so_far = "".join(stdout_chunks)
+                    stderr_so_far = "".join(stderr_chunks)
+                    captured_file_output = _read_output_file(output_file)
+                    output = _combined_process_output(
+                        subprocess.CompletedProcess(
+                            run_args, process.returncode or -1, stdout_so_far, stderr_so_far
+                        )
+                    )
+                    detail = (output or captured_file_output).strip()
+                    suffix = f": {detail[:2000]}" if detail else ""
+                    raise RuntimeError(f"{args[0]} timed out after {timeout_seconds} seconds{suffix}") from exc
+                reporter.flush()
+            finally:
+                if process.poll() is None:
+                    _terminate_process_tree(process)
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                stdout_thread.join(timeout=2)
+                stderr_thread.join(timeout=2)
+
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise WorkExecutionCancelled("Work execution was cancelled; CLI stopped")
+            stdout = "".join(stdout_chunks)
+            stderr = "".join(stderr_chunks)
+            completed = subprocess.CompletedProcess(run_args, process.returncode or 0, stdout, stderr)
     if require_terminal_output and output_file:
         with open(output_file, "rb") as report_file:
             report_bytes = report_file.read(1024 * 1024 + 1)
@@ -2665,10 +2904,16 @@ def _run_backend_command(
     json_cli_executables = {
         spec.executable for spec in NATIVE_ADAPTER_SPECS.values() if spec.json_output
     }
+    if streaming_cli:
+        json_cli_executables.add(args[0])
     parsed_stdout = (
-        parse_cli_json_output(stdout or "")
-        if args[0] in json_cli_executables and (stdout or "").strip()
-        else ""
+        stream_parser.final_text()
+        if stream_parser is not None and (stdout or "").strip()
+        else (
+            parse_cli_json_output(stdout or "")
+            if args[0] in json_cli_executables and (stdout or "").strip()
+            else ""
+        )
     )
     if require_terminal_output:
         # Codex's output file is its final assistant message; Claude print mode
@@ -3370,6 +3615,7 @@ def _execute_session_input_cli(
     *, cancellation_event: threading.Event | None = None,
     strict_workspace: _StrictWorkWorkspace | None = None,
     registered_workspace_roots: tuple[Path, ...] | None = None,
+    progress_callback: Any = None,
 ) -> str:
     backend = str(job.get("backend") or "").lower()
     workspace_root = strict_workspace.validate() if strict_workspace is not None else _effective_workspace_root(job, payload)
@@ -3426,6 +3672,8 @@ def _execute_session_input_cli(
                 controls=controls,
                 extra_env=secret_env,
                 timeout_seconds=timeout_seconds,
+                progress_callback=progress_callback,
+                cancellation_event=cancellation_event,
             )
             return reply_text
         envelope = payload.get("work_execution")
@@ -3437,15 +3685,16 @@ def _execute_session_input_cli(
                 strict_workspace=strict_workspace,
             )
         run_backend = _run_codex_command_with_capacity_fallback if backend == "codex" else _run_backend_command
-        if process_env:
-            return run_backend(
-                args,
-                workspace_root,
-                timeout_seconds,
-                output_file=output_file,
-                env=process_env,
-            )
-        return run_backend(args, workspace_root, timeout_seconds, output_file=output_file)
+        return _invoke_backend_runner(
+            run_backend,
+            args,
+            workspace_root,
+            timeout_seconds,
+            output_file=output_file,
+            env=process_env if process_env else None,
+            progress_callback=progress_callback,
+            cancellation_event=cancellation_event,
+        )
     except RuntimeError as exc:
         envelope = payload.get("work_execution")
         if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
@@ -3491,6 +3740,7 @@ def execute_job(
     registered_workspace_roots: tuple[Path, ...] | None = None,
     attempt_materialization_root: Path | None = None,
     cancellation_event: threading.Event | None = None,
+    progress_callback: Any = None,
 ) -> str:
     kind = job["kind"]
     payload = _payload(job)
@@ -3514,9 +3764,17 @@ def execute_job(
             worker_id=worker_id,
             registered_workspace_roots=registered_workspace_roots,
             attempt_materialization_root=attempt_materialization_root,
+            cancellation_event=cancellation_event,
+            progress_callback=progress_callback,
         )
     if kind == "session_btw":
-        return _execute_session_btw(job, client=client, registered_workspace_roots=registered_workspace_roots)
+        return _execute_session_btw(
+            job,
+            client=client,
+            registered_workspace_roots=registered_workspace_roots,
+            cancellation_event=cancellation_event,
+            progress_callback=progress_callback,
+        )
     if kind == "provider_login":
         return _execute_provider_auth(job, "login")
     if kind == "provider_logout":
@@ -3639,7 +3897,9 @@ def execute_job(
                         job,
                         payload,
                         secret_env,
+                        cancellation_event=cancellation_event,
                         registered_workspace_roots=registered_workspace_roots,
+                        progress_callback=progress_callback,
                     )
                 raise
         if backend == "codex" and payload.get("reply_mode") == "plan" and payload.get("native_plan_mode") is True:
@@ -3674,7 +3934,9 @@ def execute_job(
             job,
             payload,
             secret_env,
+            cancellation_event=cancellation_event,
             registered_workspace_roots=registered_workspace_roots,
+            progress_callback=progress_callback,
         )
     if kind in {"observer", "reflector", "memory_extract"}:
         return f"{kind} accepted"

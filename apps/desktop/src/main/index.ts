@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, nativeTheme, session, shell } from 'electron';
+import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, session, shell } from 'electron';
 import {
   clearStoredServerUrl,
   normalizeServerUrl,
@@ -18,6 +18,7 @@ import {
   resolvePreloadFilename,
 } from './windowConfig.js';
 import { probeAgentHubServer } from './serverConnection.js';
+import { runDesktopUpdateFlow } from './updateChecker.js';
 
 let mainWindow: BrowserWindow | null = null;
 let islandWindow: BrowserWindow | null = null;
@@ -330,6 +331,41 @@ function showIsland(): void {
   revealWindow(window);
 }
 
+let updateCheckInFlight = false;
+
+async function triggerUpdateCheck(interactive: boolean): Promise<void> {
+  if (updateCheckInFlight) return;
+  updateCheckInFlight = true;
+  try {
+    await runDesktopUpdateFlow({
+      serverOrigin: consoleUrl,
+      currentVersion: app.getVersion(),
+      interactive,
+      ui: {
+        showMessageBox: async (options) => {
+          const parentWindow =
+            mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+          return parentWindow ? dialog.showMessageBox(parentWindow, options) : dialog.showMessageBox(options);
+        },
+        openExternal: openExternalUrl,
+        showItemInFolder: (fullPath) => shell.showItemInFolder(fullPath),
+        getDownloadsDir: () => app.getPath('downloads'),
+        onRequireSetup: showSetup,
+      },
+    });
+  } finally {
+    updateCheckInFlight = false;
+  }
+}
+
+function scheduleNonIntrusiveUpdateCheck(): void {
+  if (!consoleUrl || process.env.AGENTHUB_DISABLE_AUTO_UPDATE_CHECK === '1') return;
+  const timer = setTimeout(() => {
+    void triggerUpdateCheck(false);
+  }, 6_000);
+  timer.unref?.();
+}
+
 function updateMenu(): void {
   const template: Electron.MenuItemConstructorOptions[] = [
     {
@@ -339,6 +375,7 @@ function updateMenu(): void {
         { label: '打开 AgentHub Island', click: showIsland },
         { label: '服务器设置', click: showSetup },
         { label: '在浏览器打开', click: () => (consoleUrl ? openExternalUrl(consoleUrl) : showSetup()) },
+        { label: '检查更新…', click: () => void triggerUpdateCheck(true) },
         { type: 'separator' },
         {
           label: '退出',
@@ -371,6 +408,7 @@ function updateTray(): void {
     { label: '打开 AgentHub Island', click: showIsland },
     { label: '服务器设置', click: showSetup },
     { label: '在浏览器打开', click: () => (consoleUrl ? openExternalUrl(consoleUrl) : showSetup()) },
+    { label: '检查更新…', click: () => void triggerUpdateCheck(true) },
     { type: 'separator' },
     {
       label: '退出 AgentHub',
@@ -407,6 +445,7 @@ async function boot(): Promise<void> {
   if (consoleUrl) {
     // Island window is created lazily on demand via tray/menu/IPC to halve startup memory.
     showMain();
+    scheduleNonIntrusiveUpdateCheck();
   } else {
     showSetup();
   }

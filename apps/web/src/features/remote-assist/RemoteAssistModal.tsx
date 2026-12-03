@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
@@ -26,6 +27,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
+  type DragEvent as ReactDragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -130,11 +133,65 @@ const INITIAL_TELEMETRY: AhrfTelemetrySnapshot = {
 
 export const MAX_TEXT_INPUT_CHARS = 2000;
 export const TEXT_INPUT_CHUNK_CHARS = 1500;
+export const MAX_REMOTE_DROP_FILE_BYTES = 50 * 1024 * 1024;
+
+export type RemoteAssistAdaptiveQualityMode = 'auto' | 'sharp' | 'smooth';
+
+export interface RemoteAssistFileDropResult {
+  file_name: string;
+  saved_path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export function normalizeQualityModeOption(value: string): RemoteAssistAdaptiveQualityMode {
+  if (value === 'sharp' || value === 'sharp_text') return 'sharp';
+  if (value === 'smooth' || value === 'smooth_motion') return 'smooth';
+  return 'auto';
+}
 
 export function normalizeQualityProfile(value: string): RemoteAssistQualityMode {
   if (value === 'sharp' || value === 'sharp_text') return 'sharp_text';
   if (value === 'smooth' || value === 'smooth_motion') return 'smooth_motion';
   return 'auto';
+}
+
+export async function uploadRemoteAssistFile(
+  assistSessionId: string,
+  file: File,
+  csrfToken?: string,
+  spaceId?: string | null,
+): Promise<RemoteAssistFileDropResult> {
+  const headers: Record<string, string> = {
+    'Content-Type': file.type || 'application/octet-stream',
+    'X-File-Name': encodeURIComponent(file.name),
+  };
+  if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  if (spaceId) headers['X-AgentHub-Space'] = spaceId;
+  const response = await globalThis.fetch(
+    `/api/remote-assist/sessions/${encodeURIComponent(assistSessionId)}/files`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: file,
+    },
+  );
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as
+      | { detail?: { message?: unknown; code?: unknown } | string; message?: unknown }
+      | null;
+    const detail = payload?.detail;
+    const msg =
+      (typeof detail === 'object' && detail && typeof detail.message === 'string' && detail.message) ||
+      (typeof detail === 'string' && detail) ||
+      (typeof payload?.message === 'string' && payload.message) ||
+      `文件投递失败 (${response.status})`;
+    const code =
+      typeof detail === 'object' && detail && typeof detail.code === 'string' ? detail.code : null;
+    throw new AgentHubApiError({ status: response.status, code, message: msg, detail: payload });
+  }
+  return (await response.json()) as RemoteAssistFileDropResult;
 }
 
 export function chunkTextInputPayload(text: string, maxChars = TEXT_INPUT_CHUNK_CHARS): string[] {
@@ -196,12 +253,19 @@ export function RemoteAssistModal({
 
   const [monitors, setMonitors] = useState<RemoteAssistMonitorInfo[]>([]);
   const [selectedMonitor, setSelectedMonitor] = useState<number>(0);
-  const [qualityMode, setQualityMode] = useState<RemoteAssistQualityMode>('sharp_text');
+  const [qualityOption, setQualityOption] = useState<RemoteAssistAdaptiveQualityMode>('auto');
   const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>('fit');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudPinned, setHudPinned] = useState<boolean>(true);
   const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
   const [laserToolActive, setLaserToolActive] = useState<boolean>(false);
+  const [dragOverlayActive, setDragOverlayActive] = useState<boolean>(false);
+  const [fileDropBusy, setFileDropBusy] = useState<boolean>(false);
+  const [fileDropStatus, setFileDropStatus] = useState<{
+    tone: 'uploading' | 'success' | 'error';
+    message: string;
+    detail?: string;
+  } | null>(null);
 
   const [openPopover, setOpenPopover] = useState<'keys' | 'text' | 'clipboard' | null>(null);
   const [textInputDraft, setTextInputDraft] = useState<string>('');
@@ -226,6 +290,9 @@ export function RemoteAssistModal({
 
   const stageShellRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef<number>(0);
+  const fileToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const rendererRef = useRef<AhrfCanvasRenderer | null>(null);
   const pressedVksRef = useRef<Set<number>>(new Set());
@@ -240,12 +307,12 @@ export function RemoteAssistModal({
   const ownedSessionRef = useRef<boolean>(false);
   const csrfTokenRef = useRef<string | undefined>(csrfToken);
   const spaceIdRef = useRef<string>(spaceId);
-  const qualityModeRef = useRef<RemoteAssistQualityMode>(qualityMode);
+  const qualityOptionRef = useRef<RemoteAssistAdaptiveQualityMode>(qualityOption);
 
   activeSessionRef.current = activeSession;
   csrfTokenRef.current = csrfToken;
   spaceIdRef.current = spaceId;
-  qualityModeRef.current = qualityMode;
+  qualityOptionRef.current = qualityOption;
 
   const sendWsJson = useCallback((payload: Record<string, unknown>) => {
     const socket = wsRef.current;
@@ -272,6 +339,12 @@ export function RemoteAssistModal({
       clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
     }
+    if (fileToastTimerRef.current) {
+      clearTimeout(fileToastTimerRef.current);
+      fileToastTimerRef.current = null;
+    }
+    dragDepthRef.current = 0;
+    setDragOverlayActive(false);
     for (const timer of rippleTimersRef.current) {
       clearTimeout(timer);
     }
@@ -416,7 +489,7 @@ export function RemoteAssistModal({
         socket.onopen = () => {
           setStage('connected');
           setBusy(false);
-          sendWsJson({ type: 'set_quality', profile: normalizeQualityProfile(qualityModeRef.current) });
+          sendWsJson({ type: 'quality_mode', mode: qualityOptionRef.current });
           const pingMsg = renderer.createPing();
           sendWsJson(pingMsg as unknown as Record<string, unknown>);
         };
@@ -683,6 +756,7 @@ export function RemoteAssistModal({
     setStage('launcher');
     setActiveSession(null);
     setOpenPopover(null);
+    setFileDropStatus(null);
     setStepUpPassword('');
     if (shouldStop && current) {
       ownedSessionRef.current = false;
@@ -897,9 +971,144 @@ export function RemoteAssistModal({
   };
 
   const handleQualityChange = (nextQuality: string) => {
-    const profile = normalizeQualityProfile(nextQuality);
-    setQualityMode(profile);
-    sendWsJson({ type: 'set_quality', profile });
+    const nextOption = normalizeQualityModeOption(nextQuality);
+    setQualityOption(nextOption);
+    sendWsJson({ type: 'quality_mode', mode: nextOption });
+  };
+
+  const canDropFiles =
+    clientMode === 'controller' &&
+    activeSession !== null &&
+    (activeSession.mode === 'control' || activeSession.mode === 'unattended') &&
+    !telemetry.flags.isSecureDesktop;
+
+  const handleUploadFiles = useCallback(
+    async (fileList: File[] | FileList | null) => {
+      if (!activeSession || !canDropFiles || fileDropBusy || !fileList) return;
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      if (fileToastTimerRef.current) {
+        clearTimeout(fileToastTimerRef.current);
+        fileToastTimerRef.current = null;
+      }
+
+      for (const candidate of files) {
+        if (candidate.size > MAX_REMOTE_DROP_FILE_BYTES) {
+          setFileDropStatus({
+            tone: 'error',
+            message: tr(
+              `文件「${candidate.name}」超过 50 MB 上限，已取消投递。`,
+              `File "${candidate.name}" exceeds the 50 MB limit.`,
+            ),
+          });
+          return;
+        }
+      }
+
+      setFileDropBusy(true);
+      let lastResult: RemoteAssistFileDropResult | null = null;
+      try {
+        for (let idx = 0; idx < files.length; idx += 1) {
+          const currentFile = files[idx];
+          setFileDropStatus({
+            tone: 'uploading',
+            message:
+              files.length > 1
+                ? tr(
+                    `正在加密投递（${idx + 1}/${files.length}）：${currentFile.name}…`,
+                    `Uploading (${idx + 1}/${files.length}): ${currentFile.name}…`,
+                  )
+                : tr(`正在加密投递「${currentFile.name}」…`, `Uploading "${currentFile.name}"…`),
+          });
+          lastResult = await uploadRemoteAssistFile(
+            activeSession.assist_session_id,
+            currentFile,
+            csrfToken,
+            spaceId,
+          );
+        }
+        if (lastResult) {
+          const shortSha = lastResult.sha256 ? `${lastResult.sha256.slice(0, 12)}…` : '';
+          setFileDropStatus({
+            tone: 'success',
+            message:
+              files.length > 1
+                ? tr(`已安全投递 ${files.length} 个文件至远端下载目录`, `Transferred ${files.length} files to remote host`)
+                : tr(`已投递「${lastResult.file_name}」`, `Transferred "${lastResult.file_name}"`),
+            detail: `${lastResult.saved_path || '~/Downloads/AgentHub-RemoteDrop'}${shortSha ? ` · SHA-256 ${shortSha}` : ''}`,
+          });
+          fileToastTimerRef.current = setTimeout(() => {
+            fileToastTimerRef.current = null;
+            setFileDropStatus(null);
+          }, 8000);
+        }
+      } catch (cause) {
+        setFileDropStatus({
+          tone: 'error',
+          message:
+            cause instanceof Error && cause.message
+              ? cause.message
+              : tr('文件投递失败，请稍后重试。', 'File transfer failed. Please try again.'),
+        });
+      } finally {
+        setFileDropBusy(false);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+      }
+    },
+    [activeSession, canDropFiles, csrfToken, fileDropBusy, spaceId, tr],
+  );
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    void handleUploadFiles(event.target.files);
+  };
+
+  const hasDraggedFiles = (event: ReactDragEvent<HTMLElement>) => {
+    const types = event.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes('Files');
+  };
+
+  const handleStageDragEnter = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!canDropFiles || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setDragOverlayActive(true);
+  };
+
+  const handleStageDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!canDropFiles || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
+    if (!dragOverlayActive) setDragOverlayActive(true);
+  };
+
+  const handleStageDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragOverlayActive(false);
+    }
+  };
+
+  const handleStageDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragOverlayActive(false);
+    const dropped = event.dataTransfer?.files;
+    if (dropped && dropped.length > 0) {
+      void handleUploadFiles(dropped);
+    }
   };
 
   const handleToggleFullscreen = async () => {
@@ -1620,7 +1829,14 @@ export function RemoteAssistModal({
             </div>
           </>
         ) : (
-          <div ref={stageShellRef} className="ra-stage-shell">
+          <div
+            ref={stageShellRef}
+            className="ra-stage-shell"
+            onDragEnter={handleStageDragEnter}
+            onDragOver={handleStageDragOver}
+            onDragLeave={handleStageDragLeave}
+            onDrop={handleStageDrop}
+          >
             <div
               className="ra-hud-hover-zone"
               onMouseEnter={() => {
@@ -1673,16 +1889,29 @@ export function RemoteAssistModal({
                     ))}
                   </select>
 
-                  <select
-                    className="ra-hud-select"
+                  <div
+                    className="ra-quality-pill"
+                    role="group"
                     aria-label={tr('画质模式', 'Quality mode', '畫質模式')}
-                    value={qualityMode}
-                    onChange={(event) => handleQualityChange(event.target.value as RemoteAssistQualityMode)}
                   >
-                    <option value="sharp_text">{tr('锐利代码', 'Sharp Code', '銳利程式碼')}</option>
-                    <option value="smooth_motion">{tr('高帧流畅', 'Smooth 60fps', '高幀流暢')}</option>
-                    <option value="auto">{tr('自动', 'Auto', '自動')}</option>
-                  </select>
+                    {(
+                      [
+                        { key: 'auto', label: tr('自动', 'Auto', '自動') },
+                        { key: 'sharp', label: tr('代码无损', 'Lossless Code', '程式碼無損') },
+                        { key: 'smooth', label: tr('弱网流畅', 'Smooth Low-BW', '弱網流暢') },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        aria-pressed={qualityOption === opt.key}
+                        className={`ra-quality-pill-btn ${qualityOption === opt.key ? 'is-active' : ''}`}
+                        onClick={() => handleQualityChange(opt.key)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
 
                   <button
                     type="button"
@@ -1840,6 +2069,30 @@ export function RemoteAssistModal({
                           </div>
                         ) : null}
                       </div>
+
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        className="ra-hidden-file-input"
+                        aria-label={tr('选择要投递的文件', 'Choose files to transfer')}
+                        disabled={!canDropFiles || fileDropBusy}
+                        onChange={handleFileInputChange}
+                      />
+                      <button
+                        type="button"
+                        className={`ra-hud-btn ${fileDropBusy ? 'is-active' : ''}`}
+                        disabled={!canDropFiles || fileDropBusy}
+                        title={
+                          telemetry.flags.isSecureDesktop
+                            ? tr('锁屏或安全桌面下已禁止投递文件', 'File transfer disabled on locked/secure desktop')
+                            : tr('投递文件至远端 Downloads/AgentHub-RemoteDrop（上限 50 MB）', 'Send files to remote Downloads/AgentHub-RemoteDrop (max 50 MB)')
+                        }
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Upload size={13} />
+                        {fileDropBusy ? tr('传输中…', 'Uploading…') : tr('传文件', 'Send File', '傳檔案')}
+                      </button>
                     </>
                   ) : (
                     <span className="ra-hud-btn is-active" aria-live="polite">
@@ -1920,6 +2173,41 @@ export function RemoteAssistModal({
                   <button type="button" className="ra-btn" onClick={() => setUacBannerDismissed(true)}>
                     {tr('知道了', 'Dismiss')}
                   </button>
+                </div>
+              </div>
+            ) : null}
+
+            {fileDropStatus ? (
+              <div
+                className={`ra-file-drop-toast is-${fileDropStatus.tone}`}
+                role={fileDropStatus.tone === 'error' ? 'alert' : 'status'}
+              >
+                <div className="ra-file-drop-toast-copy">
+                  <strong>{fileDropStatus.message}</strong>
+                  {fileDropStatus.detail ? <span>{fileDropStatus.detail}</span> : null}
+                </div>
+                <button
+                  type="button"
+                  className="ra-hud-btn"
+                  aria-label={tr('关闭传输提示', 'Dismiss transfer notice')}
+                  onClick={() => setFileDropStatus(null)}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ) : null}
+
+            {dragOverlayActive && canDropFiles ? (
+              <div className="ra-dropzone-overlay" role="status" aria-live="polite">
+                <div className="ra-dropzone-card">
+                  <Upload size={26} />
+                  <strong>{tr('释放鼠标即可投递文件到远端电脑', 'Drop files to send to remote host')}</strong>
+                  <span>
+                    {tr(
+                      '文件将加密传输并原子保存至 ~/Downloads/AgentHub-RemoteDrop（单文件上限 50 MB）',
+                      'Encrypted relay · Saved atomically to ~/Downloads/AgentHub-RemoteDrop (up to 50 MB)',
+                    )}
+                  </span>
                 </div>
               </div>
             ) : null}

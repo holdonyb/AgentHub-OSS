@@ -1100,3 +1100,513 @@ def test_enable_worker_system_bridge_step_up_and_standby_dispatch(client: TestCl
         }
 
 
+def test_remote_file_drop_security_sanitization_atomic_save_and_audit(
+    client: TestClient,
+    tmp_path,
+) -> None:
+    import hashlib
+    import os
+    from pathlib import Path
+    import sys
+    import threading
+    from urllib.parse import quote
+
+    root_dir = Path(__file__).resolve().parents[3]
+    for extra in (root_dir / "workers" / "shared", root_dir / "packages" / "protocol"):
+        if str(extra) not in sys.path:
+            sys.path.insert(0, str(extra))
+    from agenthub_worker.remote_assist import RemoteFileDropManager
+
+    client.app.state.settings.rate_limit_enabled = False
+    owner = bootstrap_owner(client)
+    owner_h = auth_headers(owner)
+    worker = create_worker(client, "win-drop-host")
+    worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
+    op_client, op_auth = _invite_and_accept(client, owner, "drop-op@example.com", role="operator")
+    viewer_client, viewer_auth = _invite_and_accept(client, owner, "drop-viewer@example.com", role="operator")
+
+    try:
+        assert _grant_worker(
+            client,
+            owner,
+            worker_id="win-drop-host",
+            user_id=op_auth["user"]["id"],
+            capabilities=["worker.read", "worker.remote_view", "worker.remote_control"],
+        ).status_code == 200
+        assert _grant_worker(
+            client,
+            owner,
+            worker_id="win-drop-host",
+            user_id=viewer_auth["user"]["id"],
+            capabilities=["worker.read", "worker.remote_view"],
+        ).status_code == 200
+
+        # 1) View-only session must strictly reject file drop with 403!
+        view_sess = op_client.post(
+            "/api/remote-assist/sessions",
+            headers=auth_headers(op_auth),
+            json={"worker_id": "win-drop-host", "mode": "view"},
+        ).json()
+        assert client.post(
+            f"/api/remote-assist/sessions/{view_sess['assist_session_id']}/approve",
+            headers=owner_h,
+        ).status_code == 200
+        view_drop = op_client.post(
+            f"/api/remote-assist/sessions/{view_sess['assist_session_id']}/files",
+            headers={**auth_headers(op_auth), "X-File-Name": "notes.txt"},
+            content=b"hello",
+        )
+        assert view_drop.status_code == 403
+        assert view_drop.json()["detail"]["code"] == "REMOTE_ASSIST_FILE_DROP_FORBIDDEN"
+        op_client.post(
+            f"/api/remote-assist/sessions/{view_sess['assist_session_id']}/stop",
+            headers=auth_headers(op_auth),
+        )
+
+        # 2) Active control session: verify PAT/Worker/CSRF rejection, non-initiator rejection, filename firewall, >50MB 413, locked refusal, and atomic save!
+        ctrl_sess = op_client.post(
+            "/api/remote-assist/sessions",
+            headers=auth_headers(op_auth),
+            json={"worker_id": "win-drop-host", "mode": "control"},
+        ).json()
+        sid = ctrl_sess["assist_session_id"]
+        assert client.post(f"/api/remote-assist/sessions/{sid}/approve", headers=owner_h).status_code == 200
+
+        pat_tok = client.post("/api/tokens", headers=owner_h, json={"name": "drop-pat"}).json()["token"]
+        for bad_bearer in (pat_tok, worker["worker_token"], "mcp_oauth_tok"):
+            bad_res = client.post(
+                f"/api/remote-assist/sessions/{sid}/files",
+                headers={"Authorization": f"Bearer {bad_bearer}", "X-File-Name": "a.txt"},
+                content=b"abc",
+            )
+            assert bad_res.status_code == 403
+            assert bad_res.json()["detail"]["code"] == "REMOTE_ASSIST_HUMAN_SESSION_REQUIRED"
+
+        # Missing CSRF rejected with 403.
+        no_csrf = op_client.post(
+            f"/api/remote-assist/sessions/{sid}/files",
+            headers={"X-File-Name": "a.txt"},
+            content=b"abc",
+        )
+        assert no_csrf.status_code == 403
+
+        # Secondary viewer cannot upload files even to an active control session.
+        viewer_drop = viewer_client.post(
+            f"/api/remote-assist/sessions/{sid}/files",
+            headers={**auth_headers(viewer_auth), "X-File-Name": "a.txt"},
+            content=b"abc",
+        )
+        assert viewer_drop.status_code == 403
+
+        # Oversized Content-Length (> 50 MB) rejected with 413 immediately.
+        too_big = op_client.post(
+            f"/api/remote-assist/sessions/{sid}/files",
+            headers={
+                **auth_headers(op_auth),
+                "X-File-Name": "big.bin",
+                "Content-Length": str(50 * 1024 * 1024 + 1),
+            },
+            content=b"short",
+        )
+        assert too_big.status_code == 413
+        assert too_big.json()["detail"]["code"] == "FILE_TOO_LARGE"
+
+        # Spin up a standby worker responder thread backed by RemoteFileDropManager!
+        drop_dir = tmp_path / "Downloads" / "AgentHub-RemoteDrop"
+        locked_flag = {"locked": False}
+        manager = RemoteFileDropManager(
+            drop_dir=drop_dir,
+            is_locked_fn=lambda: locked_flag["locked"],
+        )
+        stop_standby = threading.Event()
+        ready_standby = threading.Event()
+
+        def _standby_worker() -> None:
+            with client.websocket_connect(
+                "/api/worker/remote-assist/standby",
+                headers=worker_headers,
+            ) as ws:
+                assert ws.receive_json()["type"] == "directives"
+                ready_standby.set()
+                while not stop_standby.is_set():
+                    msg = ws.receive_json()
+                    if msg.get("type") == "stop_standby_test":
+                        break
+                    reply = manager.handle_message(msg)
+                    if reply is not None:
+                        ws.send_json(reply)
+
+        worker_thread = threading.Thread(target=_standby_worker, daemon=True)
+        worker_thread.start()
+        assert ready_standby.wait(timeout=3.0)
+
+        try:
+            # Strict filename sanitization rejects traversal, separators, ADS colons, control chars, and Windows device names.
+            for evil_name in (
+                "",
+                ".",
+                "..",
+                "../evil.sh",
+                "..\\evil.bat",
+                "sub/file.txt",
+                "CON",
+                "con.txt",
+                "NUL",
+                "COM1.log",
+                "LPT9",
+                "secret.txt:$DATA",
+                "C:evil.exe",
+                "trailing.",
+                "bad%00null.txt",
+            ):
+                bad_fn_res = op_client.post(
+                    f"/api/remote-assist/sessions/{sid}/files",
+                    headers={**auth_headers(op_auth), "X-File-Name": evil_name},
+                    content=b"payload",
+                )
+                assert bad_fn_res.status_code == 400, (evil_name, bad_fn_res.text)
+                assert bad_fn_res.json()["detail"]["code"] == "INVALID_FILE_NAME"
+
+            # Desktop locked / Winlogon on Worker refuses file drop with 409 and writes zero files!
+            locked_flag["locked"] = True
+            locked_res = op_client.post(
+                f"/api/remote-assist/sessions/{sid}/files",
+                headers={**auth_headers(op_auth), "X-File-Name": "locked.txt"},
+                content=b"should-not-write",
+            )
+            assert locked_res.status_code == 409
+            assert not drop_dir.exists() or list(drop_dir.iterdir()) == []
+
+            # Unlocked desktop: raw binary upload (multi-chunk > 512 KB) + multipart UploadFile succeed atomically!
+            locked_flag["locked"] = False
+            raw_bytes = b"SecretFileBody-XYZ-" + os.urandom(600 * 1024)
+            expected_sha = hashlib.sha256(raw_bytes).hexdigest()
+            ok_raw = op_client.post(
+                f"/api/remote-assist/sessions/{sid}/files",
+                headers={
+                    **auth_headers(op_auth),
+                    "X-File-Name": quote("排查数据包.bin"),
+                    "Content-Type": "application/octet-stream",
+                },
+                content=raw_bytes,
+            )
+            assert ok_raw.status_code == 200, ok_raw.text
+            raw_json = ok_raw.json()
+            assert raw_json["file_name"] == "排查数据包.bin"
+            assert raw_json["size_bytes"] == len(raw_bytes)
+            assert raw_json["sha256"] == expected_sha
+            saved_file = Path(raw_json["saved_path"])
+            assert saved_file.is_file()
+            assert saved_file.parent == drop_dir.resolve()
+            assert saved_file.name.endswith("-排查数据包.bin")
+            assert saved_file.read_bytes() == raw_bytes
+
+            # Multipart UploadFile also works!
+            mp_bytes = b"multipart-diagnostic-report"
+            ok_mp = op_client.post(
+                f"/api/remote-assist/sessions/{sid}/files",
+                headers=auth_headers(op_auth),
+                files={"file": ("report.log", mp_bytes, "text/plain")},
+            )
+            assert ok_mp.status_code == 200, ok_mp.text
+            assert ok_mp.json()["sha256"] == hashlib.sha256(mp_bytes).hexdigest()
+            assert Path(ok_mp.json()["saved_path"]).read_bytes() == mp_bytes
+
+            # Revalidate WorkerGrant: revoking operator grant blocks subsequent file uploads with 403!
+            assert _grant_worker(
+                client,
+                owner,
+                worker_id="win-drop-host",
+                user_id=op_auth["user"]["id"],
+                capabilities=["worker.read"],
+                expected_version=1,
+                state="revoked",
+                mutation_id="revoke-drop-op",
+            ).status_code == 200
+
+            revoked_drop = op_client.post(
+                f"/api/remote-assist/sessions/{sid}/files",
+                headers={**auth_headers(op_auth), "X-File-Name": "after-revoke.txt"},
+                content=b"blocked",
+            )
+            assert revoked_drop.status_code == 403
+        finally:
+            stop_standby.set()
+            from app.routers.remote_assist import get_remote_assist_hub
+
+            get_remote_assist_hub(client.app).push_worker_standby(
+                owner["space"]["space_id"],
+                "win-drop-host",
+                {"type": "stop_standby_test"},
+            )
+            worker_thread.join(timeout=3.0)
+
+        # Verify metadata-only AuditEvent (`remote_assist.file_transfer`) with ZERO raw file bytes persisted!
+        with client.app.state.SessionLocal() as db:
+            xfer_events = db.scalars(
+                select(Event).where(Event.event_type == "remote_assist.file_transfer")
+            ).all()
+            assert len(xfer_events) == 2
+            first_payload = loads_json(xfer_events[0].payload_json, {})
+            assert first_payload["file_name"] == "排查数据包.bin"
+            assert first_payload["size_bytes"] == len(raw_bytes)
+            assert first_payload["sha256"] == expected_sha
+            all_serialized = json.dumps([e.payload_json for e in xfer_events])
+            assert "SecretFileBody-XYZ-" not in all_serialized
+            assert "multipart-diagnostic-report" not in all_serialized
+    finally:
+        op_client.close()
+        viewer_client.close()
+
+
+def test_quality_mode_client_profile_relay_and_posix_desktop_agent() -> None:
+    from pathlib import Path
+    import sys
+
+    root_dir = Path(__file__).resolve().parents[3]
+    for extra in (
+        root_dir / "workers" / "shared",
+        root_dir / "workers" / "local-linux",
+        root_dir / "workers" / "local-macos",
+        root_dir / "packages" / "protocol",
+    ):
+        if str(extra) not in sys.path:
+            sys.path.insert(0, str(extra))
+
+    from agenthub_worker.ahrf_protocol import KIND_KEYFRAME_FULL, unpack_ahrf_frame
+    from agenthub_worker.remote_desktop_posix import (
+        CapturedFrame,
+        PosixDesktopAgent,
+        PosixInputInjector,
+        is_posix_gui_available,
+        resolve_effective_quality,
+    )
+    import agenthub_linux_worker.discovery as linux_disc
+    import agenthub_macos_worker.discovery as macos_disc
+
+    # 1) Headless Linux (no DISPLAY/WAYLAND_DISPLAY) stays False; GUI Linux with capture tool is True.
+    assert is_posix_gui_available(platform_name="linux", environ={}, which_fn=lambda _: "/usr/bin/scrot") is False
+    assert (
+        is_posix_gui_available(
+            platform_name="linux",
+            environ={"DISPLAY": ":0"},
+            which_fn=lambda name: "/usr/bin/scrot" if name == "scrot" else None,
+        )
+        is True
+    )
+    assert (
+        is_posix_gui_available(
+            platform_name="darwin",
+            environ={"AGENTHUB_POSIX_GUI_SESSION": "1"},
+            which_fn=lambda name: "/usr/sbin/screencapture" if name == "screencapture" else None,
+        )
+        is True
+    )
+    assert (
+        is_posix_gui_available(
+            platform_name="darwin",
+            environ={"AGENTHUB_POSIX_GUI_SESSION": "0"},
+            which_fn=lambda name: "/usr/sbin/screencapture" if name == "screencapture" else None,
+        )
+        is False
+    )
+    assert "remote_desktop_v1" in linux_disc.discover_capabilities()
+    assert "remote_desktop_v1" in macos_disc.discover_capabilities()
+
+    # 2) Hysteresis quality transitions: <220ms stays sharp, >=220ms switches smooth, 150ms holds smooth, <120ms recovers sharp!
+    eff = "sharp"
+    eff = resolve_effective_quality("auto", eff, 90.0)
+    assert eff == "sharp"
+    eff = resolve_effective_quality("auto", eff, 240.0)
+    assert eff == "smooth"
+    eff = resolve_effective_quality("auto", eff, 160.0)
+    assert eff == "smooth"
+    eff = resolve_effective_quality("auto", eff, 95.0)
+    assert eff == "sharp"
+
+    # 3) PosixDesktopAgent: 0.65x smooth scaling, view-only input block, and control-mode xdotool mapping.
+    injected_cmds: list[list[str]] = []
+
+    class FakeWs:
+        def __init__(self, inbound: list[dict]) -> None:
+            self.inbound = list(inbound)
+            self.texts: list[dict] = []
+            self.binaries: list[bytes] = []
+
+        def send_text(self, raw: str) -> None:
+            self.texts.append(json.loads(raw))
+
+        def send_binary(self, pkt: bytes) -> None:
+            self.binaries.append(pkt)
+
+        def recv(self, timeout: float = 0.01):
+            if self.inbound:
+                return ("text", json.dumps(self.inbound.pop(0)))
+            from agenthub_worker.ws_client import WebSocketTimeoutError
+
+            raise WebSocketTimeoutError("empty")
+
+    injector = PosixInputInjector(
+        platform_name="linux",
+        environ={"DISPLAY": ":0"},
+        run_cmd=lambda cmd: injected_cmds.append(cmd),
+    )
+    injector._xdotool = "/usr/bin/xdotool"
+
+    # View mode: mouse_button and key_event MUST be blocked!
+    ws_view = FakeWs(
+        [
+            {"type": "quality_mode", "mode": "smooth"},
+            {"type": "mouse_button", "nx": 0.5, "ny": 0.5, "button": "left", "action": "click"},
+            {"type": "key_event", "vk": 0x0D, "action": "down"},
+        ]
+    )
+    frame_counter = {"n": 0}
+
+    def fake_capture(w: int, h: int, scale: float, q: int) -> CapturedFrame:
+        frame_counter["n"] += 1
+        sw = int(round(w * scale))
+        sh = int(round(h * scale))
+        return CapturedFrame(width=sw, height=sh, jpeg_bytes=f"jpg-{frame_counter['n']}-{q}".encode("ascii"))
+
+    view_agent = PosixDesktopAgent(
+        ws=ws_view,
+        mode="view",
+        platform_name="linux",
+        environ={"DISPLAY": ":0"},
+        physical_size=(2000, 1000),
+        capture_fn=fake_capture,
+        input_injector=injector,
+    )
+    view_agent.run(max_frames=2)
+    assert injected_cmds == []
+    assert ws_view.texts[0]["type"] == "hello"
+    first_frame = unpack_ahrf_frame(ws_view.binaries[0])
+    second_frame = unpack_ahrf_frame(ws_view.binaries[1])
+    assert first_frame["kind"] == KIND_KEYFRAME_FULL
+    assert (first_frame["screen_w"], first_frame["screen_h"]) == (2000, 1000)
+    # Second frame switched to `smooth` (0.65x -> 1300x650)!
+    assert (second_frame["screen_w"], second_frame["screen_h"]) == (1300, 650)
+
+    # Control mode: normalized nx=0.5, ny=0.5 maps accurately to physical (1000, 500) even in smooth mode!
+    ws_ctrl = FakeWs(
+        [
+            {"type": "quality_mode", "mode": "smooth"},
+            {"type": "client_profile", "full_frame_tiles": True},
+            {"type": "mouse_button", "nx": 0.5, "ny": 0.5, "button": "left", "action": "click"},
+        ]
+    )
+    ctrl_agent = PosixDesktopAgent(
+        ws=ws_ctrl,
+        mode="control",
+        platform_name="linux",
+        environ={"DISPLAY": ":0"},
+        physical_size=(2001, 1001),
+        capture_fn=fake_capture,
+        input_injector=injector,
+    )
+    ctrl_agent.run(max_frames=1)
+    assert ["xdotool", "mousemove", "1000", "500"] in injected_cmds
+    assert ["xdotool", "click", "1"] in injected_cmds
+
+
+def test_ws_relay_validates_quality_mode_and_client_profile(client: TestClient) -> None:
+    owner = bootstrap_owner(client)
+    owner_h = auth_headers(owner)
+    worker = create_worker(client, "win-qmode")
+    worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
+    assert client.post("/api/remote-assist/step-up", headers=owner_h, json={"password": PASSWORD}).status_code == 200
+    sess = client.post(
+        "/api/remote-assist/sessions",
+        headers=owner_h,
+        json={"worker_id": "win-qmode", "mode": "unattended"},
+    ).json()
+    sid = sess["assist_session_id"]
+    c_tok = client.post(f"/api/remote-assist/sessions/{sid}/ws-ticket", headers=owner_h).json()
+    w_tok = client.post(
+        f"/api/worker/remote-assist/{sid}/ws-ticket",
+        headers=worker_headers,
+    ).json()
+
+    with (
+        client.websocket_connect(
+            f"{w_tok['ws_path']}?role=worker&ticket={w_tok['ticket']}"
+        ) as worker_ws,
+        client.websocket_connect(
+            f"{c_tok['ws_path']}?role=client&ticket={c_tok['ticket']}"
+        ) as client_ws,
+    ):
+        assert worker_ws.receive_json() == {"type": "request_keyframe"}
+        # Invalid quality_mode must be dropped by API relay!
+        client_ws.send_json({"type": "quality_mode", "mode": "ultra_4k"})
+        client_ws.send_json({"type": "client_profile", "full_frame_tiles": "not-a-bool"})
+        # Valid quality_mode and client_profile must be forwarded cleanly!
+        client_ws.send_json({"type": "quality_mode", "mode": "smooth"})
+        client_ws.send_json({"type": "client_profile", "client": "mobile-native", "full_frame_tiles": True})
+
+        assert worker_ws.receive_json() == {"type": "quality_mode", "mode": "smooth"}
+        assert worker_ws.receive_json() == {
+            "type": "client_profile",
+            "full_frame_tiles": True,
+            "client": "mobile-native",
+        }
+
+
+def test_file_drop_requires_standby_ws_and_zero_split_multipart_view(client: TestClient) -> None:
+    from app.routers.remote_assist import _parse_multipart_file_payload
+
+    # [MEDIUM-5] Zero-split multipart parser returns memoryview into bytearray without splitting copies
+    boundary = b"----AgentHubZeroSplitBoundary99"
+    raw_mp = bytearray(
+        b"------AgentHubZeroSplitBoundary99\r\n"
+        b'Content-Disposition: form-data; name="file_name"\r\n\r\n'
+        b"diag-bundle.bin\r\n"
+        b"------AgentHubZeroSplitBoundary99\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="ignored.bin"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n"
+        b"\x00\x01\r\n--inner--\r\n\xff"
+        b"\r\n------AgentHubZeroSplitBoundary99--\r\n"
+    )
+    fname, fview = _parse_multipart_file_payload(raw_mp, boundary)
+    try:
+        assert fname == "diag-bundle.bin"
+        assert isinstance(fview, memoryview)
+        assert bytes(fview) == b"\x00\x01\r\n--inner--\r\n\xff"
+    finally:
+        fview.release()
+
+    # [BLOCKING-4] Active room.worker WS alone MUST NOT be used for file drop; standby offline -> 503!
+    owner = bootstrap_owner(client)
+    owner_h = auth_headers(owner)
+    worker = create_worker(client, "win-standby-only")
+    worker_headers = {"Authorization": f"Bearer {worker['worker_token']}"}
+    assert (
+        client.post("/api/remote-assist/step-up", headers=owner_h, json={"password": PASSWORD}).status_code
+        == 200
+    )
+    sess = client.post(
+        "/api/remote-assist/sessions",
+        headers=owner_h,
+        json={"worker_id": "win-standby-only", "mode": "unattended"},
+    ).json()
+    sid = sess["assist_session_id"]
+    w_tok = client.post(
+        f"/api/worker/remote-assist/{sid}/ws-ticket",
+        headers=worker_headers,
+    ).json()
+
+    with client.websocket_connect(
+        f"{w_tok['ws_path']}?role=worker&ticket={w_tok['ticket']}"
+    ) as _room_worker_ws:
+        drop_without_standby = client.post(
+            f"/api/remote-assist/sessions/{sid}/files",
+            headers={**owner_h, "X-File-Name": "probe.txt"},
+            content=b"hello-standby-only",
+        )
+        assert drop_without_standby.status_code == 503, drop_without_standby.text
+        assert drop_without_standby.json()["detail"]["code"] == "REMOTE_ASSIST_WORKER_OFFLINE"
+
+
+
+
+

@@ -2188,4 +2188,231 @@ describe('native resource screens', () => {
       'csrf-token',
     );
   });
+
+  it('supports emergency remote view & unattended takeover with step-up auth, AHRF JPEG decoding, tap-to-click, quick keys, and 1-click disconnect', async () => {
+    class FakeMobileWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      static instances: FakeMobileWebSocket[] = [];
+
+      readonly url: string;
+      binaryType = 'blob';
+      readyState = FakeMobileWebSocket.CONNECTING;
+      sent: string[] = [];
+      closed = false;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        FakeMobileWebSocket.instances.push(this);
+      }
+
+      send(payload: string): void {
+        this.sent.push(payload);
+      }
+
+      close(): void {
+        this.closed = true;
+        this.readyState = FakeMobileWebSocket.CLOSED;
+      }
+
+      openNow(): void {
+        this.readyState = FakeMobileWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      emitBinary(buffer: ArrayBuffer): void {
+        this.onmessage?.({ data: buffer });
+      }
+    }
+
+    function buildSyntheticAhrfJpegFrame(seq: number, screenW: number, screenH: number): ArrayBuffer {
+      const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+      const buf = new ArrayBuffer(26 + 14 + jpegBytes.byteLength);
+      const view = new DataView(buf);
+      const out = new Uint8Array(buf);
+      view.setUint8(0, 0x41); // A
+      view.setUint8(1, 0x48); // H
+      view.setUint8(2, 0x52); // R
+      view.setUint8(3, 0x46); // F
+      view.setUint8(4, 1);    // v1
+      view.setUint8(5, 1);    // KEYFRAME_FULL
+      view.setUint8(6, 0x09); // CURSOR_VISIBLE | INPUT_ENABLED
+      view.setUint8(7, 0);
+      view.setUint32(8, seq, false);
+      view.setUint16(12, screenW, false);
+      view.setUint16(14, screenH, false);
+      view.setInt16(16, 400, false);
+      view.setInt16(18, 300, false);
+      view.setUint16(20, 1, false);
+      view.setUint32(22, 8888, false);
+      // 14B tile header
+      view.setUint16(26, 0, false);
+      view.setUint16(28, 0, false);
+      view.setUint16(30, screenW, false);
+      view.setUint16(32, screenH, false);
+      view.setUint8(34, 1);   // CODEC_JPEG
+      view.setUint8(35, 0);
+      view.setUint32(36, jpegBytes.byteLength, false);
+      out.set(jpegBytes, 40);
+      return buf;
+    }
+
+    const originalWs = globalThis.WebSocket;
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeMobileWebSocket;
+
+    try {
+      const desktopWorker: NativeWorkerSummary = {
+        ...worker,
+        worker_id: 'win-desk-1',
+        machine_name: '主力工作站',
+        capabilities: { codex: true, remote_desktop_v1: true },
+      };
+      const headlessWorker: NativeWorkerSummary = {
+        ...worker,
+        worker_id: 'linux-headless-1',
+        machine_name: 'OpenAITest',
+        os: 'linux',
+        capabilities: { codex: true, remote_desktop_v1: false },
+      };
+      const inferOnlyWorker: NativeWorkerSummary = {
+        ...worker,
+        worker_id: 'gpu-infer-1',
+        machine_name: '推理节点',
+        os: 'linux',
+        capabilities: { remote_desktop_v1: true, assistant_inference_only_v1: true },
+      };
+
+      const verifyRemoteAssistStepUp = jest.fn(async () => ({
+        verified: true,
+        expires_at: '2099-01-01T00:00:00Z',
+      }));
+      const createRemoteAssistSession = jest.fn(async () => ({
+        assist_session_id: 'ra-mob-1',
+        worker_id: 'win-desk-1',
+        mode: 'unattended' as const,
+        state: 'active' as const,
+        clipboard_enabled: false,
+        ws_path: '/api/remote-assist/ws/ra-mob-1',
+      }));
+      const issueRemoteAssistWsTicket = jest.fn(async () => ({
+        ticket: 'rat-mobile-tok',
+        expires_in_seconds: 30,
+        client_mode: 'controller' as const,
+        ws_path: '/api/remote-assist/ws/ra-mob-1',
+      }));
+      const stopRemoteAssistSession = jest.fn(async () => ({ ok: true }));
+
+      const renderer = await render(
+        <WorkersScreen
+          api={{
+            listWorkers: jest.fn(async () => ({
+              items: [desktopWorker, headlessWorker, inferOnlyWorker],
+            })),
+            listProviderSnapshots: jest.fn(async () => ({ items: [] })),
+            getRemoteAssistStepUpStatus: jest.fn(async () => ({ verified: false, expires_at: null })),
+            verifyRemoteAssistStepUp,
+            createRemoteAssistSession,
+            getRemoteAssistSession: jest.fn(),
+            issueRemoteAssistWsTicket,
+            stopRemoteAssistSession,
+            buildRemoteAssistWsUrl: jest.fn(
+              async (wsPath: string, ticket: string) =>
+                `wss://agenthub.example.com${wsPath}?role=client&ticket=${ticket}`,
+            ),
+          }}
+          canManage
+          csrfToken="csrf-mob"
+        />,
+      );
+      await settle();
+
+      // Eligible remote_desktop_v1 worker shows buttons; headless & inference-only workers do NOT.
+      expect(renderer.root.findByProps({ accessibilityLabel: '看屏排查 主力工作站' })).toBeTruthy();
+      expect(renderer.root.findByProps({ accessibilityLabel: '应急接管 主力工作站' })).toBeTruthy();
+      expect(renderer.root.findAllByProps({ accessibilityLabel: '看屏排查 OpenAITest' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ accessibilityLabel: '看屏排查 推理节点' })).toHaveLength(0);
+
+      await act(async () => {
+        press(renderer.root.findByProps({ accessibilityLabel: '应急接管 主力工作站' }));
+      });
+      await settle();
+
+      expect(renderedText(renderer)).toContain('二次密码验证');
+      await act(async () => {
+        changeText(renderer.root.findByProps({ accessibilityLabel: '二次核验登录密码' }), 'secret-pass');
+      });
+      await act(async () => {
+        press(renderer.root.findByProps({ accessibilityLabel: '确认密码并开启应急接管' }));
+      });
+      await settle();
+
+      expect(verifyRemoteAssistStepUp).toHaveBeenCalledWith('secret-pass', 'csrf-mob');
+      expect(createRemoteAssistSession).toHaveBeenCalledWith(
+        expect.objectContaining({ worker_id: 'win-desk-1', mode: 'unattended' }),
+        'csrf-mob',
+      );
+      expect(FakeMobileWebSocket.instances).toHaveLength(1);
+      const ws = FakeMobileWebSocket.instances[0]!;
+
+      await act(async () => {
+        ws.openNow();
+        ws.emitBinary(buildSyntheticAhrfJpegFrame(5, 1280, 720));
+      });
+      await settle();
+
+      const parsedOutbound = ws.sent.map((item) => JSON.parse(item) as Record<string, unknown>);
+      expect(parsedOutbound).toContainEqual({
+        type: 'client_profile',
+        client: 'mobile-native',
+        full_frame_tiles: true,
+      });
+      expect(parsedOutbound).toContainEqual({ type: 'quality_mode', mode: 'smooth' });
+      expect(parsedOutbound).toContainEqual({ type: 'ack', frame_seq: 5, capture_ts_ms: 8888 });
+
+      const remoteImg = renderer.root.findByProps({ accessibilityLabel: '远端实时画面' });
+      expect(String((remoteImg.props.source as { uri?: string }).uri)).toMatch(
+        /^data:image\/jpeg;base64,/,
+      );
+
+      // Simulate viewport layout & tap-to-click at center (180, 101.25 inside 360x202.5 16:9 viewport) -> nx=0.5, ny=0.5.
+      const canvasPressable = renderer.root.findByProps({ accessibilityLabel: '远端桌面触控画布' });
+      await act(async () => {
+        const onLayout = canvasPressable.props.onLayout as (ev: unknown) => void;
+        onLayout({ nativeEvent: { layout: { width: 360, height: 202.5 } } });
+      });
+      await act(async () => {
+        const currentCanvas = renderer.root.findByProps({ accessibilityLabel: '远端桌面触控画布' });
+        const onPress = currentCanvas.props.onPress as (ev: unknown) => void;
+        onPress({ nativeEvent: { locationX: 180, locationY: 101.25 } });
+      });
+
+      const afterTap = ws.sent.map((item) => JSON.parse(item) as Record<string, unknown>);
+      expect(afterTap).toContainEqual({ type: 'mouse_button', nx: 0.5, ny: 0.5, button: 'left', action: 'down' });
+      expect(afterTap).toContainEqual({ type: 'mouse_button', nx: 0.5, ny: 0.5, button: 'left', action: 'up' });
+
+      // Quick action keys: Enter, Esc, Lock
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '发送快捷键 确认 Enter' })));
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '发送快捷键 取消 Esc' })));
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '发送快捷键 锁定' })));
+
+      const afterKeys = ws.sent.map((item) => JSON.parse(item) as Record<string, unknown>);
+      expect(afterKeys).toContainEqual({ type: 'key_event', vk: 0x0d, code: 'Enter', key: 'Enter', action: 'down' });
+      expect(afterKeys).toContainEqual({ type: 'key_event', vk: 0x1b, code: 'Escape', key: 'Escape', action: 'down' });
+      expect(afterKeys).toContainEqual({ type: 'key_combo', combo: 'win_l' });
+
+      // 1-click disconnect
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '断开远控' })));
+      await settle();
+      expect(ws.closed).toBe(true);
+      expect(stopRemoteAssistSession).toHaveBeenCalledWith('ra-mob-1', 'csrf-mob');
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = originalWs;
+    }
+  });
 });

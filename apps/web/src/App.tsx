@@ -3623,6 +3623,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [sessionHierarchyFilter, setSessionHierarchyFilter] = useState<SessionHierarchyFilter>('primary');
   const [subagentTopologyOpen, setSubagentTopologyOpen] = useState(true);
   const [subagentOverrideUnlocked, setSubagentOverrideUnlocked] = useState(false);
+  const [subagentBubbleApprovals, setSubagentBubbleApprovals] = useState<
+    Record<string, { expiresAt: number; remainingTurns: number | null }>
+  >({});
+  const [approvingSubagentId, setApprovingSubagentId] = useState<string | null>(null);
   const [sessionFiltersOpen, setSessionFiltersOpen] = useState(false);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>('overview');
   const [sessionArchiveView, setSessionArchiveView] = useState<SessionArchiveView>('active');
@@ -3957,8 +3961,32 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     () => (selectedSession ? subagentsByParentId.get(selectedSession.session_id) ?? [] : []),
     [selectedSession, subagentsByParentId],
   );
+  function hasActiveSubagentBubbleGrant(session?: AgentSession | null): boolean {
+    if (!session || session.session_role !== 'subagent') return false;
+    const localGrant = subagentBubbleApprovals[session.session_id];
+    if (
+      localGrant &&
+      localGrant.expiresAt > Date.now() &&
+      (localGrant.remainingTurns === null || localGrant.remainingTurns > 0)
+    ) {
+      return true;
+    }
+    const rawMeta = session.metadata as Record<string, unknown> | undefined;
+    const rawGrant = rawMeta?.subagent_bubble_approval;
+    if (!rawGrant || typeof rawGrant !== 'object') return false;
+    const grant = rawGrant as Record<string, unknown>;
+    if (typeof grant.expires_at === 'string') {
+      const expiresMs = Date.parse(grant.expires_at);
+      if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) return false;
+    }
+    if (grant.scope === 'single_turn' || typeof grant.remaining_turns === 'number') {
+      return typeof grant.remaining_turns === 'number' && grant.remaining_turns > 0;
+    }
+    return true;
+  }
   const isSubagentSession = selectedSession?.session_role === 'subagent';
-  const isSubagentLocked = Boolean(isSubagentSession && !subagentOverrideUnlocked);
+  const isSubagentBubbleUnlocked = Boolean(isSubagentSession && hasActiveSubagentBubbleGrant(selectedSession));
+  const isSubagentLocked = Boolean(isSubagentSession && !subagentOverrideUnlocked && !isSubagentBubbleUnlocked);
   const isReadOnlyOpenIngest = Boolean(
     selectedSession &&
       selectedSession.mode === 'open_ingest' &&
@@ -6868,13 +6896,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setNotice(replyBlockedReason);
       return;
     }
-    if (selectedSession.session_role === 'subagent' && !subagentOverrideUnlocked) {
+    if (
+      selectedSession.session_role === 'subagent' &&
+      !subagentOverrideUnlocked &&
+      !hasActiveSubagentBubbleGrant(selectedSession)
+    ) {
       setNotice(
         pickLocale(
           locale,
-          '当前为只读观察子代理模式；如需直接发送指令请点击上方「直接介入子代理」或返回主会话统筹',
-          'Observing subagent in read-only mode. Click "Intervene in Subagent" above to send instructions directly, or return to the primary session.',
-          '目前為唯讀觀察子代理模式；如需直接傳送指令請點擊上方「直接介入子代理」或返回主會話統籌',
+          '当前为只读观察子代理模式；如需直接发送指令请点击上方「由主会话批准单次执行」或「直接介入子代理」',
+          'Observing subagent in read-only mode. Approve a single turn from the primary session or click "Intervene in Subagent" above.',
+          '目前為唯讀觀察子代理模式；如需直接傳送指令請點擊上方「由主會話批准單次執行」或「直接介入子代理」',
         ),
       );
       return;
@@ -6952,6 +6984,33 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     };
     replaceOptimisticUserMessage(optimisticItem, confirmedOptimisticItem);
     rememberOptimisticUserMessage(confirmedOptimisticItem);
+    if (selectedSession.session_role === 'subagent' && !subagentOverrideUnlocked) {
+      const targetSid = selectedSession.session_id;
+      setSubagentBubbleApprovals((current) => {
+        const prev = current[targetSid];
+        if (!prev) return current;
+        if (prev.remainingTurns === null) return current;
+        return {
+          ...current,
+          [targetSid]: { ...prev, remainingTurns: Math.max(0, prev.remainingTurns - 1) },
+        };
+      });
+      setSessions((current) =>
+        current.map((item) => {
+          if (item.session_id !== targetSid) return item;
+          const meta = { ...((item.metadata as Record<string, unknown> | undefined) ?? {}) };
+          const grant = meta.subagent_bubble_approval;
+          if (grant && typeof grant === 'object') {
+            const grantObj = { ...(grant as Record<string, unknown>) };
+            if (typeof grantObj.remaining_turns === 'number') {
+              grantObj.remaining_turns = Math.max(0, grantObj.remaining_turns - 1);
+            }
+            meta.subagent_bubble_approval = grantObj;
+          }
+          return { ...item, metadata: meta };
+        }),
+      );
+    }
     const queuedNotice =
       response.job.status === 'succeeded'
         ? pickLocale(locale, '已收到开放连接器回复', 'Received Open Agent connector reply', '已收到開放連線器回覆')
@@ -6966,6 +7025,70 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       await loadData();
     } catch {
       setNotice(`${queuedNotice}；刷新失败，稍后自动同步`);
+    }
+  }
+
+  async function handleApproveSubagentSingleTurn(
+    parentSessionId: string,
+    subagentSessionId: string,
+    options: { focusComposer?: boolean } = {},
+  ) {
+    if (!parentSessionId || !subagentSessionId || approvingSubagentId) return;
+    setApprovingSubagentId(subagentSessionId);
+    try {
+      const result = await apiPost<{ session: AgentSession }>(
+        `/api/sessions/${encodeURIComponent(parentSessionId)}/subagent-approvals`,
+        {
+          subagent_session_id: subagentSessionId,
+          scope: 'single_turn',
+          allow_workspace_write: false,
+        },
+        csrfToken,
+      );
+      const updatedSession = result.session;
+      const rawGrant = (updatedSession?.metadata as Record<string, unknown> | undefined)?.subagent_bubble_approval as
+        | Record<string, unknown>
+        | undefined;
+      const parsedExpiry =
+        typeof rawGrant?.expires_at === 'string' && Number.isFinite(Date.parse(rawGrant.expires_at))
+          ? Date.parse(rawGrant.expires_at)
+          : Date.now() + 15 * 60_000;
+      const remaining = typeof rawGrant?.remaining_turns === 'number' ? rawGrant.remaining_turns : 1;
+      setSubagentBubbleApprovals((current) => ({
+        ...current,
+        [subagentSessionId]: { expiresAt: parsedExpiry, remainingTurns: remaining },
+      }));
+      if (updatedSession?.session_id) {
+        setSessions((current) =>
+          current.map((item) =>
+            item.session_id === updatedSession.session_id ? { ...item, ...updatedSession } : item,
+          ),
+        );
+      }
+      setNotice(
+        pickLocale(
+          locale,
+          '已由主会话批准单次执行，可直接发送本轮指令',
+          'Single-turn execution approved by primary session',
+          '已由主會話批准單次執行，可直接傳送本輪指令',
+        ),
+      );
+      if (options.focusComposer) {
+        window.requestAnimationFrame(() => {
+          replyTextareaRef.current?.focus();
+        });
+      }
+    } catch (error) {
+      setNotice(
+        pickLocale(
+          locale,
+          `单次授权失败：${error instanceof Error ? error.message : '请稍后重试'}`,
+          `Bubble approval failed: ${error instanceof Error ? error.message : 'Try again'}`,
+          `單次授權失敗：${error instanceof Error ? error.message : '請稍後重試'}`,
+        ),
+      );
+    } finally {
+      setApprovingSubagentId(null);
     }
   }
 
@@ -8442,45 +8565,90 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
               {!isSubagentSession && selectedChildSubagents.length > 0 ? (
                 <section
-                  className="subagent-topology-strip"
+                  className="subagent-topology-strip subagent-execution-tree"
                   aria-label={pickLocale(locale, '子代理协同', 'Subagent collaboration', '子代理協同')}
                 >
-                  <button
-                    type="button"
-                    className="subagent-topology-toggle"
-                    aria-expanded={subagentTopologyOpen}
-                    onClick={() => setSubagentTopologyOpen((open) => !open)}
-                  >
-                    <GitFork size={14} aria-hidden="true" />
-                    <strong>
-                      {pickLocale(
-                        locale,
-                        `子代理协同 (${selectedChildSubagents.length})`,
-                        `Subagent Collaboration (${selectedChildSubagents.length})`,
-                        `子代理協同 (${selectedChildSubagents.length})`,
-                      )}
-                    </strong>
-                    <ChevronDown
-                      size={14}
-                      className={subagentTopologyOpen ? 'is-open' : ''}
-                      aria-hidden="true"
-                    />
-                  </button>
+                  <div className="subagent-topology-head">
+                    <button
+                      type="button"
+                      className="subagent-topology-toggle"
+                      aria-expanded={subagentTopologyOpen}
+                      onClick={() => setSubagentTopologyOpen((open) => !open)}
+                    >
+                      <GitFork size={14} aria-hidden="true" />
+                      <strong>
+                        {pickLocale(
+                          locale,
+                          `子代理协同 (${selectedChildSubagents.length})`,
+                          `Subagent Collaboration (${selectedChildSubagents.length})`,
+                          `子代理協同 (${selectedChildSubagents.length})`,
+                        )}
+                      </strong>
+                      <span className="subagent-tree-badge">
+                        {pickLocale(locale, '执行树', 'Execution Tree', '執行樹')}
+                      </span>
+                      <ChevronDown
+                        size={14}
+                        className={subagentTopologyOpen ? 'is-open' : ''}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
                   {subagentTopologyOpen ? (
-                    <div className="subagent-topology-list">
-                      {selectedChildSubagents.map((child) => (
-                        <button
-                          key={child.session_id}
-                          type="button"
-                          className="subagent-topology-chip"
-                          onClick={() => openSession(child.session_id, 'thread')}
-                        >
-                          <span className={`status-dot ${statusClass(child.status)}`} />
-                          <span className="subagent-chip-role">[{child.subagent_role || 'subagent'}]</span>
-                          <span className="subagent-chip-title">{sessionTitle(child)}</span>
-                          <small>· {statusLabel(child.status, locale)}</small>
-                        </button>
-                      ))}
+                    <div className="subagent-tree-list" role="list">
+                      {selectedChildSubagents.map((child) => {
+                        const childApproved = hasActiveSubagentBubbleGrant(child);
+                        const summaryText = (child.activity_summary || child.last_message || '').trim();
+                        const activityLabel = formatRelative(child.last_activity_at ?? child.updated_at, locale);
+                        return (
+                          <div key={child.session_id} className="subagent-tree-node" role="listitem">
+                            <button
+                              type="button"
+                              className="subagent-tree-main"
+                              onClick={() => openSession(child.session_id, 'thread')}
+                            >
+                              <div className="subagent-tree-row-top">
+                                <span className="subagent-tree-branch" aria-hidden="true">↳</span>
+                                <span className="subagent-chip-role">[{child.subagent_role || 'subagent'}]</span>
+                                <span className={`subagent-status-pill ${statusClass(child.status)}`}>
+                                  <span className={`status-dot ${statusClass(child.status)}`} />
+                                  {statusLabel(child.status, locale)}
+                                </span>
+                                <span className="subagent-chip-title">{sessionTitle(child)}</span>
+                                <small className="subagent-tree-time">{activityLabel}</small>
+                              </div>
+                              {summaryText ? (
+                                <p className="subagent-tree-summary">{summaryText}</p>
+                              ) : null}
+                            </button>
+                            <div className="subagent-tree-actions">
+                              <button
+                                type="button"
+                                className="subagent-tree-view-btn"
+                                onClick={() => openSession(child.session_id, 'thread')}
+                              >
+                                {pickLocale(locale, '进入查看', 'Inspect', '進入查看')}
+                              </button>
+                              {canOperate(user) ? (
+                                <button
+                                  type="button"
+                                  className={`subagent-tree-approve-btn ${childApproved ? 'is-approved' : ''}`}
+                                  disabled={approvingSubagentId === child.session_id}
+                                  onClick={() =>
+                                    void handleApproveSubagentSingleTurn(selectedSession.session_id, child.session_id)
+                                  }
+                                >
+                                  {approvingSubagentId === child.session_id
+                                    ? pickLocale(locale, '批准中…', 'Approving…', '批准中…')
+                                    : childApproved
+                                      ? pickLocale(locale, '已批准单次', 'Approved (1 turn)', '已批准單次')
+                                      : pickLocale(locale, '批准单次执行', 'Approve Single Turn', '批准單次執行')}
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : null}
                 </section>
@@ -8500,6 +8668,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                       <span className="subagent-authority-role">
                         {selectedSession.subagent_role || 'subagent'}
                       </span>
+                      {isSubagentBubbleUnlocked ? (
+                        <span className="subagent-bubble-pill">
+                          {pickLocale(locale, '已获主会话单次授权', 'Primary Single-Turn Approved', '已獲主會話單次授權')}
+                        </span>
+                      ) : null}
                     </div>
                     <p>
                       {pickLocale(
@@ -8523,6 +8696,28 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                       >
                         <ArrowLeft size={14} aria-hidden="true" />
                         {pickLocale(locale, '返回主会话', 'Back to Primary Session', '返回主會話')}
+                      </button>
+                    ) : null}
+                    {selectedSession.parent_session_id && canOperate(user) ? (
+                      <button
+                        type="button"
+                        className={`subagent-bubble-btn ${isSubagentBubbleUnlocked ? 'is-approved' : ''}`}
+                        disabled={approvingSubagentId === selectedSession.session_id}
+                        onClick={() => {
+                          if (selectedSession.parent_session_id) {
+                            void handleApproveSubagentSingleTurn(
+                              selectedSession.parent_session_id,
+                              selectedSession.session_id,
+                              { focusComposer: true },
+                            );
+                          }
+                        }}
+                      >
+                        {approvingSubagentId === selectedSession.session_id
+                          ? pickLocale(locale, '正在请求授权…', 'Approving…', '正在請求授權…')
+                          : isSubagentBubbleUnlocked
+                            ? pickLocale(locale, '已批准本轮执行', 'Single Turn Unlocked', '已批准本輪執行')
+                            : pickLocale(locale, '由主会话批准单次执行', 'Approve Single Turn via Primary', '由主會話批准單次執行')}
                       </button>
                     ) : null}
                     {canOperate(user) ? (

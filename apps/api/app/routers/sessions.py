@@ -22,8 +22,9 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import case, select
-from sqlalchemy.orm import load_only
+from sqlalchemy import case, select, update
+from sqlalchemy.orm import load_only, object_session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
@@ -62,6 +63,7 @@ from app.schemas import (
     SessionInputIn,
     SessionRenameIn,
     SessionStartIn,
+    SubagentBubbleApprovalIn,
     WorkspaceFileTargetIn,
 )
 from app.runtime_fabric_service import RuntimeFabricService
@@ -615,7 +617,161 @@ def _sanitize_subagent_controls(controls: Mapping[str, object] | None) -> dict[s
     return cleaned
 
 
-def _reject_subagent_direct_mutation(session: AgentSession) -> None:
+def _is_readonly_controls(controls: Mapping[str, object] | None) -> bool:
+    if not isinstance(controls, Mapping):
+        return False
+    return (
+        str(controls.get("sandbox_mode") or "").strip().lower() == "read-only"
+        or str(controls.get("permission_mode") or "").strip().lower() == "plan"
+        or str(controls.get("mode") or "").strip().lower() == "plan"
+        or str(controls.get("agent") or "").strip().lower() == "plan"
+    )
+
+
+def _bubble_approval_available(session: AgentSession, db: DbSession | None = None) -> bool:
+    parent_id = (session.parent_session_id or "").strip()
+    if not parent_id:
+        return False
+    if db is None:
+        return True
+    parent = (
+        db.query(AgentSession)
+        .filter(
+            AgentSession.space_id == session.space_id,
+            AgentSession.session_id == parent_id,
+        )
+        .one_or_none()
+    )
+    return parent is not None and (parent.session_role or "primary") == "primary"
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _naive_utc(parsed)
+
+
+def _active_subagent_bubble_approval(
+    session: AgentSession,
+    *,
+    now: datetime | None = None,
+) -> dict[str, object] | None:
+    if (session.session_role or "primary") != "subagent":
+        return None
+    parent_id = (session.parent_session_id or "").strip()
+    if not parent_id:
+        return None
+    metadata = loads_json(session.metadata_json, {})
+    if not isinstance(metadata, dict):
+        return None
+    approval = metadata.get("subagent_bubble_approval")
+    if not isinstance(approval, dict):
+        return None
+    if str(approval.get("parent_session_id") or "").strip() != parent_id:
+        return None
+    expires_at = _parse_iso_utc(approval.get("expires_at"))
+    current_now = _naive_utc(now) or utcnow()
+    if expires_at is None or expires_at <= current_now:
+        return None
+    scope = str(approval.get("scope") or "single_turn").strip()
+    remaining_turns = approval.get("remaining_turns")
+    if scope == "single_turn":
+        if not isinstance(remaining_turns, int) or isinstance(remaining_turns, bool) or remaining_turns <= 0:
+            return None
+    elif remaining_turns is not None:
+        if not isinstance(remaining_turns, int) or isinstance(remaining_turns, bool) or remaining_turns <= 0:
+            return None
+    return dict(approval)
+
+
+def _consume_subagent_bubble_approval_turn(
+    session: AgentSession,
+    *,
+    db: DbSession | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    active_db = db or object_session(session)
+    if active_db is None:
+        raise RuntimeError("Database session required to consume subagent bubble approval")
+    current_now = _naive_utc(now) or utcnow()
+
+    for _attempt in range(3):
+        space_pred = (
+            AgentSession.space_id.is_(None)
+            if session.space_id is None
+            else (AgentSession.space_id == session.space_id)
+        )
+        row = active_db.execute(
+            select(
+                AgentSession.session_role,
+                AgentSession.parent_session_id,
+                AgentSession.metadata_json,
+            ).where(
+                space_pred,
+                AgentSession.session_id == session.session_id,
+            )
+        ).first()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"},
+            )
+        set_committed_value(session, "session_role", row.session_role)
+        set_committed_value(session, "parent_session_id", row.parent_session_id)
+        expected_meta = row.metadata_json
+        set_committed_value(session, "metadata_json", expected_meta)
+
+        approval = _active_subagent_bubble_approval(session, now=current_now)
+        if approval is None:
+            _reject_subagent_direct_mutation(session, db=active_db)
+
+        scope = str(approval.get("scope") or "single_turn").strip()
+        remaining_turns = approval.get("remaining_turns")
+        needs_decrement = scope == "single_turn" or (
+            isinstance(remaining_turns, int) and not isinstance(remaining_turns, bool)
+        )
+        if not needs_decrement:
+            return approval
+
+        next_remaining = max(0, int(remaining_turns or 0) - 1)
+        next_approval = dict(approval)
+        next_approval["remaining_turns"] = next_remaining
+        metadata = loads_json(expected_meta, {})
+        next_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        next_metadata["subagent_bubble_approval"] = next_approval
+        next_meta_json = dumps_json(next_metadata)
+
+        res = active_db.execute(
+            update(AgentSession)
+            .where(
+                space_pred,
+                AgentSession.session_id == session.session_id,
+                AgentSession.metadata_json == expected_meta,
+            )
+            .values(metadata_json=next_meta_json, updated_at=current_now)
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount == 1:
+            set_committed_value(session, "metadata_json", next_meta_json)
+            set_committed_value(session, "updated_at", current_now)
+            return approval
+
+    _reject_subagent_direct_mutation(session, db=active_db)
+    raise AssertionError("unreachable")
+
+
+def _reject_subagent_direct_mutation(
+    session: AgentSession,
+    *,
+    db: DbSession | None = None,
+) -> None:
     if session.session_role == "subagent":
         raise HTTPException(
             status_code=409,
@@ -623,6 +779,7 @@ def _reject_subagent_direct_mutation(session: AgentSession) -> None:
                 "code": "SUBAGENT_DIRECT_MUTATION_FORBIDDEN",
                 "message": "Subagent is subordinate to its primary session; interact with the primary session or enable explicit override.",
                 "parent_session_id": session.parent_session_id,
+                "bubble_approval_available": _bubble_approval_available(session, db),
             },
         )
 
@@ -635,9 +792,33 @@ def _apply_readonly_controls(backend: str, controls: dict[str, object]) -> dict[
         controls["agent"] = "plan"
     elif base_backend in {"claude", "grok", "gemini", "agy", "qwen", "codebuddy", "workbuddy", "zai", "qcode"}:
         controls["permission_mode"] = "plan"
+        if base_backend == "agy":
+            controls["mode"] = "plan"
     else:
         controls["sandbox_mode"] = "read-only"
         controls["permission_mode"] = "plan"
+    return controls
+
+
+def _apply_workspace_write_controls(backend: str, controls: dict[str, object]) -> dict[str, object]:
+    base_backend = backend.strip().lower().split(":", 1)[0]
+    if base_backend == "codex":
+        controls["sandbox_mode"] = "workspace-write"
+    elif base_backend == "agy":
+        if str(controls.get("permission_mode") or "").strip().lower() == "plan":
+            controls.pop("permission_mode", None)
+        controls["mode"] = "accept-edits"
+    elif base_backend in {"gemini", "qwen"}:
+        if str(controls.get("permission_mode") or "").strip().lower() == "plan":
+            controls.pop("permission_mode", None)
+        controls["approval_mode"] = "auto_edit"
+    elif base_backend == "opencode":
+        if str(controls.get("agent") or "").strip().lower() == "plan":
+            controls.pop("agent", None)
+    elif base_backend in {"claude", "grok", "codebuddy", "workbuddy", "zai", "qcode"}:
+        controls["permission_mode"] = "acceptEdits"
+    else:
+        controls["sandbox_mode"] = "workspace-write"
     return controls
 
 
@@ -645,6 +826,8 @@ def _clamp_subagent_override_controls(
     db: DbSession,
     session: AgentSession,
     controls: dict[str, object],
+    *,
+    allow_workspace_write: bool | None = None,
 ) -> dict[str, object]:
     clamped = {
         k: v
@@ -672,7 +855,7 @@ def _clamp_subagent_override_controls(
         else:
             clamped.pop("approval_mode", None)
 
-    force_readonly = (session.subagent_role or "").strip().lower() in READONLY_SUBAGENT_ROLES
+    parent_readonly = False
     if session.parent_session_id:
         parent = (
             db.query(AgentSession)
@@ -686,21 +869,28 @@ def _clamp_subagent_override_controls(
             parent_controls = _normalize_controls(
                 loads_json(parent.controls_json, {}), backend=parent.backend
             )
-            if (
-                str(parent_controls.get("sandbox_mode") or "").strip().lower() == "read-only"
-                or str(parent_controls.get("permission_mode") or "").strip().lower() == "plan"
-                or str(parent_controls.get("mode") or "").strip().lower() == "plan"
-                or str(parent_controls.get("agent") or "").strip().lower() == "plan"
-            ):
-                force_readonly = True
+            if _is_readonly_controls(parent_controls):
+                parent_readonly = True
             parent_approval = str(parent_controls.get("approval_mode") or "").strip()
             if parent_approval in {"untrusted", "on-request", "on-failure"} and (
                 str(clamped.get("approval_mode") or "").strip().lower() in {"", "never", "yolo"}
             ):
                 clamped["approval_mode"] = parent_approval
 
-    if force_readonly:
+    role_readonly = (session.subagent_role or "").strip().lower() in READONLY_SUBAGENT_ROLES
+    force_readonly = parent_readonly or role_readonly
+
+    if allow_workspace_write is True:
+        if force_readonly:
+            _apply_readonly_controls(session.backend, clamped)
+        else:
+            _apply_workspace_write_controls(session.backend, clamped)
+        return clamped
+
+    if allow_workspace_write is False or force_readonly:
         _apply_readonly_controls(session.backend, clamped)
+        return clamped
+
     return clamped
 
 
@@ -839,7 +1029,18 @@ def upsert_session(
         session.activity_summary = payload.activity_summary or payload.last_message or "当前空闲"
     session.controls_json = dumps_json(_normalize_controls(existing_controls or incoming_controls, backend=payload.backend))
     session.runtime_metadata_json = dumps_json(runtime_metadata)
-    session.metadata_json = dumps_json(payload.metadata)
+    merged_metadata = dict(payload.metadata)
+    if (
+        not is_new_session
+        and effective_role == "subagent"
+        and "subagent_bubble_approval" not in merged_metadata
+    ):
+        prev_metadata = loads_json(session.metadata_json, {})
+        if isinstance(prev_metadata, dict) and isinstance(prev_metadata.get("subagent_bubble_approval"), dict):
+            prev_approval = prev_metadata["subagent_bubble_approval"]
+            if str(prev_approval.get("parent_session_id") or "").strip() == (session.parent_session_id or "").strip():
+                merged_metadata["subagent_bubble_approval"] = prev_approval
+    session.metadata_json = dumps_json(merged_metadata)
     if isinstance(timeline_items, list) and timeline_items:
         upsert_timeline_items(db, session.session_id, timeline_items, replace=True, space_id=session.space_id)
         sync_session_from_timeline(db, session)
@@ -1135,6 +1336,7 @@ def start_session(
         from app.routers.open_agents import (
             execute_open_agent_connector_turn,
             get_enabled_open_agent_connector,
+            resolve_authorized_workspace_context,
         )
 
         connector = get_enabled_open_agent_connector(db, actor.space_id, backend)
@@ -1143,9 +1345,13 @@ def start_session(
 
             _member(db, actor, "session.input")
             assert_secret_controls_authorized(actor, controls, job_kind="session_start")
+            authorized_ws_ctx = resolve_authorized_workspace_context(
+                db, actor, payload.workspace_context
+            )
             now = utcnow()
             new_sid = new_id("oas")
             prompt_text = payload.prompt.strip()
+            db.rollback()
             reply_text = execute_open_agent_connector_turn(
                 connector,
                 settings=request.app.state.settings,
@@ -1153,6 +1359,7 @@ def start_session(
                 prompt=prompt_text,
                 history=[],
                 controls=controls,
+                workspace_context=authorized_ws_ctx,
             )
             title_text = (payload.title or "").strip() or prompt_text[:120]
             project_label = (payload.project_name or "").strip() or str(
@@ -1289,6 +1496,106 @@ def get_session(session_id: str, db: DbSession, actor: Actor = Depends(require_m
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
     return {"session": session_out(session)}
+
+
+@router.post("/api/sessions/{parent_session_id}/subagent-approvals")
+def approve_subagent_bubble(
+    parent_session_id: str,
+    payload: SubagentBubbleApprovalIn,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("operator")),
+):
+    required_action = "session.control" if payload.allow_workspace_write else "session.input"
+    parent_session = _require_session(db, actor.space_id, parent_session_id)
+    require_session_access(db, actor, parent_session.session_id, "session.input")
+    if payload.allow_workspace_write:
+        require_session_access(db, actor, parent_session.session_id, "session.control")
+    if (parent_session.session_role or "primary") != "primary":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SUBAGENT_APPROVAL_PARENT_INVALID",
+                "message": "Only a primary session can approve subagent execution",
+            },
+        )
+
+    subagent_id = payload.subagent_session_id.strip()
+    subagent_session = _require_session(db, actor.space_id, subagent_id)
+    if (
+        (subagent_session.session_role or "primary") != "subagent"
+        or (subagent_session.parent_session_id or "").strip() != parent_session.session_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SUBAGENT_PARENT_MISMATCH",
+                "message": "Target session is not a subagent of this primary session",
+            },
+        )
+    require_session_access(db, actor, subagent_session.session_id, required_action)
+    _reject_unsupported_virtual_session(subagent_session, action="subagent_approval")
+
+    parent_controls = _normalize_controls(
+        loads_json(parent_session.controls_json, {}),
+        backend=parent_session.backend,
+    )
+    parent_readonly = _is_readonly_controls(parent_controls)
+    role_readonly = (subagent_session.subagent_role or "").strip().lower() in READONLY_SUBAGENT_ROLES
+    effective_allow_workspace_write = bool(
+        payload.allow_workspace_write and not (parent_readonly or role_readonly)
+    )
+
+    existing_sub_controls = _normalize_controls(
+        loads_json(subagent_session.controls_json, {}),
+        backend=subagent_session.backend,
+    )
+    clamped_controls = _clamp_subagent_override_controls(
+        db,
+        subagent_session,
+        existing_sub_controls,
+        allow_workspace_write=effective_allow_workspace_write,
+    )
+    subagent_session.controls_json = dumps_json(clamped_controls)
+
+    now = utcnow()
+    expires_at = now + timedelta(minutes=15)
+    cleaned_reason = payload.reason.strip() if isinstance(payload.reason, str) and payload.reason.strip() else None
+    approval_grant: dict[str, object] = {
+        "scope": payload.scope,
+        "approved_by": actor.actor_id,
+        "approved_at": _runtime_timestamp(now),
+        "expires_at": _runtime_timestamp(expires_at),
+        "remaining_turns": 1 if payload.scope == "single_turn" else None,
+        "allow_workspace_write": effective_allow_workspace_write,
+        "parent_session_id": parent_session.session_id,
+    }
+    if cleaned_reason:
+        approval_grant["reason"] = cleaned_reason
+
+    raw_metadata = loads_json(subagent_session.metadata_json, {})
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    metadata["subagent_bubble_approval"] = approval_grant
+    subagent_session.metadata_json = dumps_json(metadata)
+    subagent_session.updated_at = now
+
+    write_event(
+        db,
+        space_id=actor.space_id,
+        actor_type="user",
+        actor_id=actor.actor_id,
+        source_type="session",
+        source_id=parent_session.session_id,
+        event_type="session.subagent_bubble_approved",
+        payload={
+            "subagent_session_id": subagent_session.session_id,
+            "scope": payload.scope,
+            "allow_workspace_write": effective_allow_workspace_write,
+            "expires_at": approval_grant["expires_at"],
+            "remaining_turns": approval_grant["remaining_turns"],
+        },
+    )
+    db.commit()
+    return {"session": session_out(subagent_session)}
 
 
 def _runtime_timestamp(value: datetime | None) -> str | None:
@@ -1461,7 +1768,10 @@ def fork_session(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    _reject_subagent_direct_mutation(session)
+    fork_bubble_approval: dict[str, object] | None = None
+    if session.session_role == "subagent":
+        if _active_subagent_bubble_approval(session) is None:
+            _reject_subagent_direct_mutation(session, db=db)
     _reject_unsupported_virtual_session(session, action="fork")
     worker_id = (payload.worker_id or session.worker_id).strip()
     backend = (payload.backend or session.backend).strip().lower()
@@ -1475,6 +1785,16 @@ def fork_session(
         if payload.controls is not None
         else existing_controls
     )
+    if session.session_role == "subagent":
+        _assert_subagent_controls_ceiling(payload.controls)
+        _assert_subagent_controls_ceiling(controls)
+        fork_bubble_approval = _consume_subagent_bubble_approval_turn(session, db=db)
+        controls = _clamp_subagent_override_controls(
+            db,
+            session,
+            controls,
+            allow_workspace_write=bool(fork_bubble_approval and fork_bubble_approval.get("allow_workspace_write")),
+        )
     if payload.controls is not None and secret_controls_signature(controls) != secret_controls_signature(existing_controls):
         assert_secret_controls_authorized(actor, controls, job_kind="session_fork")
         if actor.space_role not in {"admin", "owner"}:
@@ -1539,7 +1859,10 @@ def btw_session(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    _reject_subagent_direct_mutation(session)
+    btw_bubble_approval: dict[str, object] | None = None
+    if session.session_role == "subagent":
+        if _active_subagent_bubble_approval(session) is None:
+            _reject_subagent_direct_mutation(session, db=db)
     _reject_unsupported_virtual_session(session, action="btw")
     _require_worker_backend(db, session)
     existing_controls = _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend)
@@ -1548,6 +1871,16 @@ def btw_session(
         if payload.controls is not None
         else existing_controls
     )
+    if session.session_role == "subagent":
+        _assert_subagent_controls_ceiling(payload.controls)
+        _assert_subagent_controls_ceiling(controls)
+        btw_bubble_approval = _consume_subagent_bubble_approval_turn(session, db=db)
+        controls = _clamp_subagent_override_controls(
+            db,
+            session,
+            controls,
+            allow_workspace_write=bool(btw_bubble_approval and btw_bubble_approval.get("allow_workspace_write")),
+        )
     if payload.controls is not None and secret_controls_signature(controls) != secret_controls_signature(existing_controls):
         assert_secret_controls_authorized(actor, controls, job_kind="session_btw")
         if actor.space_role not in {"admin", "owner"}:
@@ -2012,14 +2345,19 @@ def send_session_input(
     session = db.query(AgentSession).filter(AgentSession.space_id == actor.space_id, AgentSession.session_id == session_id).one_or_none()
     if session is None:
         raise HTTPException(status_code=404, detail={"message": "Session not found", "code": "SESSION_NOT_FOUND"})
-    if session.session_role == "subagent" and not payload.allow_subagent_override:
-        _reject_subagent_direct_mutation(session)
+    explicit_subagent_override = bool(payload.allow_subagent_override or payload.allow_subagent_direct)
+    active_bubble_approval: dict[str, object] | None = None
+    if session.session_role == "subagent":
+        active_bubble_approval = _active_subagent_bubble_approval(session)
+        if not explicit_subagent_override and active_bubble_approval is None:
+            _reject_subagent_direct_mutation(session, db=db)
     _reject_unsupported_virtual_session(session, action="session_input")
 
     if not (session.worker_id or "").strip():
         from app.routers.open_agents import (
             execute_open_agent_connector_turn,
             get_enabled_open_agent_connector,
+            resolve_authorized_workspace_context,
         )
 
         connector = get_enabled_open_agent_connector(db, actor.space_id, session.backend)
@@ -2031,13 +2369,27 @@ def send_session_input(
                     "code": "OPEN_INGEST_READ_ONLY",
                 },
             )
+        authorized_ws_ctx = resolve_authorized_workspace_context(
+            db, actor, payload.workspace_context
+        )
         controls = _controls_for_reply_mode(
             session.backend,
             _normalize_controls(loads_json(session.controls_json, {}), backend=session.backend),
             payload.reply_mode,
         )
         if session.session_role == "subagent":
-            controls = _clamp_subagent_override_controls(db, session, controls)
+            if not explicit_subagent_override:
+                active_bubble_approval = _consume_subagent_bubble_approval_turn(session, db=db)
+            else:
+                active_bubble_approval = None
+            bubble_write_flag = (
+                bool(active_bubble_approval.get("allow_workspace_write"))
+                if active_bubble_approval is not None and payload.reply_mode != "plan"
+                else (False if active_bubble_approval is not None else None)
+            )
+            controls = _clamp_subagent_override_controls(
+                db, session, controls, allow_workspace_write=bubble_write_flag
+            )
         history_rows = (
             db.query(AgentTimeline)
             .filter(
@@ -2063,6 +2415,8 @@ def send_session_input(
             if payload.reply_mode == "plan"
             else raw_prompt
         )
+        if session.session_role == "subagent" and not explicit_subagent_override:
+            db.commit()
         # Release any SQLite row-lock write transaction acquired by guard_session_content
         # before making the outbound connector HTTP call, then re-verify live access & tombstone after.
         db.rollback()
@@ -2073,6 +2427,7 @@ def send_session_input(
             prompt=turn_prompt,
             history=history_msgs,
             controls=controls,
+            workspace_context=authorized_ws_ctx,
         )
         session = require_session_access(db, actor, session_id_Snapshot, "session.input")
         now = utcnow()
@@ -2178,7 +2533,18 @@ def send_session_input(
         reply_mode,
     )
     if session.session_role == "subagent":
-        controls = _clamp_subagent_override_controls(db, session, controls)
+        if not explicit_subagent_override:
+            active_bubble_approval = _consume_subagent_bubble_approval_turn(session, db=db)
+        else:
+            active_bubble_approval = None
+        bubble_write_flag = (
+            bool(active_bubble_approval.get("allow_workspace_write"))
+            if active_bubble_approval is not None and reply_mode != "plan"
+            else (False if active_bubble_approval is not None else None)
+        )
+        controls = _clamp_subagent_override_controls(
+            db, session, controls, allow_workspace_write=bubble_write_flag
+        )
     job_payload = {
         "prompt": job_prompt,
         "raw_prompt": raw_prompt,
@@ -2300,7 +2666,11 @@ def toggle_session_fast_mode(
 ):
     require_session_access(db, actor, session_id, "session.control")
     session = _require_session(db, actor.space_id, session_id)
+    if session.session_role == "subagent" and _active_subagent_bubble_approval(session) is None:
+        _reject_subagent_direct_mutation(session, db=db)
     _require_codex_native_fast(db, session)
+    if session.session_role == "subagent":
+        _consume_subagent_bubble_approval_turn(session, db=db)
     job = _create_worker_job(
         db=db,
         actor=actor,
@@ -2379,7 +2749,15 @@ def update_session_controls(
             controls[key] = value
     controls = _normalize_controls(controls, backend=session.backend)
     if session.session_role == "subagent":
+        _assert_subagent_controls_ceiling(changes)
         _assert_subagent_controls_ceiling(controls)
+        ctrl_bubble_approval = _consume_subagent_bubble_approval_turn(session, db=db)
+        controls = _clamp_subagent_override_controls(
+            db,
+            session,
+            controls,
+            allow_workspace_write=bool(ctrl_bubble_approval.get("allow_workspace_write")),
+        )
     if any(key in changes for key in ("secret_refs", "secret_environment", "secret_namespace")):
         assert_secret_controls_authorized(actor, controls, job_kind="session_control")
         if secret_controls_signature(controls) != secret_controls_signature(existing_controls) and actor.space_role not in {"admin", "owner"}:
