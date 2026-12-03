@@ -13,7 +13,7 @@ function versionParts(value: string | null): number[] | null {
   return match.slice(1).map((part) => Number(part));
 }
 
-function compareVersions(left: string, right: string): number | null {
+export function compareVersions(left: string | null, right: string | null): number | null {
   const leftParts = versionParts(left);
   const rightParts = versionParts(right);
   if (!leftParts || !rightParts) return null;

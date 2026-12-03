@@ -1,8 +1,40 @@
 import type { ReactElement } from 'react';
+import { Linking } from 'react-native';
 import type { NativeNotificationRecord, NativeSettings } from '../api/mobileApi';
-import { ProfileScreen } from './MainTabs';
+import { MainTabs, ProfileScreen } from './MainTabs';
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: () => null }));
+jest.mock('react-native-safe-area-context', () => {
+  const React = require('react');
+  const { View } = require('react-native');
+  return {
+    SafeAreaProvider: ({ children }: { children: unknown }) => React.createElement(View, null, children),
+    SafeAreaView: ({ children, style }: { children: unknown; style?: unknown }) => React.createElement(View, { style }, children),
+    useSafeAreaInsets: () => ({ top: 44, left: 0, right: 0, bottom: 34 }),
+  };
+});
+jest.mock('@react-navigation/native', () => {
+  const React = require('react');
+  const { View } = require('react-native');
+  return {
+    DarkTheme: { colors: {} },
+    DefaultTheme: { colors: {} },
+    NavigationContainer: ({ children }: { children: unknown }) => React.createElement(View, null, children),
+    createNavigationContainerRef: () => ({ isReady: () => false, navigate: jest.fn() }),
+  };
+});
+jest.mock('@react-navigation/bottom-tabs', () => {
+  const React = require('react');
+  const { View } = require('react-native');
+  return {
+    createBottomTabNavigator: () => ({
+      Navigator: ({ children }: { children: unknown }) => React.createElement(View, null, children),
+      Screen: ({ name, children }: { name: string; children: () => unknown }) => (
+        name === 'sessions' ? React.createElement(View, null, typeof children === 'function' ? children() : children) : null
+      ),
+    }),
+  };
+});
 jest.mock('expo-constants', () => ({ expoConfig: { version: '1.0.2' } }));
 jest.mock('expo-audio', () => ({
   useAudioPlayer: () => ({ pause: jest.fn(), play: jest.fn(), seekTo: jest.fn() }),
@@ -300,5 +332,114 @@ describe('native profile settings', () => {
 
     expect(markNotificationRead).toHaveBeenCalledWith('notification-1', 'csrf-token');
     expect(onOpenSession).toHaveBeenCalledWith('session-1', 'permission-1');
+  });
+
+  it('provides an always-available direct client download in ProfileScreen without double-fetching controlled release state', async () => {
+    const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    const getLatestRelease = jest.fn();
+    const onCheckRelease = jest.fn(async () => undefined);
+    const api = {
+      dismissNotification: jest.fn(),
+      getLatestRelease,
+      getSettings: jest.fn(async () => settings()),
+      listNotifications: jest.fn(async () => ({ items: [] })),
+      markAllNotificationsRead: jest.fn(),
+      markNotificationRead: jest.fn(),
+      patchPreferences: jest.fn(),
+    };
+
+    try {
+      const renderer = await render(
+        <ProfileScreen
+          api={api as never}
+          busy={false}
+          csrfToken="csrf-token"
+          error={null}
+          notificationEnabled
+          notificationPendingCount={0}
+          notificationSyncing={false}
+          onChangeServer={jest.fn(async () => undefined)}
+          onCheckRelease={onCheckRelease}
+          onEnableNotifications={jest.fn(async () => undefined)}
+          onLogout={jest.fn(async () => undefined)}
+          onOpenSession={jest.fn()}
+          onOpenTask={jest.fn()}
+          onRefreshNotifications={jest.fn(async () => undefined)}
+          release={{
+            version: 'v1.0.2',
+            publishedAt: '2026-12-03T05:00:00Z',
+            releaseUrl: 'https://agenthub.example.com/updates/',
+            downloadUrl: 'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
+            source: 'server',
+          }}
+          releaseBusy={false}
+          serverUrl="https://agenthub.example.com"
+          user={{ email: 'owner@example.com', role: 'owner' } as never}
+        />,
+      );
+      await settle();
+
+      expect(getLatestRelease).not.toHaveBeenCalled();
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '检查原生 APK 更新' })));
+      expect(onCheckRelease).toHaveBeenCalledTimes(1);
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '下载最新客户端' })));
+      expect(openSpy).toHaveBeenCalledWith(
+        'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('auto-checks updates on MainTabs mount and shows a dismissible top update banner when a newer release exists', async () => {
+    const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    const getLatestRelease = jest.fn(async () => ({
+      version: 'v1.4.1',
+      publishedAt: '2026-12-03T05:00:00Z',
+      releaseUrl: 'https://agenthub.example.com/updates/',
+      downloadUrl: 'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
+      source: 'server' as const,
+    }));
+    const api = {
+      getLatestRelease,
+      listSessions: jest.fn(async () => ({ items: [] })),
+      listWorkers: jest.fn(async () => ({ items: [] })),
+      listTasks: jest.fn(async () => ({ items: [] })),
+      listPermissions: jest.fn(async () => ({ items: [] })),
+      listJobs: jest.fn(async () => ({ items: [] })),
+      listNotifications: jest.fn(async () => ({ items: [] })),
+      getSettings: jest.fn(async () => settings()),
+    };
+
+    try {
+      const renderer = await render(
+        <MainTabs
+          api={api as never}
+          busy={false}
+          csrfToken="csrf-token"
+          error={null}
+          onChangeServer={jest.fn(async () => undefined)}
+          onLogout={jest.fn(async () => undefined)}
+          onRequestError={jest.fn()}
+          serverUrl="https://agenthub.example.com"
+          user={{ id: 'user-1', email: 'owner@example.com', role: 'owner' } as never}
+        />,
+      );
+      await settle();
+
+      expect(getLatestRelease).toHaveBeenCalledTimes(1);
+      expect(renderedText(renderer)).toContain('发现新版本 v1.4.1');
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '下载最新客户端' })));
+      expect(openSpy).toHaveBeenCalledWith(
+        'https://agenthub.example.com/downloads/agenthub-native-android-release.apk',
+      );
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '关闭更新提示' })));
+      expect(renderedText(renderer)).not.toContain('发现新版本 v1.4.1');
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

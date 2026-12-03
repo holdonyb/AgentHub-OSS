@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { validateServerUrl, type ServerConfig, type ServerUrlValidationReason } from '../config/serverConfig';
+import { openSafeExternalUrl, resolveClientDownloadUrl } from '../navigation/openSafeExternalUrl';
 import { BrandHeader } from '../ui/BrandHeader';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
 
@@ -34,6 +35,9 @@ export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerS
   const [serverUrl, setServerUrl] = useState('');
   const [allowPrivateHttp, setAllowPrivateHttp] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
+
+  const candidateValidation = validateServerUrl(serverUrl, { allowPrivateHttp: true });
+  const preSetupDownloadUrl = candidateValidation.ok ? resolveClientDownloadUrl(candidateValidation.url) : '';
 
   async function handleSave() {
     const result = validateServerUrl(serverUrl, { allowPrivateHttp });
@@ -95,6 +99,21 @@ export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerS
           >
             <Text style={styles.primaryButtonText}>{busy ? '正在保存…' : '继续'}</Text>
           </Pressable>
+          {preSetupDownloadUrl ? (
+            <Pressable
+              accessibilityLabel="下载最新客户端"
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void openSafeExternalUrl(preSetupDownloadUrl)}
+              style={({ pressed }) => [
+                styles.secondaryButton,
+                pressed && styles.secondaryButtonPressed,
+                busy && styles.disabled,
+              ]}
+            >
+              <Text style={styles.secondaryButtonText}>下载最新客户端</Text>
+            </Pressable>
+          ) : null}
           <Text style={styles.securityNote}>配置保存在设备安全存储中，密码不会被保存。</Text>
         </View>
       </ScrollView>
@@ -142,6 +161,18 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
   },
   primaryButtonPressed: { backgroundColor: colors.accentPressed },
   primaryButtonText: { color: colors.onAccent, fontSize: 16, fontWeight: '700' },
+  secondaryButton: {
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderRadius: 10,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: 46,
+    paddingHorizontal: 14,
+  },
+  secondaryButtonPressed: { backgroundColor: colors.accentSoft },
+  secondaryButtonText: { color: colors.accent, fontSize: 14, fontWeight: '600' },
   disabled: { opacity: 0.55 },
   securityNote: { color: colors.muted, fontSize: 12, lineHeight: 18, textAlign: 'center' },
 }));

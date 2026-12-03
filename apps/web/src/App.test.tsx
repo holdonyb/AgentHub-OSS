@@ -9277,4 +9277,61 @@ describe('AgentHub console', () => {
     expect(await screen.findByText(/仅空间管理员或所有者可新增与删除开放连接器/)).toBeInTheDocument();
     expect(screen.queryByRole('form', { name: '新增开放连接器' })).not.toBeInTheDocument();
   });
+
+  it('shows pre-login client download link with latest manifest version badge and updated provider pills on Web', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) return jsonResponse({}, 401);
+      if (url.endsWith('/downloads/desktop/desktop-updates-manifest.json')) {
+        return jsonResponse({ version: '1.4.1', tag: 'v1.4.1' });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
+    const downloadLink = await screen.findByRole('link', { name: /下载最新客户端/ });
+    expect(downloadLink).toHaveAttribute('href', '/updates/');
+    expect(await screen.findByText('v1.4.1')).toBeInTheDocument();
+    for (const provider of ['Codex', 'Claude', 'Antigravity', 'Grok', 'DeepSeek', 'Gemini', 'AOAP']) {
+      expect(screen.getByText(provider)).toBeInTheDocument();
+    }
+  });
+
+  it('detects a newer release before login on Capacitor Android and downloads the APK without signing in', async () => {
+    const downloadLatestApk = vi.fn().mockReturnValue('enqueued:99');
+    vi.stubGlobal('AgentHubAndroid', {
+      appVersionName: () => '1.4.0',
+      appVersionCode: () => 30,
+      downloadLatestApk,
+    });
+    vi.mocked(globalThis.fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/me')) return jsonResponse({}, 401);
+      if (url.endsWith('/downloads/desktop/desktop-updates-manifest.json')) {
+        return jsonResponse({ version: '1.4.1', tag: 'v1.4.1' });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText('发现新版本 v1.4.1')).toBeInTheDocument();
+    expect(screen.getByText('无需登录即可直接下载覆盖安装')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '立即下载更新' }));
+    expect(downloadLatestApk).toHaveBeenCalledWith(
+      expect.stringMatching(/\/downloads\/agenthub-android-release\.apk$/),
+      'agenthub-android-release.apk',
+    );
+    expect(await screen.findByText(/APK 下载已开始/)).toBeInTheDocument();
+
+    downloadLatestApk.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '下载最新客户端' }));
+    expect(downloadLatestApk).toHaveBeenCalledWith(
+      expect.stringMatching(/\/downloads\/agenthub-android-release\.apk$/),
+      'agenthub-android-release.apk',
+    );
+  });
 });

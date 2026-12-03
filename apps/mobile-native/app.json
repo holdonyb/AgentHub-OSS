@@ -2,7 +2,7 @@
   "expo": {
     "name": "AgentHub",
     "slug": "agenthub-native",
-    "version": "1.4.0",
+    "version": "1.4.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "agenthub-native",
@@ -46,7 +46,7 @@
     ],
     "ios": {
       "supportsTablet": true,
-      "buildNumber": "14",
+      "buildNumber": "15",
       "bundleIdentifier": "dev.myagenthub.mobile",
       "infoPlist": {
         "NSAppTransportSecurity": {
@@ -62,7 +62,7 @@
     },
     "android": {
       "package": "dev.myagenthub.mobile",
-      "versionCode": 29,
+      "versionCode": 30,
       "predictiveBackGestureEnabled": true
     }
   }

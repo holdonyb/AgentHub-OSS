@@ -995,7 +995,7 @@ def _run_acp_stdio(
                 "params": {
                     "protocolVersion": 1,
                     "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
-                    "clientInfo": {"name": "agenthub-worker", "version": "1.4.0"},
+                    "clientInfo": {"name": "agenthub-worker", "version": "1.4.1"},
                 },
             }
         )
