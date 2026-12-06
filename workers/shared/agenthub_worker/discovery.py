@@ -6,6 +6,7 @@ import hashlib
 import re
 import shutil
 import sqlite3
+import stat as stat_mod
 import subprocess
 import threading
 import time
@@ -37,7 +38,20 @@ MAX_CLAUDE_SUBAGENTS_PER_SESSION = 15
 HISTORICAL_SUBAGENTS_META_KEY = "historical_subagents_reconciled_v6"
 HISTORICAL_CODEX_SUBAGENT_SCAN_LIMIT = 1000
 HISTORICAL_CLAUDE_SUBAGENT_SCAN_LIMIT = 500
-WINDOWS_ACL_REQUIRED = os.name == "nt"
+_HOST_IS_WINDOWS = os.name == "nt"
+WINDOWS_ACL_REQUIRED = _HOST_IS_WINDOWS
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _requires_windows_acl() -> bool:
+    if not WINDOWS_ACL_REQUIRED:
+        return False
+    if _HOST_IS_WINDOWS and not _is_windows():
+        return False
+    return True
 DISCOVERY_SENSITIVE_FILE_NAMES = frozenset(
     {
         ".env",
@@ -141,13 +155,44 @@ def _snapshot_cache_path() -> Path:
     return _runtime_dir() / "discovery-cache.sqlite3"
 
 
+def discovery_cache_disabled() -> bool:
+    return os.getenv("AGENTHUB_DISABLE_DISCOVERY_CACHE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+class _ThreadConnSlot:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        generation: int,
+        db_token: tuple[int, int, int] | None,
+    ) -> None:
+        self.connection = connection
+        self.generation = generation
+        self.db_token = db_token
+        self.lock = threading.RLock()
+        self.closed = False
+
+
 class _SnapshotCache:
-    def __init__(self, db_path: Path) -> None:
+    INDEXED_BACKENDS = ("codex", "claude", "kimi")
+
+    def __init__(self, db_path: Path, *, auto_created_for_path: Path | None = None) -> None:
         self._db_path = db_path
-        self._lock = threading.Lock()
+        self._auto_created_for_path = auto_created_for_path
+        self._lock = threading.RLock()
+        self._write_lock = threading.RLock()
+        self._local = threading.local()
+        self._slots: dict[int, _ThreadConnSlot] = {}
+        self._generation = 0
         self._initialized = False
         self._acl_identity: str | None = None
         self._acl_secured_paths: set[str] = set()
+        self._acl_secured_tokens: dict[str, tuple[int, int, int]] = {}
         self._memory_meta: dict[str, str] = {}
 
     @staticmethod
@@ -164,25 +209,94 @@ class _SnapshotCache:
         )
 
     @staticmethod
-    def _chmod_private(path: Path, mode: int) -> None:
+    def _chmod_private(path: Path, mode: int) -> bool:
         try:
             os.chmod(path, mode)
         except OSError:
-            pass
+            return False
+        if not _is_windows():
+            try:
+                actual_mode = stat_mod.S_IMODE(path.stat().st_mode)
+            except OSError:
+                return False
+            if (actual_mode & 0o077) != 0:
+                return False
+        return True
 
-    def _secure_cache_files(self) -> None:
-        self._chmod_private(self._db_path.parent, 0o700)
-        if WINDOWS_ACL_REQUIRED and self._db_path.parent.exists():
-            self._apply_windows_private_acl(self._db_path.parent, directory=True)
-        for path in (
-            self._db_path,
-            Path(f"{self._db_path}-wal"),
-            Path(f"{self._db_path}-shm"),
-        ):
-            if path.exists():
-                self._chmod_private(path, 0o600)
-                if WINDOWS_ACL_REQUIRED:
-                    self._apply_windows_private_acl(path, directory=False)
+    @staticmethod
+    def _path_acl_token(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        birth_ns = getattr(st, "st_birthtime_ns", None)
+        if birth_ns is None and _is_windows():
+            birth_ns = getattr(st, "st_ctime_ns", int(st.st_ctime * 1_000_000_000))
+        return (
+            int(getattr(st, "st_dev", 0)),
+            int(getattr(st, "st_ino", 0)),
+            int(birth_ns or 0),
+        )
+
+    def _secure_single_path_locked(self, path: Path, *, directory: bool) -> bool:
+        key = str(path)
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            self._acl_secured_tokens.pop(key, None)
+            self._acl_secured_paths.discard(key)
+            return not directory
+        except OSError:
+            self._acl_secured_tokens.pop(key, None)
+            self._acl_secured_paths.discard(key)
+            return False
+        birth_ns = getattr(st, "st_birthtime_ns", None)
+        if birth_ns is None and _is_windows():
+            birth_ns = getattr(st, "st_ctime_ns", int(st.st_ctime * 1_000_000_000))
+        token = (
+            int(getattr(st, "st_dev", 0)),
+            int(getattr(st, "st_ino", 0)),
+            int(birth_ns or 0),
+        )
+        if key in self._acl_secured_paths and self._acl_secured_tokens.get(key) == token:
+            if not _is_windows() and (stat_mod.S_IMODE(st.st_mode) & 0o077) != 0:
+                self._acl_secured_tokens.pop(key, None)
+                self._acl_secured_paths.discard(key)
+            else:
+                return True
+        self._acl_secured_paths.discard(key)
+        self._acl_secured_tokens.pop(key, None)
+        if not self._chmod_private(path, 0o700 if directory else 0o600):
+            return False
+        if _requires_windows_acl():
+            acl_res = self._apply_windows_private_acl(path, directory=directory)
+            if acl_res is False:
+                return False
+        refreshed_token = self._path_acl_token(path)
+        if refreshed_token is None:
+            self._acl_secured_paths.discard(key)
+            return False
+        self._acl_secured_tokens[key] = refreshed_token
+        self._acl_secured_paths.add(key)
+        return True
+
+    def _secure_cache_files(self) -> bool:
+        with self._lock:
+            if not self._secure_single_path_locked(self._db_path.parent, directory=True):
+                return False
+            for path in (
+                self._db_path,
+                Path(f"{self._db_path}-wal"),
+                Path(f"{self._db_path}-shm"),
+            ):
+                if not self._secure_single_path_locked(path, directory=False):
+                    return False
+        return True
+
+    def _ensure_secured(self) -> None:
+        res = self._secure_cache_files()
+        if res is False:
+            raise PermissionError(f"unable to secure discovery cache ACL for {self._db_path}")
 
     def _windows_identity_name(self) -> str:
         if self._acl_identity is not None:
@@ -293,51 +407,141 @@ foreach ($requiredSid in $allowedSids) {
         self._acl_secured_paths.add(key)
 
     def _discard_cache_files(self) -> None:
-        for path in (
-            self._db_path,
-            Path(f"{self._db_path}-wal"),
-            Path(f"{self._db_path}-shm"),
-        ):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        with self._lock:
+            for path in (
+                self._db_path,
+                Path(f"{self._db_path}-wal"),
+                Path(f"{self._db_path}-shm"),
+            ):
+                key = str(path)
+                self._acl_secured_tokens.pop(key, None)
+                self._acl_secured_paths.discard(key)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @staticmethod
     def _open_connection(db_path: Path) -> sqlite3.Connection:
-        connection = sqlite3.connect(db_path, timeout=5.0)
+        if not _is_windows() and not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            if not _SnapshotCache._chmod_private(db_path, 0o600):
+                try:
+                    db_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise PermissionError(f"unable to secure discovery cache permissions for {db_path}")
+        connection = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
-    def _connect(self) -> sqlite3.Connection:
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._secure_cache_files()
-        connection: sqlite3.Connection | None = None
-        try:
-            connection = self._open_connection(self._db_path)
-            connection.execute("PRAGMA schema_version").fetchone()
-            self._ensure_schema(connection)
-        except sqlite3.DatabaseError as error:
-            if connection is not None:
-                connection.close()
-            if not self._is_corruption_error(error):
-                raise
-            self._discard_cache_files()
-            self._initialized = False
-            connection = self._open_connection(self._db_path)
+    def _close_slot(self, slot: _ThreadConnSlot) -> None:
+        with slot.lock:
+            if slot.closed:
+                return
+            slot.closed = True
             try:
-                self._ensure_schema(connection)
+                slot.connection.close()
             except Exception:
-                connection.close()
-                raise
+                pass
+        with self._lock:
+            self._slots.pop(id(slot), None)
+
+    def _close_all_connections(self) -> None:
+        with self._write_lock:
+            with self._lock:
+                self._generation += 1
+                slots = list(self._slots.values())
+                self._slots.clear()
+            for slot in slots:
+                with slot.lock:
+                    if not slot.closed:
+                        slot.closed = True
+                        try:
+                            slot.connection.close()
+                        except Exception:
+                            pass
+
+    def _purge_on_privacy_failure(self) -> None:
+        self._close_all_connections()
+        with self._write_lock:
+            self._initialized = False
+            self._discard_cache_files()
+
+    def _connect(self) -> sqlite3.Connection:
+        slot: _ThreadConnSlot | None = getattr(self._local, "slot", None)
+        if slot is not None:
+            current_db_token = self._path_acl_token(self._db_path)
+            if (
+                not slot.closed
+                and slot.generation == self._generation
+                and current_db_token is not None
+                and slot.db_token == current_db_token
+            ):
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    raise
+                return slot.connection
+            self._local.slot = None
+            self._close_slot(slot)
+
+        self._db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            self._secure_cache_files()
+            self._ensure_secured()
         except Exception:
-            if connection is not None:
-                connection.close()
+            self._purge_on_privacy_failure()
             raise
-        return connection
+        connection: sqlite3.Connection | None = None
+        with self._write_lock:
+            generation = self._generation
+            try:
+                connection = self._open_connection(self._db_path)
+                connection.execute("PRAGMA schema_version").fetchone()
+                self._ensure_schema(connection)
+            except sqlite3.DatabaseError as error:
+                if connection is not None:
+                    connection.close()
+                    connection = None
+                if not self._is_corruption_error(error):
+                    self._initialized = False
+                    self._discard_cache_files()
+                    raise
+                self._close_all_connections()
+                self._discard_cache_files()
+                self._initialized = False
+                generation = self._generation
+                connection = self._open_connection(self._db_path)
+                try:
+                    self._ensure_schema(connection)
+                except Exception:
+                    connection.close()
+                    self._initialized = False
+                    self._discard_cache_files()
+                    raise
+            except Exception:
+                if connection is not None:
+                    connection.close()
+                self._initialized = False
+                self._discard_cache_files()
+                raise
+            try:
+                self._ensure_secured()
+            except Exception:
+                if connection is not None:
+                    connection.close()
+                self._initialized = False
+                self._discard_cache_files()
+                raise
+            db_token = self._path_acl_token(self._db_path)
+            new_slot = _ThreadConnSlot(connection, generation, db_token)
+            with self._lock:
+                self._slots[id(new_slot)] = new_slot
+            self._local.slot = new_slot
+            return connection
 
     def _ensure_schema(self, connection: sqlite3.Connection) -> None:
         if self._initialized:
@@ -451,20 +655,46 @@ foreach ($requiredSid in $allowedSids) {
         connection.commit()
         self._initialized = True
 
+    def _handle_sqlite_error(self, connection: sqlite3.Connection | None, error: sqlite3.Error) -> None:
+        if connection is not None:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+        if isinstance(error, sqlite3.DatabaseError) and self._is_corruption_error(error):
+            self._close_all_connections()
+            with self._write_lock:
+                self._initialized = False
+                self._discard_cache_files()
+
+    def _acquire_thread_connection(self) -> tuple[sqlite3.Connection, threading.RLock | None]:
+        connection = self._connect()
+        slot: _ThreadConnSlot | None = getattr(self._local, "slot", None)
+        if slot is not None and slot.connection is connection and not slot.closed:
+            return connection, slot.lock
+        return connection, None
+
     def get_meta(self, key: str) -> str | None:
+        if discovery_cache_disabled():
+            return self._memory_meta.get(key)
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
+            connection, slot_lock = self._acquire_thread_connection()
+            if slot_lock is not None:
+                with slot_lock:
                     row = connection.execute(
                         "SELECT value FROM discovery_cache_meta WHERE key = ?",
                         (key,),
                     ).fetchone()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            else:
+                row = connection.execute(
+                    "SELECT value FROM discovery_cache_meta WHERE key = ?",
+                    (key,),
+                ).fetchone()
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return self._memory_meta.get(key)
+        except (OSError, subprocess.SubprocessError):
             return self._memory_meta.get(key)
         if row is None:
             return self._memory_meta.get(key)
@@ -474,12 +704,27 @@ foreach ($requiredSid in $allowedSids) {
 
     def set_meta(self, key: str, value: str) -> None:
         self._memory_meta[key] = value
+        if discovery_cache_disabled():
+            return
         updated_at = datetime.now(timezone.utc).isoformat()
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
+            with self._write_lock:
+                connection, slot_lock = self._acquire_thread_connection()
+                if slot_lock is not None:
+                    with slot_lock:
+                        connection.execute(
+                            """
+                            INSERT INTO discovery_cache_meta(key, value, updated_at)
+                            VALUES(?, ?, ?)
+                            ON CONFLICT(key) DO UPDATE SET
+                                value = excluded.value,
+                                updated_at = excluded.updated_at
+                            """,
+                            (key, value, updated_at),
+                        )
+                        connection.commit()
+                else:
                     connection.execute(
                         """
                         INSERT INTO discovery_cache_meta(key, value, updated_at)
@@ -491,36 +736,44 @@ foreach ($requiredSid in $allowedSids) {
                         (key, value, updated_at),
                     )
                     connection.commit()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    return
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return
+        except (OSError, subprocess.SubprocessError):
             return
 
-    def load(self, path: Path, backend: str, stat: os.stat_result) -> SessionSnapshot | None:
+    def load(self, path: Path, backend: str, stat: Any) -> SessionSnapshot | None:
+        if discovery_cache_disabled():
+            return None
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
-                    row = connection.execute(
-                        """
-                        SELECT snapshot_json
-                        FROM session_snapshot_cache
-                        WHERE path = ? AND backend = ? AND size = ? AND mtime_ns = ? AND cache_version = ?
-                        """,
-                        (
-                            str(path),
-                            backend,
-                            int(stat.st_size),
-                            int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))),
-                            DISCOVERY_CACHE_VERSION,
-                        ),
-                    ).fetchone()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            connection, slot_lock = self._acquire_thread_connection()
+            params = (
+                str(path),
+                backend,
+                int(stat.st_size),
+                int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))),
+                DISCOVERY_CACHE_VERSION,
+            )
+            query = """
+                SELECT snapshot_json
+                FROM session_snapshot_cache
+                WHERE path = ? AND backend = ? AND size = ? AND mtime_ns = ? AND cache_version = ?
+            """
+            if slot_lock is not None:
+                with slot_lock:
+                    row = connection.execute(query, params).fetchone()
+            else:
+                row = connection.execute(query, params).fetchone()
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return None
+        except (OSError, subprocess.SubprocessError):
             return None
         if row is None:
             return None
@@ -529,15 +782,19 @@ foreach ($requiredSid in $allowedSids) {
         except (json.JSONDecodeError, ValueError, TypeError):
             return None
 
-    def store(self, path: Path, backend: str, stat: os.stat_result, snapshot: SessionSnapshot) -> None:
+    def store(self, path: Path, backend: str, stat: Any, snapshot: SessionSnapshot) -> None:
+        if discovery_cache_disabled():
+            return
         payload = json.dumps(snapshot.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
         mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000)))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
-                    connection.execute(
+            with self._write_lock:
+                connection, slot_lock = self._acquire_thread_connection()
+
+                def _do_store(conn: sqlite3.Connection) -> None:
+                    conn.execute(
                         """
                         INSERT INTO session_snapshot_cache(
                             path, backend, size, mtime_ns, cache_version, snapshot_json, updated_at
@@ -558,10 +815,10 @@ foreach ($requiredSid in $allowedSids) {
                             mtime_ns,
                             DISCOVERY_CACHE_VERSION,
                             payload,
-                            datetime.now(timezone.utc).isoformat(),
+                            now_iso,
                         ),
                     )
-                    connection.execute(
+                    conn.execute(
                         """
                         INSERT INTO session_snapshot_metadata(
                             path, backend, size, mtime_ns, cache_version, session_id, status,
@@ -587,14 +844,25 @@ foreach ($requiredSid in $allowedSids) {
                             snapshot.session_id,
                             str(snapshot.status),
                             snapshot.last_activity_at.isoformat() if snapshot.last_activity_at else None,
-                            datetime.now(timezone.utc).isoformat(),
+                            now_iso,
                         ),
                     )
-                    connection.commit()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                    conn.commit()
+
+                if slot_lock is not None:
+                    with slot_lock:
+                        _do_store(connection)
+                else:
+                    _do_store(connection)
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    return
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return
+        except (OSError, subprocess.SubprocessError):
             return
 
     def needs_publication(
@@ -605,6 +873,8 @@ foreach ($requiredSid in $allowedSids) {
         scope: str,
         reconcile_seconds: int,
     ) -> bool:
+        if discovery_cache_disabled():
+            return True
         marker = {
             "scope": scope,
             "path": str(path),
@@ -622,46 +892,56 @@ foreach ($requiredSid in $allowedSids) {
     ) -> list[dict[str, Any]]:
         if not markers:
             return []
+        if discovery_cache_disabled():
+            return list(markers)
         candidates: list[dict[str, Any]] = []
+        connection: sqlite3.Connection | None = None
+        query = """
+            SELECT snapshot.status, snapshot.last_activity_at,
+                   publication.size AS published_size,
+                   publication.mtime_ns AS published_mtime_ns,
+                   publication.cache_version AS published_cache_version,
+                   publication.published_at
+            FROM session_snapshot_metadata AS snapshot
+            LEFT JOIN session_publication_state AS publication
+              ON publication.scope = ? AND publication.path = snapshot.path
+            WHERE snapshot.path = ? AND snapshot.backend = ?
+              AND snapshot.size = ? AND snapshot.mtime_ns = ?
+              AND snapshot.cache_version = ?
+        """
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    for marker in markers:
-                        row = connection.execute(
-                            """
-                            SELECT snapshot.status, snapshot.last_activity_at,
-                                   publication.size AS published_size,
-                                   publication.mtime_ns AS published_mtime_ns,
-                                   publication.cache_version AS published_cache_version,
-                                   publication.published_at
-                            FROM session_snapshot_metadata AS snapshot
-                            LEFT JOIN session_publication_state AS publication
-                              ON publication.scope = ? AND publication.path = snapshot.path
-                            WHERE snapshot.path = ? AND snapshot.backend = ?
-                              AND snapshot.size = ? AND snapshot.mtime_ns = ?
-                              AND snapshot.cache_version = ?
-                            """,
-                            (
-                                str(marker["scope"]),
-                                str(marker["path"]),
-                                str(marker["backend"]),
-                                int(marker["size"]),
-                                int(marker["mtime_ns"]),
-                                int(marker["cache_version"]),
-                            ),
-                        ).fetchone()
-                        if _publication_row_needs_reconcile(marker, row, reconcile_seconds):
-                            candidates.append(marker)
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            connection, slot_lock = self._acquire_thread_connection()
+
+            def _scan(conn: sqlite3.Connection) -> None:
+                for marker in markers:
+                    row = conn.execute(
+                        query,
+                        (
+                            str(marker["scope"]),
+                            str(marker["path"]),
+                            str(marker["backend"]),
+                            int(marker["size"]),
+                            int(marker["mtime_ns"]),
+                            int(marker["cache_version"]),
+                        ),
+                    ).fetchone()
+                    if _publication_row_needs_reconcile(marker, row, reconcile_seconds):
+                        candidates.append(marker)
+
+            if slot_lock is not None:
+                with slot_lock:
+                    _scan(connection)
+            else:
+                _scan(connection)
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return markers
+        except (OSError, subprocess.SubprocessError):
             return markers
         return candidates
 
     def mark_publications(self, markers: list[dict[str, Any]]) -> None:
-        if not markers:
+        if not markers or discovery_cache_disabled():
             return
         published_at = datetime.now(timezone.utc).isoformat()
         values = [
@@ -676,27 +956,29 @@ foreach ($requiredSid in $allowedSids) {
             )
             for marker in markers
         ]
+        metadata_values = [
+            (
+                str(marker["path"]),
+                str(marker["backend"]),
+                int(marker["size"]),
+                int(marker["mtime_ns"]),
+                int(marker["cache_version"]),
+                str(marker["session_id"]),
+                str(marker["status"]),
+                marker.get("last_activity_at"),
+                published_at,
+            )
+            for marker in markers
+            if marker.get("session_id") and marker.get("status")
+        ]
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    metadata_values = [
-                        (
-                            str(marker["path"]),
-                            str(marker["backend"]),
-                            int(marker["size"]),
-                            int(marker["mtime_ns"]),
-                            int(marker["cache_version"]),
-                            str(marker["session_id"]),
-                            str(marker["status"]),
-                            marker.get("last_activity_at"),
-                            published_at,
-                        )
-                        for marker in markers
-                        if marker.get("session_id") and marker.get("status")
-                    ]
+            with self._write_lock:
+                connection, slot_lock = self._acquire_thread_connection()
+
+                def _do_mark(conn: sqlite3.Connection) -> None:
                     if metadata_values:
-                        connection.executemany(
+                        conn.executemany(
                             """
                             INSERT INTO session_snapshot_metadata(
                                 path, backend, size, mtime_ns, cache_version, session_id, status,
@@ -715,7 +997,7 @@ foreach ($requiredSid in $allowedSids) {
                             """,
                             metadata_values,
                         )
-                    connection.executemany(
+                    conn.executemany(
                         """
                         INSERT INTO session_publication_state(
                             scope, path, backend, size, mtime_ns, cache_version, published_at
@@ -730,31 +1012,44 @@ foreach ($requiredSid in $allowedSids) {
                         """,
                         values,
                     )
-                    connection.commit()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                    conn.commit()
+
+                if slot_lock is not None:
+                    with slot_lock:
+                        _do_mark(connection)
+                else:
+                    _do_mark(connection)
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    return
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return
+        except (OSError, subprocess.SubprocessError):
             return
 
     def load_file_records(self, root: Path) -> list[_SessionFileRecord]:
+        if discovery_cache_disabled():
+            return []
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
-                    rows = connection.execute(
-                        """
-                        SELECT path, backend, size, mtime
-                        FROM session_file_index
-                        WHERE root = ?
-                        """,
-                        (str(root),),
-                    ).fetchall()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            connection, slot_lock = self._acquire_thread_connection()
+            query = """
+                SELECT path, backend, size, mtime
+                FROM session_file_index
+                WHERE root = ?
+            """
+            if slot_lock is not None:
+                with slot_lock:
+                    rows = connection.execute(query, (str(root),)).fetchall()
+            else:
+                rows = connection.execute(query, (str(root),)).fetchall()
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return []
+        except (OSError, subprocess.SubprocessError):
             return []
         return [
             _SessionFileRecord(
@@ -767,120 +1062,166 @@ foreach ($requiredSid in $allowedSids) {
         ]
 
     def upsert_file_records(self, root: Path, records: list[_SessionFileRecord]) -> None:
-        if not records:
+        if not records or discovery_cache_disabled():
             return
         updated_at = datetime.now(timezone.utc).isoformat()
         values = [
             (str(root), str(record.path), record.backend, record.size, record.mtime, updated_at)
             for record in records
         ]
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
-                    connection.executemany(
-                        """
-                        INSERT INTO session_file_index(root, path, backend, size, mtime, updated_at)
-                        VALUES(?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(root, path) DO UPDATE SET
-                            backend = excluded.backend,
-                            size = excluded.size,
-                            mtime = excluded.mtime,
-                            updated_at = excluded.updated_at
-                        """,
-                        values,
-                    )
+            with self._write_lock:
+                connection, slot_lock = self._acquire_thread_connection()
+                sql = """
+                    INSERT INTO session_file_index(root, path, backend, size, mtime, updated_at)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(root, path) DO UPDATE SET
+                        backend = excluded.backend,
+                        size = excluded.size,
+                        mtime = excluded.mtime,
+                        updated_at = excluded.updated_at
+                """
+                if slot_lock is not None:
+                    with slot_lock:
+                        connection.executemany(sql, values)
+                        connection.commit()
+                else:
+                    connection.executemany(sql, values)
                     connection.commit()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    return
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return
+        except (OSError, subprocess.SubprocessError):
             return
 
     def replace_file_records(self, root: Path, records: list[_SessionFileRecord]) -> None:
+        if discovery_cache_disabled():
+            return
         updated_at = datetime.now(timezone.utc).isoformat()
         values = [
             (str(root), str(record.path), record.backend, record.size, record.mtime, updated_at)
             for record in records
         ]
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
-                    connection.execute("DELETE FROM session_file_index WHERE root = ?", (str(root),))
+            with self._write_lock:
+                connection, slot_lock = self._acquire_thread_connection()
+
+                def _do_replace(conn: sqlite3.Connection) -> None:
+                    conn.execute("DELETE FROM session_file_index WHERE root = ?", (str(root),))
                     if values:
-                        connection.executemany(
+                        conn.executemany(
                             """
                             INSERT INTO session_file_index(root, path, backend, size, mtime, updated_at)
                             VALUES(?, ?, ?, ?, ?, ?)
                             """,
                             values,
                         )
-                    self._prune_unindexed_snapshots(connection)
-                    connection.commit()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                    self._prune_unindexed_snapshots(conn)
+                    conn.commit()
+
+                if slot_lock is not None:
+                    with slot_lock:
+                        _do_replace(connection)
+                else:
+                    _do_replace(connection)
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    return
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return
+        except (OSError, subprocess.SubprocessError):
             return
 
-    @staticmethod
-    def _prune_unindexed_snapshots(connection: sqlite3.Connection) -> None:
+    @classmethod
+    def _prune_unindexed_snapshots(cls, connection: sqlite3.Connection) -> None:
+        placeholders = ", ".join("?" for _ in cls.INDEXED_BACKENDS)
         connection.execute(
-            """
+            f"""
             DELETE FROM session_snapshot_cache
-            WHERE NOT EXISTS (
+            WHERE backend IN ({placeholders})
+              AND NOT EXISTS (
                 SELECT 1 FROM session_file_index
                 WHERE session_file_index.path = session_snapshot_cache.path
-            )
-            """
+              )
+            """,
+            cls.INDEXED_BACKENDS,
         )
         connection.execute(
-            """
+            f"""
             DELETE FROM session_publication_state
-            WHERE NOT EXISTS (
+            WHERE backend IN ({placeholders})
+              AND NOT EXISTS (
                 SELECT 1 FROM session_snapshot_cache
                 WHERE session_snapshot_cache.path = session_publication_state.path
-            )
-            """
+              )
+            """,
+            cls.INDEXED_BACKENDS,
         )
         connection.execute(
-            """
+            f"""
             DELETE FROM session_snapshot_metadata
-            WHERE NOT EXISTS (
+            WHERE backend IN ({placeholders})
+              AND NOT EXISTS (
                 SELECT 1 FROM session_snapshot_cache
                 WHERE session_snapshot_cache.path = session_snapshot_metadata.path
-            )
-            """
+              )
+            """,
+            cls.INDEXED_BACKENDS,
         )
 
     def delete_file_records(self, root: Path, paths: list[Path]) -> None:
-        if not paths:
+        if not paths or discovery_cache_disabled():
             return
+        connection: sqlite3.Connection | None = None
         try:
-            with self._lock:
-                connection = self._connect()
-                try:
-                    self._ensure_schema(connection)
-                    connection.executemany(
+            with self._write_lock:
+                connection, slot_lock = self._acquire_thread_connection()
+
+                def _do_delete(conn: sqlite3.Connection) -> None:
+                    conn.executemany(
                         "DELETE FROM session_file_index WHERE root = ? AND path = ?",
                         [(str(root), str(path)) for path in paths],
                     )
-                    self._prune_unindexed_snapshots(connection)
-                    connection.commit()
-                finally:
-                    connection.close()
-                    self._secure_cache_files()
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                    self._prune_unindexed_snapshots(conn)
+                    conn.commit()
+
+                if slot_lock is not None:
+                    with slot_lock:
+                        _do_delete(connection)
+                else:
+                    _do_delete(connection)
+                try:
+                    self._ensure_secured()
+                except Exception:
+                    self._purge_on_privacy_failure()
+                    return
+        except sqlite3.Error as error:
+            self._handle_sqlite_error(connection, error)
+            return
+        except (OSError, subprocess.SubprocessError):
             return
 
+    def close(self) -> None:
+        self._close_all_connections()
+
     def reset(self) -> None:
-        with self._lock:
-            self._initialized = False
-            self._acl_secured_paths.clear()
-            self._memory_meta.clear()
+        self._close_all_connections()
+        with self._write_lock:
+            with self._lock:
+                self._initialized = False
+                self._acl_secured_paths.clear()
+                self._acl_secured_tokens.clear()
+                self._memory_meta.clear()
             self._discard_cache_files()
 
 
@@ -889,8 +1230,16 @@ _snapshot_cache: _SnapshotCache | None = None
 
 def _get_snapshot_cache() -> _SnapshotCache:
     global _snapshot_cache
+    target_path = _snapshot_cache_path()
+    if (
+        _snapshot_cache is not None
+        and getattr(_snapshot_cache, "_auto_created_for_path", None) is not None
+        and _snapshot_cache._auto_created_for_path != target_path
+    ):
+        _snapshot_cache.close()
+        _snapshot_cache = None
     if _snapshot_cache is None:
-        _snapshot_cache = _SnapshotCache(_snapshot_cache_path())
+        _snapshot_cache = _SnapshotCache(target_path, auto_created_for_path=target_path)
     return _snapshot_cache
 
 
@@ -901,9 +1250,21 @@ def reset_discovery_snapshot_cache() -> None:
         cache.reset()
     else:
         db_path = _snapshot_cache_path()
-        if db_path.exists():
-            db_path.unlink()
+        for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
     _snapshot_cache = None
+    _reset_opencode_discovery_caches()
+    try:
+        from agenthub_worker.adapters import scanners as _scanners_mod
+
+        clear_fn = getattr(_scanners_mod, "_clear_extended_scanner_caches", None)
+        if callable(clear_fn):
+            clear_fn()
+    except Exception:
+        pass
 
 
 def _is_claude_subagent_path(path: Path) -> bool:
@@ -1718,6 +2079,62 @@ def _combined_cache_stat(paths: list[Path]) -> _CacheStat:
     return _CacheStat(st_size=total_size, st_mtime=latest_mtime, st_mtime_ns=signature)
 
 
+def _sqlite_wal_stat(db_path: Path) -> _CacheStat:
+    """Fold `(db, -wal, -shm)` `(mtime_ns, size)` plus WAL/SHM commit headers into a `_CacheStat`."""
+    digest = hashlib.sha256()
+    total_size = 0
+    latest_mtime = 0.0
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    for candidate, header_bytes in ((db_path, 0), (wal_path, 32), (shm_path, 136)):
+        try:
+            st = candidate.stat()
+        except OSError:
+            digest.update(f"missing:{candidate.name}|".encode("utf-8", errors="surrogatepass"))
+            continue
+        size = int(st.st_size)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+        total_size += size
+        latest_mtime = max(latest_mtime, st.st_mtime)
+        digest.update(f"{candidate.name}:{size}:{mtime_ns}|".encode("utf-8", errors="surrogatepass"))
+        if header_bytes > 0 and size > 0:
+            try:
+                with candidate.open("rb") as fh:
+                    digest.update(fh.read(header_bytes))
+            except OSError:
+                pass
+    signature = int.from_bytes(digest.digest()[:8], "big") & ((1 << 63) - 1)
+    return _CacheStat(st_size=total_size, st_mtime=latest_mtime, st_mtime_ns=signature)
+
+
+def publication_marker_from_stat(backend: str, cache_path: Path, stat: Any) -> dict[str, Any]:
+    scope = os.getenv("AGENTHUB_DISCOVERY_PUBLICATION_SCOPE", "").strip()
+    return {
+        "scope": scope,
+        "path": str(cache_path),
+        "backend": backend,
+        "size": int(stat.st_size),
+        "mtime_ns": int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))),
+        "cache_version": DISCOVERY_CACHE_VERSION,
+    }
+
+
+def filter_publication_markers(markers: list[dict[str, Any]]) -> set[int]:
+    """Return `id(marker)` set for markers that require publication or lack a scope."""
+    if not markers:
+        return set()
+    scoped_markers = [m for m in markers if m.get("scope")]
+    if not scoped_markers:
+        return {id(m) for m in markers}
+    reconcile_seconds = _env_int(
+        "AGENTHUB_DISCOVERY_PUBLICATION_RECONCILE_SECONDS",
+        DEFAULT_DISCOVERY_PUBLICATION_RECONCILE_SECONDS,
+    )
+    candidates = _get_snapshot_cache().publication_candidates(scoped_markers, reconcile_seconds)
+    candidate_ids = {id(m) for m in candidates}
+    return {id(m) for m in markers if not m.get("scope") or id(m) in candidate_ids}
+
+
 def _publication_source(backend: str, path: Path) -> tuple[Path, Any]:
     if backend in {"codex", "claude"}:
         if backend == "claude" and _is_claude_subagent_path(path):
@@ -2277,16 +2694,103 @@ def _opencode_row_value(row: dict[str, Any], *keys: str) -> str:
 
 
 _OPENCODE_SUBAGENT_TITLE_RE = re.compile(r"@([A-Za-z0-9_.-]+)\s+subagent", re.IGNORECASE)
+_OPENCODE_CLI_PROBE_TTL_SECONDS = 300.0
 
 
-def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
+@dataclass
+class _OpenCodeSessionEntry:
+    session_id: str
+    workspace_root: str
+    cache_path: Path
+    stat: _CacheStat
+    row: dict[str, Any]
+    messages: list[dict[str, Any]]
+    discovery_source: str
+
+
+_opencode_db_session_cache: dict[str, tuple[tuple[int, int], list[_OpenCodeSessionEntry]]] = {}
+_opencode_cli_probe_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
+_opencode_cache_lock = threading.Lock()
+
+
+def _reset_opencode_discovery_caches() -> None:
+    with _opencode_cache_lock:
+        _opencode_db_session_cache.clear()
+        _opencode_cli_probe_cache.clear()
+
+
+def _opencode_entry_stat(row: dict[str, Any], raw_messages: list[dict[str, Any]], fallback_mtime: float) -> _CacheStat:
+    serialized = json.dumps(
+        {"row": row, "messages": raw_messages},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8", errors="surrogatepass")
+    signature = int.from_bytes(hashlib.sha256(serialized).digest()[:8], "big") & ((1 << 63) - 1)
+    return _CacheStat(st_size=len(serialized), st_mtime=fallback_mtime, st_mtime_ns=signature)
+
+
+def _extract_opencode_db_messages(
+    session_id: str,
+    raw_messages: list[dict[str, Any]],
+    fallback_dt: datetime,
+) -> list[dict[str, Any]]:
+    parsed_messages: list[dict[str, Any]] = []
+    for mrow in raw_messages:
+        data_dict: dict[str, Any] = {}
+        raw_data = mrow.get("data")
+        if isinstance(raw_data, str) and raw_data.strip().startswith("{"):
+            try:
+                loaded = json.loads(raw_data)
+                if isinstance(loaded, dict):
+                    data_dict = loaded
+            except ValueError:
+                data_dict = {}
+        elif isinstance(raw_data, dict):
+            data_dict = raw_data
+
+        role = str(mrow.get("role") or data_dict.get("role") or "assistant").strip().lower() or "assistant"
+        raw_content = mrow.get("content")
+        if raw_content is None:
+            raw_content = data_dict.get("content") or data_dict.get("text") or data_dict.get("summary") or ""
+        text = _text_from_content(raw_content).strip()
+        if not text:
+            continue
+        ts = _timestamp(
+            mrow.get("time_created")
+            or mrow.get("created_at")
+            or mrow.get("time_updated")
+            or data_dict.get("time_created")
+            or data_dict.get("createdAt"),
+            fallback_dt,
+        )
+        kind = "user" if role == "user" else ("assistant" if role == "assistant" else "action")
+        parsed_messages.append(
+            {
+                "session_id": session_id,
+                "role": role if role in {"user", "assistant", "system"} else "system",
+                "text": text,
+                "created_at": ts,
+                "kind": kind,
+            }
+        )
+    return parsed_messages
+
+
+def _opencode_snapshot_from_row(
+    row: dict[str, Any],
+    *,
+    raw_messages: list[dict[str, Any]] | None = None,
+    discovery_source: str = "opencode_cli",
+) -> SessionSnapshot | None:
     session_id = _opencode_row_value(row, "id", "session_id", "sessionId")
     workspace_root = normalize_workspace_root(
         _opencode_row_value(row, "path", "cwd", "directory", "dir", "workspace_root", "workspaceRoot", "project")
     )
     if not session_id or not workspace_root:
         return None
-    last_activity_at = _timestamp(
+    row_ts_raw = (
         row.get("time_updated")
         or row.get("updated_at")
         or row.get("updatedAt")
@@ -2294,11 +2798,41 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
         or row.get("time_created")
         or row.get("created_at")
         or row.get("createdAt")
-        or row.get("created"),
+        or row.get("created")
+    )
+    row_activity_at = _timestamp(
+        row_ts_raw,
         datetime.now(timezone.utc).replace(tzinfo=None),
     )
+    parsed_messages = _extract_opencode_db_messages(session_id, raw_messages or [], row_activity_at)
+    sorted_messages = sorted(_dedupe_messages(parsed_messages), key=lambda item: item["created_at"])
+    last_msg = sorted_messages[-1] if sorted_messages else None
+    last_conv = next(
+        (m for m in reversed(sorted_messages) if m["role"] in {"user", "assistant"} and m["text"]),
+        None,
+    )
+    last_activity_at = (
+        max(row_activity_at, last_msg["created_at"]) if last_msg is not None else row_activity_at
+    )
     title = _opencode_row_value(row, "title", "name") or _fallback_title(workspace_root, "opencode", last_activity_at)
-    activity_summary = _opencode_row_value(row, "summary", "description") or "当前空闲"
+    explicit_summary = _opencode_row_value(row, "summary", "description")
+    latest_conv_text = str(last_conv["text"]).strip() if last_conv is not None else ""
+    msg_newer_than_row = bool(last_msg is not None and last_msg["created_at"] > row_activity_at)
+
+    if explicit_summary and not msg_newer_than_row:
+        activity_summary = explicit_summary
+    elif latest_conv_text:
+        activity_summary = _activity_summary("ready", latest_conv_text)
+    else:
+        activity_summary = explicit_summary or "当前空闲"
+
+    last_message = latest_conv_text or (explicit_summary if explicit_summary else "")
+    last_role = (
+        str(last_msg["role"])
+        if last_msg is not None
+        else ("assistant" if activity_summary != "当前空闲" else "system")
+    )
+
     parent_id = _opencode_row_value(row, "parent_id", "parentID", "parentId")
     agent_value = _opencode_row_value(row, "agent", "subagent_role", "role")
     title_role_match = _OPENCODE_SUBAGENT_TITLE_RE.search(title)
@@ -2311,6 +2845,11 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
         session_role = "subagent" if is_subagent else "primary"
         parent_session_id = None
         subagent_role = (agent_value or "subagent") if is_subagent else None
+
+    timeline = _timeline_from_messages(sorted_messages) if sorted_messages else []
+    runtime_meta: dict[str, Any] = {"discovery_source": discovery_source}
+    if sorted_messages:
+        runtime_meta["messages"] = sorted_messages[-20:]
 
     return SessionSnapshot(
         session_id=session_id,
@@ -2326,17 +2865,21 @@ def _opencode_snapshot_from_row(row: dict[str, Any]) -> SessionSnapshot | None:
         display_title=title,
         heuristic_title=title,
         activity_summary=activity_summary,
-        last_message=activity_summary if activity_summary != "当前空闲" else "",
+        last_message=last_message,
         last_activity_at=last_activity_at,
-        last_role="assistant" if activity_summary != "当前空闲" else "system",
+        last_role=last_role,
         controls={},
-        runtime_metadata={"discovery_source": "opencode_cli"},
+        runtime_metadata=runtime_meta,
         metadata={},
-        timeline=[],
+        timeline=timeline,
     )
 
 
-def _discover_opencode_sqlite_sessions(search_roots: list[Path] | None) -> list[SessionSnapshot]:
+def _find_opencode_db_candidates(
+    search_roots: list[Path] | None,
+    *,
+    extra_roots: list[Path] | None = None,
+) -> list[Path]:
     db_candidates: list[Path] = []
     seen_dbs: set[str] = set()
 
@@ -2348,51 +2891,280 @@ def _discover_opencode_sqlite_sessions(search_roots: list[Path] | None) -> list[
             seen_dbs.add(key)
             db_candidates.append(candidate)
 
-    for root in search_roots or []:
+    combined_roots = list(search_roots or []) + list(extra_roots or [])
+    for root in combined_roots:
         if root.is_file() and root.name.lower() == "opencode.db":
             add_db(root)
         elif root.is_dir():
             add_db(root / "opencode.db")
+            add_db(root / "opencode" / "opencode.db")
             add_db(root / ".local" / "share" / "opencode" / "opencode.db")
 
-    if not search_roots:
+    if not search_roots and not extra_roots:
+        xdg_data = os.getenv("XDG_DATA_HOME", "").strip()
+        if xdg_data:
+            add_db(Path(xdg_data) / "opencode" / "opencode.db")
         home = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home()))
         add_db(home / ".local" / "share" / "opencode" / "opencode.db")
 
+    return db_candidates
+
+
+def _load_opencode_db_entries(db_path: Path) -> tuple[bool, list[_OpenCodeSessionEntry]]:
+    """Read `(session, message)` entries from `opencode.db` with WAL-aware DB-level caching."""
+    wal_stat = _sqlite_wal_stat(db_path)
+    sig = (wal_stat.st_size, wal_stat.st_mtime_ns)
+    cache_key = str(db_path.resolve()).lower()
+    if not discovery_cache_disabled():
+        with _opencode_cache_lock:
+            cached = _opencode_db_session_cache.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return True, list(cached[1])
+
+    conn: sqlite3.Connection | None = None
+    entries: list[_OpenCodeSessionEntry] = []
+    seen_ids: set[str] = set()
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        has_session_table = False
+        raw_session_rows: list[dict[str, Any]] = []
+        for table_name in ("session_v2", "session"):
+            if table_name not in tables:
+                continue
+            has_session_table = True
+            cols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()}
+            order_col = next(
+                (c for c in ("time_updated", "updated_at", "time_created", "created_at") if c in cols),
+                None,
+            )
+            order_sql = f'ORDER BY "{order_col}" DESC' if order_col else ""
+            rows = conn.execute(f'SELECT * FROM "{table_name}" {order_sql} LIMIT 80').fetchall()
+            for row in rows:
+                rdict = dict(row)
+                sid = _opencode_row_value(rdict, "id", "session_id", "sessionId")
+                wroot = normalize_workspace_root(
+                    _opencode_row_value(
+                        rdict, "path", "cwd", "directory", "dir", "workspace_root", "workspaceRoot", "project"
+                    )
+                )
+                if not sid or not wroot or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                raw_session_rows.append(rdict)
+
+        if not has_session_table:
+            return False, []
+
+        messages_by_sid: dict[str, list[dict[str, Any]]] = {}
+        if raw_session_rows and "message" in tables:
+            try:
+                msg_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("message")').fetchall()}
+                if "session_id" in msg_cols:
+                    sids = [
+                        _opencode_row_value(r, "id", "session_id", "sessionId")
+                        for r in raw_session_rows
+                    ]
+                    placeholders = ", ".join("?" for _ in sids)
+                    msg_order = next(
+                        (c for c in ("time_created", "created_at", "time_updated", "id") if c in msg_cols),
+                        None,
+                    )
+                    msg_order_sql = f'ORDER BY "{msg_order}" ASC' if msg_order else ""
+                    mrows = conn.execute(
+                        f'SELECT * FROM "message" WHERE session_id IN ({placeholders}) {msg_order_sql}',
+                        sids,
+                    ).fetchall()
+                    for mrow in mrows:
+                        mdict = dict(mrow)
+                        msid = str(mdict.get("session_id") or "")
+                        if msid:
+                            messages_by_sid.setdefault(msid, []).append(mdict)
+            except sqlite3.Error:
+                messages_by_sid = {}
+
+        for rdict in raw_session_rows:
+            sid = _opencode_row_value(rdict, "id", "session_id", "sessionId")
+            wroot = normalize_workspace_root(
+                _opencode_row_value(
+                    rdict, "path", "cwd", "directory", "dir", "workspace_root", "workspaceRoot", "project"
+                )
+            )
+            s_msgs = messages_by_sid.get(sid, [])
+            entry_stat = _opencode_entry_stat(rdict, s_msgs, wal_stat.st_mtime)
+            vpath = Path(f"{db_path}::opencode::{sid}")
+            entries.append(
+                _OpenCodeSessionEntry(
+                    session_id=sid,
+                    workspace_root=wroot,
+                    cache_path=vpath,
+                    stat=entry_stat,
+                    row=rdict,
+                    messages=s_msgs,
+                    discovery_source="opencode_db",
+                )
+            )
+    except (OSError, sqlite3.Error):
+        return False, []
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if not discovery_cache_disabled():
+        with _opencode_cache_lock:
+            _opencode_db_session_cache[cache_key] = (sig, list(entries))
+    return True, entries
+
+
+def _materialize_opencode_entry(entry: _OpenCodeSessionEntry) -> SessionSnapshot | None:
+    def _parse(_cache_path: Path, _stat: Any) -> SessionSnapshot:
+        snap = _opencode_snapshot_from_row(
+            entry.row,
+            raw_messages=entry.messages,
+            discovery_source=entry.discovery_source,
+        )
+        if snap is None:
+            raise ValueError(f"invalid opencode session row: {entry.session_id}")
+        return snap
+
+    try:
+        return _cached_session_snapshot(entry.cache_path, "opencode", _parse, stat=entry.stat)
+    except ValueError:
+        return None
+
+
+def _probe_opencode_cli_entries(search_roots: list[Path] | None) -> list[_OpenCodeSessionEntry]:
+    try:
+        prefix = resolve_backend_executable("opencode", which=shutil.which)
+    except RuntimeError:
+        prefix = None
+    if prefix is None:
+        return []
+
+    run_args = (
+        ["opencode", "session", "list", "--format", "json"]
+        if len(prefix) == 1
+        else [*prefix, "session", "list", "--format", "json"]
+    )
+    exe_path = prefix[0]
+    run_fn_id = id(subprocess.run)
+    now_mono = float(time.monotonic())
+    child_env: dict[str, str] | None = None
+    entries: list[_OpenCodeSessionEntry] = []
+    seen_ids: set[str] = set()
+
+    for root in _opencode_query_roots(search_roots):
+        root_key = normalize_workspace_root(str(root)).casefold() if root is not None else "<default>"
+        probe_key = (root_key, str(exe_path), run_fn_id)
+        rows: list[dict[str, Any]] | None = None
+        if not discovery_cache_disabled():
+            with _opencode_cache_lock:
+                cached = _opencode_cli_probe_cache.get(probe_key)
+                if cached is not None and (now_mono - cached[0]) < _OPENCODE_CLI_PROBE_TTL_SECONDS:
+                    rows = cached[1]
+        if rows is None:
+            if child_env is None:
+                child_env = build_sanitized_child_env()
+            fetched_rows: list[dict[str, Any]] = []
+            try:
+                completed = subprocess.run(
+                    run_args,
+                    executable=exe_path,
+                    cwd=str(root) if root is not None else None,
+                    env=child_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError:
+                completed = None
+            if completed is not None and completed.returncode == 0 and (completed.stdout or "").strip():
+                try:
+                    payload = json.loads(completed.stdout)
+                except json.JSONDecodeError:
+                    payload = None
+                raw_list = payload.get("sessions") if isinstance(payload, dict) else payload
+                if isinstance(raw_list, list):
+                    fetched_rows = [item for item in raw_list if isinstance(item, dict)]
+            rows = fetched_rows
+            if not discovery_cache_disabled():
+                with _opencode_cache_lock:
+                    _opencode_cli_probe_cache[probe_key] = (now_mono, rows)
+
+        for rdict in rows:
+            sid = _opencode_row_value(rdict, "id", "session_id", "sessionId")
+            wroot = normalize_workspace_root(
+                _opencode_row_value(
+                    rdict, "path", "cwd", "directory", "dir", "workspace_root", "workspaceRoot", "project"
+                )
+            )
+            if not sid or not wroot or sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            entry_stat = _opencode_entry_stat(rdict, [], 0.0)
+            entries.append(
+                _OpenCodeSessionEntry(
+                    session_id=sid,
+                    workspace_root=wroot,
+                    cache_path=Path(f"opencode_cli::{sid}"),
+                    stat=entry_stat,
+                    row=rdict,
+                    messages=[],
+                    discovery_source="opencode_cli",
+                )
+            )
+    return entries
+
+
+def _collect_opencode_entries(
+    search_roots: list[Path] | None,
+    *,
+    extra_db_roots: list[Path] | None = None,
+) -> list[_OpenCodeSessionEntry]:
+    db_candidates = _find_opencode_db_candidates(search_roots, extra_roots=extra_db_roots)
+    entries: list[_OpenCodeSessionEntry] = []
+    seen_ids: set[str] = set()
+    readable_db_found = False
+    for db_path in db_candidates:
+        ok, db_entries = _load_opencode_db_entries(db_path)
+        if ok:
+            readable_db_found = True
+        for entry in db_entries:
+            if entry.session_id in seen_ids:
+                continue
+            seen_ids.add(entry.session_id)
+            entries.append(entry)
+
+    # When a readable opencode.db SQLite database exists locally, avoid spawning the opencode CLI on idle polls.
+    if not readable_db_found:
+        for cli_entry in _probe_opencode_cli_entries(search_roots):
+            if cli_entry.session_id in seen_ids:
+                continue
+            seen_ids.add(cli_entry.session_id)
+            entries.append(cli_entry)
+    return entries
+
+
+def _discover_opencode_sqlite_sessions(search_roots: list[Path] | None) -> list[SessionSnapshot]:
     snapshots: list[SessionSnapshot] = []
     seen_ids: set[str] = set()
-    for db_path in db_candidates:
-        conn: sqlite3.Connection | None = None
-        try:
-            uri = db_path.resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=1.5)
-            conn.row_factory = sqlite3.Row
-            tables = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            for table_name in ("session_v2", "session"):
-                if table_name not in tables:
-                    continue
-                cols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()}
-                order_col = next(
-                    (c for c in ("time_updated", "updated_at", "time_created", "created_at") if c in cols),
-                    None,
-                )
-                order_sql = f'ORDER BY "{order_col}" DESC' if order_col else ""
-                rows = conn.execute(f'SELECT * FROM "{table_name}" {order_sql} LIMIT 80').fetchall()
-                for row in rows:
-                    snap = _opencode_snapshot_from_row(dict(row))
-                    if snap is None or snap.session_id in seen_ids:
-                        continue
-                    seen_ids.add(snap.session_id)
-                    snap.runtime_metadata["discovery_source"] = "opencode_db"
-                    snapshots.append(snap)
-        except (OSError, sqlite3.Error):
-            continue
-        finally:
-            if conn is not None:
-                conn.close()
+    for db_path in _find_opencode_db_candidates(search_roots):
+        _ok, db_entries = _load_opencode_db_entries(db_path)
+        for entry in db_entries:
+            if entry.session_id in seen_ids:
+                continue
+            snap = _materialize_opencode_entry(entry)
+            if snap is None:
+                continue
+            seen_ids.add(snap.session_id)
+            snapshots.append(snap)
     return snapshots
 
 
@@ -2401,66 +3173,54 @@ def discover_opencode_sessions(search_roots: list[Path] | None = None) -> list[S
     sessions: list[SessionSnapshot] = []
     seen: set[str] = set()
 
-    for db_snapshot in _discover_opencode_sqlite_sessions(search_roots):
-        if workspace_roots and not session_within_workspace_roots(db_snapshot.workspace_root, workspace_roots):
+    for entry in _collect_opencode_entries(search_roots):
+        if workspace_roots and not session_within_workspace_roots(entry.workspace_root, workspace_roots):
             continue
-        if db_snapshot.session_id in seen:
+        if entry.session_id in seen:
             continue
-        seen.add(db_snapshot.session_id)
-        sessions.append(db_snapshot)
+        snap = _materialize_opencode_entry(entry)
+        if snap is None:
+            continue
+        seen.add(snap.session_id)
+        sessions.append(snap)
 
-    try:
-        prefix = resolve_backend_executable("opencode", which=shutil.which)
-    except RuntimeError:
-        prefix = None
-    if prefix is None:
-        sessions.sort(key=lambda item: item.last_activity_at or datetime.min, reverse=True)
-        return sessions
-
-    run_args = (
-        ["opencode", "session", "list", "--format", "json"]
-        if len(prefix) == 1
-        else [*prefix, "session", "list", "--format", "json"]
-    )
-    child_env = build_sanitized_child_env()
-    for root in _opencode_query_roots(search_roots):
-        try:
-            completed = subprocess.run(
-                run_args,
-                executable=prefix[0],
-                cwd=str(root) if root is not None else None,
-                env=child_env,
-                text=True,
-                capture_output=True,
-                timeout=10,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError:
-            continue
-        if completed.returncode != 0 or not (completed.stdout or "").strip():
-            continue
-        try:
-            payload = json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            continue
-        rows = payload.get("sessions") if isinstance(payload, dict) else payload
-        if not isinstance(rows, list):
-            continue
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            snapshot = _opencode_snapshot_from_row(row)
-            if snapshot is None:
-                continue
-            if workspace_roots and not session_within_workspace_roots(snapshot.workspace_root, workspace_roots):
-                continue
-            if snapshot.session_id in seen:
-                continue
-            seen.add(snapshot.session_id)
-            sessions.append(snapshot)
     sessions.sort(key=lambda item: item.last_activity_at or datetime.min, reverse=True)
     return sessions
+
+
+_BUILTIN_DISCOVER_OPENCODE_SESSIONS = discover_opencode_sessions
+
+
+def _discover_opencode_publication_sessions(
+    search_roots: list[Path] | None,
+    *,
+    extra_db_roots: list[Path] | None,
+    workspace_roots: list[Path] | None,
+) -> list[dict[str, Any]]:
+    entries = _collect_opencode_entries(search_roots, extra_db_roots=extra_db_roots)
+    scoped_entries = [
+        entry
+        for entry in entries
+        if session_within_workspace_roots(entry.workspace_root, workspace_roots)
+    ]
+    if not scoped_entries:
+        return []
+    marker_pairs = [
+        (entry, publication_marker_from_stat("opencode", entry.cache_path, entry.stat))
+        for entry in scoped_entries
+    ]
+    dirty_marker_ids = filter_publication_markers([marker for _entry, marker in marker_pairs])
+    published_candidates: list[dict[str, Any]] = []
+    for entry, marker in marker_pairs:
+        if id(marker) not in dirty_marker_ids:
+            continue
+        snap = _materialize_opencode_entry(entry)
+        if snap is None:
+            continue
+        session_dict = snap.model_dump(mode="json")
+        attach_session_publication_marker(session_dict, "opencode", entry.cache_path, marker=marker)
+        published_candidates.append(session_dict)
+    return published_candidates
 
 
 def _message(session_id: str, role: str, text: str, created_at: datetime, kind: str) -> dict[str, Any] | None:
@@ -3200,7 +3960,7 @@ def discover_worker_sessions(
     jsonl_parsers: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Unified session discovery across Windows, Linux, and macOS workers."""
-    from agenthub_worker.adapters.scanners import discover_all_extended_sessions
+    from agenthub_worker.adapters.scanners import discover_extended_publication_sessions
 
     effective_workspace_roots = workspace_roots if workspace_roots is not None else opencode_roots
     files_fn = recent_session_files if recent_session_files_fn is None else recent_session_files_fn
@@ -3232,23 +3992,56 @@ def discover_worker_sessions(
         except OSError:
             continue
 
-    for snapshot in opencode_fn(effective_workspace_roots or search_roots):
-        if not session_within_workspace_roots(snapshot.workspace_root, effective_workspace_roots):
-            continue
-        key = (snapshot.backend, snapshot.session_id)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        sessions.append(snapshot.model_dump(mode="json"))
+    if opencode_fn is _BUILTIN_DISCOVER_OPENCODE_SESSIONS and discover_opencode_sessions is _BUILTIN_DISCOVER_OPENCODE_SESSIONS:
+        for oc_session in _discover_opencode_publication_sessions(
+            effective_workspace_roots or search_roots,
+            extra_db_roots=search_roots if effective_workspace_roots else None,
+            workspace_roots=effective_workspace_roots,
+        ):
+            sid = str(oc_session.get("session_id") or "")
+            key = ("opencode", sid)
+            if not sid or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            sessions.append(oc_session)
+    else:
+        for snapshot in opencode_fn(effective_workspace_roots or search_roots):
+            if not session_within_workspace_roots(snapshot.workspace_root, effective_workspace_roots):
+                continue
+            key = (snapshot.backend, snapshot.session_id)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            session_dict = snapshot.model_dump(mode="json")
+            snap_stat = _opencode_entry_stat(
+                {
+                    "id": snapshot.session_id,
+                    "workspace_root": snapshot.workspace_root,
+                    "title": snapshot.title,
+                    "summary": snapshot.activity_summary,
+                    "last_activity_at": snapshot.last_activity_at.isoformat() if snapshot.last_activity_at else "",
+                },
+                [],
+                0.0,
+            )
+            vpath = Path(f"opencode_custom::{snapshot.session_id}")
+            marker = publication_marker_from_stat("opencode", vpath, snap_stat)
+            if marker.get("scope") and not publication_marker_needs_publication(marker):
+                continue
+            _get_snapshot_cache().store(vpath, "opencode", snap_stat, snapshot)
+            attach_session_publication_marker(session_dict, "opencode", vpath, marker=marker)
+            sessions.append(session_dict)
 
-    for ext_snapshot in discover_all_extended_sessions(search_roots):
-        if not session_within_workspace_roots(ext_snapshot.workspace_root, effective_workspace_roots):
+    for ext_session in discover_extended_publication_sessions(
+        search_roots,
+        workspace_roots=effective_workspace_roots,
+    ):
+        backend_name = str(ext_session.get("backend") or "")
+        sid = str(ext_session.get("session_id") or "")
+        if not backend_name or not sid or (backend_name, sid) in seen_keys:
             continue
-        key = (ext_snapshot.backend, ext_snapshot.session_id)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        sessions.append(ext_snapshot.model_dump(mode="json"))
+        seen_keys.add((backend_name, sid))
+        sessions.append(ext_session)
 
     for hist_session in _discover_historical_subagents_once(
         search_roots,

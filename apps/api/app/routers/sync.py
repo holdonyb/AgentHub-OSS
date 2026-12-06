@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from app.core.resource_access import (
     _ListingAccessSnapshot,
+    _authorized_session_scope,
     filter_jobs_query,
     filter_schedules_query,
     require_session_access,
@@ -10,12 +11,11 @@ from app.core.resource_access import (
 )
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import and_, case, func, or_
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
 
 from app.core.deps import Actor, DbSession, require_min_role
@@ -60,6 +60,41 @@ SESSION_SYNC_LOAD_ONLY = (
     AgentSession.controls_json,
     AgentSession.archived_at,
     AgentSession.updated_at,
+)
+TIMELINE_SYNC_COLUMNS = (
+    AgentTimeline.id,
+    AgentTimeline.space_id,
+    AgentTimeline.session_id,
+    AgentTimeline.seq,
+    AgentTimeline.item_type,
+    AgentTimeline.role,
+    AgentTimeline.text,
+    AgentTimeline.tool_call_id,
+    AgentTimeline.tool_name,
+    AgentTimeline.status,
+    AgentTimeline.payload_json,
+    AgentTimeline.created_at,
+    AgentTimeline.updated_at,
+)
+JOB_SYNC_COLUMNS = (
+    Job.space_id,
+    Job.job_id,
+    Job.kind,
+    Job.target_session_id,
+    Job.worker_id,
+    Job.backend,
+    Job.workspace_root,
+    Job.namespace,
+    Job.priority,
+    Job.status,
+    Job.payload_json,
+    Job.result_text,
+    Job.error_text,
+    Job.created_by,
+    Job.claimed_at,
+    Job.completed_at,
+    Job.created_at,
+    Job.updated_at,
 )
 
 
@@ -217,7 +252,7 @@ def _cursor_datetime(value: datetime | None) -> datetime:
 
 
 def _encode_cursor(value: datetime | None, item_id: str | None) -> str:
-    item = (item_id or "").strip()
+    item = item_id or ""
     return f"{_cursor_datetime(value).isoformat()}|{item}"
 
 
@@ -229,7 +264,7 @@ def _decode_cursor(cursor: str | None) -> tuple[datetime, str]:
         parsed = datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"message": "Invalid sync cursor", "code": "SYNC_CURSOR_INVALID"}) from exc
-    return _cursor_datetime(parsed), raw_item.strip()
+    return _cursor_datetime(parsed), raw_item
 
 
 def _encode_timeline_cursor(value: datetime | None, seq: int | None) -> str:
@@ -239,7 +274,7 @@ def _encode_timeline_cursor(value: datetime | None, seq: int | None) -> str:
 def _decode_timeline_cursor(cursor: str | None) -> tuple[datetime, int]:
     changed_after, raw_seq = _decode_cursor(cursor)
     try:
-        seq_after = int(raw_seq or "0")
+        seq_after = int(raw_seq.strip() or "0")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"message": "Invalid timeline sync cursor", "code": "SYNC_CURSOR_INVALID"}) from exc
     return changed_after, max(0, seq_after)
@@ -254,7 +289,10 @@ def _timeline_delta_query(
     after_seq: int,
     legacy_updated_since: datetime | None = None,
 ):
-    query = db.query(AgentTimeline).filter(AgentTimeline.space_id == space_id, AgentTimeline.session_id == session_id)
+    query = db.query(*TIMELINE_SYNC_COLUMNS).filter(
+        AgentTimeline.space_id == space_id,
+        AgentTimeline.session_id == session_id,
+    )
     if cursor:
         updated_after, seq_after = _decode_timeline_cursor(cursor)
         query = query.filter(
@@ -274,7 +312,14 @@ def _timeline_delta_query(
                 )
             )
         query = query.filter(or_(*legacy_filters))
-        return query.order_by(AgentTimeline.updated_at.asc(), AgentTimeline.seq.asc())
+        unseen_seq_bucket = case((AgentTimeline.seq > after_seq, 0), else_=1)
+        unseen_seq_order = case((AgentTimeline.seq > after_seq, AgentTimeline.seq), else_=0)
+        return query.order_by(
+            unseen_seq_bucket.asc(),
+            unseen_seq_order.asc(),
+            AgentTimeline.updated_at.asc(),
+            AgentTimeline.seq.asc(),
+        )
     return query.order_by(AgentTimeline.seq.asc())
 
 
@@ -308,9 +353,9 @@ def _timeline_type_for_summary_role(role: str) -> str:
     return "assistant_message"
 
 
-def _latest_summary_timeline_rows(db: DbSession, session: AgentSession, last_message: str) -> list[AgentTimeline]:
+def _latest_summary_timeline_rows(db: DbSession, session: AgentSession, last_message: str) -> list[Any]:
     return (
-        db.query(AgentTimeline)
+        db.query(*TIMELINE_SYNC_COLUMNS)
         .filter(
             AgentTimeline.space_id == session.space_id,
             AgentTimeline.session_id == session.session_id,
@@ -323,48 +368,10 @@ def _latest_summary_timeline_rows(db: DbSession, session: AgentSession, last_mes
     )
 
 
-def _materialize_summary_timeline_row(db: DbSession, session: AgentSession, last_message: str) -> AgentTimeline | None:
-    from app.privacy_deletion import guard_session_content
-    guard_session_content(db, session.space_id, session.session_id, lock=True)
-    role = session.last_role or "assistant"
-    created_at = session.last_activity_at or session.updated_at or datetime.utcnow()
-    updated_at = session.updated_at or datetime.utcnow()
-    for _ in range(2):
-        max_seq = (
-            db.query(func.max(AgentTimeline.seq))
-            .filter(AgentTimeline.session_id == session.session_id)
-            .scalar()
-            or 0
-        )
-        row = AgentTimeline(
-            space_id=session.space_id,
-            session_id=session.session_id,
-            seq=int(max_seq) + 1,
-            item_type=_timeline_type_for_summary_role(role),
-            role=role,
-            text=last_message,
-            status="completed",
-            payload_json=dumps_json({"source": "session_summary_reconciliation"}),
-            created_at=created_at,
-            updated_at=updated_at,
-        )
-        db.add(row)
-        try:
-            db.flush()
-            db.commit()
-            return row
-        except IntegrityError:
-            db.rollback()
-            existing = _latest_summary_timeline_rows(db, session, last_message)
-            if existing:
-                return existing[0]
-    return None
-
-
-def _merge_summary_rows_first(rows: list[AgentTimeline], summary_rows: list[AgentTimeline]) -> list[AgentTimeline]:
+def _merge_summary_rows_after(rows: list[AgentTimeline], summary_rows: list[AgentTimeline]) -> list[AgentTimeline]:
     merged: list[AgentTimeline] = []
     seen: set[str] = set()
-    for row in [*summary_rows, *rows]:
+    for row in [*rows, *summary_rows]:
         if row.id in seen:
             continue
         seen.add(row.id)
@@ -387,30 +394,63 @@ def _summary_rows_after_cursor(rows: list[AgentTimeline], cursor: str | None) ->
     return [row for row in rows if _cursor_datetime(row.updated_at) > cursor_updated_at]
 
 
-def _append_summary_timeline_rows_for_missing_summary(
+def _append_persisted_reordered_summary_rows(
     db: DbSession,
     session: AgentSession,
     rows: list[AgentTimeline],
     *,
     after_seq: int,
     cursor: str | None,
+    has_more: bool,
 ) -> list[AgentTimeline]:
-    if (after_seq <= 0 and not cursor) or _timeline_reflects_session_last_message(session, rows):
+    """Read-only check for already-persisted lower-seq summary rows after a replace publish.
+
+    Never synthesizes virtual seq numbers, never writes to SQLite, and never prepends
+    ahead of unexhausted higher-seq pages (`has_more=True`).
+    """
+    if has_more or cursor or after_seq <= 0:
+        return rows
+    if _timeline_reflects_session_last_message(session, rows):
         return rows
     if session.last_role == "user":
         return rows
     last_message = (session.last_message or "").strip()
     if not last_message:
         return rows
-    summary_rows = _summary_rows_after_cursor(_latest_summary_timeline_rows(db, session, last_message), cursor)
-    if not summary_rows:
-        if not _summary_updated_after_cursor(session, cursor):
-            return rows
-        materialized = _materialize_summary_timeline_row(db, session, last_message)
-        summary_rows = [materialized] if materialized is not None else []
-    if not summary_rows:
+    persisted_candidates = _latest_summary_timeline_rows(db, session, last_message)
+    session_ref_ts = _cursor_datetime(session.updated_at or session.last_activity_at)
+    matched = [
+        row
+        for row in persisted_candidates
+        if row.seq < after_seq
+        and (
+            _cursor_datetime(row.updated_at) > _cursor_datetime(row.created_at)
+            or _cursor_datetime(row.updated_at) >= session_ref_ts - timedelta(seconds=5)
+        )
+    ]
+    if not matched:
         return rows
-    return _merge_summary_rows_first(rows, summary_rows)
+    return _merge_summary_rows_after(rows, matched[:1])
+
+
+def _max_session_timeline_cursor(
+    db: DbSession,
+    space_id: str | None,
+    session_id: str,
+    page_rows: list[AgentTimeline],
+) -> str:
+    top_row = (
+        db.query(AgentTimeline.updated_at, AgentTimeline.seq)
+        .filter(AgentTimeline.space_id == space_id, AgentTimeline.session_id == session_id)
+        .order_by(AgentTimeline.updated_at.desc(), AgentTimeline.seq.desc())
+        .first()
+    )
+    if top_row is not None:
+        return _encode_timeline_cursor(top_row[0], top_row[1])
+    if page_rows:
+        tail = max(page_rows, key=lambda row: (_cursor_datetime(row.updated_at), row.seq))
+        return _encode_timeline_cursor(tail.updated_at, tail.seq)
+    return ""
 
 
 def _session_delta_query(db: DbSession, space_id: str | None, cursor: str | None):
@@ -500,26 +540,62 @@ def get_inbox_sync(
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> InboxSyncOut:
     response.headers["Cache-Control"] = "no-store"
-    authorized_ids = sorted(visible_session_ids(db, actor))
-    rows = _session_delta_query(db, actor.space_id, cursor).filter(
-        AgentSession.session_id.in_(authorized_ids)).limit(limit).all()
+    authorized_ids, all_authorized = _authorized_session_scope(db, actor)
+    authorized_ids.sort()
+    fetch_target = limit + 1
+    if not authorized_ids:
+        # Validate cursor format even when actor has 0 authorized sessions
+        if cursor:
+            _decode_cursor(cursor)
+        raw_rows: list[AgentSession] = []
+    elif all_authorized:
+        raw_rows = _session_delta_query(db, actor.space_id, cursor).limit(fetch_target).all()
+    elif len(authorized_ids) <= 900:
+        raw_rows = (
+            _session_delta_query(db, actor.space_id, cursor)
+            .filter(AgentSession.session_id.in_(authorized_ids))
+            .limit(fetch_target)
+            .all()
+        )
+    else:
+        authorized_set = set(authorized_ids)
+        raw_rows = []
+        base_delta = _session_delta_query(db, actor.space_id, cursor)
+        chunk_size = max(fetch_target * 2, 500)
+        offset = 0
+        while len(raw_rows) < fetch_target:
+            batch = base_delta.offset(offset).limit(chunk_size).all()
+            if not batch:
+                break
+            for sess in batch:
+                if sess.session_id in authorized_set:
+                    raw_rows.append(sess)
+                    if len(raw_rows) >= fetch_target:
+                        break
+            if len(batch) < chunk_size:
+                break
+            offset += chunk_size
+
+    has_more = len(raw_rows) > limit
+    page_rows = raw_rows[:limit]
     items = [
         session_summary_out(session)
-        for session in rows
+        for session in page_rows
         if (session.archived_at is not None) == archived
     ]
     removed_session_ids = [
         session.session_id
-        for session in rows
+        for session in page_rows
         if (session.archived_at is not None) != archived
     ]
     next_cursor = cursor
-    if rows:
-        tail = rows[-1]
+    if page_rows:
+        tail = page_rows[-1]
         next_cursor = _encode_cursor(tail.updated_at, tail.session_id)
     return InboxSyncOut(
         archived=archived,
         cursor=next_cursor,
+        has_more=has_more,
         items=items,
         removed_session_ids=removed_session_ids,
         authorized_session_ids=authorized_ids,
@@ -537,59 +613,126 @@ def get_session_sync(
 ) -> SessionSyncOut:
     session = require_session_access(db, actor, session_id)
     legacy_updated_since = session.last_activity_at or session.updated_at
-    timeline_rows = _timeline_delta_query(
+    base_tl_query = _timeline_delta_query(
         db,
         actor.space_id,
         session_id,
         cursor=cursor,
         after_seq=after_seq,
         legacy_updated_since=legacy_updated_since,
-    ).limit(limit + 1).all()
+    )
     if after_seq > 0 and not cursor:
-        timeline_rows = [
-            row
-            for row in timeline_rows
-            if _include_legacy_after_seq_row(
-                row,
-                after_seq=after_seq,
-                legacy_updated_since=legacy_updated_since,
-            )
-        ]
-    timeline_rows = _append_summary_timeline_rows_for_missing_summary(
+        timeline_rows: list[AgentTimeline] = []
+        chunk_size = max(limit + 8, 32)
+        offset = 0
+        while len(timeline_rows) < limit + 1:
+            batch = base_tl_query.offset(offset).limit(chunk_size).all()
+            if not batch:
+                break
+            for row in batch:
+                if _include_legacy_after_seq_row(
+                    row,
+                    after_seq=after_seq,
+                    legacy_updated_since=legacy_updated_since,
+                ):
+                    timeline_rows.append(row)
+                    if len(timeline_rows) >= limit + 1:
+                        break
+            if len(batch) < chunk_size:
+                break
+            offset += chunk_size
+    else:
+        timeline_rows = base_tl_query.limit(limit + 1).all()
+
+    has_more = len(timeline_rows) > limit
+    timeline_rows = _append_persisted_reordered_summary_rows(
         db,
         session,
         timeline_rows,
         after_seq=after_seq,
         cursor=cursor,
+        has_more=has_more,
     )
     has_more = len(timeline_rows) > limit
     page_rows = timeline_rows[:limit]
-    job_rows = (
-        filter_jobs_query(
-            db,
-            actor,
-            db.query(Job),
-            _session_ids={session_id},
-            target_session_id=session_id,
-            limit=20,
-            order_by=(Job.updated_at.desc(), Job.created_at.desc()),
-        )
+    has_session_jobs = (
+        db.query(Job.id)
         .filter(Job.space_id == actor.space_id, Job.target_session_id == session_id)
-        .order_by(Job.updated_at.desc(), Job.created_at.desc())
-        .limit(20)
-        .all()
+        .limit(1)
+        .first()
+        is not None
     )
+    if has_session_jobs:
+        authorized_job_ids = [
+            row[0]
+            for row in filter_jobs_query(
+                db,
+                actor,
+                db.query(Job.job_id),
+                _session_ids={session_id},
+                target_session_id=session_id,
+                limit=20,
+                order_by=(Job.updated_at.desc(), Job.created_at.desc()),
+            ).all()
+        ]
+        if authorized_job_ids:
+            job_rows = (
+                db.query(*JOB_SYNC_COLUMNS)
+                .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
+                .order_by(Job.updated_at.desc(), Job.created_at.desc())
+                .limit(20)
+                .all()
+            )
+        else:
+            job_rows = []
+    else:
+        job_rows = []
     next_after_seq = after_seq
     if page_rows:
         next_after_seq = max([after_seq, *(row.seq for row in page_rows)])
     next_after_cursor = cursor
-    if page_rows:
-        cursor_tail = max(page_rows, key=lambda row: (_cursor_datetime(row.updated_at), row.seq))
-        next_after_cursor = _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
+    if cursor:
+        if page_rows:
+            cursor_tail = page_rows[-1]
+            next_after_cursor = _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
+    elif page_rows:
+        if not has_more:
+            next_after_cursor = _max_session_timeline_cursor(
+                db,
+                actor.space_id,
+                session_id,
+                page_rows,
+            )
+        else:
+            cursor_tail = max(page_rows, key=lambda row: (_cursor_datetime(row.updated_at), row.seq))
+            tail_key = (_cursor_datetime(cursor_tail.updated_at), cursor_tail.seq)
+            lookahead = timeline_rows[limit]
+            lookahead_key = (_cursor_datetime(lookahead.updated_at), lookahead.seq)
+            safe_to_switch = lookahead_key > tail_key
+            if safe_to_switch and lookahead.seq > next_after_seq:
+                earliest_remaining = (
+                    db.query(AgentTimeline.updated_at, AgentTimeline.seq)
+                    .filter(
+                        AgentTimeline.space_id == actor.space_id,
+                        AgentTimeline.session_id == session_id,
+                        AgentTimeline.seq > next_after_seq,
+                    )
+                    .order_by(AgentTimeline.updated_at.asc(), AgentTimeline.seq.asc())
+                    .first()
+                )
+                if earliest_remaining is not None:
+                    rem_key = (_cursor_datetime(earliest_remaining[0]), int(earliest_remaining[1]))
+                    if rem_key <= tail_key:
+                        safe_to_switch = False
+            next_after_cursor = (
+                _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
+                if safe_to_switch
+                else ""
+            )
     return SessionSyncOut(
         session=session_out(session),
         items=[timeline_item_out(item) for item in page_rows],
-        jobs=[job_out(job) for job in job_rows],
+        jobs=[job_out(job, reader_id=actor.actor_id) for job in job_rows],
         next_after_seq=next_after_seq,
         next_after_cursor=next_after_cursor,
         has_more=has_more,

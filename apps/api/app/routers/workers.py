@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.core.resource_access import grant_worker_creator, initialize_space_access, require_worker_access, visible_worker_ids
+from app.core.resource_access import _ListingAccessSnapshot, grant_worker_creator, initialize_space_access, require_worker_access
 
 from datetime import timedelta
 
@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
-from app.core.job_recovery import recover_stale_running_jobs_for_space
+from app.core.event_retention import should_emit_sampled_telemetry_event
 from app.core.json import dumps_json, loads_json
 from app.core.security import constant_time_equal, generate_token, hash_token
 from app.core.settings_store import default_worker_runtime_defaults, get_worker_runtime_defaults
@@ -151,9 +151,12 @@ def heartbeat_worker(
     if actor.worker.worker_id != worker_id:
         raise HTTPException(status_code=403, detail={"message": "Worker token is bound to another worker", "code": "WORKER_ID_MISMATCH"})
     worker = actor.worker
+    prev_status = worker.status
+    prev_transport_state = worker.transport_state
+    now = utcnow()
     worker.status = payload.status
-    worker.last_heartbeat_at = utcnow()
-    worker.updated_at = utcnow()
+    worker.last_heartbeat_at = now
+    worker.updated_at = now
     if payload.transport_state is not None:
         worker.transport_state = payload.transport_state
     if payload.worker_version is not None:
@@ -194,16 +197,25 @@ def heartbeat_worker(
         worker,
         get_remote_assist_hub(request.app),
     )
-    write_event(
+    state_changed = (worker.status != prev_status) or (worker.transport_state != prev_transport_state)
+    if should_emit_sampled_telemetry_event(
         db,
         space_id=worker.space_id,
-        actor_type="worker",
-        actor_id=worker.worker_id,
-        source_type="worker",
         source_id=worker.worker_id,
         event_type="worker.heartbeat",
-        payload={"status": worker.status, "transport_state": worker.transport_state},
-    )
+        force=state_changed,
+        now=now,
+    ):
+        write_event(
+            db,
+            space_id=worker.space_id,
+            actor_type="worker",
+            actor_id=worker.worker_id,
+            source_type="worker",
+            source_id=worker.worker_id,
+            event_type="worker.heartbeat",
+            payload={"status": worker.status, "transport_state": worker.transport_state},
+        )
     db.commit()
     return {
         "worker": worker_out(worker),
@@ -215,30 +227,36 @@ def heartbeat_worker(
     }
 
 
-def _visible_worker_output(db, actor, worker):
+def _visible_worker_output(db, actor, worker, *, snapshot: _ListingAccessSnapshot | None = None):
     result = worker_out(worker)
     roots = []
     for root in loads_json(worker.workspace_roots_json, []):
-        try:
-            require_worker_access(db, actor, worker.worker_id, "worker.read", root)
-            roots.append(root)
-        except HTTPException:
-            pass
+        if snapshot is not None:
+            if isinstance(root, str) and root.strip() and snapshot.worker_allowed(worker.worker_id, "worker.read", root.strip()):
+                roots.append(root)
+        else:
+            try:
+                require_worker_access(db, actor, worker.worker_id, "worker.read", root)
+                roots.append(root)
+            except HTTPException:
+                pass
     result["workspace_roots"] = roots
     return result
 
 
 @router.get("/api/workers")
 def list_workers(db: DbSession, actor: Actor = Depends(require_min_role("viewer"))):
-    if recover_stale_running_jobs_for_space(db, actor.space_id):
-        db.commit()
+    snapshot = _ListingAccessSnapshot(db, actor, "worker.read")
+    allowed_worker_ids = snapshot.visible_worker_ids("worker.read")
+    if not allowed_worker_ids:
+        return {"items": []}
     workers = (
         db.query(Worker)
-        .filter(Worker.space_id == actor.space_id, Worker.worker_id.in_(visible_worker_ids(db, actor)))
+        .filter(Worker.space_id == actor.space_id, Worker.worker_id.in_(allowed_worker_ids))
         .order_by(Worker.worker_id.asc())
         .all()
     )
-    return {"items": [_visible_worker_output(db, actor, worker) for worker in workers]}
+    return {"items": [_visible_worker_output(db, actor, worker, snapshot=snapshot) for worker in workers]}
 
 
 @router.patch("/api/workers/{worker_id}/runtime-settings")

@@ -1020,6 +1020,8 @@ def test_secondary_viewer_revocation_winlogon_clipboard_firewall_and_ticket_gc(
             db.commit()
 
         assert client.get("/api/remote-assist/sessions", headers=auth_headers(owner)).status_code == 200
+        from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+        run_control_plane_maintenance_once(client.app)
         with client.app.state.SessionLocal() as db:
             assert (
                 db.scalar(

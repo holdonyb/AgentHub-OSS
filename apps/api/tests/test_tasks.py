@@ -932,6 +932,27 @@ def test_stale_task_job_timeout_projects_failure_once(client: TestClient) -> Non
         job.updated_at = job.claimed_at
         db.commit()
 
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        ro_check = client.get("/api/jobs", headers=headers)
+        assert ro_check.status_code == 200, ro_check.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    run_control_plane_maintenance_once(client.app)
+    run_control_plane_maintenance_once(client.app)
+
     first_recovery = client.get("/api/jobs", headers=headers)
     second_recovery = client.get("/api/jobs", headers=headers)
 
@@ -1012,6 +1033,27 @@ def test_offline_worker_task_recovery_projects_failure_once(client: TestClient) 
         job.updated_at = job.claimed_at
         db.commit()
 
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        ro_check = client.get("/api/workers", headers=headers)
+        assert ro_check.status_code == 200, ro_check.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    run_control_plane_maintenance_once(client.app)
+    run_control_plane_maintenance_once(client.app)
+
     first_recovery = client.get("/api/workers", headers=headers)
     second_recovery = client.get("/api/workers", headers=headers)
 
@@ -1048,6 +1090,27 @@ def test_offline_and_stale_task_recovery_projects_failure_once(client: TestClien
         job.claimed_at = utcnow() - timedelta(seconds=3700)
         job.updated_at = job.claimed_at
         db.commit()
+
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        ro_check = client.get("/api/jobs", headers=headers)
+        assert ro_check.status_code == 200, ro_check.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    run_control_plane_maintenance_once(client.app)
+    run_control_plane_maintenance_once(client.app)
 
     first_recovery = client.get("/api/jobs", headers=headers)
     second_recovery = client.get("/api/jobs", headers=headers)

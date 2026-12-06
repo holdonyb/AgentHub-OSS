@@ -16,8 +16,6 @@ from sqlalchemy.orm import load_only
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
-from app.core.file_job_retention import prune_expired_file_job_bodies
-from app.core.job_recovery import recover_stale_running_jobs_for_space
 from app.core.json import dumps_json
 from app.core.session_state import set_session_status
 from app.models import AgentPermission, AgentSession, Job, utcnow
@@ -41,6 +39,7 @@ JOB_LIST_LOAD_ONLY = (
     Job.payload_json,
     Job.created_by,
     Job.error_text,
+    Job.completed_at,
     Job.created_at,
     Job.updated_at,
 )
@@ -206,14 +205,6 @@ def list_jobs(
     limit: int = 120,
     session_id: str | None = None,
 ):
-    if prune_expired_file_job_bodies(
-        db,
-        ttl_seconds=request.app.state.settings.legacy_file_job_body_ttl_seconds,
-        space_id=actor.space_id,
-    ):
-        db.commit()
-    if recover_stale_running_jobs_for_space(db, actor.space_id):
-        db.commit()
     bounded_limit = max(1, min(limit, 500))
     jobs = (
         filter_jobs_query(
@@ -235,12 +226,6 @@ def list_jobs(
 
 @router.get("/api/jobs/{job_id}")
 def get_job(job_id: str, request: Request, db: DbSession, actor: Actor = Depends(require_min_role("operator"))):
-    if prune_expired_file_job_bodies(
-        db,
-        ttl_seconds=request.app.state.settings.legacy_file_job_body_ttl_seconds,
-        space_id=actor.space_id,
-    ):
-        db.commit()
     job = db.query(Job).filter(Job.space_id == actor.space_id, Job.job_id == job_id).one_or_none()
     if job is None:
         raise HTTPException(status_code=404, detail={"message": "Job not found", "code": "JOB_NOT_FOUND"})

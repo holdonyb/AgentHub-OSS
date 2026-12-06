@@ -1166,22 +1166,64 @@ def test_session_sync_after_seq_materializes_missing_summary_row_before_history_
     assert publish.status_code == 200, publish.text
 
     summary_text = "current assistant answer only present on the session summary"
+    from sqlalchemy import event as sa_event
+    from app.services import reconcile_missing_summary_timeline_rows
+
     with client.app.state.SessionLocal() as db:
         session = db.query(AgentSession).filter(AgentSession.session_id == "sess-delta-summary-missing").one()
         session.last_message = summary_text
         session.last_role = "assistant"
         session.last_activity_at = datetime.utcnow()
         session.updated_at = datetime.utcnow()
+        db.flush()
+        repaired = reconcile_missing_summary_timeline_rows(db, space_id=session.space_id)
+        assert repaired == 1
         db.commit()
 
-    response = client.get(
-        "/api/sync/session/sess-delta-summary-missing",
-        params={"after_seq": 20, "limit": 5},
-        headers=headers,
-    )
-    assert response.status_code == 200, response.text
-    payload = response.json()
+    dml_statements: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml_statements.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        page1 = client.get(
+            "/api/sync/session/sess-delta-summary-missing",
+            params={"after_seq": 20, "limit": 5},
+            headers=headers,
+        )
+        assert page1.status_code == 200, page1.text
+        p1 = page1.json()
+        assert [item["seq"] for item in p1["items"]] == [21, 22, 23, 24, 25]
+        assert p1["has_more"] is True
+        assert p1["next_after_seq"] == 25
+
+        page2 = client.get(
+            "/api/sync/session/sess-delta-summary-missing",
+            params={"after_seq": p1["next_after_seq"], "limit": 5},
+            headers=headers,
+        )
+        assert page2.status_code == 200, page2.text
+        p2 = page2.json()
+        assert [item["seq"] for item in p2["items"]] == [26, 27, 28, 29, 30]
+        assert p2["has_more"] is True
+        assert p2["next_after_seq"] == 30
+
+        page3 = client.get(
+            "/api/sync/session/sess-delta-summary-missing",
+            params={"after_seq": p2["next_after_seq"], "limit": 5},
+            headers=headers,
+        )
+        assert page3.status_code == 200, page3.text
+        payload = page3.json()
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+
+    assert dml_statements == []
     assert any(item["text"] == summary_text and item["role"] == "assistant" for item in payload["items"])
+    assert payload["has_more"] is False
     assert payload["next_after_seq"] > 30
 
     with client.app.state.SessionLocal() as db:
@@ -1254,6 +1296,9 @@ def test_session_sync_cursor_materializes_missing_summary_row(client: TestClient
     assert cursor
 
     summary_text = "current answer only present on selected session summary"
+    from sqlalchemy import event as sa_event
+    from app.services import reconcile_missing_summary_timeline_rows
+
     with client.app.state.SessionLocal() as db:
         session = db.query(AgentSession).filter(AgentSession.session_id == "sess-cursor-summary-missing").one()
         session.status = "needs_reply"
@@ -1261,13 +1306,27 @@ def test_session_sync_cursor_materializes_missing_summary_row(client: TestClient
         session.last_role = "assistant"
         session.last_activity_at = datetime.utcnow()
         session.updated_at = datetime.utcnow()
+        db.flush()
+        assert reconcile_missing_summary_timeline_rows(db, space_id=session.space_id) == 1
         db.commit()
 
-    response = client.get(
-        "/api/sync/session/sess-cursor-summary-missing",
-        params={"cursor": cursor},
-        headers=headers,
-    )
+    dml_statements: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml_statements.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        response = client.get(
+            "/api/sync/session/sess-cursor-summary-missing",
+            params={"cursor": cursor},
+            headers=headers,
+        )
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml_statements == []
     assert response.status_code == 200, response.text
     payload = response.json()
     assert any(item["text"] == summary_text and item["role"] == "assistant" for item in payload["items"])

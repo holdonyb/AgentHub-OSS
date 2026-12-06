@@ -717,8 +717,32 @@ def test_opening_existing_codex_plan_timeline_lazily_creates_only_that_session_p
 
     assert client.get("/api/permissions?status=pending", headers=headers).json()["items"] == []
 
-    opened = client.get("/api/sessions/existing-plan-without-permission/timeline", headers=headers)
-    assert opened.status_code == 200, opened.text
+    from sqlalchemy import event as sa_event
+    from app.services import reconcile_missing_codex_plan_exit_permissions
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        opened = client.get("/api/sessions/existing-plan-without-permission/timeline", headers=headers)
+        assert opened.status_code == 200, opened.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    with client.app.state.SessionLocal() as db:
+        reconcile_missing_codex_plan_exit_permissions(
+            db,
+            space_id=space_id,
+            session_id="existing-plan-without-permission",
+            source_type="timeline_open",
+        )
+        db.commit()
 
     session_out = client.get("/api/sessions/existing-plan-without-permission", headers=headers).json()["session"]
     assert session_out["status"] == "needs_reply"

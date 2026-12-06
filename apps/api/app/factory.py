@@ -18,6 +18,7 @@ from app.core.file_transfer_cleanup import FileTransferCleanupWorker
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.push_dispatcher import PushDispatchWorker
 from app.core.security import generate_token
+from app.core.token_usage import TokenUsageRecorder
 from app.core.work_dispatch import work_dispatch_loop
 from app.external.router import router as external_router
 from app.privacy_deletion import router as privacy_deletion_router
@@ -79,12 +80,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine = create_db_engine(settings.database_url)
     SessionLocal = create_session_local(engine)
     init_database(engine)
-    push_dispatcher = PushDispatchWorker(SessionLocal, settings) if settings.expo_push_enabled else None
+    db_url = settings.database_url
+    use_separate_bg_engine = (
+        db_url.startswith("sqlite")
+        and ":memory:" not in db_url
+        and "mode=memory" not in db_url
+    )
+    bg_engine = create_db_engine(db_url) if use_separate_bg_engine else None
+    BgSessionLocal = create_session_local(bg_engine) if bg_engine is not None else SessionLocal
+    push_dispatcher = PushDispatchWorker(BgSessionLocal, settings) if settings.expo_push_enabled else None
     file_transfer_cleanup = FileTransferCleanupWorker(
-        SessionLocal,
-        interval_seconds=settings.file_transfer_cleanup_interval_seconds,
+        BgSessionLocal,
+        interval_seconds=min(float(settings.file_transfer_cleanup_interval_seconds), 30.0),
         storage_dir=settings.file_transfer_dir,
         legacy_body_ttl_seconds=settings.legacy_file_job_body_ttl_seconds,
+    )
+    token_usage_recorder = TokenUsageRecorder(
+        BgSessionLocal,
+        engine=engine,
     )
     remote_assist_hub = remote_assist.RemoteAssistHub()
     mcp_transport = None
@@ -99,6 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dispatch_task = asyncio.create_task(work_dispatch_loop(app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
         if push_dispatcher is not None:
             push_dispatcher.start()
+        token_usage_recorder.start()
         file_transfer_cleanup.start()
         try:
             async with AsyncExitStack() as stack:
@@ -112,9 +126,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if dispatch_task is not None:
                 await dispatch_task
             file_transfer_cleanup.stop()
+            token_usage_recorder.stop(flush=True)
             remote_assist_hub.shutdown()
             if push_dispatcher is not None:
                 push_dispatcher.stop()
+            if bg_engine is not None:
+                bg_engine.dispose()
 
     is_production = settings.environment.strip().lower() == "production"
     app = FastAPI(
@@ -132,6 +149,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.SessionLocal = SessionLocal
     app.state.push_dispatcher = push_dispatcher
     app.state.file_transfer_cleanup = file_transfer_cleanup
+    app.state.token_usage_recorder = token_usage_recorder
     app.state.remote_assist_hub = remote_assist_hub
     if settings.external_mcp_enabled:
         from app.external.transport import build_mcp_transport
@@ -300,6 +318,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Cache only the already-bounded bytes so validation can read it once.
             request._body = b"".join(chunks)
         response = await call_next(request)
+        staged_pat = getattr(request.state, "_authorized_pat_usage", None)
+        if staged_pat is not None and response.status_code < 400:
+            from app.core.token_usage import record_request_token_usage
+
+            pat_id, seen_at = staged_pat
+            record_request_token_usage(request, pat_id, seen_at)
         if path.startswith((
             "/api/auth/",
             "/api/tokens",

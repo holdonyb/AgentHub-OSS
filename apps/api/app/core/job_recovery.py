@@ -410,3 +410,51 @@ def recover_stale_running_jobs_for_space(db: Session, space_id: str | None) -> i
     else:
         query = query.filter(Job.worker_id.is_(None))
     return recovered + _recover_job_rows(db, query.all(), worker_id_for_event="unassigned")
+
+
+def recover_disconnected_workers_all_spaces(db: Session) -> int:
+    settings = get_settings()
+    now = utcnow()
+    cutoff = now - timedelta(seconds=settings.heartbeat_offline_seconds)
+    stale_workers = (
+        db.query(Worker)
+        .filter(Worker.status != "offline")
+        .filter(Worker.last_heartbeat_at.is_not(None))
+        .filter(Worker.last_heartbeat_at < cutoff)
+        .all()
+    )
+    changed = 0
+    for worker in stale_workers:
+        worker.status = "offline"
+        worker.updated_at = now
+        changed += 1
+        changed += _recover_disconnected_worker_jobs(db, worker, now)
+        write_event(
+            db,
+            space_id=worker.space_id,
+            actor_type="system",
+            actor_id="worker-heartbeat-recovery",
+            source_type="worker",
+            source_id=worker.worker_id,
+            event_type="worker.offline_heartbeat_expired",
+            level="warning",
+            payload={
+                "worker_id": worker.worker_id,
+                "reason": "heartbeat_expired",
+                "heartbeat_offline_seconds": settings.heartbeat_offline_seconds,
+            },
+        )
+    return changed
+
+
+def recover_stale_running_jobs_all_spaces(db: Session) -> int:
+    recovered = recover_disconnected_workers_all_spaces(db)
+    if recovered:
+        db.flush()
+    running_jobs = (
+        db.query(Job)
+        .filter(Job.status == "running")
+        .filter(Job.claimed_at.is_not(None))
+        .all()
+    )
+    return recovered + _recover_job_rows(db, running_jobs, worker_id_for_event="unassigned")

@@ -1,4 +1,6 @@
+import { AgentHubApiError } from '@agenthub/client-core';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, type AppStateStatus } from 'react-native';
 import type { MobileApi } from '../api/mobileApi';
 import {
   consumeLastNotificationResponse,
@@ -46,61 +48,123 @@ export function useNativeNotificationGuard(
   const pushRegistrationNextAttemptAt = useRef(0);
   const handledResponses = useRef(new Set<string>());
 
-  const refresh = useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setSyncing(true);
-    try {
-      const permissionGranted = await nativeNotificationsEnabled();
-      setEnabled(permissionGranted);
-      const now = Date.now();
-      if (permissionGranted && now >= pushRegistrationNextAttemptAt.current) {
-        pushRegistrationNextAttemptAt.current = now + PUSH_REGISTRATION_RETRY_MS;
-        try {
-          const registered = await registerCurrentPushDevice(api, csrfToken);
-          if (registered) {
-            pushRegistrationNextAttemptAt.current = now + PUSH_REGISTRATION_REFRESH_MS;
-          }
-        } catch (error) {
-          onError?.(error);
-        }
-      }
-      if (permissionGranted) await retryStagedNotifications();
-      const ledger = await syncNotificationLedger(
-        api,
-        csrfToken,
-        deliverClaimedNotification,
-        permissionGranted,
-        {
-          stage: stageNotification,
-          confirm: confirmStagedNotification,
-          discard: discardStagedNotification,
-        },
-      );
-      if (ledger.available) {
-        setPendingCount(ledger.pendingCount);
+  const reportGuardError = useCallback(
+    (error: unknown, silentTransientErrors: boolean) => {
+      if (!silentTransientErrors) {
+        onError?.(error);
         return;
       }
-      const [permissionPayload, jobPayload] = await Promise.all([
-        api.listPermissions(undefined, 'pending'),
-        api.listJobs(),
-      ]);
-      const legacySignals = notificationSignals(permissionPayload.items, jobPayload.items);
-      setPendingCount(legacySignals.length);
-      await deliverNewNotifications(legacySignals);
-    } catch (error) {
-      onError?.(error);
-    } finally {
-      inFlight.current = false;
-      setSyncing(false);
-    }
-  }, [api, csrfToken, onError]);
+      if (error instanceof AgentHubApiError && (error.status === 401 || error.status === 403)) {
+        onError?.(error);
+      }
+    },
+    [onError],
+  );
+
+  const runRefresh = useCallback(
+    async (options: { silentTransientErrors?: boolean } = {}) => {
+      if (inFlight.current) return;
+      const silentTransientErrors = Boolean(options.silentTransientErrors);
+      inFlight.current = true;
+      setSyncing(true);
+      try {
+        const permissionGranted = await nativeNotificationsEnabled();
+        setEnabled(permissionGranted);
+        const now = Date.now();
+        if (permissionGranted && now >= pushRegistrationNextAttemptAt.current) {
+          pushRegistrationNextAttemptAt.current = now + PUSH_REGISTRATION_RETRY_MS;
+          try {
+            const registered = await registerCurrentPushDevice(api, csrfToken);
+            if (registered) {
+              pushRegistrationNextAttemptAt.current = now + PUSH_REGISTRATION_REFRESH_MS;
+            }
+          } catch (error) {
+            reportGuardError(error, silentTransientErrors);
+          }
+        }
+        if (permissionGranted) await retryStagedNotifications();
+        const ledger = await syncNotificationLedger(
+          api,
+          csrfToken,
+          deliverClaimedNotification,
+          permissionGranted,
+          {
+            stage: stageNotification,
+            confirm: confirmStagedNotification,
+            discard: discardStagedNotification,
+          },
+        );
+        if (ledger.available) {
+          setPendingCount(ledger.pendingCount);
+          return;
+        }
+        const [permissionPayload, jobPayload] = await Promise.all([
+          api.listPermissions(undefined, 'pending'),
+          api.listJobs(),
+        ]);
+        const legacySignals = notificationSignals(permissionPayload.items, jobPayload.items);
+        setPendingCount(legacySignals.length);
+        await deliverNewNotifications(legacySignals);
+      } catch (error) {
+        reportGuardError(error, silentTransientErrors);
+      } finally {
+        inFlight.current = false;
+        setSyncing(false);
+      }
+    },
+    [api, csrfToken, reportGuardError],
+  );
+
+  const refresh = useCallback(async () => {
+    await runRefresh({ silentTransientErrors: false });
+  }, [runRefresh]);
 
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), 30_000);
-    return () => clearInterval(timer);
-  }, [refresh]);
+    const isForegroundState = (state: AppStateStatus | string | null | undefined) =>
+      state !== 'background' && state !== 'inactive';
+
+    let currentAppState: AppStateStatus | string | null | undefined = AppState.currentState;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (pollTimer !== null) return;
+      pollTimer = setInterval(() => {
+        if (!isForegroundState(currentAppState)) return;
+        void runRefresh();
+      }, 30_000);
+    };
+
+    if (isForegroundState(currentAppState)) {
+      void runRefresh();
+      startPolling();
+    }
+
+    const subscription = AppState.addEventListener?.('change', (nextState) => {
+      const wasForeground = isForegroundState(currentAppState);
+      const nextIsForeground = isForegroundState(nextState);
+      currentAppState = nextState;
+      if (!nextIsForeground) {
+        stopPolling();
+        return;
+      }
+      if (!wasForeground && nextState === 'active') {
+        void runRefresh({ silentTransientErrors: true });
+      }
+      startPolling();
+    });
+
+    return () => {
+      stopPolling();
+      subscription?.remove?.();
+    };
+  }, [runRefresh]);
 
   const handleNotificationResponse = useCallback(({ notificationId, sessionId, permissionId, taskId, legacy }: {
     notificationId: string;

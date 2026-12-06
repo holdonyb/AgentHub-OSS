@@ -22,14 +22,13 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import case, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import load_only, object_session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.config import get_settings
-from app.core.job_recovery import recover_stale_running_jobs_for_space
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import mark_session_attention_seen, set_session_status
 from app.models import (
@@ -71,6 +70,10 @@ from app.services import (
     EMPTY_ACTIVITY_SUMMARIES,
     NON_BACKEND_CAPABILITY_KEYS,
     SESSION_STATES,
+    ensure_codex_plan_exit_permission_from_timeline,
+    ensure_missing_codex_plan_exit_permission_from_session_timeline,
+    ensure_session_summary_timeline_row,
+    expire_pending_permissions_superseded_by_timeline,
     expire_superseded_pending_permissions,
     job_out,
     reachable_agent_backends,
@@ -937,6 +940,7 @@ def upsert_session(
     *,
     space_id: str | None,
     sanitize_subagent_privileges: bool = False,
+    defer_summary_materialization: bool = False,
 ) -> AgentSession:
     from app.privacy_deletion import guard_session_content
     guard_session_content(db, space_id, payload.session_id, lock=True)
@@ -1042,10 +1046,35 @@ def upsert_session(
                 merged_metadata["subagent_bubble_approval"] = prev_approval
     session.metadata_json = dumps_json(merged_metadata)
     if isinstance(timeline_items, list) and timeline_items:
-        upsert_timeline_items(db, session.session_id, timeline_items, replace=True, space_id=session.space_id)
+        saved_items = upsert_timeline_items(db, session.session_id, timeline_items, replace=True, space_id=session.space_id)
         sync_session_from_timeline(db, session)
+        expire_pending_permissions_superseded_by_timeline(db, session, saved_items)
+        ensure_codex_plan_exit_permission_from_timeline(db, session, saved_items)
+        if (session.backend or "").strip().lower() == "codex" and session.archived_at is None:
+            ensure_missing_codex_plan_exit_permission_from_session_timeline(
+                db,
+                session,
+                source_type="timeline",
+            )
     elif is_new_session or previous_visibility != _session_visibility_fingerprint(session):
         session.updated_at = utcnow()
+    is_aoap_connector_turn = (
+        isinstance(payload.metadata, dict)
+        and payload.metadata.get("source") == "aoap.connector.v1"
+    )
+    if not defer_summary_materialization and not is_aoap_connector_turn:
+        ensure_session_summary_timeline_row(db, session)
+        if (
+            (session.backend or "").strip().lower() == "codex"
+            and session.archived_at is None
+            and (session.last_role or "").strip() != "user"
+            and re.search(r"</?\s*proposed_plan\b", strip_ansi(session.last_message or ""), flags=re.IGNORECASE)
+        ):
+            ensure_missing_codex_plan_exit_permission_from_session_timeline(
+                db,
+                session,
+                source_type="session_upsert",
+            )
     return session
 
 
@@ -1116,7 +1145,17 @@ def create_session(
                         "code": "SECRET_ADMIN_REQUIRED",
                     },
                 )
-    session = upsert_session(db, payload, space_id=actor.space_id)
+    defer_initial_stub_summary = (
+        existing is None
+        and not (payload.last_role or "").strip()
+        and not (payload.metadata or {}).get("timeline")
+    )
+    session = upsert_session(
+        db,
+        payload,
+        space_id=actor.space_id,
+        defer_summary_materialization=defer_initial_stub_summary,
+    )
     write_event(
         db,
         space_id=actor.space_id,
@@ -1128,6 +1167,30 @@ def create_session(
     )
     db.commit()
     return {"session": session_out(session)}
+
+
+def _encode_sessions_page_cursor(value: datetime | None, session_id: str) -> str:
+    ts = value or datetime.fromtimestamp(0, tz=timezone.utc).replace(tzinfo=None)
+    aware = ts.astimezone(timezone.utc) if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+    return f"{aware.isoformat()}|{session_id}"
+
+
+def _decode_sessions_page_cursor(cursor: str) -> tuple[datetime, str]:
+    raw_ts, sep, raw_sid = cursor.partition("|")
+    if not sep or not raw_sid.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"message": "Invalid session pagination cursor", "code": "SESSION_CURSOR_INVALID"},
+        )
+    try:
+        parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": "Invalid session pagination cursor", "code": "SESSION_CURSOR_INVALID"},
+        ) from exc
+    naive_utc = parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
+    return naive_utc, raw_sid.strip()
 
 
 @router.get("/api/sessions")
@@ -1142,9 +1205,9 @@ def list_sessions(
     archived: bool = False,
     include_subagents: bool = Query(default=False),
     parent_session_id: str | None = Query(default=None),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    cursor: str | None = Query(default=None),
 ):
-    if recover_stale_running_jobs_for_space(db, actor.space_id):
-        db.commit()
     query = db.query(AgentSession).options(load_only(*SESSION_LIST_LOAD_ONLY)).filter(AgentSession.space_id == actor.space_id)
     query = filter_sessions_query(db, actor, query)
     query = query.filter(AgentSession.archived_at.is_not(None) if archived else AgentSession.archived_at.is_(None))
@@ -1160,12 +1223,45 @@ def list_sessions(
         query = query.filter(AgentSession.worker_id == worker)
     if status:
         query = query.filter(AgentSession.status == status)
-    sessions = query.order_by(*_session_ordering()).all()
+
+    if limit is None:
+        sessions = query.order_by(*_session_ordering()).all()
+        if search.strip():
+            needle = search.strip().lower()
+            sessions = [
+                session
+                for session in sessions
+                if needle
+                in " ".join(
+                    [
+                        session.custom_title or "",
+                        session.display_title,
+                        session.heuristic_title,
+                        session.activity_summary,
+                        session.project_name,
+                        session.backend,
+                        session.last_message,
+                    ]
+                ).lower()
+            ]
+        return {"items": [session_summary_out(session) for session in sessions]}
+
+    page_limit = limit if limit is not None else 200
+    sort_ts = func.coalesce(AgentSession.last_activity_at, AgentSession.updated_at)
+    if cursor:
+        cursor_ts, cursor_sid = _decode_sessions_page_cursor(cursor)
+        query = query.filter(
+            or_(
+                sort_ts < cursor_ts,
+                and_(sort_ts == cursor_ts, AgentSession.session_id < cursor_sid),
+            )
+        )
+    ordered = query.order_by(sort_ts.desc(), AgentSession.session_id.desc())
     if search.strip():
         needle = search.strip().lower()
-        sessions = [
+        matched = [
             session
-            for session in sessions
+            for session in ordered.all()
             if needle
             in " ".join(
                 [
@@ -1179,7 +1275,25 @@ def list_sessions(
                 ]
             ).lower()
         ]
-    return {"items": [session_summary_out(session) for session in sessions]}
+        raw_page = matched[: page_limit + 1]
+    else:
+        raw_page = ordered.limit(page_limit + 1).all()
+
+    has_more = len(raw_page) > page_limit
+    page_rows = raw_page[:page_limit]
+    next_cursor = (
+        _encode_sessions_page_cursor(
+            page_rows[-1].last_activity_at or page_rows[-1].updated_at,
+            page_rows[-1].session_id,
+        )
+        if has_more and page_rows
+        else None
+    )
+    return {
+        "items": [session_summary_out(session) for session in page_rows],
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }
 
 
 def _require_session(db: DbSession, space_id: str | None, session_id: str) -> AgentSession:
@@ -1386,7 +1500,12 @@ def start_session(
                 controls=controls,
                 metadata={"source": "aoap.connector.v1", "connector_id": connector.get("connector_id")},
             )
-            session = upsert_session(db, session_in, space_id=actor.space_id)
+            session = upsert_session(
+                db,
+                session_in,
+                space_id=actor.space_id,
+                defer_summary_materialization=True,
+            )
             upsert_timeline_items(
                 db,
                 session.session_id,
@@ -1652,11 +1771,6 @@ def get_runtime_projection(
                 "code": "RUNTIME_PROJECTION_UNAVAILABLE",
             },
         )
-    RuntimeFabricService(db).expire_due(
-        space_id=actor.space_id,
-        conversation_id=conversation.conversation_id,
-        limit=1,
-    )
     projection = (
         db.query(RuntimeProjectionRecord)
         .filter(
@@ -1673,6 +1787,31 @@ def get_runtime_projection(
                 "code": "RUNTIME_PROJECTION_UNAVAILABLE",
             },
         )
+    projection_view: Any = projection
+    now = utcnow()
+    if projection.next_expiry_at is not None and projection.next_expiry_at <= now:
+        from types import SimpleNamespace
+        from app.core.runtime_fabric import expire_projection
+        from app.models import RuntimeWriterLease
+
+        svc = RuntimeFabricService(db)
+        lease = db.scalar(
+            select(RuntimeWriterLease).where(
+                RuntimeWriterLease.space_id == projection.space_id,
+                RuntimeWriterLease.runtime_id == projection.runtime_id,
+                RuntimeWriterLease.revoked_at.is_(None),
+            )
+        )
+        writer_epoch = lease.owner_producer_epoch if lease is not None else "server"
+        domain_projection = svc._load_domain_projection(projection, writer_epoch)
+        reduction = expire_projection(domain_projection, now=now)
+        if reduction.decision == "expired":
+            base_fields = {
+                col: getattr(projection, col)
+                for col in RuntimeProjectionRecord.__table__.columns.keys()
+            }
+            base_fields.update(svc._projection_values(reduction.projection, now))
+            projection_view = SimpleNamespace(**base_fields)
     capabilities = (
         db.query(RuntimeCapability)
         .filter(
@@ -1691,10 +1830,10 @@ def get_runtime_projection(
             "runtime_id": projection.runtime_id,
             "compat_session_id": conversation.compat_session_id,
             "provider": conversation.provider,
-            "generation": projection.generation,
-            "revision": projection.revision,
+            "generation": projection_view.generation,
+            "revision": projection_view.revision,
             **{
-                field: _runtime_projection_field(projection, field)
+                field: _runtime_projection_field(projection_view, field)
                 for field in (
                     "control",
                     "execution",

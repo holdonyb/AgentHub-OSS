@@ -30,6 +30,20 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 workers fall back 
 
 CORE_PROVIDER_KEYS = ("codex", "claude", "kimi", "opencode")
 VALID_AUTH_STATUSES = frozenset({"ready", "auth_required", "handoff_required", "unknown"})
+PROVIDER_STATIC_PROBE_TTL_SECONDS = 1800.0
+PROVIDER_AUTH_DIAGNOSTIC_TTL_SECONDS = 600.0
+
+
+def _stat_signature(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+    except OSError:
+        return (False, 0, 0)
+    return (
+        True,
+        int(st.st_size),
+        int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+    )
 
 
 def _preferred_claude_interactive_bridge() -> str:
@@ -68,7 +82,109 @@ class AgentProvider:
     display_name: str = ""
     _diagnostic_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _diagnostic_cache_at: float = field(default=0.0, init=False, repr=False)
-    _diagnostic_cache_ttl_seconds: float = field(default=30.0, init=False, repr=False)
+    _diagnostic_cache_ttl_seconds: float = field(
+        default=PROVIDER_AUTH_DIAGNOSTIC_TTL_SECONDS, init=False, repr=False
+    )
+    _diagnostic_auth_sig: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
+    _static_probe_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _static_probe_cache_at: float = field(default=0.0, init=False, repr=False)
+    _static_probe_ttl_seconds: float = field(
+        default=PROVIDER_STATIC_PROBE_TTL_SECONDS, init=False, repr=False
+    )
+    _static_probe_sig: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
+
+    def invalidate_diagnostic_cache(self, *, include_static: bool = True) -> None:
+        self._diagnostic_cache = None
+        self._diagnostic_cache_at = 0.0
+        self._diagnostic_auth_sig = None
+        if include_static:
+            self._static_probe_cache = None
+            self._static_probe_cache_at = 0.0
+            self._static_probe_sig = None
+
+    def _static_env_signature(self) -> tuple[str, ...]:
+        if self.backend == "codex":
+            return (str(os.getenv("AGENTHUB_CODEX_NATIVE_GOAL_COMMAND") or "").strip().lower(),)
+        if self.backend == "claude":
+            return (str(os.getenv("AGENTHUB_CLAUDE_INTERACTIVE_BRIDGE") or "").strip().lower(),)
+        return ()
+
+    def _auth_config_signature(self) -> tuple[Any, ...]:
+        home = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home()))
+        if self.backend == "codex":
+            codex_home = Path(os.getenv("CODEX_HOME") or (home / ".codex"))
+            return (
+                _stat_signature(codex_home / "auth.json"),
+                _stat_signature(codex_home / "config.toml"),
+                _stat_signature(codex_home / "models_cache.json"),
+                bool(str(os.getenv("OPENAI_API_KEY") or "").strip()),
+            )
+        if self.backend == "claude":
+            claude_home = Path(os.getenv("CLAUDE_CODE_HOME") or (home / ".claude"))
+            return (
+                _stat_signature(claude_home / ".credentials.json"),
+                _stat_signature(claude_home / "settings.json"),
+                _stat_signature(home / ".claude.json"),
+                bool(str(os.getenv("ANTHROPIC_API_KEY") or "").strip()),
+            )
+        if self.backend == "kimi":
+            kimi_home = Path(os.getenv("KIMI_HOME") or (home / ".kimi"))
+            cred_dir = kimi_home / "credentials"
+            cred_sigs: list[tuple[str, tuple[bool, int, int]]] = []
+            if cred_dir.is_dir():
+                try:
+                    for p in sorted(cred_dir.glob("*.json"), key=lambda item: item.name.lower()):
+                        cred_sigs.append((p.name, _stat_signature(p)))
+                except OSError:
+                    pass
+            return (_stat_signature(kimi_home / "config.toml"), tuple(cred_sigs))
+        if self.backend == "opencode":
+            xdg_data = Path(os.getenv("XDG_DATA_HOME") or (home / ".local" / "share"))
+            xdg_config = Path(os.getenv("XDG_CONFIG_HOME") or (home / ".config"))
+            return (
+                _stat_signature(xdg_data / "opencode" / "auth.json"),
+                _stat_signature(home / ".local" / "share" / "opencode" / "auth.json"),
+                _stat_signature(xdg_config / "opencode" / "opencode.json"),
+            )
+        if self.backend == "agy":
+            agy_dir = home / ".gemini" / "antigravity-cli"
+            return (
+                _stat_signature(agy_dir / "auth.json"),
+                _stat_signature(home / ".gemini" / "antigravity" / "auth.json"),
+                (agy_dir / "conversation_summaries.db").exists(),
+                (home / ".gemini" / "antigravity").exists(),
+            )
+        if self.backend == "dsh":
+            dsh_dir = Path(os.getenv("DSH_HOME") or (home / ".dsh"))
+            return (
+                _stat_signature(dsh_dir / ".credentials.yaml"),
+                bool(str(os.getenv("DEEPSEEK_API_KEY") or "").strip()),
+            )
+        if self.backend == "grok":
+            grok_home = Path(os.getenv("GROK_HOME") or (home / ".grok"))
+            return (
+                _stat_signature(grok_home / "auth.json"),
+                _stat_signature(grok_home / "models_cache.json"),
+                bool(str(os.getenv("XAI_API_KEY") or "").strip()),
+            )
+        if self.backend == "gemini":
+            gem_home = Path(os.getenv("GEMINI_CLI_HOME") or (home / ".gemini"))
+            return (
+                _stat_signature(gem_home / "oauth_creds.json"),
+                _stat_signature(gem_home / "google_accounts.json"),
+                bool(str(os.getenv("GEMINI_API_KEY") or "").strip()),
+                bool(str(os.getenv("GOOGLE_API_KEY") or "").strip()),
+            )
+        if self.backend == "qwen":
+            qwen_home = Path(os.getenv("QWEN_HOME") or (home / ".qwen"))
+            return (
+                _stat_signature(qwen_home / "oauth_creds.json"),
+                bool(str(os.getenv("DASHSCOPE_API_KEY") or "").strip()),
+                bool(str(os.getenv("OPENAI_API_KEY") or "").strip()),
+            )
+        if self.backend == "pi":
+            return (_stat_signature(home / ".pi" / "agent" / "auth.json"),)
+        return ()
 
     def _resolve_command_prefix(self, binary_name: str | None = None) -> list[str] | None:
         target = binary_name or self.executable
@@ -82,44 +198,87 @@ class AgentProvider:
 
     def get_diagnostic(self) -> dict[str, Any]:
         now = time.monotonic()
-        if self._diagnostic_cache and (now - self._diagnostic_cache_at) < self._diagnostic_cache_ttl_seconds:
+        if self._diagnostic_cache is None and self._diagnostic_cache_at == 0.0:
+            self._static_probe_cache = None
+            self._static_probe_cache_at = 0.0
+            self._static_probe_sig = None
+
+        auth_sig = self._auth_config_signature()
+        static_env_sig = self._static_env_signature()
+        if (
+            self._diagnostic_cache is not None
+            and (now - self._diagnostic_cache_at) < self._diagnostic_cache_ttl_seconds
+            and self._diagnostic_auth_sig == auth_sig
+            and self._static_probe_sig is not None
+            and self._static_probe_sig[1] == static_env_sig
+        ):
             return dict(self._diagnostic_cache)
-        prefix = self._resolve_command_prefix()
-        if prefix is None:
-            return {"available": False, "error": f"{self.executable} not found"}
-        path = prefix[-1]
-        run_args = [self.executable, "--version"] if len(prefix) == 1 else [*prefix, "--version"]
+
+        prefix: list[str] | None = None
+        path = ""
         version = ""
-        try:
-            completed = subprocess.run(
-                run_args,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                timeout=5,
-                check=False,
-                executable=prefix[0],
-                env=build_sanitized_child_env(),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            version = (completed.stdout or completed.stderr or "").strip()[:240]
-        except Exception as exc:  # noqa: BLE001 - diagnostics must not break worker heartbeats
-            version = f"version probe failed: {exc}"
+        feature_overrides: dict[str, Any] = {}
+        can_reuse_static = (
+            self._static_probe_cache is not None
+            and (now - self._static_probe_cache_at) < self._static_probe_ttl_seconds
+            and self._static_probe_sig is not None
+            and self._static_probe_sig[1] == static_env_sig
+        )
+        if can_reuse_static and self._static_probe_cache is not None:
+            cached_prefix = self._static_probe_cache.get("prefix")
+            if isinstance(cached_prefix, list) and cached_prefix:
+                prefix = list(cached_prefix)
+                path = str(self._static_probe_cache.get("path") or prefix[-1])
+                version = str(self._static_probe_cache.get("version") or "")
+                feature_overrides = dict(self._static_probe_cache.get("feature_overrides") or {})
+
+        if prefix is None:
+            prefix = self._resolve_command_prefix()
+            if prefix is None:
+                return {"available": False, "error": f"{self.executable} not found"}
+            path = prefix[-1]
+            run_args = [self.executable, "--version"] if len(prefix) == 1 else [*prefix, "--version"]
+            version = ""
+            try:
+                completed = subprocess.run(
+                    run_args,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                    executable=prefix[0],
+                    env=build_sanitized_child_env(),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                version = (completed.stdout or completed.stderr or "").strip()[:240]
+            except Exception as exc:  # noqa: BLE001 - diagnostics must not break worker heartbeats
+                version = f"version probe failed: {exc}"
+            feature_overrides = self._probe_feature_overrides()
+            self._static_probe_cache = {
+                "prefix": list(prefix),
+                "path": path,
+                "version": version,
+                "feature_overrides": dict(feature_overrides),
+            }
+            self._static_probe_cache_at = now
+            self._static_probe_sig = (tuple(prefix), static_env_sig)
+
         auth_status = _normalize_auth_status(self.auth_status())
-        feature_overrides = self._probe_feature_overrides()
         diagnostics: dict[str, Any] = {
             "available": True,
             "path": path,
             "version": version,
             "auth_status": auth_status,
-            "feature_overrides": feature_overrides,
+            "feature_overrides": dict(feature_overrides),
             "models": self._probe_models(),
         }
         if self.display_name:
             diagnostics["display_name"] = self.display_name
         self._diagnostic_cache = dict(diagnostics)
         self._diagnostic_cache_at = now
+        self._diagnostic_auth_sig = self._auth_config_signature()
         return diagnostics
 
     def auth_status(self) -> str:
@@ -191,10 +350,10 @@ class AgentProvider:
         if completed is None:
             return None
         text = f"{completed.stdout}\n{completed.stderr}".lower()
-        if "logged in" in text:
-            return "ready"
         if "not logged in" in text or "logged out" in text:
             return "auth_required"
+        if "logged in" in text:
+            return "ready"
         return None
 
     def _probe_opencode_auth_status(self) -> str | None:
@@ -645,6 +804,35 @@ def discover_registered_backend_capabilities(*, windows: bool | None = None) -> 
         capabilities[plugin_id] = plugin.is_available()
 
     return capabilities
+
+
+def invalidate_provider_diagnostics_cache(
+    backend: str | None = None,
+    *,
+    include_static: bool = True,
+) -> None:
+    """Explicitly invalidate cached CLI diagnostics (e.g. after `provider_login`/`provider_logout`)."""
+    from agenthub_worker.adapters import registry as _registry_mod
+
+    if backend is None:
+        for provider in PROVIDERS.values():
+            provider.invalidate_diagnostic_cache(include_static=include_static)
+        _registry_mod._AGY_MODELS_CACHE.clear()
+        return
+
+    normalized = str(backend).strip().lower()
+    targets = {normalized}
+    if ":" in normalized:
+        targets.add(normalized.split(":", 1)[0])
+    gateway = discover_gateway_profiles().get(normalized)
+    if gateway is not None:
+        targets.add(gateway.base_backend)
+    for target in targets:
+        prov = PROVIDERS.get(target)
+        if prov is not None:
+            prov.invalidate_diagnostic_cache(include_static=include_static)
+        if target == "agy":
+            _registry_mod._AGY_MODELS_CACHE.clear()
 
 
 def provider_snapshots_from_capabilities(capabilities: dict[str, bool]) -> list[dict[str, Any]]:

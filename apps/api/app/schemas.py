@@ -1264,6 +1264,7 @@ class SyncStatusOut(BaseModel):
 class InboxSyncOut(BaseModel):
     archived: bool
     cursor: str
+    has_more: bool = False
     items: list[SessionOut]
     removed_session_ids: list[str] = Field(default_factory=list)
     # Complete current read scope, independent of the delta cursor or archive tab.

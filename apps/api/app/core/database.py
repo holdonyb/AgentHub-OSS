@@ -44,12 +44,54 @@ def create_session_local(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False, future=True)
 
 
-def isolated_schema_metadata() -> MetaData:
+def _sqlite_conn_notification_has_autoindex(conn: Connection) -> bool:
+    rows = conn.execute(text("PRAGMA index_list('notification_records')")).all()
+    for row in rows:
+        idx_name = str(row[1])
+        is_unique = bool(row[2])
+        origin = str(row[3]) if len(row) > 3 else ""
+        is_partial = bool(row[4]) if len(row) > 4 else False
+        if not is_unique or is_partial or origin != "u":
+            continue
+        info_rows = conn.execute(text(f"PRAGMA index_info('{idx_name}')")).all()
+        cols = tuple(str(r[2]) for r in sorted(info_rows, key=lambda item: int(item[0])))
+        if cols == ("space_id", "recipient_user_id", "transition_key"):
+            return True
+    return False
+
+
+def _sqlite_notification_has_autoindex(engine: Engine) -> bool:
+    if engine.dialect.name != "sqlite":
+        return False
+    try:
+        inspector = inspect(engine)
+    except NoInspectionAvailable:
+        return False
+    if not inspector.has_table("notification_records"):
+        return False
+    with engine.connect() as conn:
+        return _sqlite_conn_notification_has_autoindex(conn)
+
+
+def isolated_schema_metadata(engine: Engine | None = None) -> MetaData:
     # PostgreSQL ALTER-based FK DDL sets Constraint._create_rule. Never let one
     # engine's DDL mutate the shared ORM definition used by other engines.
     metadata = MetaData()
     for table in Base.metadata.tables.values():
         table.to_metadata(metadata)
+    if (
+        engine is not None
+        and "notification_records" in metadata.tables
+        and _sqlite_notification_has_autoindex(engine)
+    ):
+        notif_table = metadata.tables["notification_records"]
+        notif_table.indexes.difference_update(
+            {
+                idx
+                for idx in list(notif_table.indexes)
+                if idx.name == "uq_notification_recipient_transition"
+            }
+        )
     return metadata
 
 
@@ -57,7 +99,7 @@ def init_database(engine: Engine) -> None:
     from app import models  # noqa: F401
 
     _ensure_compatible_columns(engine)
-    isolated_schema_metadata().create_all(bind=engine)
+    isolated_schema_metadata(engine).create_all(bind=engine)
     _ensure_compatible_indexes(engine)
     _bootstrap_default_space(engine)
     _ensure_timeline_space_constraint(engine)
@@ -503,7 +545,7 @@ def _ensure_compatible_columns(engine: Engine) -> None:
         },
         "agent_permissions": {"space_id": "VARCHAR(64)"},
         "provider_snapshots": {"space_id": "VARCHAR(64)"},
-        "jobs": {"space_id": "VARCHAR(64)"},
+        "jobs": {"space_id": "VARCHAR(64)", "body_pruned_at": "DATETIME"},
         "events": {"space_id": "VARCHAR(64)"},
         "memories": {"space_id": "VARCHAR(64)"},
         "schedules": {"space_id": "VARCHAR(64)"},
@@ -574,32 +616,39 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                 if "status" in existing
                 else "0"
             )
-            conn.execute(
-                text(
-                    "UPDATE agent_sessions SET "
-                    f"execution_status = {status_projection}, "
-                    "execution_status_source = COALESCE(NULLIF(execution_status_source, ''), 'legacy'), "
-                    "execution_status_seq = CASE WHEN COALESCE(execution_status_seq, 0) < 1 THEN 1 ELSE execution_status_seq END, "
-                    f"execution_status_observed_at = {observed_expression}"
-                )
+            exec_backfill_where = (
+                "(COALESCE(execution_status_source, '') IN ('', 'legacy') "
+                f"AND COALESCE(execution_status, '') != {status_projection}) "
+                "OR COALESCE(execution_status, '') IN ('', 'unknown') "
+                "OR COALESCE(execution_status_source, '') = '' "
+                "OR COALESCE(execution_status_seq, 0) < 1 "
+                "OR execution_status_observed_at IS NULL"
             )
-            conn.execute(
-                text(
-                    "UPDATE agent_sessions SET "
-                    "attention_status = CASE "
-                    f"WHEN {approval_attention_predicate} "
-                    "THEN 'unseen' ELSE attention_status END, "
-                    "attention_reason = CASE "
-                    f"WHEN {approval_attention_predicate} "
-                    "THEN 'approval' ELSE attention_reason END, "
-                    "attention_revision = CASE "
-                    f"WHEN {approval_attention_predicate} "
-                    "THEN 1 ELSE attention_revision END, "
-                    "attention_changed_at = CASE "
-                    f"WHEN {approval_attention_predicate} AND COALESCE(attention_changed_at, '') = '' "
-                    f"THEN {observed_expression} ELSE attention_changed_at END"
+            if conn.execute(text(f"SELECT 1 FROM agent_sessions WHERE {exec_backfill_where} LIMIT 1")).first() is not None:
+                conn.execute(
+                    text(
+                        "UPDATE agent_sessions SET "
+                        f"execution_status = CASE WHEN COALESCE(execution_status_source, '') IN ('', 'legacy') OR COALESCE(execution_status, '') IN ('', 'unknown') THEN {status_projection} ELSE execution_status END, "
+                        "execution_status_source = COALESCE(NULLIF(execution_status_source, ''), 'legacy'), "
+                        "execution_status_seq = CASE WHEN COALESCE(execution_status_seq, 0) < 1 THEN 1 ELSE execution_status_seq END, "
+                        f"execution_status_observed_at = {observed_expression} "
+                        f"WHERE {exec_backfill_where}"
+                    )
                 )
-            )
+            if "status" in existing:
+                if conn.execute(text(f"SELECT 1 FROM agent_sessions WHERE {approval_attention_predicate} LIMIT 1")).first() is not None:
+                    conn.execute(
+                        text(
+                            "UPDATE agent_sessions SET "
+                            "attention_status = 'unseen', "
+                            "attention_reason = 'approval', "
+                            "attention_revision = 1, "
+                            "attention_changed_at = CASE "
+                            "WHEN COALESCE(attention_changed_at, '') = '' "
+                            f"THEN {observed_expression} ELSE attention_changed_at END "
+                            f"WHERE {approval_attention_predicate}"
+                        )
+                    )
             execution_columns = (
                 {column["name"] for column in inspector.get_columns("agent_task_executions")}
                 if "agent_task_executions" in table_names
@@ -608,38 +657,51 @@ def _ensure_compatible_columns(engine: Engine) -> None:
             if "agent_task_executions" in table_names and "attempt_number" not in execution_columns:
                 execution_columns.add("attempt_number")
             if {"id", "space_id", "task_id", "attempt_number", "created_at"}.issubset(execution_columns):
-                conn.execute(
-                    text(
-                        "UPDATE agent_task_executions "
-                        "SET attempt_number = ("
-                        "SELECT COUNT(*) FROM agent_task_executions AS earlier "
-                        "WHERE COALESCE(earlier.space_id, '') = "
-                        "COALESCE(agent_task_executions.space_id, '') "
-                        "AND earlier.task_id = agent_task_executions.task_id "
-                        "AND ("
-                        "COALESCE(earlier.created_at, '') < "
-                        "COALESCE(agent_task_executions.created_at, '') "
-                        "OR ("
-                        "COALESCE(earlier.created_at, '') = "
-                        "COALESCE(agent_task_executions.created_at, '') "
-                        "AND earlier.id <= agent_task_executions.id"
-                        ")"
-                        ")"
-                        ")"
-                    )
+                attempt_expr = (
+                    "SELECT COUNT(*) FROM agent_task_executions AS earlier "
+                    "WHERE COALESCE(earlier.space_id, '') = "
+                    "COALESCE(agent_task_executions.space_id, '') "
+                    "AND earlier.task_id = agent_task_executions.task_id "
+                    "AND ("
+                    "COALESCE(earlier.created_at, '') < "
+                    "COALESCE(agent_task_executions.created_at, '') "
+                    "OR ("
+                    "COALESCE(earlier.created_at, '') = "
+                    "COALESCE(agent_task_executions.created_at, '') "
+                    "AND earlier.id <= agent_task_executions.id"
+                    ")"
+                    ")"
                 )
+                if conn.execute(
+                    text(
+                        "SELECT 1 FROM agent_task_executions "
+                        f"WHERE COALESCE(attempt_number, 0) != ({attempt_expr}) LIMIT 1"
+                    )
+                ).first() is not None:
+                    conn.execute(
+                        text(
+                            "UPDATE agent_task_executions "
+                            f"SET attempt_number = ({attempt_expr}) "
+                            f"WHERE COALESCE(attempt_number, 0) != ({attempt_expr})"
+                        )
+                    )
             if "agent_timeline" in table_names:
-                conn.execute(
-                    text(
-                        "UPDATE agent_timeline "
-                        "SET updated_at = COALESCE(updated_at, created_at, CURRENT_TIMESTAMP) "
-                        "WHERE updated_at IS NULL"
+                has_null_timeline_upd = conn.execute(
+                    text("SELECT 1 FROM agent_timeline WHERE updated_at IS NULL LIMIT 1")
+                ).first()
+                if has_null_timeline_upd is not None:
+                    conn.execute(
+                        text(
+                            "UPDATE agent_timeline "
+                            "SET updated_at = COALESCE(updated_at, created_at, CURRENT_TIMESTAMP) "
+                            "WHERE updated_at IS NULL"
+                        )
                     )
-                )
     elif (
         "access_tokens" in table_names
         or "session_tokens" in table_names
         or "remote_assist_tickets" in table_names
+        or "jobs" in table_names
     ):
         with engine.begin() as conn:
             if "access_tokens" in table_names:
@@ -656,7 +718,11 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                     conn.execute(text("ALTER TABLE remote_assist_tickets ADD COLUMN grant_id VARCHAR(64)"))
                 if "grant_version" not in existing_rat_cols:
                     conn.execute(text("ALTER TABLE remote_assist_tickets ADD COLUMN grant_version INTEGER"))
-    isolated_schema_metadata().create_all(bind=engine)
+            if "jobs" in table_names:
+                existing_job_cols = {column["name"] for column in inspector.get_columns("jobs")}
+                if "body_pruned_at" not in existing_job_cols:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN body_pruned_at TIMESTAMP"))
+    isolated_schema_metadata(engine).create_all(bind=engine)
     _ensure_open_agent_profiles_schema(engine)
     _backfill_subagent_sessions(engine)
 
@@ -672,60 +738,54 @@ def _ensure_compatible_indexes(engine: Engine) -> None:
         for table_name in table_names
     }
     index_statements = {
-        "events": [
-            ("CREATE INDEX IF NOT EXISTS ix_events_space_created_at ON events (space_id, created_at DESC)", {"space_id", "created_at"}),
-        ],
         "jobs": [
-            ("CREATE INDEX IF NOT EXISTS ix_jobs_space_created_at ON jobs (space_id, created_at DESC)", {"space_id", "created_at"}),
-            ("CREATE INDEX IF NOT EXISTS ix_jobs_space_target_updated_at ON jobs (space_id, target_session_id, updated_at DESC)", {"space_id", "target_session_id", "updated_at"}),
-            ("CREATE INDEX IF NOT EXISTS ix_jobs_space_status_claimed_at ON jobs (space_id, status, claimed_at)", {"space_id", "status", "claimed_at"}),
-            ("CREATE INDEX IF NOT EXISTS ix_jobs_space_worker_created ON jobs (space_id, worker_id, created_at DESC)", {"space_id", "worker_id", "created_at"}),
+            ("ix_jobs_space_created_at", "CREATE INDEX IF NOT EXISTS ix_jobs_space_created_at ON jobs (space_id, created_at DESC)", {"space_id", "created_at"}),
+            ("ix_jobs_space_target_updated_at", "CREATE INDEX IF NOT EXISTS ix_jobs_space_target_updated_at ON jobs (space_id, target_session_id, updated_at DESC)", {"space_id", "target_session_id", "updated_at"}),
+            ("ix_jobs_space_status_claimed_at", "CREATE INDEX IF NOT EXISTS ix_jobs_space_status_claimed_at ON jobs (space_id, status, claimed_at)", {"space_id", "status", "claimed_at"}),
+            ("ix_jobs_space_worker_created", "CREATE INDEX IF NOT EXISTS ix_jobs_space_worker_created ON jobs (space_id, worker_id, created_at DESC)", {"space_id", "worker_id", "created_at"}),
+            ("ix_jobs_file_body_retention", "CREATE INDEX IF NOT EXISTS ix_jobs_file_body_retention ON jobs (kind, body_pruned_at, completed_at)", {"kind", "body_pruned_at", "completed_at"}),
         ],
         "agent_sessions": [
-            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_archived_activity ON agent_sessions (space_id, archived_at, last_activity_at DESC)", {"space_id", "archived_at", "last_activity_at"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_updated_session ON agent_sessions (space_id, updated_at ASC, session_id ASC)", {"space_id", "updated_at", "session_id"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_session_role ON agent_sessions (session_role)", {"session_role"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_parent_session_id ON agent_sessions (parent_session_id)", {"parent_session_id"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_parent ON agent_sessions (space_id, parent_session_id)", {"space_id", "parent_session_id"}),
+            ("ix_agent_sessions_space_archived_activity", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_archived_activity ON agent_sessions (space_id, archived_at, last_activity_at DESC)", {"space_id", "archived_at", "last_activity_at"}),
+            ("ix_agent_sessions_space_updated_session", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_updated_session ON agent_sessions (space_id, updated_at ASC, session_id ASC)", {"space_id", "updated_at", "session_id"}),
+            ("ix_agent_sessions_session_role", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_session_role ON agent_sessions (session_role)", {"session_role"}),
+            ("ix_agent_sessions_parent_session_id", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_parent_session_id ON agent_sessions (parent_session_id)", {"parent_session_id"}),
+            ("ix_agent_sessions_space_parent", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_parent ON agent_sessions (space_id, parent_session_id)", {"space_id", "parent_session_id"}),
         ],
         "agent_permissions": [
-            ("CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_session_status ON agent_permissions (space_id, session_id, status)", {"space_id", "session_id", "status"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_resolved_created ON agent_permissions (space_id, resolved_at, created_at, permission_id)", {"space_id", "resolved_at", "created_at", "permission_id"}),
+            ("ix_agent_permissions_space_session_status", "CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_session_status ON agent_permissions (space_id, session_id, status)", {"space_id", "session_id", "status"}),
+            ("ix_agent_permissions_space_resolved_created", "CREATE INDEX IF NOT EXISTS ix_agent_permissions_space_resolved_created ON agent_permissions (space_id, resolved_at, created_at, permission_id)", {"space_id", "resolved_at", "created_at", "permission_id"}),
         ],
         "organization_assignments": [
-            ("CREATE INDEX IF NOT EXISTS ix_org_assignments_space_resp_state ON organization_assignments (space_id, responsibility_id, state)", {"space_id", "responsibility_id", "state"}),
+            ("ix_org_assignments_space_resp_state", "CREATE INDEX IF NOT EXISTS ix_org_assignments_space_resp_state ON organization_assignments (space_id, responsibility_id, state)", {"space_id", "responsibility_id", "state"}),
         ],
         "organization_decisions": [
-            ("CREATE INDEX IF NOT EXISTS ix_org_decisions_space_obj_kind_created ON organization_decisions (space_id, objective_id, kind, created_at DESC)", {"space_id", "objective_id", "kind", "created_at"}),
+            ("ix_org_decisions_space_obj_kind_created", "CREATE INDEX IF NOT EXISTS ix_org_decisions_space_obj_kind_created ON organization_decisions (space_id, objective_id, kind, created_at DESC)", {"space_id", "objective_id", "kind", "created_at"}),
         ],
         "organization_work_links": [
-            ("CREATE INDEX IF NOT EXISTS ix_org_work_links_space_obj_created ON organization_work_links (space_id, objective_id, created_at ASC)", {"space_id", "objective_id", "created_at"}),
+            ("ix_org_work_links_space_obj_created", "CREATE INDEX IF NOT EXISTS ix_org_work_links_space_obj_created ON organization_work_links (space_id, objective_id, created_at ASC)", {"space_id", "objective_id", "created_at"}),
         ],
         "organization_signals": [
-            ("CREATE INDEX IF NOT EXISTS ix_org_signals_space_obj_state ON organization_signals (space_id, objective_id, state)", {"space_id", "objective_id", "state"}),
+            ("ix_org_signals_space_obj_state", "CREATE INDEX IF NOT EXISTS ix_org_signals_space_obj_state ON organization_signals (space_id, objective_id, state)", {"space_id", "objective_id", "state"}),
         ],
         "agent_timeline": [
-            ("CREATE INDEX IF NOT EXISTS ix_agent_timeline_space_session_created_seq ON agent_timeline (space_id, session_id, created_at DESC, seq DESC)", {"space_id", "session_id", "created_at", "seq"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_timeline_space_session_updated_id ON agent_timeline (space_id, session_id, updated_at ASC, seq ASC)", {"space_id", "session_id", "updated_at", "seq"}),
+            ("ix_agent_timeline_space_session_created_seq", "CREATE INDEX IF NOT EXISTS ix_agent_timeline_space_session_created_seq ON agent_timeline (space_id, session_id, created_at DESC, seq DESC)", {"space_id", "session_id", "created_at", "seq"}),
+            ("ix_agent_timeline_space_session_updated_id", "CREATE INDEX IF NOT EXISTS ix_agent_timeline_space_session_updated_id ON agent_timeline (space_id, session_id, updated_at ASC, seq ASC)", {"space_id", "session_id", "updated_at", "seq"}),
         ],
         "agent_tasks": [
-            ("CREATE INDEX IF NOT EXISTS ix_agent_tasks_space_status_updated ON agent_tasks (space_id, status, updated_at DESC)", {"space_id", "status", "updated_at"}),
+            ("ix_agent_tasks_space_status_updated", "CREATE INDEX IF NOT EXISTS ix_agent_tasks_space_status_updated ON agent_tasks (space_id, status, updated_at DESC)", {"space_id", "status", "updated_at"}),
         ],
         "agent_artifacts": [
-            ("CREATE INDEX IF NOT EXISTS ix_agent_artifacts_space_task_created ON agent_artifacts (space_id, task_id, created_at DESC)", {"space_id", "task_id", "created_at"}),
+            ("ix_agent_artifacts_space_task_created", "CREATE INDEX IF NOT EXISTS ix_agent_artifacts_space_task_created ON agent_artifacts (space_id, task_id, created_at DESC)", {"space_id", "task_id", "created_at"}),
         ],
         "agent_task_executions": [
-            ("CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_task_executions_space_task_attempt ON agent_task_executions (space_id, task_id, attempt_number)", {"space_id", "task_id", "attempt_number"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_task_executions_space_task_updated ON agent_task_executions (space_id, task_id, updated_at DESC)", {"space_id", "task_id", "updated_at"}),
-            ("CREATE INDEX IF NOT EXISTS ix_agent_task_executions_space_job ON agent_task_executions (space_id, job_id)", {"space_id", "job_id"}),
+            ("uq_agent_task_executions_space_task_attempt", "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_task_executions_space_task_attempt ON agent_task_executions (space_id, task_id, attempt_number)", {"space_id", "task_id", "attempt_number"}),
+            ("ix_agent_task_executions_space_task_updated", "CREATE INDEX IF NOT EXISTS ix_agent_task_executions_space_task_updated ON agent_task_executions (space_id, task_id, updated_at DESC)", {"space_id", "task_id", "updated_at"}),
+            ("ix_agent_task_executions_space_job", "CREATE INDEX IF NOT EXISTS ix_agent_task_executions_space_job ON agent_task_executions (space_id, job_id)", {"space_id", "job_id"}),
         ],
         "notification_records": [
             (
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_recipient_transition "
-                "ON notification_records (space_id, recipient_user_id, transition_key)",
-                {"space_id", "recipient_user_id", "transition_key"},
-            ),
-            (
+                "ix_notification_recipient_created",
                 "CREATE INDEX IF NOT EXISTS ix_notification_recipient_created "
                 "ON notification_records (space_id, recipient_user_id, created_at DESC)",
                 {"space_id", "recipient_user_id", "created_at"},
@@ -733,31 +793,81 @@ def _ensure_compatible_indexes(engine: Engine) -> None:
         ],
         "notification_deliveries": [
             (
+                "uq_notification_delivery_record_device",
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_delivery_record_device "
                 "ON notification_deliveries (notification_record_id, push_device_id)",
                 {"notification_record_id", "push_device_id"},
             ),
             (
+                "ix_notification_delivery_dispatch",
                 "CREATE INDEX IF NOT EXISTS ix_notification_delivery_dispatch "
                 "ON notification_deliveries (status, next_attempt_at, created_at)",
                 {"status", "next_attempt_at", "created_at"},
             ),
             (
+                "ix_notification_delivery_receipt_dispatch",
                 "CREATE INDEX IF NOT EXISTS ix_notification_delivery_receipt_dispatch "
                 "ON notification_deliveries (status, receipt_next_attempt_at, ticketed_at)",
                 {"status", "receipt_next_attempt_at", "ticketed_at"},
             ),
         ],
     }
+    index_statements["events"] = [
+        (
+            "ix_events_space_created_at",
+            "CREATE INDEX IF NOT EXISTS ix_events_space_created_at ON events (space_id, created_at DESC)",
+            {"space_id", "created_at"},
+        ),
+    ]
     with engine.begin() as conn:
         for table_name, statements in index_statements.items():
             if table_name not in table_names:
                 continue
             columns = table_columns.get(table_name, set())
-            for statement, required_columns in statements:
+            existing_indexes = {
+                str(row[1])
+                for row in conn.execute(text(f"PRAGMA index_list('{table_name}')")).all()
+            }
+            for idx_name, statement, required_columns in statements:
                 if not required_columns.issubset(columns):
                     continue
-                conn.execute(text(statement))
+                if idx_name not in existing_indexes:
+                    conn.execute(text(statement))
+                    existing_indexes.add(idx_name)
+
+        # Drop left-prefix redundant ix_events_space_id ONLY after verifying non-partial ix_events_space_created_at exists.
+        # Keep ix_events_event_id untouched.
+        if "events" in table_names:
+            event_idx_rows = conn.execute(text("PRAGMA index_list('events')")).all()
+            has_non_partial_space_created = any(
+                str(r[1]) == "ix_events_space_created_at" and not (bool(r[4]) if len(r) > 4 else False)
+                for r in event_idx_rows
+            )
+            has_redundant_space_idx = any(str(r[1]) == "ix_events_space_id" for r in event_idx_rows)
+            if has_non_partial_space_created and has_redundant_space_idx:
+                conn.execute(text("DROP INDEX IF EXISTS ix_events_space_id"))
+
+        # Deduplicate notification_records (space_id, recipient_user_id, transition_key) uniqueness:
+        # drop named uq_notification_recipient_transition ONLY when a table-level unique autoindex already covers it;
+        # otherwise ensure uq_notification_recipient_transition exists once.
+        if "notification_records" in table_names:
+            notif_cols = table_columns.get("notification_records", set())
+            notif_idx_names = {
+                str(r[1]) for r in conn.execute(text("PRAGMA index_list('notification_records')")).all()
+            }
+            if _sqlite_conn_notification_has_autoindex(conn):
+                if "uq_notification_recipient_transition" in notif_idx_names:
+                    conn.execute(text("DROP INDEX IF EXISTS uq_notification_recipient_transition"))
+            elif (
+                {"space_id", "recipient_user_id", "transition_key"}.issubset(notif_cols)
+                and "uq_notification_recipient_transition" not in notif_idx_names
+            ):
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_recipient_transition "
+                        "ON notification_records (space_id, recipient_user_id, transition_key)"
+                    )
+                )
 
 
 def _bootstrap_default_space(engine: Engine) -> None:
@@ -816,27 +926,47 @@ def _bootstrap_default_space(engine: Engine) -> None:
             WorkerEnrollment,
             SettingEntry,
         )
+        changed = bool(db.new or db.dirty or db.deleted)
         for model in business_tables:
             if hasattr(model, "space_id"):
-                db.query(model).filter(model.space_id.is_(None)).update({"space_id": space.space_id}, synchronize_session=False)
-        db.query(SpaceMembership).filter(SpaceMembership.space_id.is_(None)).delete(synchronize_session=False)
-        db.commit()
+                if db.query(model.id).filter(model.space_id.is_(None)).first() is not None:
+                    db.query(model).filter(model.space_id.is_(None)).update({"space_id": space.space_id}, synchronize_session=False)
+                    changed = True
+        if db.query(SpaceMembership.id).filter(SpaceMembership.space_id.is_(None)).first() is not None:
+            db.query(SpaceMembership).filter(SpaceMembership.space_id.is_(None)).delete(synchronize_session=False)
+            changed = True
+        if changed:
+            db.commit()
+
+
+MAX_STARTUP_SUMMARY_REPAIR_BATCHES = 10
 
 
 def _bootstrap_pending_notifications(engine: Engine) -> None:
     from app.core.notifications import backfill_pending_notification_records
+    from app.services import SUMMARY_REPAIR_MAX_BATCH, reconcile_missing_summary_timeline_rows
 
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False, future=True)
     with SessionLocal() as db:
-        backfill_pending_notification_records(db)
-        db.commit()
+        added_notifications = backfill_pending_notification_records(db)
+        if added_notifications or db.new or db.dirty or db.deleted:
+            db.commit()
+        for _ in range(MAX_STARTUP_SUMMARY_REPAIR_BATCHES):
+            repaired_summaries = reconcile_missing_summary_timeline_rows(
+                db,
+                limit=SUMMARY_REPAIR_MAX_BATCH,
+            )
+            if repaired_summaries or db.new or db.dirty or db.deleted:
+                db.commit()
+            if repaired_summaries < SUMMARY_REPAIR_MAX_BATCH:
+                break
 
 
 def reset_database(engine: Engine) -> None:
     from app import models  # noqa: F401
 
     isolated_schema_metadata().drop_all(bind=engine)
-    isolated_schema_metadata().create_all(bind=engine)
+    isolated_schema_metadata(engine).create_all(bind=engine)
     _ensure_open_agent_profiles_schema(engine)
     _bootstrap_default_space(engine)
 

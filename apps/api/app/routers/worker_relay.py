@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_worker
+from app.core.event_retention import should_emit_sampled_telemetry_event
 from app.core.security import constant_time_equal, hash_token
 from app.core.settings_store import get_worker_runtime_defaults
 from app.core.spaces import ensure_default_space
@@ -126,9 +127,12 @@ def heartbeat_public(
 ):
     worker = actor.worker
     assert worker is not None
+    prev_status = worker.status
+    prev_transport_state = worker.transport_state
+    now = utcnow()
     worker.status = payload.status
-    worker.last_heartbeat_at = utcnow()
-    worker.updated_at = utcnow()
+    worker.last_heartbeat_at = now
+    worker.updated_at = now
     if payload.transport_state is not None:
         worker.transport_state = payload.transport_state
     if payload.worker_version is not None:
@@ -170,16 +174,25 @@ def heartbeat_public(
         worker,
         get_remote_assist_hub(request.app),
     )
-    write_event(
+    state_changed = (worker.status != prev_status) or (worker.transport_state != prev_transport_state)
+    if should_emit_sampled_telemetry_event(
         db,
         space_id=worker.space_id,
-        actor_type="worker",
-        actor_id=worker.worker_id,
-        source_type="worker",
         source_id=worker.worker_id,
         event_type="worker.heartbeat",
-        payload={"status": worker.status, "transport_state": worker.transport_state, "relay": True},
-    )
+        force=state_changed,
+        now=now,
+    ):
+        write_event(
+            db,
+            space_id=worker.space_id,
+            actor_type="worker",
+            actor_id=worker.worker_id,
+            source_type="worker",
+            source_id=worker.worker_id,
+            event_type="worker.heartbeat",
+            payload={"status": worker.status, "transport_state": worker.transport_state, "relay": True},
+        )
     db.commit()
     space_id = worker.space_id or actor.space_id or ensure_default_space(db).space_id
     return {

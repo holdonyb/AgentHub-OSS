@@ -73,8 +73,8 @@ export function useAsyncResource<T>(
         setState((current) => finishResourceLoad(current, data));
       }
     } catch (error) {
-      onErrorRef.current?.(error);
       if (requestId.current === currentRequestId) {
+        onErrorRef.current?.(error);
         setState((current) => failResourceLoad(current, error));
       }
     }
@@ -82,6 +82,12 @@ export function useAsyncResource<T>(
 
   const reload = useCallback(() => runLoad(false), [runLoad]);
   const reloadSilently = useCallback(() => runLoad(false, { silent: true }), [runLoad]);
+  const updateData = useCallback((updater: (current: T | null) => T | null) => {
+    setState((current) => {
+      const nextData = updater(current.data);
+      return Object.is(nextData, current.data) ? current : { ...current, data: nextData };
+    });
+  }, []);
 
   useEffect(() => {
     const reset = !Object.is(previousResetKey.current, options.resetKey);
@@ -92,5 +98,5 @@ export function useAsyncResource<T>(
     };
   }, [options.resetKey, runLoad]);
 
-  return { ...state, reload, reloadSilently };
+  return { ...state, reload, reloadSilently, updateData };
 }

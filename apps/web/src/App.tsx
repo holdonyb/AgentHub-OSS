@@ -46,7 +46,7 @@ import {
   Users,
   UsersRound,
 } from 'lucide-react';
-import { ChangeEvent, ClipboardEvent, FocusEvent, FormEvent, KeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, UIEvent as ReactUIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -67,6 +67,7 @@ import type {
   User,
   Worker,
 } from '@agenthub/protocol';
+import { AgentHubApiError } from '@agenthub/client-core';
 import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
 import { clearAgentHubSessionStorage, invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
 export { clearAgentHubSessionStorage } from './accessRecovery';
@@ -84,7 +85,19 @@ import {
   notifyNativeStatus,
   requestNativeNotificationPermission,
 } from './nativeNotifications';
-import { startStreamingVoice, type StreamingVoiceController, type VoiceStreamAuthPayload } from './voiceStreaming';
+import {
+  IslandReplyComposer,
+  ReplyComposer,
+  inferReplyAttachmentContentType,
+  type FastModeState,
+  type ReplyAttachment,
+  type ReplyComposerHandle,
+  type ReplyComposerSubmitControls,
+  type ReplyComposerSubmitInput,
+  type ReplyMode,
+  type VoiceInputMode,
+  type VoiceInteractionMode,
+} from './components/ReplyComposer';
 import { RuntimeCockpit } from './RuntimeCockpitView';
 import { WorkspaceNavigation } from './WorkspaceNavigation';
 import { useAppearance, type ThemePreference, type ResolvedTheme } from './appearance';
@@ -138,18 +151,13 @@ type SessionHierarchyFilter = 'primary' | 'all' | 'subagent';
 type InspectorMode = 'overview' | 'controls';
 type SessionArchiveView = 'active' | 'archived';
 type TimelineFilter = 'focus' | 'all' | 'messages' | 'tools' | 'events';
-type ReplyMode = 'direct' | 'plan';
-type FastModeState = 'enabled' | 'disabled' | 'unknown' | 'unavailable';
 type PermissionAction = 'allow' | 'deny' | 'answer';
 type NotificationState = NotificationPermission | 'unsupported';
 type LaunchMode = 'none' | 'start' | 'fork';
 type AppMode = 'cockpit' | 'session' | 'workbench';
-type NativeMicrophoneState = 'granted' | 'denied' | 'unavailable';
 type ApkUpdateStatus = 'idle' | 'checking' | 'ready' | 'failed';
 type ThemeMode = ThemePreference;
 type VoiceMode = 'streaming' | 'standard';
-type VoiceInputMode = 'standard' | 'streaming';
-type VoiceInteractionMode = 'dictation' | 'assistant';
 type InviteRole = Extract<Role, 'admin' | 'operator' | 'viewer'>;
 type CapacitorBackButtonEvent = { canGoBack?: boolean };
 type TaskReviewAction = 'accept' | 'reject' | 'archive' | 'restore' | 'request_changes';
@@ -164,18 +172,462 @@ type TaskDetail = {
 
 const mobilePanes = ['sessions', 'thread', 'controls', 'files', 'workers', 'me'] as const;
 const MAX_VOICE_AUDIO_BYTES = 12 * 1024 * 1024;
-const RAW_NATIVE_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
-  channelCount: 1,
-  echoCancellation: false,
-  noiseSuppression: false,
-  autoGainControl: false,
-};
-const PROCESSED_BROWSER_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
-  channelCount: 1,
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-};
+const SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT = 76;
+const SESSION_VIRTUAL_MIN_ROW_HEIGHT = 32;
+const SESSION_VIRTUAL_OVERSCAN = 10;
+const SESSION_PRE_MEASURE_CAP = 50;
+
+function shouldVirtualizeSessionList(viewportHeight: number, itemCount: number): boolean {
+  if (viewportHeight <= 0 || itemCount <= 0) return false;
+  const viewportCapacity = Math.ceil(viewportHeight / SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT) + SESSION_VIRTUAL_OVERSCAN * 2;
+  return itemCount > viewportCapacity;
+}
+
+const ISO_INSTANT_CURSOR_RE = /^\d{4}/;
+const MIN_PY_CURSOR_UTC_MICROS = -62_135_596_800_000_000n;
+const MAX_PY_CURSOR_UTC_MICROS = 253_402_300_799_999_999n;
+const MAX_PY_CURSOR_TZ_MICROS = 86_400_000_000n;
+const PY_CURSOR_US_CORRECTION = [100_000, 10_000, 1_000, 100, 10] as const;
+
+function compareCursorCodepoints(left: string, right: string): number {
+  if (left === right) return 0;
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const cpLeft = left.codePointAt(i)!;
+    const cpRight = right.codePointAt(j)!;
+    if (cpLeft !== cpRight) {
+      return cpLeft > cpRight ? 1 : -1;
+    }
+    i += cpLeft > 0xffff ? 2 : 1;
+    j += cpRight > 0xffff ? 2 : 1;
+  }
+  return left.length > right.length ? 1 : left.length < right.length ? -1 : 0;
+}
+
+function sanitizeAndEncodeIsoCursorUtf8(raw: string): { buf: Uint8Array; len: number } | null {
+  const codePoints: number[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const cu = raw.charCodeAt(i);
+    if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < raw.length) {
+      const lo = raw.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        codePoints.push(((cu - 0xd800) << 10) + (lo - 0xdc00) + 0x10000);
+        i += 1;
+        continue;
+      }
+    }
+    codePoints.push(cu);
+  }
+  const cpLen = codePoints.length;
+  for (const pos of [7, 8, 10]) {
+    if (pos > cpLen) break;
+    if (pos < cpLen) {
+      const cp = codePoints[pos]!;
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        codePoints[pos] = 84;
+        break;
+      }
+    }
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < cpLen; i += 1) {
+    const cp = codePoints[i]!;
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      return null;
+    }
+    if (cp <= 0x7f) {
+      bytes.push(cp);
+    } else if (cp <= 0x7ff) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp <= 0xffff) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  const buf = new Uint8Array(bytes.length + 1);
+  for (let i = 0; i < bytes.length; i += 1) {
+    buf[i] = bytes[i]!;
+  }
+  buf[bytes.length] = 0;
+  return { buf, len: bytes.length };
+}
+
+function isIsoCursorAsciiDigitByte(b: number): boolean {
+  return b >= 48 && b <= 57;
+}
+
+function parseIsoCursorDigitsBytes(buf: Uint8Array, p: number, count: number): number | null {
+  let val = 0;
+  for (let i = 0; i < count; i += 1) {
+    const tmp = buf[p + i]! - 48;
+    if (tmp < 0 || tmp > 9) return null;
+    val = val * 10 + tmp;
+  }
+  return val;
+}
+
+function findIsoCursorSeparatorBytes(buf: Uint8Array, len: number): number {
+  if (len === 7) return 7;
+  if (len < 7) return -1;
+  if (buf[4] === 45) {
+    if (buf[5] === 87) {
+      if (len < 8) return -1;
+      if (len > 8 && buf[8] === 45) {
+        if (len === 9) return -1;
+        if (len > 10 && isIsoCursorAsciiDigitByte(buf[10]!)) {
+          return 8;
+        }
+        return 10;
+      }
+      return 8;
+    }
+    return 10;
+  }
+  if (buf[4] === 87) {
+    let idx = 7;
+    while (idx < len && isIsoCursorAsciiDigitByte(buf[idx]!)) {
+      idx += 1;
+    }
+    if (idx < 9) return idx;
+    return idx % 2 === 0 ? 7 : 8;
+  }
+  return 8;
+}
+
+function isIsoCursorLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function parseIsoCursorDateBytes(buf: Uint8Array, len: number): number | null {
+  if (len < 7) return null;
+  let p = 0;
+  const year = parseIsoCursorDigitsBytes(buf, p, 4);
+  if (year === null) return null;
+  p += 4;
+  const usesSeparator = buf[p] === 45;
+  if (usesSeparator) p += 1;
+
+  if (buf[p] === 87) {
+    p += 1;
+    const isoWeek = parseIsoCursorDigitsBytes(buf, p, 2);
+    if (isoWeek === null) return null;
+    p += 2;
+    let isoDay = 1;
+    if (p < len) {
+      if (usesSeparator) {
+        if (buf[p] !== 45) return null;
+        p += 1;
+      }
+      const parsedDay = parseIsoCursorDigitsBytes(buf, p, 1);
+      if (parsedDay === null) return null;
+      isoDay = parsedDay;
+    }
+    if (year < 1 || year > 9999) return null;
+    if (isoWeek <= 0 || isoWeek >= 53) {
+      let outOfRange = true;
+      if (isoWeek === 53) {
+        const jan1 = new Date(0);
+        jan1.setUTCFullYear(year, 0, 1);
+        jan1.setUTCHours(0, 0, 0, 0);
+        const jan1Weekday = (jan1.getUTCDay() + 6) % 7;
+        if (jan1Weekday === 3 || (jan1Weekday === 2 && isIsoCursorLeapYear(year))) {
+          outOfRange = false;
+        }
+      }
+      if (outOfRange) return null;
+    }
+    if (isoDay <= 0 || isoDay >= 8) return null;
+    const jan4 = new Date(0);
+    jan4.setUTCFullYear(year, 0, 4);
+    jan4.setUTCHours(0, 0, 0, 0);
+    const jan4Weekday = (jan4.getUTCDay() + 6) % 7;
+    const monday1DayOfMonth = 4 - jan4Weekday;
+    const target = new Date(0);
+    target.setUTCFullYear(year, 0, monday1DayOfMonth + (isoWeek - 1) * 7 + (isoDay - 1));
+    target.setUTCHours(0, 0, 0, 0);
+    const resYear = target.getUTCFullYear();
+    if (resYear < 1 || resYear > 9999) return null;
+    return target.getTime();
+  }
+
+  const month = parseIsoCursorDigitsBytes(buf, p, 2);
+  if (month === null) return null;
+  p += 2;
+  if (usesSeparator) {
+    if (buf[p] !== 45) return null;
+    p += 1;
+  }
+  const day = parseIsoCursorDigitsBytes(buf, p, 2);
+  if (day === null) return null;
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
+  check.setUTCHours(0, 0, 0, 0);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return check.getTime();
+}
+
+function parseIsoCursorHhMmSsFfBytes(
+  buf: Uint8Array,
+  start: number,
+  pEnd: number,
+): { rv: number; hh: number; mm: number; ss: number; us: number } {
+  const vals: [number, number, number] = [0, 0, 0];
+  let microsecond = 0;
+  let p = start;
+  let hasSeparator = true;
+  for (let i = 0; i < 3; i += 1) {
+    if (p + 2 > buf.length - 1) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+    const parsed = parseIsoCursorDigitsBytes(buf, p, 2);
+    if (parsed === null) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+    vals[i] = parsed;
+    p += 2;
+    const c = buf[p]!;
+    p += 1;
+    if (i === 0) {
+      hasSeparator = c === 58;
+    }
+    if (p >= pEnd) {
+      return { rv: c !== 0 ? 1 : 0, hh: vals[0], mm: vals[1], ss: vals[2], us: 0 };
+    } else if (hasSeparator && c === 58) {
+      continue;
+    } else if (c === 46 || c === 44) {
+      break;
+    } else if (!hasSeparator) {
+      p -= 1;
+    } else {
+      return { rv: -4, hh: 0, mm: 0, ss: 0, us: 0 };
+    }
+  }
+  const lenRemains = pEnd - p;
+  const toParse = lenRemains >= 6 ? 6 : lenRemains;
+  if (toParse <= 0) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+  const parsedUs = parseIsoCursorDigitsBytes(buf, p, toParse);
+  if (parsedUs === null) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+  microsecond = toParse < 6 ? parsedUs * PY_CURSOR_US_CORRECTION[toParse - 1]! : parsedUs;
+  p += toParse;
+  while (isIsoCursorAsciiDigitByte(buf[p]!)) {
+    p += 1;
+  }
+  return { rv: buf[p] !== 0 ? 1 : 0, hh: vals[0], mm: vals[1], ss: vals[2], us: microsecond };
+}
+
+function parseIsoCursorTimeBytes(
+  buf: Uint8Array,
+  pStart: number,
+  dtLen: number,
+): {
+  rv: number;
+  hh: number;
+  mm: number;
+  ss: number;
+  us: number;
+  tzoffset: number;
+  tzusec: number;
+} | null {
+  const pEnd = pStart + dtLen;
+  let tzinfoPos = pStart;
+  do {
+    const b = buf[tzinfoPos]!;
+    if (b === 90 || b === 43 || b === 45) {
+      break;
+    }
+    tzinfoPos += 1;
+  } while (tzinfoPos < pEnd);
+
+  const mainTime = parseIsoCursorHhMmSsFfBytes(buf, pStart, tzinfoPos);
+  if (mainTime.rv < 0) return null;
+  if (tzinfoPos >= pEnd) {
+    if (mainTime.rv === 1) return null;
+    return {
+      rv: 0,
+      hh: mainTime.hh,
+      mm: mainTime.mm,
+      ss: mainTime.ss,
+      us: mainTime.us,
+      tzoffset: 0,
+      tzusec: 0,
+    };
+  }
+  if (buf[tzinfoPos] === 90) {
+    if (buf[tzinfoPos + 1] !== 0) return null;
+    return {
+      rv: 1,
+      hh: mainTime.hh,
+      mm: mainTime.mm,
+      ss: mainTime.ss,
+      us: mainTime.us,
+      tzoffset: 0,
+      tzusec: 0,
+    };
+  }
+  const tzsign = buf[tzinfoPos] === 45 ? -1 : 1;
+  tzinfoPos += 1;
+  const tzTime = parseIsoCursorHhMmSsFfBytes(buf, tzinfoPos, pEnd);
+  if (tzTime.rv !== 0) return null;
+  const tzoffset = tzsign * (tzTime.hh * 3600 + tzTime.mm * 60 + tzTime.ss);
+  const tzusec = tzsign * tzTime.us;
+  return {
+    rv: 1,
+    hh: mainTime.hh,
+    mm: mainTime.mm,
+    ss: mainTime.ss,
+    us: mainTime.us,
+    tzoffset,
+    tzusec,
+  };
+}
+
+function parseCanonicalCursorInstant(value: string): { secMs: number; frac: string } | null {
+  if (!value) return null;
+  const cleanStr = value.includes('Z') ? value.replace(/Z/g, '+00:00') : value;
+  const encoded = sanitizeAndEncodeIsoCursorUtf8(cleanStr);
+  if (encoded !== null && encoded.len >= 7) {
+    const { buf, len } = encoded;
+    const sepLoc = findIsoCursorSeparatorBytes(buf, len);
+    if (sepLoc >= 7 && sepLoc <= len) {
+      const dayUtcMs = parseIsoCursorDateBytes(buf, sepLoc);
+      if (dayUtcMs !== null) {
+        let hour = 0;
+        let minute = 0;
+        let second = 0;
+        let microsecond = 0;
+        let rv = 0;
+        let tzoffset = 0;
+        let tzusec = 0;
+        let ok = true;
+        if (len > sepLoc) {
+          let p = sepLoc;
+          const lead = buf[p]!;
+          if ((lead & 0x80) === 0) {
+            p += 1;
+          } else {
+            switch (lead & 0xf0) {
+              case 0xe0:
+                p += 3;
+                break;
+              case 0xf0:
+                p += 4;
+                break;
+              default:
+                p += 2;
+                break;
+            }
+          }
+          if (p > len) {
+            ok = false;
+          } else {
+            const parsedTime = parseIsoCursorTimeBytes(buf, p, len - p);
+            if (parsedTime === null) {
+              ok = false;
+            } else {
+              rv = parsedTime.rv;
+              hour = parsedTime.hh;
+              minute = parsedTime.mm;
+              second = parsedTime.ss;
+              microsecond = parsedTime.us;
+              tzoffset = parsedTime.tzoffset;
+              tzusec = parsedTime.tzusec;
+            }
+          }
+        }
+        if (
+          ok &&
+          hour >= 0 &&
+          hour <= 23 &&
+          minute >= 0 &&
+          minute <= 59 &&
+          second >= 0 &&
+          second <= 59 &&
+          microsecond >= 0 &&
+          microsecond <= 999_999
+        ) {
+          let totalTzMicros = 0n;
+          let tzValid = true;
+          if (rv === 1) {
+            if (tzoffset === 0) {
+              totalTzMicros = 0n;
+            } else {
+              totalTzMicros = BigInt(tzoffset) * 1_000_000n + BigInt(tzusec);
+              if (totalTzMicros <= -MAX_PY_CURSOR_TZ_MICROS || totalTzMicros >= MAX_PY_CURSOR_TZ_MICROS) {
+                tzValid = false;
+              }
+            }
+          }
+          if (tzValid) {
+            const baseUtcMicros =
+              BigInt(dayUtcMs) * 1000n +
+              BigInt((hour * 3600 + minute * 60 + second) * 1_000_000 + microsecond);
+            const utcMicros = baseUtcMicros - totalTzMicros;
+            if (utcMicros >= MIN_PY_CURSOR_UTC_MICROS && utcMicros <= MAX_PY_CURSOR_UTC_MICROS) {
+              let remUs = utcMicros % 1_000_000n;
+              let quotSec = (utcMicros - remUs) / 1_000_000n;
+              if (remUs < 0n) {
+                remUs += 1_000_000n;
+                quotSec -= 1n;
+              }
+              const frac = remUs === 0n ? '' : remUs.toString().padStart(6, '0').replace(/0+$/, '');
+              return { secMs: Number(quotSec) * 1000, frac };
+            }
+          }
+        }
+      }
+    }
+  }
+  const trimmed = value.trim();
+  if (!trimmed || ISO_INSTANT_CURSOR_RE.test(trimmed)) return null;
+  const fallbackMs = Date.parse(trimmed);
+  if (!Number.isFinite(fallbackMs)) return null;
+  const wholeSecMs = Math.floor(fallbackMs / 1000) * 1000;
+  const remMs = ((fallbackMs % 1000) + 1000) % 1000;
+  const frac = remMs === 0 ? '' : String(remMs).padStart(3, '0').replace(/0+$/, '');
+  return { secMs: wholeSecMs, frac };
+}
+
+function compareCursorTimestamps(left: string, right: string): number {
+  if (left === right) return 0;
+  const leftInst = parseCanonicalCursorInstant(left);
+  const rightInst = parseCanonicalCursorInstant(right);
+  if (leftInst !== null && rightInst !== null) {
+    if (leftInst.secMs !== rightInst.secMs) {
+      return leftInst.secMs > rightInst.secMs ? 1 : -1;
+    }
+    if (leftInst.frac !== rightInst.frac) {
+      return leftInst.frac > rightInst.frac ? 1 : -1;
+    }
+    return 0;
+  }
+  return compareCursorCodepoints(left, right);
+}
+
+function compareInboxCursors(left: string, right: string): number {
+  if (left === right) return 0;
+  if (!left) return -1;
+  if (!right) return 1;
+  const leftSep = left.indexOf('|');
+  const rightSep = right.indexOf('|');
+  const leftTs = leftSep >= 0 ? left.slice(0, leftSep) : left;
+  const leftId = leftSep >= 0 ? left.slice(leftSep + 1) : '';
+  const rightTs = rightSep >= 0 ? right.slice(0, rightSep) : right;
+  const rightId = rightSep >= 0 ? right.slice(rightSep + 1) : '';
+  const tsOrder = compareCursorTimestamps(leftTs, rightTs);
+  if (tsOrder !== 0) return tsOrder;
+  return compareCursorCodepoints(leftId, rightId);
+}
+const FRESH_SESSION_DELTA_WINDOW_MS = 20_000;
 const AGENTHUB_TRUNCATION_MARKER = '[AgentHub truncated this item]';
 const ANDROID_DOWNLOAD_CHANNELS = {
   webview: {
@@ -358,8 +810,6 @@ interface ApkUpdateState {
   error?: string;
 }
 
-interface VoiceStreamAuthResponse extends VoiceStreamAuthPayload {}
-
 type ApkUpdateStates = Record<AndroidDownloadChannelKey, ApkUpdateState>;
 
 function AgentHubBrandMark({ size = 22, className = '' }: { size?: number; className?: string }) {
@@ -438,6 +888,7 @@ interface TimelinePayload {
 interface InboxSyncPayload {
   archived: boolean;
   cursor: string;
+  has_more?: boolean;
   items: AgentSession[];
   removed_session_ids: string[];
   authorized_session_ids?: string[] | null;
@@ -463,92 +914,7 @@ interface SyncStatusPayload {
   selected_timeline_digest: string;
 }
 
-interface ReplyAttachment {
-  filename: string;
-  content_type: string;
-  data_base64: string;
-  size_bytes: number;
-  preview_url?: string;
-}
 
-interface SlashCommandOption {
-  command: string;
-  title: string;
-  description: string;
-  insertText: string;
-  backends?: string[];
-  action?: 'insert' | 'open-start' | 'open-fork';
-  featureKey?: string;
-}
-
-const slashCommandOptions: SlashCommandOption[] = [
-  {
-    command: '/goal',
-    title: '目标模式',
-    description: '原生支持则透传 /goal，其余 CLI 走 AgentHub 兼容目标提示。',
-    insertText: '/goal ',
-    featureKey: 'goal',
-  },
-  {
-    command: '/btw',
-    title: '旁路提问',
-    description: '基于当前 session 提问，但不写入原后端 session。',
-    insertText: '/btw ',
-  },
-  {
-    command: '/stop',
-    title: '停止当前任务',
-    description: '停止当前会话里正在运行或排队的输入作业。',
-    insertText: '/stop',
-  },
-  {
-    command: '/new',
-    title: '新建会话',
-    description: '打开当前 worker/backend 的新会话面板。',
-    insertText: '/new',
-    action: 'open-start',
-  },
-  {
-    command: '/fork',
-    title: 'Fork 会话',
-    description: '从当前 session 派生一个新任务。',
-    insertText: '/fork',
-    action: 'open-fork',
-  },
-  {
-    command: '/login',
-    title: 'Provider 登录',
-    description: '给当前 session 的 worker/backend 创建登录任务。',
-    insertText: '/login',
-  },
-  {
-    command: '/logout',
-    title: 'Provider 退出',
-    description: '给当前 session 的 worker/backend 创建退出任务。',
-    insertText: '/logout',
-  },
-];
-
-const attachmentContentTypeByExtension: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  webp: 'image/webp',
-  gif: 'image/gif',
-  txt: 'text/plain',
-  log: 'text/plain',
-  md: 'text/markdown',
-  csv: 'text/csv',
-  json: 'application/json',
-  pdf: 'application/pdf',
-};
-
-const imageExtensionByContentType: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-};
 
 interface WorkspaceFileEntry {
   name: string;
@@ -1118,65 +1484,12 @@ function arrayBufferToBase64(buffer: ArrayBuffer) {
   return btoa(binary);
 }
 
-function inferReplyAttachmentContentType(file: File) {
-  const declared = file.type.split(';', 1)[0].trim().toLowerCase();
-  if (declared && declared !== 'application/octet-stream') return declared;
-  const extension = file.name.split('.').pop()?.trim().toLowerCase() ?? '';
-  return attachmentContentTypeByExtension[extension] ?? (declared || 'application/octet-stream');
-}
-
-async function fileToReplyAttachment(file: File): Promise<ReplyAttachment> {
-  const contentType = inferReplyAttachmentContentType(file);
-  if (file.size > maxReplyAttachmentBytes) {
-    throw new Error('附件不能超过 8MB');
-  }
-  const normalizedType = contentType || 'application/octet-stream';
-  return {
-    filename: file.name || 'attachment.bin',
-    content_type: normalizedType,
-    data_base64: arrayBufferToBase64(await file.arrayBuffer()),
-    size_bytes: file.size,
-    preview_url: normalizedType.startsWith('image/') ? URL.createObjectURL(file) : undefined,
-  };
-}
-
-function fileWithFallbackName(file: File, fallbackName: string, contentType: string) {
-  if (file.name.trim()) return file;
-  return new File([file], fallbackName, { type: contentType || file.type || 'application/octet-stream', lastModified: file.lastModified });
-}
-
-function pastedImageFiles(clipboardData: DataTransfer | null) {
-  if (!clipboardData) return [];
-  const itemFiles = Array.from(clipboardData.items ?? [])
-    .filter((item) => item.kind === 'file' && item.type.toLowerCase().startsWith('image/'))
-    .map((item) => item.getAsFile())
-    .filter((file): file is File => file !== null);
-  const seen = new Set<string>();
-  return [...Array.from(clipboardData.files ?? []), ...itemFiles]
-    .filter((file) => inferReplyAttachmentContentType(file).startsWith('image/'))
-    .filter((file) => {
-      const key = [file.name, file.type, file.size, file.lastModified].join(':');
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .map((image, index) => {
-      const contentType = inferReplyAttachmentContentType(image);
-      const extension = imageExtensionByContentType[contentType] ?? 'png';
-      return fileWithFallbackName(image, `pasted-image-${index + 1}.${extension}`, contentType);
-    });
-}
-
 function replyAttachmentPayload(attachment: ReplyAttachment) {
   return {
     filename: attachment.filename,
     content_type: attachment.content_type,
     data_base64: attachment.data_base64,
   };
-}
-
-function replyAttachmentContentKey(attachment: ReplyAttachment) {
-  return `${attachment.content_type}:${attachment.size_bytes}:${attachment.data_base64}`;
 }
 
 function statusClass(status: string) {
@@ -1399,12 +1712,6 @@ function providerControlCapabilities(backend: string | null | undefined, provide
   };
 }
 
-function slashQuery(value: string) {
-  const trimmed = value.trimStart();
-  if (!/^\/[a-zA-Z]*$/.test(trimmed)) return null;
-  return trimmed.slice(1).toLowerCase();
-}
-
 function parsedSlashCommand(value: string) {
   const match = value.trim().match(/^\/([a-zA-Z]+)(?:\s+([\s\S]*))?$/);
   if (!match) return null;
@@ -1412,42 +1719,6 @@ function parsedSlashCommand(value: string) {
     command: `/${match[1].toLowerCase()}`,
     argument: (match[2] ?? '').trim(),
   };
-}
-
-function providerFeatureEnabled(provider: ProviderSnapshot | undefined, key: string) {
-  const value = provider?.features?.[key];
-  return typeof value === 'boolean' ? value : null;
-}
-
-function slashCommandDescription(option: SlashCommandOption, provider: ProviderSnapshot | undefined, locale: LocaleCode = 'zh-CN') {
-  if (option.command === '/goal') {
-    const nativeGoal = providerFeatureEnabled(provider, 'native_goal_command');
-    const goalEnabled = providerFeatureEnabled(provider, 'goal');
-    if (nativeGoal === true) {
-      return pickLocale(locale, '当前 provider 原生支持 /goal。', 'This provider supports /goal natively.');
-    }
-    if (goalEnabled === false) {
-      return pickLocale(locale, '当前 provider 未上报 /goal 能力。', 'This provider does not report /goal support.');
-    }
-    return pickLocale(
-      locale,
-      '当前 provider 走 AgentHub 兼容目标提示，不直接透传原生命令。',
-      'This provider uses the AgentHub goal compatibility prompt instead of a native slash command.',
-    );
-  }
-  return option.description;
-}
-
-function availableSlashCommands(value: string, session: AgentSession | null, provider: ProviderSnapshot | undefined) {
-  const query = slashQuery(value);
-  if (query === null) return [];
-  const backend = session?.backend.toLowerCase();
-  return slashCommandOptions.filter((option) => {
-    if (option.backends && backend && !option.backends.includes(backend)) return false;
-    if (option.featureKey && providerFeatureEnabled(provider, option.featureKey) === false) return false;
-    const normalized = option.command.slice(1).toLowerCase();
-    return normalized.startsWith(query);
-  });
 }
 
 function providerFeatureText(provider: ProviderSnapshot | undefined, key: string) {
@@ -1739,37 +2010,6 @@ function errorDetail(error: unknown) {
   return name ? `${name}: ${message}` : message;
 }
 
-function isMicrophonePermissionError(error: unknown) {
-  const name = errorName(error);
-  const message = errorMessage(error).toLowerCase();
-  return (
-    name === 'NotAllowedError' ||
-    name === 'PermissionDeniedError' ||
-    name === 'SecurityError' ||
-    message.includes('permission') ||
-    message.includes('denied') ||
-    message.includes('not allowed') ||
-    message.includes('权限')
-  );
-}
-
-function nativeMicrophonePermissionState(): NativeMicrophoneState {
-  try {
-    const state = window.AgentHubAndroid?.microphonePermissionState?.();
-    return state === 'granted' || state === 'denied' ? state : 'unavailable';
-  } catch {
-    return 'unavailable';
-  }
-}
-
-function requestNativeMicrophonePermission() {
-  try {
-    return window.AgentHubAndroid?.requestMicrophonePermission?.() === true;
-  } catch {
-    return false;
-  }
-}
-
 function startNativeNotificationService() {
   try {
     return window.AgentHubAndroid?.startNotificationService?.() === true;
@@ -1784,22 +2024,6 @@ function stopNativeNotificationService() {
   } catch {
     return false;
   }
-}
-
-function hasNativeAndroidAudioBridge() {
-  try {
-    return typeof window.AgentHubAndroid?.microphonePermissionState === 'function';
-  } catch {
-    return false;
-  }
-}
-
-function voiceMediaConstraints(): MediaStreamConstraints {
-  return {
-    audio: {
-      ...(hasNativeAndroidAudioBridge() ? RAW_NATIVE_AUDIO_CONSTRAINTS : PROCESSED_BROWSER_AUDIO_CONSTRAINTS),
-    },
-  };
 }
 
 function flushNativeCookies() {
@@ -2065,77 +2289,37 @@ function sameMobileHistoryState(left: MobileHistoryState | null, right: MobileHi
   );
 }
 
-function recordingFailureNotice(error: unknown, nativeState: NativeMicrophoneState = 'unavailable') {
-  if (isMicrophonePermissionError(error)) {
-    if (nativeState === 'granted') {
-      return `麦克风 App 权限已开启，但 Android WebView 仍拒绝录音：${errorDetail(error)}。请重启 AgentHub 或更新 Android System WebView 后再试。`;
-    }
-    return `麦克风权限未开启。请在安卓系统设置 > 应用 > AgentHub > 权限里允许麦克风，然后回到会话再点语音。错误：${errorDetail(error)}`;
-  }
-  return `录音失败：${errorMessage(error)}`;
-}
+const MAX_PARSED_API_DATE_CACHE = 16_384;
+const parsedApiDateMsCache = new Map<string, number | null>();
+const sessionTimestampMemo = new WeakMap<AgentSession, { raw: string; ms: number }>();
 
-function recorderSetupFailureNotice(error: unknown) {
-  const name = errorName(error);
-  const message = errorMessage(error);
-  return `录音初始化失败：${name ? `${name}: ` : ''}${message}`;
-}
-
-function voiceTranscribeFailureNotice(error: unknown) {
-  const message = errorMessage(error);
-  const normalized = message.toLowerCase();
-  if (normalized.includes('normal silence audio') || normalized.includes('no valid speech in audio')) {
-    return '这次录到的是静音、音量太小，或浏览器选错了麦克风输入设备。请对着麦克风重试；如果还是不行，先检查浏览器站点麦克风权限和系统默认输入设备。';
-  }
-  if (
-    message === '413' ||
-    normalized.includes('too large') ||
-    normalized.includes('failed to fetch') ||
-    normalized.includes('networkerror') ||
-    normalized.includes('load failed')
-  ) {
-    return '语音上传失败：录音太长、网络切换或反代限制导致请求中断。请重试；如果仍失败，先分段录音。';
-  }
-  return `语音识别失败：${message}`;
-}
-
-function supportedAudioMimeTypes() {
-  if (typeof MediaRecorder.isTypeSupported !== 'function') return [];
-  return ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac'].filter((type) =>
-    MediaRecorder.isTypeSupported(type),
-  );
-}
-
-function createAudioRecorder(stream: MediaStream) {
-  const failures: string[] = [];
-  for (const mimeType of supportedAudioMimeTypes()) {
-    try {
-      return new MediaRecorder(stream, { mimeType });
-    } catch (error) {
-      failures.push(`${mimeType}: ${errorName(error) || 'Error'} ${errorMessage(error)}`);
-    }
-  }
-  try {
-    return new MediaRecorder(stream);
-  } catch (error) {
-    failures.push(`default: ${errorName(error) || 'Error'} ${errorMessage(error)}`);
-  }
-  throw new Error(failures.join('; ') || 'MediaRecorder unavailable');
-}
-
-export function parseApiDate(value?: string | number | null) {
+function parseApiDateMs(value?: string | number | null): number | null {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number') {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
+    return Number.isFinite(value) ? value : null;
   }
+  const cached = parsedApiDateMsCache.get(value);
+  if (cached !== undefined) return cached;
   const raw = String(value).trim();
-  if (!raw) return null;
+  if (!raw) {
+    parsedApiDateMsCache.set(value, null);
+    return null;
+  }
   const normalized = raw.replace(' ', 'T').replace(/\.(\d{3})\d+/, '.$1');
   const hasExplicitTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
   const hasTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(normalized);
-  const parsed = new Date(hasTime && !hasExplicitTimezone ? `${normalized}Z` : normalized);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
+  const parsedMs = Date.parse(hasTime && !hasExplicitTimezone ? `${normalized}Z` : normalized);
+  const resolved = Number.isNaN(parsedMs) ? null : parsedMs;
+  if (parsedApiDateMsCache.size >= MAX_PARSED_API_DATE_CACHE) {
+    parsedApiDateMsCache.clear();
+  }
+  parsedApiDateMsCache.set(value, resolved);
+  return resolved;
+}
+
+export function parseApiDate(value?: string | number | null) {
+  const ms = parseApiDateMs(value);
+  return ms === null ? null : new Date(ms);
 }
 
 function formatWhen(value?: string | null) {
@@ -2156,7 +2340,17 @@ function formatFileSize(value?: number | null) {
 }
 
 function sessionTimestamp(session: AgentSession) {
-  return parseApiDate(session.last_activity_at ?? session.updated_at)?.getTime() ?? 0;
+  const raw = String(session.last_activity_at ?? session.updated_at ?? '');
+  const cached = sessionTimestampMemo.get(session);
+  if (cached && cached.raw === raw) return cached.ms;
+  const ms = parseApiDateMs(raw) ?? 0;
+  sessionTimestampMemo.set(session, { raw, ms });
+  return ms;
+}
+
+function sessionSummarySignature(session: AgentSession | undefined | null) {
+  if (!session) return '';
+  return `${session.updated_at ?? ''}|${session.last_activity_at ?? ''}|${session.last_message ?? ''}|${session.activity_summary ?? ''}|${session.status ?? ''}`;
 }
 
 function statusLabel(status: string, locale: LocaleCode = 'zh-CN') {
@@ -2231,7 +2425,7 @@ function needsReplyNoticeText(session: AgentSession, count: number) {
 }
 
 function jobTime(job: Job) {
-  return parseApiDate(job.updated_at ?? job.created_at)?.getTime() ?? 0;
+  return parseApiDateMs(job.updated_at ?? job.created_at) ?? 0;
 }
 
 function parseJobResult<T>(job?: Job): T | null {
@@ -2461,7 +2655,7 @@ function timelineItemJobId(item: AgentTimelineItem) {
 }
 
 function timelineCreatedAtMs(value?: string | null) {
-  return parseApiDate(value)?.getTime() ?? null;
+  return parseApiDateMs(value);
 }
 
 function timelineTimesClose(left?: string | null, right?: string | null) {
@@ -3652,13 +3846,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [timelineHasOlder, setTimelineHasOlder] = useState<Record<string, boolean>>({});
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [reply, setReply] = useState('');
-  const [replyAttachments, setReplyAttachments] = useState<ReplyAttachment[]>([]);
-  const [isPreparingAttachment, setIsPreparingAttachment] = useState(false);
-  const [isRecording, setIsRecording] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [composerAttachments, setComposerAttachments] = useState<ReplyAttachment[]>([]);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [noticeState, setNoticeState] = useState({ text: '', seq: 0 });
+  const notice = noticeState.text;
+  const noticeSeq = noticeState.seq;
+  const setNotice = useCallback((next: SetStateAction<string>) => {
+    setNoticeState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev.text) : next;
+      if (resolved === '' && prev.text === '') return prev;
+      return { text: resolved, seq: prev.seq + 1 };
+    });
+  }, []);
   const [query, setQuery] = useState('');
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
   const [sessionHierarchyFilter, setSessionHierarchyFilter] = useState<SessionHierarchyFilter>('primary');
@@ -3690,9 +3889,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     setMobileModeMenuOpen(false);
     setMobileSessionActionsOpen(false);
   };
-  const [composerExpanded, setComposerExpanded] = useState(false);
-  const [composerFocused, setComposerFocused] = useState(false);
-  const [composerOptionsOpen, setComposerOptionsOpen] = useState(false);
+  const handleComposerAttachmentsChange = useCallback((nextAttachments: ReplyAttachment[]) => {
+    setComposerAttachments((prev) => (prev.length === 0 && nextAttachments.length === 0 ? prev : nextAttachments));
+  }, []);
   const [fileWorkerId, setFileWorkerId] = useState('');
   const [fileWorkspaceRoot, setFileWorkspaceRoot] = useState('');
   const [fileWorkspaceView, setFileWorkspaceView] = useState<WorkspaceView>('explorer');
@@ -3757,13 +3956,31 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const deliveredNotificationIdsRef = useRef<Set<string>>(readStoredDeliveredNotificationIds());
   const claimingServerNotificationIdsRef = useRef<Set<string>>(new Set());
   const needsReplyNotificationsPrimed = useRef(false);
-  const replyAttachmentsRef = useRef<ReplyAttachment[]>([]);
-  const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const inboxCursorRef = useRef<Record<SessionArchiveView, string>>({ active: '', archived: '' });
+  const replyComposerRef = useRef<ReplyComposerHandle>(null);
+  const islandComposerRef = useRef<ReplyComposerHandle>(null);
+  const syncScopePrefix = `${typeof window !== 'undefined' ? window.location.origin : ''}|${user?.id ?? ''}|${activeSpace?.space_id ?? ''}`;
+  const syncScopePrefixRef = useRef(syncScopePrefix);
+  syncScopePrefixRef.current = syncScopePrefix;
+  const sessionArchiveViewRef = useRef<SessionArchiveView>(sessionArchiveView);
+  sessionArchiveViewRef.current = sessionArchiveView;
+  const inboxCursorByScopeRef = useRef<Record<string, string>>({});
+  const inboxInFlightByScopeRef = useRef<Record<string, Promise<InboxSyncPayload>>>({});
+  const checkedAuthorizedByScopeRef = useRef<Record<string, Set<string>>>({});
+  const inboxUnsupportedByScopeRef = useRef<Record<string, boolean>>({});
   const permissionCursorRef = useRef('');
   const sessionAfterSeqRef = useRef<Record<string, number>>({});
   const sessionAfterCursorRef = useRef<Record<string, string>>({});
+  const sessionDeltaSyncedAtRef = useRef<Record<string, { at: number; summaryKey: string }>>({});
   const selectedTimelineDigestRef = useRef<Record<string, string>>({});
+  const sessionListRef = useRef<HTMLElement | null>(null);
+  const sessionFilterDrawerRef = useRef<HTMLDivElement | null>(null);
+  const [sessionListViewportHeight, setSessionListViewportHeight] = useState<number | null>(null);
+  const [sessionListScrollTop, setSessionListScrollTop] = useState(0);
+  const [sessionRowMeasureVersion, setSessionRowMeasureVersion] = useState(0);
+  const sessionRowHeightsRef = useRef<Map<string, number>>(new Map());
+  const sessionRowNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const sessionRowObserverRef = useRef<ResizeObserver | null>(null);
+  const pendingRowMeasureBumpRef = useRef(false);
   const transcriptRef = useRef<HTMLElement | null>(null);
   const transcriptSessionRef = useRef<string | null>(null);
   const sessionSwipeStartRef = useRef<{ sessionId: string; x: number; y: number } | null>(null);
@@ -3778,20 +3995,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const pendingOptimisticTimelineRef = useRef<Record<string, AgentTimelineItem[]>>({});
   const fastRefreshRequestedRef = useRef<Set<string>>(new Set());
   const eventsLoadingRef = useRef(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const recordingStartedAtRef = useRef<number | null>(null);
-  const streamingVoiceControllerRef = useRef<StreamingVoiceController | null>(null);
-  const streamingVoiceLastTextRef = useRef('');
-  const streamingVoiceShouldCommitRef = useRef(false);
-  const streamingVoiceStopHandledRef = useRef(false);
-  const streamingVoiceManualEditRef = useRef(false);
-  const streamingVoiceBaseReplyRef = useRef('');
-  const streamingVoiceAppliedTextRef = useRef('');
-  const streamingVoiceAudioChunksRef = useRef<Blob[]>([]);
-  const streamingVoiceStartedAtRef = useRef<number | null>(null);
-  const streamingVoiceStopWaitersRef = useRef<Array<() => void>>([]);
   const [scheduleDraft, setScheduleDraft] = useState({
     name: 'Health check',
     job_kind: 'health_check',
@@ -3882,6 +4085,229 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   useEffect(() => {
     timelineBySessionRef.current = timelineBySession;
   }, [timelineBySession]);
+
+  const availableProviderFilters = useMemo(
+    () =>
+      providerFilters(
+        locale,
+        sessions,
+        providers,
+        workers,
+      ),
+    [locale, providers, sessions, workers],
+  );
+
+  const measureSessionListViewport = useCallback(() => {
+    const listEl = sessionListRef.current;
+    if (!listEl) return;
+    const nextHeight = listEl.clientHeight;
+    setSessionListViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    const nextScrollTop = listEl.scrollTop;
+    setSessionListScrollTop((prev) => (prev === nextScrollTop ? prev : nextScrollTop));
+  }, []);
+
+  useLayoutEffect(() => {
+    const listEl = sessionListRef.current;
+    if (!listEl) return undefined;
+    measureSessionListViewport();
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        measureSessionListViewport();
+      });
+      resizeObserver.observe(listEl);
+    }
+    window.addEventListener('resize', measureSessionListViewport);
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', measureSessionListViewport);
+    };
+  }, [appMode, isIslandView, loadState, measureSessionListViewport, mobilePane]);
+
+  const recordSessionRowElementHeight = useCallback((sessionId: string, element: HTMLElement) => {
+    const rawOffset = element.offsetHeight;
+    const rectHeight =
+      rawOffset > 0
+        ? rawOffset
+        : typeof element.getBoundingClientRect === 'function'
+          ? Math.round(element.getBoundingClientRect().height)
+          : 0;
+    if (rectHeight <= 0) return;
+    let marginTop = 0;
+    if (rawOffset > 0 && typeof window.getComputedStyle === 'function') {
+      const parsedMargin = Number.parseFloat(window.getComputedStyle(element).marginTop || '0');
+      if (Number.isFinite(parsedMargin) && parsedMargin > 0) marginTop = parsedMargin;
+    }
+    const totalRowHeight = Math.max(SESSION_VIRTUAL_MIN_ROW_HEIGHT, Math.round(rectHeight + marginTop));
+    const prevHeight = sessionRowHeightsRef.current.get(sessionId);
+    if (prevHeight !== totalRowHeight) {
+      sessionRowHeightsRef.current.set(sessionId, totalRowHeight);
+      if (!pendingRowMeasureBumpRef.current) {
+        pendingRowMeasureBumpRef.current = true;
+        queueMicrotask(() => {
+          pendingRowMeasureBumpRef.current = false;
+          setSessionRowMeasureVersion((version) => version + 1);
+        });
+      }
+    }
+  }, []);
+
+  const isSessionRowMeasurementActive = sessionListViewportHeight !== null && sessionListViewportHeight > 0;
+  useEffect(() => {
+    if (!isSessionRowMeasurementActive || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement;
+        const sessionId = target.dataset.sessionId;
+        if (sessionId) {
+          recordSessionRowElementHeight(sessionId, target);
+        }
+      }
+    });
+    sessionRowObserverRef.current = observer;
+    sessionRowNodesRef.current.forEach((node) => observer.observe(node));
+    return () => {
+      observer.disconnect();
+      sessionRowObserverRef.current = null;
+    };
+  }, [isSessionRowMeasurementActive, recordSessionRowElementHeight]);
+
+  const bindSessionRowShellRef = useCallback(
+    (sessionId: string, node: HTMLDivElement | null) => {
+      const previous = sessionRowNodesRef.current.get(sessionId);
+      if (previous && previous !== node) {
+        sessionRowObserverRef.current?.unobserve(previous);
+        sessionRowNodesRef.current.delete(sessionId);
+      }
+      if (node) {
+        sessionRowNodesRef.current.set(sessionId, node);
+        sessionRowObserverRef.current?.observe(node);
+        if (sessionListViewportHeight !== null && sessionListViewportHeight > 0) {
+          recordSessionRowElementHeight(sessionId, node);
+        }
+      }
+    },
+    [recordSessionRowElementHeight, sessionListViewportHeight],
+  );
+
+  const sessionVirtualLayout = useMemo(() => {
+    const count = filteredSessions.length;
+    if (sessionListViewportHeight === null) {
+      return {
+        virtualized: count > SESSION_PRE_MEASURE_CAP,
+        offsets: [] as number[],
+        heights: [] as number[],
+        totalHeight: count * SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT,
+      };
+    }
+    if (!shouldVirtualizeSessionList(sessionListViewportHeight, count)) {
+      return {
+        virtualized: false,
+        offsets: [] as number[],
+        heights: [] as number[],
+        totalHeight: 0,
+      };
+    }
+    const offsets = new Array<number>(count);
+    const heights = new Array<number>(count);
+    let runningOffset = 0;
+    for (let index = 0; index < count; index += 1) {
+      offsets[index] = runningOffset;
+      const height = sessionRowHeightsRef.current.get(filteredSessions[index]!.session_id) ?? SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT;
+      heights[index] = height;
+      runningOffset += height;
+    }
+    return {
+      virtualized: true,
+      offsets,
+      heights,
+      totalHeight: runningOffset,
+    };
+  }, [filteredSessions, sessionListViewportHeight, sessionRowMeasureVersion]);
+
+  const sessionVirtualWindow = useMemo(() => {
+    const count = filteredSessions.length;
+    if (sessionListViewportHeight === null) {
+      if (count <= SESSION_PRE_MEASURE_CAP) {
+        return {
+          virtualized: false,
+          renderedSessions: filteredSessions,
+          startIndex: 0,
+          endIndex: count,
+          topSpacerHeight: 0,
+          bottomSpacerHeight: 0,
+          totalHeight: 0,
+        };
+      }
+      const endIndex = SESSION_PRE_MEASURE_CAP;
+      return {
+        virtualized: true,
+        renderedSessions: filteredSessions.slice(0, endIndex),
+        startIndex: 0,
+        endIndex,
+        topSpacerHeight: 0,
+        bottomSpacerHeight: (count - endIndex) * SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT,
+        totalHeight: count * SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT,
+      };
+    }
+    if (!sessionVirtualLayout.virtualized || !shouldVirtualizeSessionList(sessionListViewportHeight, count)) {
+      return {
+        virtualized: false,
+        renderedSessions: filteredSessions,
+        startIndex: 0,
+        endIndex: count,
+        topSpacerHeight: 0,
+        bottomSpacerHeight: 0,
+        totalHeight: 0,
+      };
+    }
+    const { offsets, heights, totalHeight } = sessionVirtualLayout;
+    const drawerEl = sessionFilterDrawerRef.current;
+    const anchorOffsetTop = drawerEl ? drawerEl.offsetTop + drawerEl.offsetHeight : 0;
+    const rawRelativeScrollTop = Math.max(0, sessionListScrollTop - anchorOffsetTop);
+    const maxScrollTop = Math.max(0, totalHeight - sessionListViewportHeight);
+    const clampedScrollTop = Math.min(rawRelativeScrollTop, maxScrollTop);
+
+    let low = 0;
+    let high = count - 1;
+    let firstVisible = 0;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const rowBottom = offsets[mid]! + heights[mid]!;
+      if (rowBottom <= clampedScrollTop) {
+        firstVisible = mid + 1;
+        low = mid + 1;
+      } else {
+        firstVisible = mid;
+        high = mid - 1;
+      }
+    }
+    firstVisible = Math.min(count - 1, Math.max(0, firstVisible));
+
+    const viewportBottom = clampedScrollTop + sessionListViewportHeight;
+    let lastVisible = firstVisible;
+    while (lastVisible + 1 < count && offsets[lastVisible + 1]! < viewportBottom) {
+      lastVisible += 1;
+    }
+
+    const startIndex = Math.max(0, firstVisible - SESSION_VIRTUAL_OVERSCAN);
+    const endIndex = Math.min(count, lastVisible + 1 + SESSION_VIRTUAL_OVERSCAN);
+    const topSpacerHeight = offsets[startIndex] ?? 0;
+    const endOffset = endIndex < count ? offsets[endIndex]! : totalHeight;
+    const bottomSpacerHeight = Math.max(0, totalHeight - endOffset);
+
+    return {
+      virtualized: true,
+      renderedSessions: filteredSessions.slice(startIndex, endIndex),
+      startIndex,
+      endIndex,
+      topSpacerHeight,
+      bottomSpacerHeight,
+      totalHeight,
+    };
+  }, [filteredSessions, sessionListScrollTop, sessionListViewportHeight, sessionVirtualLayout]);
+
+  const renderedSessions = sessionVirtualWindow.renderedSessions;
 
   const selectedVisibleSessionIds = useMemo(
     () => filteredSessions.map((session) => session.session_id).filter((sessionId) => selectedSessionIds.has(sessionId)),
@@ -4049,23 +4475,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       ? `当前 worker 不支持 ${backendLabel(selectedSession.backend, providers)}`
       : '';
   const canReply = Boolean(selectedSession && canOperate(user) && !replyBlockedReason);
-  const canSendReply = canReply && !isSubagentLocked && !isTranscribing && !isPreparingAttachment;
-  const visibleSlashCommands = useMemo(
-    () => (canReply && replyAttachments.length === 0 ? availableSlashCommands(reply, selectedSession, selectedProvider) : []),
-    [canReply, reply, replyAttachments.length, selectedProvider, selectedSession],
-  );
   const isRefreshNotice = notice.includes('后台刷新') || notice.startsWith('刷新失败');
-  const visibleReplyStatus =
-    replyBlockedReason || (notice && !isRefreshNotice && !notice.includes('会话等待回复') ? notice : '');
-  const composerHasDraft = reply.trim().length > 0 || replyAttachments.length > 0 || visibleSlashCommands.length > 0;
-  const composerCompact =
-    !composerExpanded &&
-    !composerFocused &&
-    !composerHasDraft &&
-    !isRecording &&
-    !isTranscribing &&
-    !isPreparingAttachment;
-  const composerFocusedState = !composerExpanded && !composerCompact;
+  const parentVisibleNotice = notice && !isRefreshNotice && !notice.includes('会话等待回复') ? notice : '';
   const threadPaneClassName = `thread-pane ${isTranscriptScrolled && !statusDetailsOpen ? 'is-reading' : ''}`.trim();
   const selectedJobs = useMemo(
     () =>
@@ -4178,32 +4589,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   function handleTranscriptScroll() {
     updateScrollToBottomState();
     const transcript = transcriptRef.current;
-    const userIsReadingTranscript = Boolean(transcript && transcript.scrollTop > 12);
-    if (
-      userIsReadingTranscript &&
-      composerFocused &&
-      !composerExpanded &&
-      !composerHasDraft &&
-      !isRecording &&
-      !isTranscribing &&
-      !isPreparingAttachment
-    ) {
-      setComposerFocused(false);
-      replyTextareaRef.current?.blur();
+    if (transcript && transcript.scrollTop > 12) {
+      replyComposerRef.current?.collapseIfIdle();
     }
-  }
-
-  function handleComposerBlur(event: FocusEvent<HTMLFormElement>) {
-    const nextTarget = event.relatedTarget as Node | null;
-    if (nextTarget && event.currentTarget.contains(nextTarget)) return;
-    setComposerFocused(false);
-  }
-
-  function insertQuickReply(value: string) {
-    const text = value.trim();
-    if (!text || !canReply) return;
-    handleReplyChange(reply.trim() ? `${reply.replace(/\s+$/, '')}\n${text}` : text);
-    window.setTimeout(() => replyTextareaRef.current?.focus(), 0);
   }
 
   useLayoutEffect(() => {
@@ -4701,14 +5089,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   function inboxCursorForSessions(items: AgentSession[]) {
     if (items.length === 0) return '';
-    const ordered = items
-      .slice()
-      .sort((left, right) =>
-        left.updated_at === right.updated_at
-          ? left.session_id.localeCompare(right.session_id)
-          : new Date(left.updated_at ?? 0).getTime() - new Date(right.updated_at ?? 0).getTime(),
-      );
-    const tail = ordered[ordered.length - 1];
+    let tail = items[0]!;
+    for (let index = 1; index < items.length; index += 1) {
+      const candidate = items[index]!;
+      const tsOrder = compareCursorTimestamps(candidate.updated_at ?? '', tail.updated_at ?? '');
+      if (
+        tsOrder > 0 ||
+        (tsOrder === 0 && compareCursorCodepoints(candidate.session_id, tail.session_id) > 0)
+      ) {
+        tail = candidate;
+      }
+    }
     return `${tail.updated_at ?? ''}|${tail.session_id}`;
   }
 
@@ -4741,33 +5132,411 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     return `${tail.resolved_at ?? tail.created_at}|${tail.permission_id}`;
   }
 
-  async function loadInboxDelta(archiveView: SessionArchiveView = sessionArchiveView) {
-    const params = new URLSearchParams();
-    if (archiveView === 'archived') params.set('archived', 'true');
-    const cursor = inboxCursorRef.current[archiveView];
-    if (cursor) params.set('cursor', cursor);
-    const path = params.toString() ? `/api/sync/inbox?${params.toString()}` : '/api/sync/inbox';
-    const payload = await apiGet<InboxSyncPayload>(path);
-    if (payload.authorized_session_ids) {
-      const authorized = new Set(payload.authorized_session_ids);
-      const cachedIds = [...sessionsRef.current.map((session) => session.session_id), ...Object.keys(timelineBySessionRef.current)];
-      if (cachedIds.some((id) => !authorized.has(id))) {
-        invalidateAccessContext();
-        throw new DOMException('Access context changed', 'AbortError');
+  function getInboxScopeKey(archiveView: SessionArchiveView, scopePrefix = syncScopePrefixRef.current) {
+    return `${scopePrefix}|${archiveView}`;
+  }
+
+  async function drainInboxSyncPages(
+    archiveView: SessionArchiveView,
+    initialCursor: string,
+    requestScopePrefix: string,
+    scopeKey: string,
+  ): Promise<{
+    cursor: string;
+    items: AgentSession[];
+    removedSessionIds: string[];
+    authorizedSessionIds: string[] | null | undefined;
+    consistentAuthorizedIds: Set<string> | null;
+    fullScanConsistentAuthorizedIds: Set<string> | null;
+    lastPayload: InboxSyncPayload;
+  }> {
+    let cursor = initialCursor;
+    const seenCursors = new Set<string>();
+    if (initialCursor) {
+      seenCursors.add(initialCursor);
+    }
+    let aggregatedItems: AgentSession[] = [];
+    const aggregatedRemoved = new Set<string>();
+    let latestAuthorizedIds: string[] | null | undefined = undefined;
+    let consistentAuthSet: Set<string> | null | undefined = undefined;
+    let terminatedByCycle = false;
+    let lastPayload: InboxSyncPayload | null = null;
+
+    for (let page = 0; ; page += 1) {
+      const prevCursor = cursor;
+      const params = new URLSearchParams();
+      if (archiveView === 'archived') params.set('archived', 'true');
+      if (prevCursor) params.set('cursor', prevCursor);
+      const path = params.toString() ? `/api/sync/inbox?${params.toString()}` : '/api/sync/inbox';
+      const pagePayload = await apiGet<InboxSyncPayload>(path);
+      if (syncScopePrefixRef.current !== requestScopePrefix) {
+        throw new DOMException('Sync scope changed', 'AbortError');
+      }
+      lastPayload = pagePayload;
+
+      let pageAuthSet: Set<string> | null = null;
+      if (Array.isArray(pagePayload.authorized_session_ids)) {
+        latestAuthorizedIds = pagePayload.authorized_session_ids;
+        const authorized = new Set(pagePayload.authorized_session_ids);
+        pageAuthSet = authorized;
+        if (syncScopePrefixRef.current === requestScopePrefix) {
+          const persistedChecked = checkedAuthorizedByScopeRef.current[scopeKey];
+          if (persistedChecked) {
+            for (const prevId of Array.from(persistedChecked)) {
+              if (!authorized.has(prevId)) {
+                persistedChecked.delete(prevId);
+              }
+            }
+          }
+        }
+        for (const existing of aggregatedItems) {
+          if (!authorized.has(existing.session_id)) {
+            aggregatedRemoved.add(existing.session_id);
+          }
+        }
+        aggregatedItems = aggregatedItems.filter((existing) => authorized.has(existing.session_id));
+
+        const cachedIds = [
+          ...sessionsRef.current.map((session) => session.session_id),
+          ...Object.keys(timelineBySessionRef.current),
+        ];
+        if (cachedIds.some((id) => !authorized.has(id))) {
+          invalidateAccessContext();
+          throw new DOMException('Access context changed', 'AbortError');
+        }
+        if (consistentAuthSet === undefined) {
+          consistentAuthSet = new Set(pagePayload.authorized_session_ids);
+        } else if (consistentAuthSet !== null) {
+          for (const id of Array.from(consistentAuthSet)) {
+            if (!authorized.has(id)) {
+              consistentAuthSet.delete(id);
+            }
+          }
+        }
+      } else {
+        consistentAuthSet = null;
+        if (pagePayload.authorized_session_ids === null) {
+          latestAuthorizedIds = null;
+        }
+      }
+
+      if (Array.isArray(pagePayload.removed_session_ids) && pagePayload.removed_session_ids.length > 0) {
+        pagePayload.removed_session_ids.forEach((id) => aggregatedRemoved.add(id));
+      }
+      if (Array.isArray(pagePayload.items) && pagePayload.items.length > 0) {
+        for (const item of pagePayload.items) {
+          if (pageAuthSet && !pageAuthSet.has(item.session_id)) {
+            aggregatedRemoved.add(item.session_id);
+            continue;
+          }
+          aggregatedRemoved.delete(item.session_id);
+          aggregatedItems.push(item);
+        }
+      }
+
+      const nextCursor = typeof pagePayload.cursor === 'string' ? pagePayload.cursor : prevCursor;
+      cursor = nextCursor;
+
+      if (typeof pagePayload.has_more === 'boolean') {
+        if (!pagePayload.has_more) {
+          break;
+        }
+        if (!nextCursor || nextCursor === prevCursor || seenCursors.has(nextCursor)) {
+          terminatedByCycle = true;
+          break;
+        }
+      } else {
+        const untimestampedFixtureEmptyDelta =
+          page === 0 &&
+          prevCursor.startsWith('|') &&
+          (pagePayload.items?.length ?? 0) === 0 &&
+          (pagePayload.removed_session_ids?.length ?? 0) === 0;
+        if (untimestampedFixtureEmptyDelta || !nextCursor || nextCursor === prevCursor) {
+          break;
+        }
+        if (seenCursors.has(nextCursor)) {
+          terminatedByCycle = true;
+          break;
+        }
+      }
+      seenCursors.add(nextCursor);
+    }
+
+    const finalAuthorizedSet = Array.isArray(latestAuthorizedIds) ? new Set(latestAuthorizedIds) : null;
+    if (finalAuthorizedSet) {
+      for (const item of aggregatedItems) {
+        if (!finalAuthorizedSet.has(item.session_id)) {
+          aggregatedRemoved.add(item.session_id);
+        }
       }
     }
-    inboxCursorRef.current[archiveView] = payload.cursor;
-    if (payload.items.length === 0 && payload.removed_session_ids.length === 0) return payload;
-    const merged = mergeSessionList(sessionsRef.current, payload.items, payload.removed_session_ids);
-    if (archiveView === 'active' && serverNotifications === null) {
-      alertNewNeedsReplySessions(merged, permissions);
+    const filteredItems = aggregatedItems.filter(
+      (item) => !aggregatedRemoved.has(item.session_id) && (!finalAuthorizedSet || finalAuthorizedSet.has(item.session_id)),
+    );
+    const consistentAuthorizedIds = consistentAuthSet instanceof Set ? consistentAuthSet : null;
+    const fullScanConsistentAuthorizedIds =
+      initialCursor === '' && !terminatedByCycle && consistentAuthorizedIds !== null
+        ? consistentAuthorizedIds
+        : null;
+
+    const fallbackPayload: InboxSyncPayload = lastPayload ?? {
+      archived: archiveView === 'archived',
+      cursor,
+      has_more: false,
+      items: [],
+      removed_session_ids: [],
+    };
+    return {
+      cursor,
+      items: filteredItems,
+      removedSessionIds: Array.from(aggregatedRemoved),
+      authorizedSessionIds: latestAuthorizedIds,
+      consistentAuthorizedIds,
+      fullScanConsistentAuthorizedIds,
+      lastPayload: fallbackPayload,
+    };
+  }
+
+  async function fallbackListSessionsForInbox(
+    archiveView: SessionArchiveView,
+    scopeKey: string,
+    requestScopePrefix: string,
+  ): Promise<InboxSyncPayload> {
+    const fallbackPath = `/api/sessions?archived=${archiveView === 'archived' ? 'true' : 'false'}&include_subagents=true`;
+    const listed = await apiGet<{ items: AgentSession[] }>(fallbackPath);
+    if (syncScopePrefixRef.current !== requestScopePrefix) {
+      throw new DOMException('Sync scope changed', 'AbortError');
     }
-    setSessions((current) => {
-      const next = mergeSessionList(current, payload.items, payload.removed_session_ids);
-      sessionsRef.current = next;
-      return next;
-    });
-    return payload;
+    const fullItems = Array.isArray(listed.items) ? listed.items : [];
+    const presentIds = new Set(fullItems.map((session) => session.session_id));
+    const removedIds = sessionsRef.current
+      .filter((session) => !presentIds.has(session.session_id))
+      .map((session) => session.session_id);
+    const computedCursor = inboxCursorForSessions(fullItems);
+    inboxCursorByScopeRef.current[scopeKey] = computedCursor;
+    checkedAuthorizedByScopeRef.current[scopeKey] = new Set(presentIds);
+
+    if (syncScopePrefixRef.current === requestScopePrefix && sessionArchiveViewRef.current === archiveView) {
+      if (removedIds.length > 0) {
+        const removedLookup = new Set(removedIds);
+        setTimelineBySession((current) => {
+          const next = { ...current };
+          let changed = false;
+          for (const id of removedIds) {
+            if (id in next) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          if (changed) timelineBySessionRef.current = next;
+          return changed ? next : current;
+        });
+        if (selectedIdRef.current && removedLookup.has(selectedIdRef.current)) {
+          const fallbackSelected =
+            fullItems.find((session) => (session.session_role ?? 'primary') !== 'subagent')?.session_id ??
+            fullItems[0]?.session_id ??
+            null;
+          selectedIdRef.current = fallbackSelected;
+          setSelectedId(fallbackSelected);
+        }
+      }
+      if (archiveView === 'active' && serverNotifications === null) {
+        alertNewNeedsReplySessions(
+          fullItems.filter((session) => (session.session_role ?? 'primary') !== 'subagent'),
+          permissions,
+        );
+      }
+      sessionsRef.current = fullItems;
+      setSessions(fullItems);
+    }
+
+    return {
+      archived: archiveView === 'archived',
+      cursor: computedCursor,
+      has_more: false,
+      items: fullItems,
+      removed_session_ids: removedIds,
+    };
+  }
+
+  async function loadInboxDelta(archiveView: SessionArchiveView = sessionArchiveView) {
+    const requestScopePrefix = syncScopePrefixRef.current;
+    const scopeKey = getInboxScopeKey(archiveView, requestScopePrefix);
+    const existingInFlight = inboxInFlightByScopeRef.current[scopeKey];
+    if (existingInFlight) return existingInFlight;
+
+    const task = (async (): Promise<InboxSyncPayload> => {
+      if (inboxUnsupportedByScopeRef.current[scopeKey]) {
+        return fallbackListSessionsForInbox(archiveView, scopeKey, requestScopePrefix);
+      }
+      try {
+        const startCursor = inboxCursorByScopeRef.current[scopeKey] ?? '';
+        const drained = await drainInboxSyncPages(archiveView, startCursor, requestScopePrefix, scopeKey);
+        let finalCursor = drained.cursor;
+        let accumulatedItems: AgentSession[] = [];
+        const finalRemovedSet = new Set<string>();
+        let effectiveAuthorizedIds = undefined as string[] | null | undefined;
+        let lastPayload = drained.lastPayload;
+        const accountedSet = new Set<string>(checkedAuthorizedByScopeRef.current[scopeKey] ?? []);
+
+        const applyDrainStep = (
+          stepStartCursor: string,
+          step: Awaited<ReturnType<typeof drainInboxSyncPages>>,
+        ) => {
+          lastPayload = step.lastPayload;
+          const stepReturnedIds = new Set(step.items.map((item) => item.session_id));
+          for (const removedId of step.removedSessionIds) {
+            finalRemovedSet.add(removedId);
+          }
+          if (step.consistentAuthorizedIds !== null) {
+            for (const priorItem of accumulatedItems) {
+              if (!step.consistentAuthorizedIds.has(priorItem.session_id) && !stepReturnedIds.has(priorItem.session_id)) {
+                finalRemovedSet.add(priorItem.session_id);
+              }
+            }
+            accumulatedItems = accumulatedItems.filter(
+              (priorItem) => step.consistentAuthorizedIds!.has(priorItem.session_id) || stepReturnedIds.has(priorItem.session_id),
+            );
+          }
+          for (const item of step.items) {
+            finalRemovedSet.delete(item.session_id);
+            accumulatedItems.push(item);
+          }
+          if (Array.isArray(step.authorizedSessionIds)) {
+            effectiveAuthorizedIds = step.authorizedSessionIds;
+          } else if (step.authorizedSessionIds === null) {
+            effectiveAuthorizedIds = null;
+          }
+
+          if (Array.isArray(effectiveAuthorizedIds)) {
+            const authSet = new Set(effectiveAuthorizedIds);
+            const cachedIds = [
+              ...sessionsRef.current.map((session) => session.session_id),
+              ...Object.keys(timelineBySessionRef.current),
+            ];
+            if (cachedIds.some((id) => !authSet.has(id))) {
+              invalidateAccessContext();
+              throw new DOMException('Access context changed', 'AbortError');
+            }
+            for (const item of accumulatedItems) {
+              if (!authSet.has(item.session_id)) {
+                finalRemovedSet.add(item.session_id);
+              }
+            }
+            accumulatedItems = accumulatedItems.filter(
+              (item) => authSet.has(item.session_id) && !finalRemovedSet.has(item.session_id),
+            );
+
+            const deltaRemovedLookup = stepStartCursor !== '' ? new Set(step.removedSessionIds) : null;
+            for (const prevId of Array.from(accountedSet)) {
+              const continuouslyAuthorized =
+                step.consistentAuthorizedIds !== null
+                  ? step.consistentAuthorizedIds.has(prevId) && authSet.has(prevId)
+                  : authSet.has(prevId);
+              if (!continuouslyAuthorized || (deltaRemovedLookup && deltaRemovedLookup.has(prevId))) {
+                accountedSet.delete(prevId);
+              }
+            }
+            for (const returnedId of stepReturnedIds) {
+              if (authSet.has(returnedId) && !finalRemovedSet.has(returnedId)) {
+                accountedSet.add(returnedId);
+              }
+            }
+            if (step.consistentAuthorizedIds !== null) {
+              for (const session of sessionsRef.current) {
+                const id = session.session_id;
+                if (step.consistentAuthorizedIds.has(id) && authSet.has(id) && !finalRemovedSet.has(id)) {
+                  accountedSet.add(id);
+                }
+              }
+            }
+            if (step.fullScanConsistentAuthorizedIds) {
+              for (const consistentId of step.fullScanConsistentAuthorizedIds) {
+                if (authSet.has(consistentId)) {
+                  accountedSet.add(consistentId);
+                }
+              }
+            }
+          } else {
+            accumulatedItems = accumulatedItems.filter((item) => !finalRemovedSet.has(item.session_id));
+          }
+
+          if (step.cursor && (!finalCursor || compareInboxCursors(step.cursor, finalCursor) > 0)) {
+            finalCursor = step.cursor;
+          }
+        };
+
+        applyDrainStep(startCursor, drained);
+
+        // Whenever ANY authorized ID is not yet proven accounted-for in this archive view
+        // (including mid-drain grants arriving on Page 2..N of a cursor="" scan or re-grants),
+        // run bounded catch-up scans from cursor=""!
+        const maxCatchUpPasses = 2;
+        for (let pass = 0; pass < maxCatchUpPasses; pass += 1) {
+          if (!Array.isArray(effectiveAuthorizedIds)) break;
+          const unaccountedGrants = effectiveAuthorizedIds.filter((id) => !accountedSet.has(id));
+          if (unaccountedGrants.length === 0) break;
+          const catchUp = await drainInboxSyncPages(archiveView, '', requestScopePrefix, scopeKey);
+          applyDrainStep('', catchUp);
+        }
+
+        checkedAuthorizedByScopeRef.current[scopeKey] = accountedSet;
+        const finalRemovedIds = Array.from(finalRemovedSet);
+        inboxCursorByScopeRef.current[scopeKey] = finalCursor;
+        const mergedPayload: InboxSyncPayload = {
+          ...lastPayload,
+          cursor: finalCursor,
+          has_more: false,
+          items: accumulatedItems,
+          removed_session_ids: finalRemovedIds,
+        };
+
+        if (syncScopePrefixRef.current !== requestScopePrefix || sessionArchiveViewRef.current !== archiveView) {
+          return mergedPayload;
+        }
+        if (accumulatedItems.length === 0 && finalRemovedIds.length === 0) {
+          return mergedPayload;
+        }
+        const effectiveAuthFilter = Array.isArray(effectiveAuthorizedIds) ? new Set(effectiveAuthorizedIds) : null;
+        const merged = mergeSessionList(sessionsRef.current, accumulatedItems, finalRemovedIds).filter(
+          (session) => !effectiveAuthFilter || effectiveAuthFilter.has(session.session_id),
+        );
+        if (archiveView === 'active' && serverNotifications === null) {
+          alertNewNeedsReplySessions(merged, permissions);
+        }
+        setSessions((current) => {
+          const next = mergeSessionList(current, accumulatedItems, finalRemovedIds).filter(
+            (session) => !effectiveAuthFilter || effectiveAuthFilter.has(session.session_id),
+          );
+          sessionsRef.current = next;
+          return next;
+        });
+        return mergedPayload;
+      } catch (error) {
+        const status =
+          error instanceof AgentHubApiError
+            ? error.status
+            : (error as { status?: number } | null | undefined)?.status;
+        const code =
+          error instanceof AgentHubApiError
+            ? error.code
+            : (error as { code?: string | null } | null | undefined)?.code;
+        if ((status === 404 || status === 405 || status === 501) && code !== 'RESOURCE_ACCESS_DENIED') {
+          inboxUnsupportedByScopeRef.current[scopeKey] = true;
+          return fallbackListSessionsForInbox(archiveView, scopeKey, requestScopePrefix);
+        }
+        throw error;
+      }
+    })();
+
+    inboxInFlightByScopeRef.current[scopeKey] = task;
+    try {
+      return await task;
+    } finally {
+      if (inboxInFlightByScopeRef.current[scopeKey] === task) {
+        delete inboxInFlightByScopeRef.current[scopeKey];
+      }
+    }
   }
 
   async function loadPermissionDelta() {
@@ -4838,6 +5607,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
     sessionAfterSeqRef.current[sessionId] = afterSeq;
     sessionAfterCursorRef.current[sessionId] = cursor || sessionAfterCursorRef.current[sessionId] || '';
+    sessionDeltaSyncedAtRef.current[sessionId] = {
+      at: Date.now(),
+      summaryKey: sessionSummarySignature(payload.session),
+    };
     return {
       ...payload,
       items,
@@ -5016,7 +5789,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         );
       }
     }
-    inboxCursorRef.current[archiveView] = inboxCursorForSessions(sessionPayload.items);
+    const activeScopeKey = getInboxScopeKey(
+      archiveView,
+      `${typeof window !== 'undefined' ? window.location.origin : ''}|${nextUser?.id ?? ''}|${activeSpace?.space_id ?? getStoredSpaceId() ?? ''}`,
+    );
+    const currentScopeKey = getInboxScopeKey(archiveView);
+    const computedInboxCursor = inboxCursorForSessions(sessionPayload.items);
+    inboxCursorByScopeRef.current[activeScopeKey] = computedInboxCursor;
+    inboxCursorByScopeRef.current[currentScopeKey] = computedInboxCursor;
+    const seededChecked = new Set(sessionPayload.items.map((session) => session.session_id));
+    checkedAuthorizedByScopeRef.current[activeScopeKey] = seededChecked;
+    checkedAuthorizedByScopeRef.current[currentScopeKey] = new Set(seededChecked);
     permissionCursorRef.current = permissionCursorForItems(permissionPayload.items);
     setSelectedId((current) => {
       const currentExists = current
@@ -5063,8 +5846,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     selectedIdRef.current = selectedId;
     setMobileSessionActionsOpen(false);
     setStatusDetailsOpen(false);
-    setComposerExpanded(false);
-    setComposerOptionsOpen(false);
     setFileEditor(null);
   }, [selectedId]);
 
@@ -5529,30 +6310,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     };
   }, [loadState, selectedId, sessionArchiveView, user]);
 
-  useEffect(
-    () => () => {
-      replyAttachmentsRef.current.forEach((attachment) => {
-        if (attachment.preview_url) URL.revokeObjectURL(attachment.preview_url);
-      });
-      replyAttachmentsRef.current = [];
-      streamingVoiceShouldCommitRef.current = false;
-      streamingVoiceControllerRef.current?.stop();
-      streamingVoiceControllerRef.current = null;
-      const recorder = mediaRecorderRef.current;
-      if (recorder) {
-        recorder.ondataavailable = null;
-        recorder.onstop = null;
-        if (recorder.state === 'recording') recorder.stop();
-      }
-      audioChunksRef.current = [];
-      window.speechSynthesis?.cancel();
-      mediaRecorderRef.current = null;
-      recordingStartedAtRef.current = null;
-      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-      mediaStreamRef.current = null;
-    },
-    [],
-  );
+
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -5740,7 +6498,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setTasks([]);
       setTaskDetail(null);
       setSelectedTaskId(null);
-      setReply('');
+      replyComposerRef.current?.clearAllDrafts();
+      islandComposerRef.current?.clearAllDrafts();
+      setComposerAttachments([]);
+      inboxCursorByScopeRef.current = {};
+      inboxInFlightByScopeRef.current = {};
+      checkedAuthorizedByScopeRef.current = {};
+      inboxUnsupportedByScopeRef.current = {};
+      sessionDeltaSyncedAtRef.current = {};
       setTimelineBySession({});
       pendingOptimisticTimelineRef.current = {};
       selectedIdRef.current = null;
@@ -5880,6 +6645,58 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     openSession(sessionId);
   }
 
+  function handleSessionListScroll(event: ReactUIEvent<HTMLElement>) {
+    const nextScrollTop = event.currentTarget.scrollTop;
+    setSessionListScrollTop((prev) => (prev === nextScrollTop ? prev : nextScrollTop));
+  }
+
+  function handleSessionRowKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, sessionId: string) {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const currentIndex = filteredSessions.findIndex((item) => item.session_id === sessionId);
+    if (currentIndex < 0) return;
+    let nextIndex = currentIndex;
+    if (event.key === 'ArrowDown') nextIndex = Math.min(filteredSessions.length - 1, currentIndex + 1);
+    else if (event.key === 'ArrowUp') nextIndex = Math.max(0, currentIndex - 1);
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = filteredSessions.length - 1;
+    if (nextIndex === currentIndex) return;
+    event.preventDefault();
+    const targetSession = filteredSessions[nextIndex];
+    if (!targetSession) return;
+    const listEl = sessionListRef.current;
+    if (listEl && sessionVirtualLayout.virtualized && sessionListViewportHeight && sessionListViewportHeight > 0) {
+      const drawerEl = sessionFilterDrawerRef.current;
+      const anchorOffsetTop = drawerEl ? drawerEl.offsetTop + drawerEl.offsetHeight : 0;
+      const rowTop = sessionVirtualLayout.offsets[nextIndex] ?? nextIndex * SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT;
+      const rowHeight = sessionVirtualLayout.heights[nextIndex] ?? SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT;
+      const rowBottom = rowTop + rowHeight;
+      const currentRelTop = Math.max(0, listEl.scrollTop - anchorOffsetTop);
+      if (rowTop < currentRelTop) {
+        const nextScroll = anchorOffsetTop + rowTop;
+        listEl.scrollTop = nextScroll;
+        setSessionListScrollTop(nextScroll);
+      } else if (rowBottom > currentRelTop + sessionListViewportHeight) {
+        const nextScroll = Math.max(0, anchorOffsetTop + rowBottom - sessionListViewportHeight);
+        listEl.scrollTop = nextScroll;
+        setSessionListScrollTop(nextScroll);
+      }
+    }
+    const focusTargetRow = () => {
+      const selectorId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(targetSession.session_id)
+        : targetSession.session_id.replace(/"/g, '\\"');
+      const targetBtn = listEl?.querySelector<HTMLButtonElement>(
+        `button.session-row[data-session-row-id="${selectorId}"]`,
+      );
+      targetBtn?.focus();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(focusTargetRow);
+    } else {
+      window.setTimeout(focusTargetRow, 0);
+    }
+  }
+
   async function handleCancelCurrentJob() {
     if (!selectedSession || !selectedCancelableJob || !canOperate(user)) return;
     try {
@@ -5904,7 +6721,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     };
   }
 
-  async function runLaunchSlashCommand(mode: 'start' | 'fork', prompt: string) {
+  async function runLaunchSlashCommand(mode: 'start' | 'fork', prompt: string, controls?: ReplyComposerSubmitControls) {
     if (!selectedSession) return;
     const normalizedPrompt = prompt.trim();
     if (!normalizedPrompt) {
@@ -5913,8 +6730,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       return;
     }
     const payload = launchPayloadFromSession(selectedSession, normalizedPrompt);
-    setReply('');
-    setReplyAttachmentsSafely([]);
+    controls?.clearAndCollapse();
     if (mode === 'fork') {
       await apiPost<{ job: Job }>(`/api/sessions/${selectedSession.session_id}/fork`, payload, csrfToken);
       setNotice('Fork 已入队');
@@ -5935,7 +6751,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     return '';
   }
 
-  async function runProviderAuthSlashCommand(action: 'login' | 'logout', argument: string) {
+  async function runProviderAuthSlashCommand(
+    action: 'login' | 'logout',
+    argument: string,
+    controls?: ReplyComposerSubmitControls,
+  ) {
     if (!selectedSession) return;
     if (!canAdmin(user)) {
       setNotice('Provider 登录/退出需要 admin 权限');
@@ -5943,7 +6763,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
     const backend = providerBackendFromSlashArgument(argument);
     if (!backend) return;
-    setReply('');
+    controls?.clearTextOnly();
     await handleProviderAuth(selectedSession.worker_id, backend, action);
   }
 
@@ -6207,7 +7027,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   function openSession(sessionId: string, pane: MobilePane = 'thread') {
-    if (sessionId !== selectedIdRef.current) {
+    const alreadySelected = sessionId === selectedIdRef.current;
+    if (!alreadySelected) {
       setSubagentOverrideUnlocked(false);
     }
     shouldScrollTranscriptToBottomRef.current = true;
@@ -6215,7 +7036,25 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     setIsTranscriptScrolled(false);
     markSessionAttentionSeen(sessionId);
     navigateMobilePane(pane, sessionId);
-    void loadTimelineForSession(sessionId, { force: true }).catch(() => setNotice('会话详情同步失败，稍后会自动重试'));
+
+    const targetSession = sessionsRef.current.find((candidate) => candidate.session_id === sessionId);
+    const loadedTimeline = timelineBySessionRef.current[sessionId];
+    const deltaMeta = sessionDeltaSyncedAtRef.current[sessionId];
+    const currentSummaryKey = sessionSummarySignature(targetSession);
+    const hasFreshDelta =
+      Boolean(loadedTimeline) &&
+      Boolean(deltaMeta) &&
+      Date.now() - deltaMeta.at < FRESH_SESSION_DELTA_WINDOW_MS &&
+      deltaMeta.summaryKey === currentSummaryKey;
+    const alreadySelectedAndSynced =
+      alreadySelected &&
+      Boolean(loadedTimeline) &&
+      (!targetSession || !sessionSummaryOutrunsTimeline(targetSession, loadedTimeline));
+    const skipForceReload = hasFreshDelta || alreadySelectedAndSynced;
+
+    void loadTimelineForSession(sessionId, { force: !skipForceReload }).catch(() =>
+      setNotice('会话详情同步失败，稍后会自动重试'),
+    );
   }
 
   function markSessionAttentionSeen(sessionId: string, force = false) {
@@ -6364,121 +7203,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }));
   }
 
-  function setReplyAttachmentsSafely(nextAttachments: ReplyAttachment[]) {
-    const nextSet = new Set(nextAttachments);
-    replyAttachmentsRef.current.forEach((attachment) => {
-      if (!nextSet.has(attachment) && attachment.preview_url) URL.revokeObjectURL(attachment.preview_url);
-    });
-    replyAttachmentsRef.current = nextAttachments;
-    setReplyAttachments(nextAttachments);
-  }
-
-  function removeReplyAttachment(index: number) {
-    setReplyAttachmentsSafely(replyAttachmentsRef.current.filter((_, attachmentIndex) => attachmentIndex !== index));
-  }
-
-  async function prepareReplyAttachments(files: File[], options?: { pasted?: boolean }) {
-    const current = replyAttachmentsRef.current;
-    const availableSlots = maxReplyAttachments - current.length;
-    if (availableSlots <= 0) {
-      setNotice(`最多同时发送 ${maxReplyAttachments} 个附件`);
-      return;
-    }
-    const selectedFiles = files.slice(0, availableSlots);
-    if (files.length > selectedFiles.length) {
-      setNotice(`最多同时发送 ${maxReplyAttachments} 个附件，已保留前 ${maxReplyAttachments} 个`);
-    }
-    const hasOnlyImages = selectedFiles.every((file) => inferReplyAttachmentContentType(file).startsWith('image/'));
-    setIsPreparingAttachment(true);
-    setNotice(options?.pasted ? '正在处理粘贴图片…' : hasOnlyImages ? '正在处理图片…' : '正在处理附件…');
-    try {
-      const nextAttachments = await Promise.all(selectedFiles.map((file) => fileToReplyAttachment(file)));
-      const seenContent = new Set(current.map(replyAttachmentContentKey));
-      const uniqueNextAttachments = nextAttachments.filter((attachment) => {
-        const key = replyAttachmentContentKey(attachment);
-        if (seenContent.has(key)) {
-          if (attachment.preview_url) URL.revokeObjectURL(attachment.preview_url);
-          return false;
-        }
-        seenContent.add(key);
-        return true;
-      });
-      if (uniqueNextAttachments.length === 0) {
-        setNotice(options?.pasted ? '这张图片已经在待发送附件里' : '这些附件已经在待发送列表里');
-        return;
-      }
-      setReplyAttachmentsSafely([...current, ...uniqueNextAttachments]);
-      setNotice(
-        options?.pasted
-          ? `已粘贴 ${uniqueNextAttachments.length} 张图片`
-          : `已附加 ${uniqueNextAttachments.length} 个文件`,
-      );
-    } catch (error) {
-      setNotice(`附件上传失败：${error instanceof Error ? error.message : '未知错误'}`);
-    } finally {
-      setIsPreparingAttachment(false);
-    }
-  }
-
-  async function handleReplyAttachment(event: ChangeEvent<HTMLInputElement>) {
-    const input = event.currentTarget;
-    const files = Array.from(input.files ?? []);
-    if (files.length === 0) return;
-    try {
-      await prepareReplyAttachments(files);
-    } finally {
-      input.value = '';
-    }
-  }
-
-  async function handleReplyPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const images = pastedImageFiles(event.clipboardData);
-    if (images.length === 0) return;
-    if (!event.clipboardData.getData('text')) {
-      event.preventDefault();
-    }
-    await prepareReplyAttachments(images, { pasted: true });
-  }
-
-  function appendVoiceTranscript(text: string) {
-    const normalized = text.trim();
-    if (!normalized) return false;
-    setReply((current) => (current.trim() ? `${current.trimEnd()}\n${normalized}` : normalized));
-    return true;
-  }
-
-  function applyStreamingVoicePartial(text: string) {
-    const normalized = text.trim();
-    const previous = streamingVoiceLastTextRef.current;
-    streamingVoiceLastTextRef.current = normalized;
-    if (streamingVoiceManualEditRef.current) {
-      if (!normalized) return;
-      const suffix = normalized.startsWith(previous) ? normalized.slice(previous.length) : '';
-      if (!suffix) return;
-      setReply((current) => `${current}${suffix}`);
-      return;
-    }
-    streamingVoiceAppliedTextRef.current = normalized;
-    setReply(normalized ? `${streamingVoiceBaseReplyRef.current}${normalized}` : streamingVoiceBaseReplyRef.current);
-  }
-
-  function resetStreamingVoiceComposerState() {
-    streamingVoiceLastTextRef.current = '';
-    streamingVoiceBaseReplyRef.current = '';
-    streamingVoiceAppliedTextRef.current = '';
-    streamingVoiceManualEditRef.current = false;
-  }
-
-  function resetStreamingVoiceAudioState() {
-    streamingVoiceAudioChunksRef.current = [];
-    streamingVoiceStartedAtRef.current = null;
-  }
-
-  function resolveStreamingVoiceStopWaiters() {
-    const waiters = streamingVoiceStopWaitersRef.current.splice(0);
-    waiters.forEach((resolve) => resolve());
-  }
-
   function speakVoiceAssistantReply(text: string) {
     const spoken = text.trim();
     if (!spoken || typeof window.speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
@@ -6498,324 +7222,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       return;
     }
     await voiceActions.requestPreview(utterance);
-  }
-
-  async function stopStreamingVoiceRecording(options?: { commit?: boolean; notice?: string }) {
-    if (!isRecording || voiceInputMode !== 'streaming') return;
-    const controller = streamingVoiceControllerRef.current;
-    streamingVoiceShouldCommitRef.current = options?.commit ?? true;
-    if (!controller) {
-      await finalizeStreamingVoice();
-      return;
-    }
-    if (options?.notice) setNotice(options.notice);
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      streamingVoiceStopWaitersRef.current.push(finish);
-      controller.stop();
-      window.setTimeout(() => {
-        const index = streamingVoiceStopWaitersRef.current.indexOf(finish);
-        if (index >= 0) streamingVoiceStopWaitersRef.current.splice(index, 1);
-        finish();
-      }, 2500);
-    });
-  }
-
-  async function transcribeRecordedAudio(contentType: string) {
-    const chunks = audioChunksRef.current;
-    audioChunksRef.current = [];
-    const startedAt = recordingStartedAtRef.current;
-    recordingStartedAtRef.current = null;
-    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-    mediaStreamRef.current = null;
-    mediaRecorderRef.current = null;
-    setIsRecording(false);
-    if (chunks.length === 0) {
-      setNotice('没有录到声音');
-      return;
-    }
-    const audioBlob = new Blob(chunks, { type: contentType || 'audio/webm' });
-    const durationMs = startedAt === null ? null : Math.max(0, Math.round(Date.now() - startedAt));
-    if (audioBlob.size > MAX_VOICE_AUDIO_BYTES) {
-      setNotice('录音太长：当前语音超过 12MB，请分段录音后再识别。');
-      return;
-    }
-    setIsTranscribing(true);
-    try {
-      setNotice(
-        voiceInteractionMode === 'assistant'
-          ? '正在识别语音，稍后交给语音助手处理'
-          : '正在识别语音；你可以继续输入，结果会追加到当前输入末尾',
-      );
-      const payload = await apiPost<{ text: string }>(
-        '/api/voice/transcribe',
-        {
-          filename: contentType.includes('mp4') ? 'voice.m4a' : 'voice.webm',
-          content_type: audioBlob.type || 'audio/webm',
-          data_base64: arrayBufferToBase64(await audioBlob.arrayBuffer()),
-          duration_ms: durationMs,
-          chunk_count: chunks.length,
-          language: settings.preferences.voice_language || 'zh-CN',
-        },
-        csrfToken,
-      );
-      const text = payload.text.trim();
-      if (!text) {
-        setNotice('没有识别到文字');
-        return;
-      }
-      if (voiceInteractionMode === 'assistant') {
-        try {
-          await submitVoiceAssistantTurn(text);
-        } catch (error) {
-          setNotice(`语音助手处理失败：${errorMessage(error)}`);
-        }
-        return;
-      }
-      appendVoiceTranscript(text);
-      setNotice('语音已转文字');
-    } catch (error) {
-      setNotice(voiceTranscribeFailureNotice(error));
-    } finally {
-      setIsTranscribing(false);
-    }
-  }
-
-  async function transcribeStreamingFallbackAudio() {
-    const chunks = streamingVoiceAudioChunksRef.current;
-    if (chunks.length === 0) return false;
-    const contentType = chunks.find((chunk) => chunk.type)?.type || 'audio/webm';
-    const audioBlob = new Blob(chunks, { type: contentType });
-    const startedAt = streamingVoiceStartedAtRef.current;
-    const durationMs = startedAt === null ? null : Math.max(0, Math.round(Date.now() - startedAt));
-    if (audioBlob.size > MAX_VOICE_AUDIO_BYTES) {
-      setNotice('录音太长：当前语音超过 12MB，请切到标准模式分段录音。');
-      return true;
-    }
-    setIsTranscribing(true);
-    try {
-      setNotice('流式识别没有拿到文字，正在用标准识别补救');
-      const payload = await apiPost<{ text: string }>(
-        '/api/voice/transcribe',
-        {
-          filename: contentType.includes('mp4') ? 'voice.m4a' : 'voice.webm',
-          content_type: audioBlob.type || 'audio/webm',
-          data_base64: arrayBufferToBase64(await audioBlob.arrayBuffer()),
-          duration_ms: durationMs,
-          chunk_count: chunks.length,
-          language: settings.preferences.voice_language || 'zh-CN',
-        },
-        csrfToken,
-      );
-      const text = payload.text.trim();
-      if (!text) {
-        setNotice('没有识别到文字');
-        return true;
-      }
-      appendVoiceTranscript(text);
-      setNotice('语音已转文字');
-      return true;
-    } catch (error) {
-      setNotice(voiceTranscribeFailureNotice(error));
-      return true;
-    } finally {
-      setIsTranscribing(false);
-    }
-  }
-
-  async function fetchVoiceStreamAuth() {
-    return apiPost<VoiceStreamAuthResponse>('/api/voice/stream-auth', {}, csrfToken);
-  }
-
-  async function finalizeStreamingVoice() {
-    if (streamingVoiceStopHandledRef.current) return;
-    streamingVoiceStopHandledRef.current = true;
-    setIsRecording(false);
-    streamingVoiceControllerRef.current = null;
-    const text = streamingVoiceLastTextRef.current.trim();
-    const shouldCommit = streamingVoiceShouldCommitRef.current;
-    streamingVoiceShouldCommitRef.current = false;
-    resetStreamingVoiceComposerState();
-    if (!shouldCommit) {
-      resetStreamingVoiceAudioState();
-      resolveStreamingVoiceStopWaiters();
-      return;
-    }
-    if (!text) {
-      const fallbackAttempted = await transcribeStreamingFallbackAudio();
-      resetStreamingVoiceAudioState();
-      resolveStreamingVoiceStopWaiters();
-      if (fallbackAttempted) return;
-      setNotice('没有识别到文字');
-      return;
-    }
-    resetStreamingVoiceAudioState();
-    resolveStreamingVoiceStopWaiters();
-    setNotice('流式语音已转文字');
-  }
-
-  async function startStandardVoiceRecording() {
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setNotice('当前环境不支持录音');
-      return;
-    }
-    const nativeStateBeforeRequest = nativeMicrophonePermissionState();
-    if (nativeStateBeforeRequest === 'denied') {
-      const alreadyGranted = requestNativeMicrophonePermission();
-      if (!alreadyGranted) {
-        setNotice('已向安卓请求麦克风权限。允许后再点一次语音。');
-        return;
-      }
-    }
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia(voiceMediaConstraints());
-    } catch (error) {
-      setIsRecording(false);
-      setNotice(recordingFailureNotice(error, nativeMicrophonePermissionState()));
-      return;
-    }
-
-    try {
-      const recorder = createAudioRecorder(stream);
-      audioChunksRef.current = [];
-      mediaStreamRef.current = stream;
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) audioChunksRef.current.push(event.data);
-      };
-      recorder.onstop = () => void transcribeRecordedAudio(recorder.mimeType || 'audio/webm');
-      mediaRecorderRef.current = recorder;
-      recordingStartedAtRef.current = Date.now();
-      recorder.start(250);
-      setIsRecording(true);
-      setNotice('正在录音');
-    } catch (error) {
-      stream.getTracks().forEach((track) => track.stop());
-      mediaStreamRef.current = null;
-      mediaRecorderRef.current = null;
-      recordingStartedAtRef.current = null;
-      setIsRecording(false);
-      setNotice(recorderSetupFailureNotice(error));
-    }
-  }
-
-  async function startStreamingVoiceRecording() {
-    const nativeStateBeforeRequest = nativeMicrophonePermissionState();
-    if (nativeStateBeforeRequest === 'denied') {
-      const alreadyGranted = requestNativeMicrophonePermission();
-      if (!alreadyGranted) {
-        setNotice('已向安卓请求麦克风权限。允许后再点一次语音。');
-        return;
-      }
-    }
-    setIsTranscribing(true);
-    resetStreamingVoiceComposerState();
-    resetStreamingVoiceAudioState();
-    streamingVoiceBaseReplyRef.current = reply.trim() ? `${reply.trimEnd()}\n` : '';
-    streamingVoiceShouldCommitRef.current = false;
-    streamingVoiceStopHandledRef.current = false;
-    try {
-      const auth = await fetchVoiceStreamAuth();
-      const controller = await startStreamingVoice({
-        auth,
-        mediaConstraints: voiceMediaConstraints(),
-        onStart: () => {
-          if (streamingVoiceStartedAtRef.current === null) streamingVoiceStartedAtRef.current = Date.now();
-          setIsRecording(true);
-          setNotice('正在流式识别语音');
-        },
-        onAudioChunk: (chunk) => {
-          if (chunk.size > 0) streamingVoiceAudioChunksRef.current.push(chunk);
-        },
-        onPartialText: (text) => {
-          const normalized = String(text || '').trim();
-          applyStreamingVoicePartial(normalized);
-          if (normalized) setNotice('正在流式识别语音');
-        },
-        onRecovering: (attempt) => {
-          setNotice(`流式语音连接中断，正在第 ${attempt} 次重连…`);
-        },
-        onClose: () => {
-          void finalizeStreamingVoice();
-        },
-        onError: () => {
-          setIsRecording(false);
-          streamingVoiceControllerRef.current = null;
-          streamingVoiceShouldCommitRef.current = false;
-          resetStreamingVoiceComposerState();
-          resetStreamingVoiceAudioState();
-          resolveStreamingVoiceStopWaiters();
-          setNotice('流式语音连接中断，请重试；如仍失败可切到标准模式。');
-        },
-      });
-      streamingVoiceControllerRef.current = controller;
-      setNotice('正在流式识别语音');
-    } catch (error) {
-      streamingVoiceControllerRef.current = null;
-      resetStreamingVoiceComposerState();
-      resetStreamingVoiceAudioState();
-      resolveStreamingVoiceStopWaiters();
-      const message = errorMessage(error);
-      if (message.includes('not configured')) {
-        setNotice('流式语音未配置完成，请先切到标准模式，或补齐服务端 Doubao streaming 凭据。');
-      } else {
-        setNotice(`流式语音启动失败：${message}`);
-      }
-    } finally {
-      setIsTranscribing(false);
-    }
-  }
-
-  async function handleVoiceToggle() {
-    if (isRecording) {
-      if (voiceInteractionMode === 'dictation' && voiceInputMode === 'streaming') {
-        await stopStreamingVoiceRecording({ commit: true, notice: '正在结束流式录音' });
-        return;
-      }
-      const recorder = mediaRecorderRef.current;
-      if (recorder && typeof recorder.requestData === 'function') {
-        try {
-          recorder.requestData();
-        } catch {
-          // Some WebViews throw when requestData races with stop; the final stop still happens below.
-        }
-      }
-      recorder?.stop();
-      return;
-    }
-    if (voiceInteractionMode === 'assistant') {
-      await startStandardVoiceRecording();
-      return;
-    }
-    if (voiceInputMode === 'streaming') {
-      await startStreamingVoiceRecording();
-      return;
-    }
-    await startStandardVoiceRecording();
-  }
-
-  function handleReplyChange(nextValue: string) {
-    if (isRecording && voiceInputMode === 'streaming') {
-      const applied = streamingVoiceAppliedTextRef.current;
-      const expected = `${streamingVoiceBaseReplyRef.current}${applied}`;
-      if (!streamingVoiceManualEditRef.current && nextValue === expected) {
-        setReply(nextValue);
-        return;
-      }
-      if (!streamingVoiceManualEditRef.current && applied && nextValue.endsWith(applied)) {
-        streamingVoiceBaseReplyRef.current = nextValue.slice(0, nextValue.length - applied.length);
-      } else {
-        streamingVoiceManualEditRef.current = true;
-        streamingVoiceBaseReplyRef.current = nextValue;
-        streamingVoiceAppliedTextRef.current = '';
-      }
-    }
-    setReply(nextValue);
   }
 
   async function waitForSessionJobCompletion(sessionId: string, jobId: string, options?: { attempts?: number; delayMs?: number }) {
@@ -6933,46 +7339,20 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
   }
 
-  function insertSlashCommand(option: SlashCommandOption) {
-    if (option.action === 'open-start') {
-      setReply('');
-      openStartSession();
-      return;
-    }
-    if (option.action === 'open-fork') {
-      setReply('');
-      openForkSession();
-      return;
-    }
-    setReply(option.insertText);
-    setNotice(`${option.command} 已插入`);
-    window.setTimeout(() => replyTextareaRef.current?.focus(), 0);
-  }
-
-  async function submitReply() {
-    const currentAttachments = replyAttachmentsRef.current;
+  async function submitComposerReply({
+    text: currentReplyValue,
+    attachments: currentAttachments,
+    controls,
+  }: ReplyComposerSubmitInput) {
     if (!selectedSession || !canOperate(user)) return;
-    if (isPreparingAttachment) {
-      setNotice('附件还在处理，完成后再发送');
-      return;
-    }
-    if (isTranscribing) {
-      setNotice('语音识别还在进行，完成后会追加到输入框再发送');
-      return;
-    }
-    if (isRecording && voiceInputMode === 'streaming') {
-      await stopStreamingVoiceRecording({ commit: true, notice: '正在结束流式录音并发送' });
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-    }
-    const currentReplyValue = replyTextareaRef.current?.value ?? reply;
     if (!currentReplyValue.trim() && currentAttachments.length === 0) return;
     const slashCommand = currentAttachments.length > 0 ? null : parsedSlashCommand(currentReplyValue);
     if (slashCommand?.command === '/new') {
-      await runLaunchSlashCommand('start', slashCommand.argument);
+      await runLaunchSlashCommand('start', slashCommand.argument, controls);
       return;
     }
     if (slashCommand?.command === '/fork') {
-      await runLaunchSlashCommand('fork', slashCommand.argument);
+      await runLaunchSlashCommand('fork', slashCommand.argument, controls);
       return;
     }
     if (slashCommand?.command === '/btw') {
@@ -6982,7 +7362,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         return;
       }
       await apiPost<{ job: Job }>(`/api/sessions/${selectedSession.session_id}/btw`, { prompt }, csrfToken);
-      setReply('');
+      controls.clearTextOnly();
       setNotice('BTW 旁路问题已入队，不会写入原后端 session');
       await loadData();
       return;
@@ -6993,15 +7373,15 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         return;
       }
       await handleCancelCurrentJob();
-      setReply('');
+      controls.clearTextOnly();
       return;
     }
     if (slashCommand?.command === '/login') {
-      await runProviderAuthSlashCommand('login', slashCommand.argument);
+      await runProviderAuthSlashCommand('login', slashCommand.argument, controls);
       return;
     }
     if (slashCommand?.command === '/logout') {
-      await runProviderAuthSlashCommand('logout', slashCommand.argument);
+      await runProviderAuthSlashCommand('logout', slashCommand.argument, controls);
       return;
     }
     if (replyBlockedReason) {
@@ -7065,11 +7445,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     };
     setNotice('正在发送…');
     appendOptimisticUserMessage(optimisticItem);
-    setReply('');
-    setReplyAttachmentsSafely([]);
-    setComposerFocused(false);
-    setComposerOptionsOpen(false);
-    replyTextareaRef.current?.blur();
+    controls.clearAndCollapse();
     let response: { job: Job };
     try {
       response = await apiPost<{ job: Job }>(
@@ -7079,8 +7455,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       );
     } catch (error) {
       discardOptimisticUserMessage(selectedSession.session_id, optimisticItem);
-      setReply(currentReplyValue);
-      setReplyAttachmentsSafely(currentAttachments);
+      controls.restore(currentReplyValue, currentAttachments);
       setNotice(`发送失败：${error instanceof Error ? error.message : '未知错误'}`);
       return;
     }
@@ -7187,7 +7562,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       );
       if (options.focusComposer) {
         window.requestAnimationFrame(() => {
-          replyTextareaRef.current?.focus();
+          replyComposerRef.current?.focus();
         });
       }
     } catch (error) {
@@ -7204,22 +7579,33 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
   }
 
-  async function handleReply(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    await submitReply();
-  }
+  const submitComposerReplyRef = useRef(submitComposerReply);
+  submitComposerReplyRef.current = submitComposerReply;
+  const stableSubmitComposerReply = useCallback(
+    (input: ReplyComposerSubmitInput) => submitComposerReplyRef.current(input),
+    [],
+  );
 
-  function handleReplyKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
-    if (visibleSlashCommands.length > 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-      event.preventDefault();
-      insertSlashCommand(visibleSlashCommands[0]);
-      return;
-    }
-    if (!event.ctrlKey && !event.metaKey) return;
-    event.preventDefault();
-    void submitReply();
-  }
+  const submitVoiceAssistantTurnRef = useRef(submitVoiceAssistantTurn);
+  submitVoiceAssistantTurnRef.current = submitVoiceAssistantTurn;
+  const stableSubmitVoiceAssistantTurn = useCallback(
+    (utterance: string) => submitVoiceAssistantTurnRef.current(utterance),
+    [],
+  );
+
+  const openStartSessionRef = useRef(openStartSession);
+  openStartSessionRef.current = openStartSession;
+  const stableOpenStartSession = useCallback(() => openStartSessionRef.current(), []);
+
+  const openForkSessionRef = useRef(openForkSession);
+  openForkSessionRef.current = openForkSession;
+  const stableOpenForkSession = useCallback(() => openForkSessionRef.current(), []);
+
+  const handleToggleFastModeRef = useRef(handleToggleFastMode);
+  handleToggleFastModeRef.current = handleToggleFastMode;
+  const stableToggleFastMode = useCallback((enabled: boolean) => {
+    void handleToggleFastModeRef.current(enabled);
+  }, []);
 
   async function runWorkspaceJob<T>(
     endpoint: string,
@@ -7968,8 +8354,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         selectedSession={selectedSession}
         selectedId={selectedId}
         setSelectedId={(sessionId) => openSession(sessionId)}
-        reply={reply}
-        setReply={setReply}
+        composerRef={islandComposerRef}
         notice={notice}
         titleDraft={titleDraft}
         setTitleDraft={(value) => {
@@ -7981,9 +8366,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         replyBlockedReason={replyBlockedReason}
         canReply={canReply}
         onRefresh={handleRefresh}
-        onReply={handleReply}
-        onReplyChange={handleReplyChange}
-        onReplyKeyDown={handleReplyKeyDown}
+        onSubmitReply={stableSubmitComposerReply}
         onRename={handleRename}
         onControls={handleControls}
         permissions={selectedPermissions}
@@ -8026,7 +8409,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       {openAgentModalOpen && user ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开开放 Agent 接入…', 'Opening Open Agent Connectors…', '正在開啟開放 Agent 接入…')}</p>}><OpenAgentModal spaceId={activeSpace?.space_id ?? ''} canManage={['admin', 'owner'].includes(activeSpace?.role ?? '')} csrfToken={csrfToken} locale={locale} onClose={() => setOpenAgentModalOpen(false)} onConnectorsChanged={() => { void loadData(); }} /></Suspense> : null}
       {privacySettingsOpen && activeSpace && user?.id ? <Suspense fallback={<p role="status">{pickLocale(locale, '正在打开隐私设置…', 'Opening privacy settings…')}</p>}><PrivacySettingsPanel spaceId={activeSpace.space_id} userId={user.id} canManage={['admin', 'owner'].includes(activeSpace.role ?? '')} csrfToken={csrfToken} locale={locale} session={selectedSession} onClose={() => setPrivacySettingsOpen(false)} onSessionDeleted={(sessionId) => {
         setSessions((current) => current.filter((item) => item.session_id !== sessionId));
-        setSelectedId(null); selectedIdRef.current = null; setReply('');
+        setSelectedId(null); selectedIdRef.current = null;
+        replyComposerRef.current?.clearDraft(sessionId);
+        islandComposerRef.current?.clearDraft(sessionId);
         setSelectedSessionIds((current) => { const next = new Set(current); next.delete(sessionId); return next; });
         setTimelineBySession((current) => { const next = { ...current }; delete next[sessionId]; return next; });
         setTimelineHasOlder((current) => { const next = { ...current }; delete next[sessionId]; return next; });
@@ -8382,7 +8767,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         )
       ) : (
       <section className={`workspace mobile-pane-${mobilePane}`}>
-        <aside className="session-list" aria-label={text.mobileSessions}>
+        <aside className="session-list" aria-label={text.mobileSessions} ref={sessionListRef} onScroll={handleSessionListScroll}>
           <div className="section-heading">
             <h1>
               {sessionArchiveView === 'archived' ? text.archivedSessions : text.sessionInbox}
@@ -8436,6 +8821,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             <ChevronDown size={14} />
           </button>
           <div
+            ref={sessionFilterDrawerRef}
             className={`session-filter-drawer ${sessionFiltersOpen ? 'is-open' : ''}`}
             data-open={sessionFiltersOpen}
           >
@@ -8457,7 +8843,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               ))}
             </div>
             <div className="provider-filter" aria-label={pickLocale(locale, 'Provider 筛选', 'Provider filters')}>
-              {providerFilters(locale, sessions, providers, workers).map((filter) => (
+              {availableProviderFilters.map((filter) => (
                 <button
                   key={filter.id}
                   type="button"
@@ -8514,9 +8900,19 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           {filteredSessions.length === 0 && (
             <p className="empty">{sessionArchiveView === 'archived' ? t(locale, 'noArchivedSessions') : t(locale, 'noSessions')}</p>
           )}
-          {filteredSessions.map((session) => (
+          {sessionVirtualWindow.virtualized && sessionVirtualWindow.topSpacerHeight > 0 && (
+            <div
+              className="session-list-virtual-spacer"
+              data-testid="session-virtual-spacer-top"
+              aria-hidden="true"
+              style={{ height: `${sessionVirtualWindow.topSpacerHeight}px`, flexShrink: 0, pointerEvents: 'none' }}
+            />
+          )}
+          {renderedSessions.map((session) => (
             <div
               key={session.session_id}
+              data-session-id={session.session_id}
+              ref={(node) => bindSessionRowShellRef(session.session_id, node)}
               className={`session-row-shell ${sessionSelectionMode ? 'selecting' : ''} ${revealedSessionActionId === session.session_id ? 'action-open' : ''}`}
               onPointerDown={(event) => handleSessionPointerDown(event, session.session_id)}
               onPointerUp={(event) => handleSessionPointerEnd(event, session.session_id)}
@@ -8538,8 +8934,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               <div className="session-row-swipe-frame">
                 <button
                   type="button"
+                  data-session-row-id={session.session_id}
                   className={`session-row ${session.session_id === selectedSession?.session_id ? 'selected' : ''}`}
                   onClick={() => handleSessionRowClick(session.session_id)}
+                  onKeyDown={(event) => handleSessionRowKeyDown(event, session.session_id)}
                 >
                   <span className={`status-dot ${statusClass(session.status)}`} />
                   <span className="session-row-body">
@@ -8604,6 +9002,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               </div>
             </div>
           ))}
+          {sessionVirtualWindow.virtualized && sessionVirtualWindow.bottomSpacerHeight > 0 && (
+            <div
+              className="session-list-virtual-spacer"
+              data-testid="session-virtual-spacer-bottom"
+              aria-hidden="true"
+              style={{ height: `${sessionVirtualWindow.bottomSpacerHeight}px`, flexShrink: 0, pointerEvents: 'none' }}
+            />
+          )}
         </aside>
 
         <section className={threadPaneClassName}>
@@ -9048,249 +9454,40 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 </button>
               )}
 
-              <form
-                className={`reply-box ${isTranscribing ? 'is-transcribing' : ''} ${composerExpanded ? 'is-expanded' : ''} ${composerCompact ? 'is-compact' : ''} ${composerFocusedState ? 'is-focused' : ''}`}
-                onSubmit={handleReply}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={handleComposerBlur}
-                onKeyDown={(event) => {
-                  if (event.key === 'Escape' && composerOptionsOpen) {
-                    event.stopPropagation();
-                    setComposerOptionsOpen(false);
-                  }
-                }}
-              >
-                <label className="reply-title" htmlFor="reply">{pickLocale(locale, '回复当前会话', 'Reply to this session')}</label>
-                <div className="reply-mode-tabs" role="group" aria-label={pickLocale(locale, '回复模式', 'Reply mode')}>
-                  {(['direct', 'plan'] as ReplyMode[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={replyMode === mode ? 'selected' : ''}
-                      aria-pressed={replyMode === mode}
-                      onClick={() => setReplyMode(mode)}
-                    >
-                      {replyModeLabel(locale, mode)}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className={selectedFastMode.state === 'enabled' ? 'selected' : ''}
-                    aria-pressed={selectedFastMode.state === 'enabled'}
-                    onClick={() => void handleToggleFastMode(selectedFastMode.state !== 'enabled')}
-                    disabled={!canReply || selectedFastMode.state === 'unavailable' || isFastModePending}
-                    title={fastModeHint(locale, selectedFastMode) ?? undefined}
-                  >
-                    {isFastModePending ? pickLocale(locale, '快速处理中', 'Fast...') : pickLocale(locale, '快速', 'Fast')}
-                  </button>
-                  <span className="reply-mode-hint">{replyModeHint(replyMode, selectedSession, selectedProvider, locale)}</span>
-                </div>
-                {isSubagentLocked ? (
-                  <p className="subagent-composer-hint" role="status">
-                    {pickLocale(
-                      locale,
-                      '当前为只读观察子代理模式；如需直接发送指令请点击上方「直接介入子代理」或返回主会话统筹',
-                      'Observing subagent in read-only mode. Click "Intervene in Subagent" above to send instructions directly, or return to the primary session.',
-                      '目前為唯讀觀察子代理模式；如需直接傳送指令請點擊上方「直接介入子代理」或返回主會話統籌',
-                    )}
-                  </p>
-                ) : null}
-                <textarea
-                  id="reply"
-              ref={replyTextareaRef}
-              aria-label={pickLocale(locale, '回复当前会话', 'Reply to this session')}
-              value={reply}
-              onChange={(event) => handleReplyChange(event.target.value)}
-              onKeyDown={handleReplyKeyDown}
-              onPaste={handleReplyPaste}
-                  rows={2}
-                  placeholder="输入你的消息..."
-                  enterKeyHint="enter"
-                  disabled={!canReply || isSubagentLocked}
-                />
-                {visibleSlashCommands.length > 0 && (
-                  <div className="slash-command-palette" role="listbox" aria-label="Slash commands">
-                    {visibleSlashCommands.map((option) => (
-                      <button
-                        key={option.command}
-                        type="button"
-                        role="option"
-                        aria-selected="false"
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => insertSlashCommand(option)}
-                      >
-                        <code>{option.command}</code>
-                        <span>
-                          <strong>{option.title}</strong>
-                          <small>{slashCommandDescription(option, selectedProvider, locale)}</small>
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {replyAttachments.length > 0 && (
-                  <div className="reply-attachments" aria-label="待发送附件">
-                    {replyAttachments.map((attachment, index) => (
-                      <div className="reply-attachment" key={`${attachment.filename}-${index}`}>
-                        {attachment.preview_url ? (
-                          <img src={attachment.preview_url} alt="" />
-                        ) : (
-                          <span className="reply-attachment-file" aria-hidden="true">
-                            <FileText size={18} />
-                          </span>
-                        )}
-                        <span>
-                          <strong>{attachment.filename}</strong>
-                          <small>{Math.max(1, Math.round(attachment.size_bytes / 1024))} KB</small>
-                        </span>
-                        <button type="button" aria-label={`移除附件 ${attachment.filename}`} onClick={() => removeReplyAttachment(index)}>
-                          <X size={15} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-            {visibleReplyStatus && <div className="reply-status">{visibleReplyStatus}</div>}
-                {activeSpace && latestCommandJob ? <JobProgress
-                  key={`${activeSpace.space_id}:${selectedSession.session_id}`}
-                  spaceId={activeSpace.space_id} locale={locale}
-                  jobId={latestCommandJob.job_id}
-                /> : null}
-                <div
-                  id="composer-options"
-                  className={`composer-options ${composerOptionsOpen ? 'is-open' : ''}`}
-                >
-                  <div className="voice-mode-bar">
-                    <div className="voice-mode-toggle voice-interaction-toggle" role="group" aria-label="语音交互模式">
-                      <button
-                        type="button"
-                        className={voiceInteractionMode === 'dictation' ? 'selected' : ''}
-                        aria-pressed={voiceInteractionMode === 'dictation'}
-                        onClick={() => setVoiceInteractionMode('dictation')}
-                        disabled={isRecording}
-                      >
-                        听写
-                      </button>
-                      <button
-                        type="button"
-                        className={voiceInteractionMode === 'assistant' ? 'selected' : ''}
-                        aria-pressed={voiceInteractionMode === 'assistant'}
-                        onClick={() => setVoiceInteractionMode('assistant')}
-                        disabled={isRecording}
-                      >
-                        助手
-                      </button>
-                    </div>
-                    <div className="voice-mode-toggle" role="group" aria-label="语音输入模式">
-                      <button
-                        type="button"
-                        className={voiceInputMode === 'streaming' ? 'selected' : ''}
-                        aria-pressed={voiceInputMode === 'streaming'}
-                        onClick={() => setVoiceInputMode('streaming')}
-                        disabled={isRecording || voiceInteractionMode === 'assistant'}
-                      >
-                        流式
-                      </button>
-                      <button
-                        type="button"
-                        className={voiceInputMode === 'standard' ? 'selected' : ''}
-                        aria-pressed={voiceInputMode === 'standard'}
-                        onClick={() => setVoiceInputMode('standard')}
-                        disabled={isRecording || voiceInteractionMode === 'assistant'}
-                      >
-                        标准
-                      </button>
-                    </div>
-                  </div>
-                  {quickReplies.length > 0 && (
-                    <div className="quick-reply-strip" aria-label="快捷回复">
-                      {quickReplies.map((quickReply) => (
-                        <button
-                          key={quickReply}
-                          type="button"
-                          className="quick-reply-chip"
-                          onClick={() => insertQuickReply(quickReply)}
-                          disabled={!canReply}
-                        >
-                          {quickReply}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="reply-footer">
-                  <div className="reply-actions">
-                  <input
-                    id="reply-attachment"
-                    className="reply-file-input"
-                    type="file"
-                    aria-label="上传附件"
-                    multiple
-                    onChange={handleReplyAttachment}
-                    disabled={!canReply}
-                  />
-                  <label className="sr-only" htmlFor="reply-attachment">上传图片</label>
-                  <label
-                    className="reply-icon-button reply-tool-button"
-                    htmlFor="reply-attachment"
-                    title="添加图片或文件"
-                  >
-                    <ImageIcon size={16} />
-                  </label>
-                  <button
-                    type="button"
-                    className={`reply-icon-button voice-action ${isRecording ? 'recording' : ''} ${isTranscribing ? 'transcribing' : ''}`}
-                    aria-label={isRecording ? '停止' : '语音'}
-                    title={
-                      isRecording
-                        ? '停止录音'
-                        : isTranscribing
-                          ? '正在识别语音'
-                          : voiceInteractionMode === 'assistant'
-                            ? '语音助手'
-                            : voiceInputMode === 'streaming'
-                              ? '流式语音输入'
-                              : '标准语音输入'
-                    }
-                    aria-busy={isTranscribing}
-                    onClick={handleVoiceToggle}
-                    disabled={!canReply || isTranscribing}
-                  >
-                    {isRecording ? (
-                      <Square size={16} />
-                    ) : isTranscribing ? (
-                      <RefreshCw className="spin-icon" size={16} />
-                    ) : (
-                      <Mic size={16} />
-                    )}
-                    {isRecording && <span className="recording-pulse" aria-hidden="true" />}
-                  </button>
-                  <button
-                    type="button"
-                    className={`reply-icon-button composer-options-button ${composerOptionsOpen ? 'selected' : ''}`}
-                    aria-label="输入选项"
-                    title="语音模式与快捷回复"
-                    aria-controls="composer-options"
-                    aria-expanded={composerOptionsOpen}
-                    onClick={() => setComposerOptionsOpen((open) => !open)}
-                  >
-                    <SlidersHorizontal size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    className="reply-icon-button composer-expand-button"
-                    aria-label={composerExpanded ? '收起输入框' : '展开输入框'}
-                    title={composerExpanded ? '收起输入框' : '展开输入框'}
-                    onClick={() => setComposerExpanded((expanded) => !expanded)}
-                  >
-                    {composerExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-                  </button>
-                  <button className="reply-send-button" type="submit" aria-label="发送" title="发送" disabled={!canSendReply}>
-                    <Send size={17} />
-                  </button>
-                  </div>
-                </div>
-              </form>
+              <ReplyComposer
+                ref={replyComposerRef}
+                sessionId={selectedSession.session_id}
+                selectedSession={selectedSession}
+                selectedProvider={selectedProvider}
+                activeSpaceId={activeSpace?.space_id ?? null}
+                latestCommandJobId={latestCommandJob?.job_id ?? null}
+                locale={locale}
+                csrfToken={csrfToken}
+                voiceLanguage={settings.preferences.voice_language || 'zh-CN'}
+                voiceInputMode={voiceInputMode}
+                onVoiceInputModeChange={setVoiceInputMode}
+                voiceInteractionMode={voiceInteractionMode}
+                onVoiceInteractionModeChange={setVoiceInteractionMode}
+                quickReplies={quickReplies}
+                replyMode={replyMode}
+                onReplyModeChange={setReplyMode}
+                replyModeLabelFn={replyModeLabel}
+                selectedFastModeState={selectedFastMode.state}
+                fastModeHintText={fastModeHint(locale, selectedFastMode)}
+                replyModeHintText={replyModeHint(replyMode, selectedSession, selectedProvider, locale)}
+                isFastModePending={isFastModePending}
+                onToggleFastMode={stableToggleFastMode}
+                canReply={canReply}
+                isSubagentLocked={isSubagentLocked}
+                replyBlockedReason={replyBlockedReason}
+                parentVisibleNotice={parentVisibleNotice}
+                parentNoticeSeq={noticeSeq}
+                onOpenStartSession={stableOpenStartSession}
+                onOpenForkSession={stableOpenForkSession}
+                onAttachmentsChange={handleComposerAttachmentsChange}
+                onSubmitVoiceAssistantTurn={stableSubmitVoiceAssistantTurn}
+                onSubmitReply={stableSubmitComposerReply}
+              />
             </>
           ) : (
             <div className="empty-detail">Select a session.</div>
@@ -9955,7 +10152,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           workspaceRoot={fileWorkspaceRoot || selectedSession?.workspace_root || ''}
           workspaceView={fileWorkspaceView}
           jobs={fileJobs}
-          attachments={replyAttachments}
+          attachments={composerAttachments}
           locale={locale}
           onWorkerChange={handleFileWorkerChange}
           onWorkspaceRootChange={handleFileWorkspaceRootChange}
@@ -10963,7 +11160,7 @@ function WorkspaceTextEditorDialog({
     await onSave(draft);
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 's' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       if (!dirty || saving) return;
@@ -11853,8 +12050,7 @@ function IslandConsole({
   selectedSession,
   selectedId,
   setSelectedId,
-  reply,
-  setReply,
+  composerRef,
   notice,
   titleDraft,
   setTitleDraft,
@@ -11863,9 +12059,7 @@ function IslandConsole({
   replyBlockedReason,
   canReply,
   onRefresh,
-  onReply,
-  onReplyChange,
-  onReplyKeyDown,
+  onSubmitReply,
   onRename,
   onControls,
   permissions,
@@ -11879,8 +12073,7 @@ function IslandConsole({
   selectedSession?: AgentSession;
   selectedId: string | null;
   setSelectedId: (value: string) => void;
-  reply: string;
-  setReply: (value: string) => void;
+  composerRef: React.RefObject<ReplyComposerHandle>;
   notice: string;
   titleDraft: string;
   setTitleDraft: (value: string) => void;
@@ -11889,9 +12082,7 @@ function IslandConsole({
   replyBlockedReason: string;
   canReply: boolean;
   onRefresh: () => Promise<void>;
-  onReply: (event: FormEvent<HTMLFormElement>) => Promise<void>;
-  onReplyChange: (nextValue: string) => void;
-  onReplyKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
+  onSubmitReply: (input: ReplyComposerSubmitInput) => Promise<void>;
   onRename: (event: FormEvent<HTMLFormElement>) => Promise<void>;
   onControls: (event: FormEvent<HTMLFormElement>) => Promise<void>;
   permissions: AgentPermission[];
@@ -11960,26 +12151,15 @@ function IslandConsole({
             <small>{formatWhen(selectedSession.last_activity_at) || selectedSession.project_name}</small>
           </section>
 
-          <form className="island-reply" onSubmit={onReply}>
-            <label htmlFor="island-reply">{pickLocale(locale, '快捷回复', 'Quick reply')}</label>
-            <textarea
-              id="island-reply"
-              aria-label={pickLocale(locale, '快捷回复', 'Quick reply')}
-              value={reply}
-              onChange={(event) => onReplyChange(event.target.value)}
-              onKeyDown={onReplyKeyDown}
-              rows={3}
-              enterKeyHint="enter"
-              disabled={!canReply}
-            />
-            {(replyBlockedReason || notice) && <div className="reply-status">{replyBlockedReason || notice}</div>}
-            <div className="reply-actions">
-              <button type="submit" disabled={!canReply}>
-                <Send size={16} />
-                {pickLocale(locale, '发送', 'Send')}
-              </button>
-            </div>
-          </form>
+          <IslandReplyComposer
+            ref={composerRef}
+            sessionId={selectedSession.session_id}
+            locale={locale}
+            canReply={canReply}
+            replyBlockedReason={replyBlockedReason}
+            notice={notice}
+            onSubmitReply={onSubmitReply}
+          />
 
           <section className="island-transcript" aria-label="Recent transcript">
             <span className="timeline-order">最新在下</span>
