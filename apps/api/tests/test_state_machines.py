@@ -349,6 +349,26 @@ def test_listing_jobs_fails_stale_running_job_without_worker_heartbeat(client: T
         job.updated_at = job.claimed_at
         db.commit()
 
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        pre_listed = client.get("/api/jobs", headers=headers)
+        assert pre_listed.status_code == 200, pre_listed.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    run_control_plane_maintenance_once(client.app)
+
     listed = client.get("/api/jobs", headers=headers)
     assert listed.status_code == 200, listed.text
 
@@ -403,8 +423,25 @@ def test_listing_sessions_releases_running_job_when_worker_heartbeat_expired(cli
         first_job.updated_at = first_job.claimed_at
         db.commit()
 
-    listed = client.get("/api/sessions", headers=headers)
-    assert listed.status_code == 200, listed.text
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        listed = client.get("/api/sessions", headers=headers)
+        assert listed.status_code == 200, listed.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    run_control_plane_maintenance_once(client.app)
 
     with client.app.state.SessionLocal() as db:
         from app.models import Worker
@@ -434,6 +471,26 @@ def test_listing_workers_marks_expired_heartbeat_offline(client: TestClient) -> 
         db_worker.status = "online"
         db_worker.last_heartbeat_at = utcnow() - timedelta(seconds=240)
         db.commit()
+
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
+
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        pre_listed = client.get("/api/workers", headers=headers)
+        assert pre_listed.status_code == 200, pre_listed.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
+    run_control_plane_maintenance_once(client.app)
 
     listed = client.get("/api/workers", headers=headers)
 

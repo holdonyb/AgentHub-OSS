@@ -22,7 +22,10 @@ from agenthub_worker.strict_process import WorkExecutionCancelled, strict_proces
 from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
 from agenthub_worker.work_lease import WorkLeaseWatchdog
 from agenthub_worker.paths import is_workspace_within_roots, normalize_workspace_root
-from agenthub_worker.providers import provider_snapshots_from_capabilities
+from agenthub_worker.providers import (
+    invalidate_provider_diagnostics_cache,
+    provider_snapshots_from_capabilities,
+)
 from agenthub_worker.remote_assist import RemoteAssistSupervisor
 from agenthub_worker.remote_desktop_posix import is_posix_gui_available
 from agenthub_worker.runtime_events import (
@@ -234,6 +237,11 @@ class WorkerRuntime:
         self._job_poller_thread: threading.Thread | None = None
         self._heartbeat_poller_stop: threading.Event | None = None
         self._heartbeat_poller_thread: threading.Thread | None = None
+        self._heartbeat_state_lock = threading.Lock()
+        self._poller_epoch = 0
+        self._last_poller_heartbeat_epoch = -1
+        self._last_heartbeat_completed_at: float | None = None
+        self._last_heartbeat_capabilities: dict[str, bool] | None = None
         self._published_timeline_digests: dict[str, str] = {}
         self._pending_max_concurrent_jobs: int | None = None
         self._runtime_aware_client = _RuntimeAwareClient(self)
@@ -586,6 +594,10 @@ class WorkerRuntime:
             except Exception:
                 print("AgentHub worker could not report unavailable process containment", file=sys.stderr)
             raise
+        finally:
+            if kind in {"provider_login", "provider_logout"}:
+                raw_backend = str(job.get("backend") or "").strip().lower()
+                invalidate_provider_diagnostics_cache(raw_backend or None)
         if cancellation_event is not None and cancellation_event.is_set():
             raise WorkExecutionCancelled("Work execution was cancelled; report discarded")
         if callable(report_progress):
@@ -744,6 +756,15 @@ class WorkerRuntime:
         )
         if isinstance(response, dict) and isinstance(response.get("remote_assist_directives"), list):
             self.remote_assist_supervisor.apply_directives(response["remote_assist_directives"])
+        completed_at = time.monotonic()
+        with self._heartbeat_state_lock:
+            self._last_heartbeat_completed_at = completed_at
+            self._last_heartbeat_capabilities = dict(capabilities)
+            if (
+                self._heartbeat_poller_thread is not None
+                and threading.current_thread() is self._heartbeat_poller_thread
+            ):
+                self._last_poller_heartbeat_epoch = self._poller_epoch
         return capabilities
 
     def _set_max_concurrent_jobs(self, desired: int) -> None:
@@ -771,6 +792,9 @@ class WorkerRuntime:
     def start_heartbeat_poller(self) -> None:
         if self._heartbeat_poller_thread is not None and self._heartbeat_poller_thread.is_alive():
             return
+        with self._heartbeat_state_lock:
+            self._poller_epoch += 1
+            self._last_poller_heartbeat_epoch = -1
         stop_event = threading.Event()
         self._heartbeat_poller_stop = stop_event
 
@@ -789,6 +813,25 @@ class WorkerRuntime:
             self._heartbeat_poller_stop.set()
         if self._heartbeat_poller_thread is not None and self._heartbeat_poller_thread is not threading.current_thread():
             self._heartbeat_poller_thread.join(timeout=max(2.0, self.heartbeat_interval_seconds + 1.0))
+        with self._heartbeat_state_lock:
+            self._last_poller_heartbeat_epoch = -1
+
+    def _reusable_poller_capabilities(self) -> dict[str, bool] | None:
+        poller = self._heartbeat_poller_thread
+        if poller is None or not poller.is_alive():
+            return None
+        now = time.monotonic()
+        freshness_window = max(self.heartbeat_interval_seconds * 2.5, 60.0)
+        with self._heartbeat_state_lock:
+            if (
+                self._last_poller_heartbeat_epoch != self._poller_epoch
+                or self._last_heartbeat_capabilities is None
+                or self._last_heartbeat_completed_at is None
+            ):
+                return None
+            if (now - self._last_heartbeat_completed_at) > freshness_window:
+                return None
+            return dict(self._last_heartbeat_capabilities)
 
     def start_remote_assist_standby(self) -> None:
         self.remote_assist_supervisor.start()
@@ -811,7 +854,10 @@ class WorkerRuntime:
             close_client()
 
     def run_once(self) -> None:
-        capabilities = self.heartbeat_once()
+        reused_capabilities = self._reusable_poller_capabilities()
+        capabilities = (
+            reused_capabilities if reused_capabilities is not None else self.heartbeat_once()
+        )
         if self.inference_only_backend:
             self._drain_jobs()
             return

@@ -2,8 +2,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, AppState, FlatList, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { AgentHubApiError } from '@agenthub/client-core';
 import type {
   MobileApi,
+  NativeInboxSyncInput,
+  NativeInboxSyncPayload,
   NativeProviderSnapshot,
   NativeSessionControls,
   NativeSessionStartInput,
@@ -43,7 +46,523 @@ type SessionsApi = Pick<
   | 'terminateSession'
   | 'unarchiveSession'
   | 'updateSessionControls'
->;
+> & {
+  getInboxSync?: (input?: NativeInboxSyncInput) => Promise<NativeInboxSyncPayload>;
+  syncInbox?: (input?: NativeInboxSyncInput) => Promise<NativeInboxSyncPayload>;
+  getSyncScopeKey?: () => string;
+};
+
+interface MobileScopeInboxState {
+  cursor: string;
+  sessions: NativeSessionSummary[];
+  bootstrapped: boolean;
+  unsupported: boolean;
+  syncGeneration: number;
+  latestAuthorizedIds: Set<string> | null;
+  latestRemovedIds: Set<string>;
+  checkedAuthorizedIds: Set<string>;
+  knownSeenIds: Set<string>;
+  evictedSessionIds: Set<string>;
+  pendingMovedOutIds: Map<string, string | null>;
+  inFlight: Promise<NativeSessionSummary[]> | null;
+}
+
+interface PendingSessionOpen {
+  requestedId: string;
+  scopeKey: string;
+  identityKey: string;
+  invalidated: boolean;
+  needsRecheck: boolean;
+}
+
+const apiInstanceIds = new WeakMap<object, number>();
+let nextApiInstanceId = 1;
+
+function getApiInstanceId(api: object): number {
+  const existing = apiInstanceIds.get(api);
+  if (existing !== undefined) return existing;
+  const assigned = nextApiInstanceId++;
+  apiInstanceIds.set(api, assigned);
+  return assigned;
+}
+
+const ISO_INSTANT_RE = /^\d{4}/;
+const MIN_PY_UTC_MICROS = -62_135_596_800_000_000n;
+const MAX_PY_UTC_MICROS = 253_402_300_799_999_999n;
+const MAX_PY_TZ_MICROS = 86_400_000_000n;
+const PY_US_CORRECTION = [100_000, 10_000, 1_000, 100, 10] as const;
+
+function compareCodepoints(left: string, right: string): number {
+  if (left === right) return 0;
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const cpLeft = left.codePointAt(i)!;
+    const cpRight = right.codePointAt(j)!;
+    if (cpLeft !== cpRight) {
+      return cpLeft > cpRight ? 1 : -1;
+    }
+    i += cpLeft > 0xffff ? 2 : 1;
+    j += cpRight > 0xffff ? 2 : 1;
+  }
+  return left.length > right.length ? 1 : left.length < right.length ? -1 : 0;
+}
+
+function sanitizeAndEncodeIsoUtf8(raw: string): { buf: Uint8Array; len: number } | null {
+  const codePoints: number[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const cu = raw.charCodeAt(i);
+    if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < raw.length) {
+      const lo = raw.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        codePoints.push(((cu - 0xd800) << 10) + (lo - 0xdc00) + 0x10000);
+        i += 1;
+        continue;
+      }
+    }
+    codePoints.push(cu);
+  }
+  const cpLen = codePoints.length;
+  for (const pos of [7, 8, 10]) {
+    if (pos > cpLen) break;
+    if (pos < cpLen) {
+      const cp = codePoints[pos]!;
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        codePoints[pos] = 84;
+        break;
+      }
+    }
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < cpLen; i += 1) {
+    const cp = codePoints[i]!;
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      return null;
+    }
+    if (cp <= 0x7f) {
+      bytes.push(cp);
+    } else if (cp <= 0x7ff) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp <= 0xffff) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  const buf = new Uint8Array(bytes.length + 1);
+  for (let i = 0; i < bytes.length; i += 1) {
+    buf[i] = bytes[i]!;
+  }
+  buf[bytes.length] = 0;
+  return { buf, len: bytes.length };
+}
+
+function isIsoAsciiDigitByte(b: number): boolean {
+  return b >= 48 && b <= 57;
+}
+
+function parseIsoDigitsBytes(buf: Uint8Array, p: number, count: number): number | null {
+  let val = 0;
+  for (let i = 0; i < count; i += 1) {
+    const tmp = buf[p + i]! - 48;
+    if (tmp < 0 || tmp > 9) return null;
+    val = val * 10 + tmp;
+  }
+  return val;
+}
+
+function findIsoSeparatorBytes(buf: Uint8Array, len: number): number {
+  if (len === 7) return 7;
+  if (len < 7) return -1;
+  if (buf[4] === 45) {
+    if (buf[5] === 87) {
+      if (len < 8) return -1;
+      if (len > 8 && buf[8] === 45) {
+        if (len === 9) return -1;
+        if (len > 10 && isIsoAsciiDigitByte(buf[10]!)) {
+          return 8;
+        }
+        return 10;
+      }
+      return 8;
+    }
+    return 10;
+  }
+  if (buf[4] === 87) {
+    let idx = 7;
+    while (idx < len && isIsoAsciiDigitByte(buf[idx]!)) {
+      idx += 1;
+    }
+    if (idx < 9) return idx;
+    return idx % 2 === 0 ? 7 : 8;
+  }
+  return 8;
+}
+
+function isIsoLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function parseIsoDateBytes(buf: Uint8Array, len: number): number | null {
+  if (len < 7) return null;
+  let p = 0;
+  const year = parseIsoDigitsBytes(buf, p, 4);
+  if (year === null) return null;
+  p += 4;
+  const usesSeparator = buf[p] === 45;
+  if (usesSeparator) p += 1;
+
+  if (buf[p] === 87) {
+    p += 1;
+    const isoWeek = parseIsoDigitsBytes(buf, p, 2);
+    if (isoWeek === null) return null;
+    p += 2;
+    let isoDay = 1;
+    if (p < len) {
+      if (usesSeparator) {
+        if (buf[p] !== 45) return null;
+        p += 1;
+      }
+      const parsedDay = parseIsoDigitsBytes(buf, p, 1);
+      if (parsedDay === null) return null;
+      isoDay = parsedDay;
+    }
+    if (year < 1 || year > 9999) return null;
+    if (isoWeek <= 0 || isoWeek >= 53) {
+      let outOfRange = true;
+      if (isoWeek === 53) {
+        const jan1 = new Date(0);
+        jan1.setUTCFullYear(year, 0, 1);
+        jan1.setUTCHours(0, 0, 0, 0);
+        const jan1Weekday = (jan1.getUTCDay() + 6) % 7;
+        if (jan1Weekday === 3 || (jan1Weekday === 2 && isIsoLeapYear(year))) {
+          outOfRange = false;
+        }
+      }
+      if (outOfRange) return null;
+    }
+    if (isoDay <= 0 || isoDay >= 8) return null;
+    const jan4 = new Date(0);
+    jan4.setUTCFullYear(year, 0, 4);
+    jan4.setUTCHours(0, 0, 0, 0);
+    const jan4Weekday = (jan4.getUTCDay() + 6) % 7;
+    const monday1DayOfMonth = 4 - jan4Weekday;
+    const target = new Date(0);
+    target.setUTCFullYear(year, 0, monday1DayOfMonth + (isoWeek - 1) * 7 + (isoDay - 1));
+    target.setUTCHours(0, 0, 0, 0);
+    const resYear = target.getUTCFullYear();
+    if (resYear < 1 || resYear > 9999) return null;
+    return target.getTime();
+  }
+
+  const month = parseIsoDigitsBytes(buf, p, 2);
+  if (month === null) return null;
+  p += 2;
+  if (usesSeparator) {
+    if (buf[p] !== 45) return null;
+    p += 1;
+  }
+  const day = parseIsoDigitsBytes(buf, p, 2);
+  if (day === null) return null;
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
+  check.setUTCHours(0, 0, 0, 0);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return check.getTime();
+}
+
+function parseIsoHhMmSsFfBytes(
+  buf: Uint8Array,
+  start: number,
+  pEnd: number,
+): { rv: number; hh: number; mm: number; ss: number; us: number } {
+  const vals: [number, number, number] = [0, 0, 0];
+  let microsecond = 0;
+  let p = start;
+  let hasSeparator = true;
+  for (let i = 0; i < 3; i += 1) {
+    if (p + 2 > buf.length - 1) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+    const parsed = parseIsoDigitsBytes(buf, p, 2);
+    if (parsed === null) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+    vals[i] = parsed;
+    p += 2;
+    const c = buf[p]!;
+    p += 1;
+    if (i === 0) {
+      hasSeparator = c === 58;
+    }
+    if (p >= pEnd) {
+      return { rv: c !== 0 ? 1 : 0, hh: vals[0], mm: vals[1], ss: vals[2], us: 0 };
+    } else if (hasSeparator && c === 58) {
+      continue;
+    } else if (c === 46 || c === 44) {
+      break;
+    } else if (!hasSeparator) {
+      p -= 1;
+    } else {
+      return { rv: -4, hh: 0, mm: 0, ss: 0, us: 0 };
+    }
+  }
+  const lenRemains = pEnd - p;
+  const toParse = lenRemains >= 6 ? 6 : lenRemains;
+  if (toParse <= 0) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+  const parsedUs = parseIsoDigitsBytes(buf, p, toParse);
+  if (parsedUs === null) return { rv: -3, hh: 0, mm: 0, ss: 0, us: 0 };
+  microsecond = toParse < 6 ? parsedUs * PY_US_CORRECTION[toParse - 1]! : parsedUs;
+  p += toParse;
+  while (isIsoAsciiDigitByte(buf[p]!)) {
+    p += 1;
+  }
+  return { rv: buf[p] !== 0 ? 1 : 0, hh: vals[0], mm: vals[1], ss: vals[2], us: microsecond };
+}
+
+function parseIsoTimeBytes(
+  buf: Uint8Array,
+  pStart: number,
+  dtLen: number,
+): {
+  rv: number;
+  hh: number;
+  mm: number;
+  ss: number;
+  us: number;
+  tzoffset: number;
+  tzusec: number;
+} | null {
+  const pEnd = pStart + dtLen;
+  let tzinfoPos = pStart;
+  do {
+    const b = buf[tzinfoPos]!;
+    if (b === 90 || b === 43 || b === 45) {
+      break;
+    }
+    tzinfoPos += 1;
+  } while (tzinfoPos < pEnd);
+
+  const mainTime = parseIsoHhMmSsFfBytes(buf, pStart, tzinfoPos);
+  if (mainTime.rv < 0) return null;
+  if (tzinfoPos >= pEnd) {
+    if (mainTime.rv === 1) return null;
+    return {
+      rv: 0,
+      hh: mainTime.hh,
+      mm: mainTime.mm,
+      ss: mainTime.ss,
+      us: mainTime.us,
+      tzoffset: 0,
+      tzusec: 0,
+    };
+  }
+  if (buf[tzinfoPos] === 90) {
+    if (buf[tzinfoPos + 1] !== 0) return null;
+    return {
+      rv: 1,
+      hh: mainTime.hh,
+      mm: mainTime.mm,
+      ss: mainTime.ss,
+      us: mainTime.us,
+      tzoffset: 0,
+      tzusec: 0,
+    };
+  }
+  const tzsign = buf[tzinfoPos] === 45 ? -1 : 1;
+  tzinfoPos += 1;
+  const tzTime = parseIsoHhMmSsFfBytes(buf, tzinfoPos, pEnd);
+  if (tzTime.rv !== 0) return null;
+  const tzoffset = tzsign * (tzTime.hh * 3600 + tzTime.mm * 60 + tzTime.ss);
+  const tzusec = tzsign * tzTime.us;
+  return {
+    rv: 1,
+    hh: mainTime.hh,
+    mm: mainTime.mm,
+    ss: mainTime.ss,
+    us: mainTime.us,
+    tzoffset,
+    tzusec,
+  };
+}
+
+function parseCanonicalUtcInstant(value: string): { secMs: number; frac: string } | null {
+  if (!value) return null;
+  const cleanStr = value.includes('Z') ? value.replace(/Z/g, '+00:00') : value;
+  const encoded = sanitizeAndEncodeIsoUtf8(cleanStr);
+  if (encoded !== null && encoded.len >= 7) {
+    const { buf, len } = encoded;
+    const sepLoc = findIsoSeparatorBytes(buf, len);
+    if (sepLoc >= 7 && sepLoc <= len) {
+      const dayUtcMs = parseIsoDateBytes(buf, sepLoc);
+      if (dayUtcMs !== null) {
+        let hour = 0;
+        let minute = 0;
+        let second = 0;
+        let microsecond = 0;
+        let rv = 0;
+        let tzoffset = 0;
+        let tzusec = 0;
+        let ok = true;
+        if (len > sepLoc) {
+          let p = sepLoc;
+          const lead = buf[p]!;
+          if ((lead & 0x80) === 0) {
+            p += 1;
+          } else {
+            switch (lead & 0xf0) {
+              case 0xe0:
+                p += 3;
+                break;
+              case 0xf0:
+                p += 4;
+                break;
+              default:
+                p += 2;
+                break;
+            }
+          }
+          if (p > len) {
+            ok = false;
+          } else {
+            const parsedTime = parseIsoTimeBytes(buf, p, len - p);
+            if (parsedTime === null) {
+              ok = false;
+            } else {
+              rv = parsedTime.rv;
+              hour = parsedTime.hh;
+              minute = parsedTime.mm;
+              second = parsedTime.ss;
+              microsecond = parsedTime.us;
+              tzoffset = parsedTime.tzoffset;
+              tzusec = parsedTime.tzusec;
+            }
+          }
+        }
+        if (
+          ok &&
+          hour >= 0 &&
+          hour <= 23 &&
+          minute >= 0 &&
+          minute <= 59 &&
+          second >= 0 &&
+          second <= 59 &&
+          microsecond >= 0 &&
+          microsecond <= 999_999
+        ) {
+          let totalTzMicros = 0n;
+          let tzValid = true;
+          if (rv === 1) {
+            if (tzoffset === 0) {
+              totalTzMicros = 0n;
+            } else {
+              totalTzMicros = BigInt(tzoffset) * 1_000_000n + BigInt(tzusec);
+              if (totalTzMicros <= -MAX_PY_TZ_MICROS || totalTzMicros >= MAX_PY_TZ_MICROS) {
+                tzValid = false;
+              }
+            }
+          }
+          if (tzValid) {
+            const baseUtcMicros =
+              BigInt(dayUtcMs) * 1000n +
+              BigInt((hour * 3600 + minute * 60 + second) * 1_000_000 + microsecond);
+            const utcMicros = baseUtcMicros - totalTzMicros;
+            if (utcMicros >= MIN_PY_UTC_MICROS && utcMicros <= MAX_PY_UTC_MICROS) {
+              let remUs = utcMicros % 1_000_000n;
+              let quotSec = (utcMicros - remUs) / 1_000_000n;
+              if (remUs < 0n) {
+                remUs += 1_000_000n;
+                quotSec -= 1n;
+              }
+              const frac = remUs === 0n ? '' : remUs.toString().padStart(6, '0').replace(/0+$/, '');
+              return { secMs: Number(quotSec) * 1000, frac };
+            }
+          }
+        }
+      }
+    }
+  }
+  const trimmed = value.trim();
+  if (!trimmed || ISO_INSTANT_RE.test(trimmed)) return null;
+  const fallbackMs = Date.parse(trimmed);
+  if (!Number.isFinite(fallbackMs)) return null;
+  const wholeSecMs = Math.floor(fallbackMs / 1000) * 1000;
+  const remMs = ((fallbackMs % 1000) + 1000) % 1000;
+  const frac = remMs === 0 ? '' : String(remMs).padStart(3, '0').replace(/0+$/, '');
+  return { secMs: wholeSecMs, frac };
+}
+
+function compareMobileTimestamps(left: string, right: string): number {
+  if (left === right) return 0;
+  const leftInst = parseCanonicalUtcInstant(left);
+  const rightInst = parseCanonicalUtcInstant(right);
+  if (leftInst !== null && rightInst !== null) {
+    if (leftInst.secMs !== rightInst.secMs) {
+      return leftInst.secMs > rightInst.secMs ? 1 : -1;
+    }
+    if (leftInst.frac !== rightInst.frac) {
+      return leftInst.frac > rightInst.frac ? 1 : -1;
+    }
+    return 0;
+  }
+  return compareCodepoints(left, right);
+}
+
+function computeMobileInboxCursor(items: NativeSessionSummary[]): string {
+  if (items.length === 0) return '';
+  let tail = items[0]!;
+  for (let index = 1; index < items.length; index += 1) {
+    const candidate = items[index]!;
+    const tsOrder = compareMobileTimestamps(candidate.updated_at ?? '', tail.updated_at ?? '');
+    if (
+      tsOrder > 0 ||
+      (tsOrder === 0 && compareCodepoints(candidate.session_id, tail.session_id) > 0)
+    ) {
+      tail = candidate;
+    }
+  }
+  return tail.updated_at ? `${tail.updated_at}|${tail.session_id}` : '';
+}
+
+function compareMobileInboxCursors(left: string, right: string): number {
+  if (left === right) return 0;
+  if (!left) return -1;
+  if (!right) return 1;
+  const leftSep = left.indexOf('|');
+  const rightSep = right.indexOf('|');
+  const leftTs = leftSep >= 0 ? left.slice(0, leftSep) : left;
+  const leftId = leftSep >= 0 ? left.slice(leftSep + 1) : '';
+  const rightTs = rightSep >= 0 ? right.slice(0, rightSep) : right;
+  const rightId = rightSep >= 0 ? right.slice(rightSep + 1) : '';
+  const tsOrder = compareMobileTimestamps(leftTs, rightTs);
+  if (tsOrder !== 0) return tsOrder;
+  return compareCodepoints(leftId, rightId);
+}
+
+function mergeMobileSessions(
+  current: NativeSessionSummary[],
+  incoming: NativeSessionSummary[],
+  removedIds: string[],
+): NativeSessionSummary[] {
+  if (incoming.length === 0 && removedIds.length === 0) return current;
+  const map = new Map(current.map((session) => [session.session_id, session]));
+  for (const removedId of removedIds) {
+    map.delete(removedId);
+  }
+  for (const item of incoming) {
+    const existing = map.get(item.session_id);
+    map.set(item.session_id, existing ? { ...existing, ...item } : item);
+  }
+  return Array.from(map.values());
+}
 
 interface RequestedFileTarget {
   sessionId: string;
@@ -183,6 +702,9 @@ export function SessionsScreen({
   csrfToken = '',
   canOperate = false,
   canTerminate = false,
+  serverUrl,
+  userId,
+  spaceId,
   requestedSessionId = null,
   requestedPermissionId = null,
   onRequestedSessionHandled,
@@ -195,6 +717,9 @@ export function SessionsScreen({
   csrfToken?: string;
   canOperate?: boolean;
   canTerminate?: boolean;
+  serverUrl?: string;
+  userId?: string;
+  spaceId?: string | null;
   requestedSessionId?: string | null;
   requestedPermissionId?: string | null;
   onRequestedSessionHandled?(sessionId: string): void;
@@ -228,22 +753,662 @@ export function SessionsScreen({
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [composerPreferences, setComposerPreferences] = useState(defaultComposerPreferences);
+  const inboxStatesByScopeRef = useRef<Map<string, MobileScopeInboxState>>(new Map());
+
+  const apiScopeSignature = typeof api.getSyncScopeKey === 'function' ? api.getSyncScopeKey() : '';
+  const identityScopeKey = `${getApiInstanceId(api as unknown as object)}|${apiScopeSignature}|${serverUrl ?? ''}|${userId ?? ''}|${spaceId ?? ''}`;
+  const syncScopeKey = `${identityScopeKey}|${archiveView}`;
+  const activeIdentityScopeKeyRef = useRef(identityScopeKey);
+  activeIdentityScopeKeyRef.current = identityScopeKey;
+  const activeSyncScopeKeyRef = useRef(syncScopeKey);
+  activeSyncScopeKeyRef.current = syncScopeKey;
+  const mountedRef = useRef(true);
+  const pendingSessionOpensRef = useRef<Set<PendingSessionOpen>>(new Set());
+  const updateRenderedSessionsRef = useRef<
+    ((updater: (current: NativeSessionSummary[] | null) => NativeSessionSummary[] | null) => void) | null
+  >(null);
+
+  const getOrCreateScopeState = useCallback((scopeKey: string): MobileScopeInboxState => {
+    let state = inboxStatesByScopeRef.current.get(scopeKey);
+    if (!state) {
+      state = {
+        cursor: '',
+        sessions: [],
+        bootstrapped: false,
+        unsupported: false,
+        syncGeneration: 0,
+        latestAuthorizedIds: null,
+        latestRemovedIds: new Set<string>(),
+        checkedAuthorizedIds: new Set<string>(),
+        knownSeenIds: new Set<string>(),
+        evictedSessionIds: new Set<string>(),
+        pendingMovedOutIds: new Map<string, string | null>(),
+        inFlight: null,
+      };
+      inboxStatesByScopeRef.current.set(scopeKey, state);
+    }
+    return state;
+  }, []);
+
   const loadComposerPreferences = useCallback(async () => {
+    const capturedIdentityKey = activeIdentityScopeKeyRef.current;
     try {
       const loaded = await api.getSettings();
+      if (!mountedRef.current || activeIdentityScopeKeyRef.current !== capturedIdentityKey) {
+        return;
+      }
       setComposerPreferences({
         quick_replies: loaded.preferences.quick_replies,
         voice_language: loaded.preferences.voice_language,
       });
     } catch (error) {
-      onRequestError?.(error);
+      if (mountedRef.current && activeIdentityScopeKeyRef.current === capturedIdentityKey) {
+        onRequestError?.(error);
+      }
     }
   }, [api, onRequestError]);
-  const loadSessions = useCallback(
-    async () => (await api.listSessions({ archived: archiveView === 'archived' })).items,
-    [api, archiveView],
-  );
-  const resource = useAsyncResource(loadSessions, { onError: onRequestError });
+
+  const loadSessions = useCallback(async (): Promise<NativeSessionSummary[]> => {
+    const isArchived = archiveView === 'archived';
+    const requestScopeKey = syncScopeKey;
+    const scopeState = getOrCreateScopeState(requestScopeKey);
+    const inboxFn = api.getInboxSync ?? api.syncInbox;
+
+    const applyFallbackList = (items: NativeSessionSummary[], expectedGeneration: number) => {
+      if (scopeState.syncGeneration !== expectedGeneration) {
+        return scopeState.sessions;
+      }
+      const rawPresentIds = new Set(items.map((session) => session.session_id));
+      for (const movedId of Array.from(scopeState.pendingMovedOutIds.keys())) {
+        if (!rawPresentIds.has(movedId)) {
+          scopeState.pendingMovedOutIds.delete(movedId);
+        }
+      }
+      const effectiveItems =
+        scopeState.pendingMovedOutIds.size === 0
+          ? items
+          : items.filter((session) => {
+              if (!scopeState.pendingMovedOutIds.has(session.session_id)) return true;
+              const watermark = scopeState.pendingMovedOutIds.get(session.session_id) ?? null;
+              const matchesViewArchiveState = isArchived
+                ? Boolean(session.archived_at)
+                : !session.archived_at;
+              if (
+                matchesViewArchiveState &&
+                watermark !== null &&
+                typeof session.updated_at === 'string' &&
+                compareMobileTimestamps(session.updated_at, watermark) > 0
+              ) {
+                scopeState.pendingMovedOutIds.delete(session.session_id);
+                return true;
+              }
+              return false;
+            });
+
+      scopeState.sessions = effectiveItems;
+      scopeState.cursor = computeMobileInboxCursor(effectiveItems);
+      scopeState.bootstrapped = true;
+      const presentIds = new Set(effectiveItems.map((session) => session.session_id));
+      scopeState.checkedAuthorizedIds = presentIds;
+      scopeState.latestAuthorizedIds = null;
+      scopeState.latestRemovedIds.clear();
+      const newlyRemovedFromList = new Set<string>();
+      for (const seenId of scopeState.knownSeenIds) {
+        if (!presentIds.has(seenId)) {
+          newlyRemovedFromList.add(seenId);
+          scopeState.evictedSessionIds.add(seenId);
+        }
+      }
+      for (const presentId of presentIds) {
+        scopeState.knownSeenIds.add(presentId);
+        scopeState.evictedSessionIds.delete(presentId);
+      }
+      for (const pending of pendingSessionOpensRef.current) {
+        if (pending.scopeKey === requestScopeKey && newlyRemovedFromList.has(pending.requestedId)) {
+          pending.invalidated = true;
+        }
+      }
+      if (activeSyncScopeKeyRef.current === requestScopeKey) {
+        updateRenderedSessionsRef.current?.(() => effectiveItems);
+        setSelectedSession((current) => (current && presentIds.has(current.session_id) ? current : null));
+        setSelectedSessionIds((current) => {
+          if (current.size === 0) return current;
+          let changed = false;
+          for (const id of current) {
+            if (!presentIds.has(id)) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) return current;
+          const next = new Set<string>();
+          for (const id of current) {
+            if (presentIds.has(id)) {
+              next.add(id);
+            }
+          }
+          return next;
+        });
+      }
+      return effectiveItems;
+    };
+
+    // Fallback directly to /api/sessions when mock or legacy server does not support /api/sync/inbox.
+    if (typeof inboxFn !== 'function') {
+      const fallbackGeneration = ++scopeState.syncGeneration;
+      const listed = await api.listSessions({ archived: isArchived });
+      return applyFallbackList(listed.items, fallbackGeneration);
+    }
+    if (scopeState.unsupported) {
+      const fallbackGeneration = ++scopeState.syncGeneration;
+      const listed = await api.listSessions({ archived: isArchived, include_subagents: true });
+      return applyFallbackList(listed.items, fallbackGeneration);
+    }
+
+    if (scopeState.inFlight) {
+      return scopeState.inFlight;
+    }
+
+    const publishScopeRemovals = (
+      authGuard: Set<string> | null,
+      removedGuard: ReadonlySet<string>,
+      knownIdsBeforePage: ReadonlySet<string>,
+      expectedGeneration: number,
+    ) => {
+      if (scopeState.syncGeneration !== expectedGeneration) {
+        return;
+      }
+      const isEvicted = (sessionId: string) =>
+        (authGuard !== null && !authGuard.has(sessionId)) || removedGuard.has(sessionId);
+
+      for (const pending of pendingSessionOpensRef.current) {
+        if (pending.scopeKey !== requestScopeKey) continue;
+        const requestedId = pending.requestedId;
+        const explicitlyRemoved = removedGuard.has(requestedId);
+        const omittedFromAuth = authGuard !== null && !authGuard.has(requestedId);
+        if (explicitlyRemoved || (omittedFromAuth && knownIdsBeforePage.has(requestedId))) {
+          pending.invalidated = true;
+          scopeState.evictedSessionIds.add(requestedId);
+        } else if (omittedFromAuth) {
+          pending.needsRecheck = true;
+        }
+      }
+      if (scopeState.sessions.some((s) => isEvicted(s.session_id))) {
+        scopeState.sessions = scopeState.sessions.filter((s) => !isEvicted(s.session_id));
+      }
+      if (activeSyncScopeKeyRef.current !== requestScopeKey) {
+        return;
+      }
+      updateRenderedSessionsRef.current?.((current) => {
+        if (!current || current.length === 0) return current;
+        if (!current.some((s) => isEvicted(s.session_id))) return current;
+        return current.filter((s) => !isEvicted(s.session_id));
+      });
+      setSelectedSession((current) => (current && isEvicted(current.session_id) ? null : current));
+      setSelectedSessionIds((current) => {
+        if (current.size === 0) return current;
+        let changed = false;
+        for (const id of current) {
+          if (isEvicted(id)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return current;
+        const next = new Set<string>();
+        for (const id of current) {
+          if (!isEvicted(id)) {
+            next.add(id);
+          }
+        }
+        return next;
+      });
+    };
+
+    const drainPages = async (initialCursor: string, expectedGeneration: number) => {
+      let cursor = initialCursor;
+      const seenCursors = new Set<string>();
+      if (initialCursor) {
+        seenCursors.add(initialCursor);
+      }
+      let items: NativeSessionSummary[] = [];
+      const rawReturnedIds = new Set<string>();
+      const removed = new Set<string>();
+      let authorizedIds: string[] | null | undefined = undefined;
+      let consistentAuthSet: Set<string> | null | undefined = undefined;
+      let terminatedByCycle = false;
+      let receivedValidPayload = false;
+
+      while (true) {
+        const prevCursor = cursor;
+        const pagePayload = await inboxFn.call(api, {
+          archived: isArchived,
+          ...(prevCursor ? { cursor: prevCursor } : {}),
+          limit: 200,
+        });
+
+        if (scopeState.syncGeneration !== expectedGeneration) {
+          break;
+        }
+
+        // Handle unconfigured spy mocks (e.g. bare jest.fn() returning undefined):
+        if (!pagePayload || !Array.isArray(pagePayload.items)) {
+          return {
+            unconfiguredMock: true as const,
+            cursor: prevCursor,
+            items: [] as NativeSessionSummary[],
+            removedIds: [] as string[],
+            authorizedIds: undefined,
+            consistentAuthorizedIds: null as Set<string> | null,
+            fullScanConsistentAuthorizedIds: null as Set<string> | null,
+          };
+        }
+
+        receivedValidPayload = true;
+        const knownIdsBeforePage = new Set<string>(scopeState.knownSeenIds);
+        for (const existingSession of scopeState.sessions) {
+          knownIdsBeforePage.add(existingSession.session_id);
+        }
+        let pageAuthSet: Set<string> | null = null;
+        if (Array.isArray(pagePayload.authorized_session_ids)) {
+          authorizedIds = pagePayload.authorized_session_ids;
+          pageAuthSet = new Set(pagePayload.authorized_session_ids);
+          if (scopeState.syncGeneration === expectedGeneration) {
+            scopeState.latestAuthorizedIds = pageAuthSet;
+            for (const seenId of scopeState.knownSeenIds) {
+              if (!pageAuthSet.has(seenId)) {
+                scopeState.evictedSessionIds.add(seenId);
+              }
+            }
+            for (const existingSession of scopeState.sessions) {
+              if (!pageAuthSet.has(existingSession.session_id)) {
+                scopeState.evictedSessionIds.add(existingSession.session_id);
+              }
+            }
+            for (const authId of pagePayload.authorized_session_ids) {
+              scopeState.knownSeenIds.add(authId);
+            }
+            for (const prevId of Array.from(scopeState.checkedAuthorizedIds)) {
+              if (!pageAuthSet.has(prevId)) {
+                scopeState.checkedAuthorizedIds.delete(prevId);
+              }
+            }
+            for (const movedId of Array.from(scopeState.pendingMovedOutIds.keys())) {
+              if (!pageAuthSet.has(movedId)) {
+                scopeState.pendingMovedOutIds.delete(movedId);
+              }
+            }
+            if (scopeState.sessions.some((s) => !pageAuthSet!.has(s.session_id))) {
+              scopeState.sessions = scopeState.sessions.filter((s) => pageAuthSet!.has(s.session_id));
+            }
+          }
+          for (const existing of items) {
+            if (!pageAuthSet.has(existing.session_id)) {
+              removed.add(existing.session_id);
+              if (scopeState.syncGeneration === expectedGeneration) {
+                scopeState.latestRemovedIds.add(existing.session_id);
+              }
+            }
+          }
+          items = items.filter((existing) => pageAuthSet!.has(existing.session_id));
+
+          if (consistentAuthSet === undefined) {
+            consistentAuthSet = new Set(pagePayload.authorized_session_ids);
+          } else if (consistentAuthSet !== null) {
+            for (const id of Array.from(consistentAuthSet)) {
+              if (!pageAuthSet.has(id)) {
+                consistentAuthSet.delete(id);
+              }
+            }
+          }
+        } else {
+          consistentAuthSet = null;
+          if (pagePayload.authorized_session_ids === null) {
+            authorizedIds = null;
+            if (scopeState.syncGeneration === expectedGeneration) {
+              scopeState.latestAuthorizedIds = null;
+            }
+          }
+        }
+
+        if (Array.isArray(pagePayload.removed_session_ids)) {
+          for (const removedId of pagePayload.removed_session_ids) {
+            removed.add(removedId);
+            if (scopeState.syncGeneration === expectedGeneration) {
+              scopeState.latestRemovedIds.add(removedId);
+              scopeState.pendingMovedOutIds.delete(removedId);
+              if (pageAuthSet === null) {
+                scopeState.evictedSessionIds.add(removedId);
+              }
+            }
+          }
+        }
+        if (pagePayload.items.length > 0) {
+          for (const item of pagePayload.items) {
+            rawReturnedIds.add(item.session_id);
+            if (pageAuthSet && !pageAuthSet.has(item.session_id)) {
+              removed.add(item.session_id);
+              if (scopeState.syncGeneration === expectedGeneration) {
+                scopeState.latestRemovedIds.add(item.session_id);
+                scopeState.evictedSessionIds.add(item.session_id);
+              }
+              continue;
+            }
+            if (scopeState.pendingMovedOutIds.has(item.session_id)) {
+              const watermark = scopeState.pendingMovedOutIds.get(item.session_id) ?? null;
+              const matchesViewArchiveState = isArchived
+                ? Boolean(item.archived_at)
+                : !item.archived_at;
+              const movedBackAfterMutation =
+                matchesViewArchiveState &&
+                watermark !== null &&
+                typeof item.updated_at === 'string' &&
+                compareMobileTimestamps(item.updated_at, watermark) > 0;
+              if (!movedBackAfterMutation) {
+                removed.add(item.session_id);
+                if (scopeState.syncGeneration === expectedGeneration) {
+                  scopeState.latestRemovedIds.add(item.session_id);
+                  scopeState.evictedSessionIds.add(item.session_id);
+                }
+                continue;
+              }
+              if (scopeState.syncGeneration === expectedGeneration) {
+                scopeState.pendingMovedOutIds.delete(item.session_id);
+              }
+            }
+            removed.delete(item.session_id);
+            if (scopeState.syncGeneration === expectedGeneration) {
+              scopeState.latestRemovedIds.delete(item.session_id);
+              scopeState.knownSeenIds.add(item.session_id);
+              scopeState.evictedSessionIds.delete(item.session_id);
+            }
+            items.push(item);
+          }
+        }
+        if (pageAuthSet !== null || removed.size > 0) {
+          publishScopeRemovals(pageAuthSet, removed, knownIdsBeforePage, expectedGeneration);
+        }
+
+        const nextCursor = typeof pagePayload.cursor === 'string' ? pagePayload.cursor : prevCursor;
+        cursor = nextCursor;
+
+        if (typeof pagePayload.has_more === 'boolean') {
+          if (!pagePayload.has_more) {
+            break;
+          }
+          if (!nextCursor || nextCursor === prevCursor || seenCursors.has(nextCursor)) {
+            terminatedByCycle = true;
+            break;
+          }
+        } else if (!nextCursor || nextCursor === prevCursor) {
+          break;
+        } else if (seenCursors.has(nextCursor)) {
+          terminatedByCycle = true;
+          break;
+        }
+        seenCursors.add(nextCursor);
+      }
+
+      if (
+        initialCursor === '' &&
+        !terminatedByCycle &&
+        receivedValidPayload &&
+        scopeState.syncGeneration === expectedGeneration
+      ) {
+        for (const movedId of Array.from(scopeState.pendingMovedOutIds.keys())) {
+          if (!rawReturnedIds.has(movedId)) {
+            scopeState.pendingMovedOutIds.delete(movedId);
+          }
+        }
+      }
+
+      const finalAuthorizedSet = Array.isArray(authorizedIds) ? new Set(authorizedIds) : null;
+      if (finalAuthorizedSet) {
+        for (const item of items) {
+          if (!finalAuthorizedSet.has(item.session_id)) {
+            removed.add(item.session_id);
+          }
+        }
+      }
+      const filteredItems = items.filter(
+        (item) => !removed.has(item.session_id) && (!finalAuthorizedSet || finalAuthorizedSet.has(item.session_id)),
+      );
+      const consistentAuthorizedIds = consistentAuthSet instanceof Set ? consistentAuthSet : null;
+      const fullScanConsistentAuthorizedIds =
+        initialCursor === '' && !terminatedByCycle && consistentAuthorizedIds !== null
+          ? consistentAuthorizedIds
+          : null;
+
+      return {
+        unconfiguredMock: !receivedValidPayload,
+        cursor,
+        items: filteredItems,
+        removedIds: Array.from(removed),
+        authorizedIds,
+        consistentAuthorizedIds,
+        fullScanConsistentAuthorizedIds,
+      };
+    };
+
+    const myGeneration = ++scopeState.syncGeneration;
+    const task = (async (): Promise<NativeSessionSummary[]> => {
+      try {
+        const startCursor = scopeState.bootstrapped ? scopeState.cursor : '';
+        const drained = await drainPages(startCursor, myGeneration);
+        if (scopeState.syncGeneration !== myGeneration) {
+          return scopeState.sessions;
+        }
+
+        if (drained.unconfiguredMock) {
+          if (!scopeState.bootstrapped) {
+            const listed = await api.listSessions({ archived: isArchived, include_subagents: true });
+            if (scopeState.syncGeneration !== myGeneration) {
+              return scopeState.sessions;
+            }
+            return applyFallbackList(listed.items, myGeneration);
+          }
+          return scopeState.sessions;
+        }
+
+        let finalCursor = drained.cursor;
+        let merged = startCursor ? scopeState.sessions : [];
+        const effectiveRemovedSet = new Set<string>();
+        let effectiveAuthorizedIds = undefined as string[] | null | undefined;
+        const accountedSet = new Set<string>(scopeState.checkedAuthorizedIds);
+
+        const applyDrainStep = (
+          stepStartCursor: string,
+          step: Awaited<ReturnType<typeof drainPages>>,
+        ) => {
+          const stepReturnedIds = new Set(step.items.map((item) => item.session_id));
+          for (const removedId of step.removedIds) {
+            effectiveRemovedSet.add(removedId);
+          }
+          if (step.consistentAuthorizedIds !== null) {
+            for (const priorSession of merged) {
+              if (!step.consistentAuthorizedIds.has(priorSession.session_id) && !stepReturnedIds.has(priorSession.session_id)) {
+                effectiveRemovedSet.add(priorSession.session_id);
+              }
+            }
+          }
+          for (const item of step.items) {
+            effectiveRemovedSet.delete(item.session_id);
+          }
+          if (Array.isArray(step.authorizedIds)) {
+            effectiveAuthorizedIds = step.authorizedIds;
+          } else if (step.authorizedIds === null) {
+            effectiveAuthorizedIds = null;
+          } else if (scopeState.latestAuthorizedIds) {
+            effectiveAuthorizedIds = Array.from(scopeState.latestAuthorizedIds);
+          }
+
+          merged = mergeMobileSessions(merged, step.items, Array.from(effectiveRemovedSet));
+
+          if (Array.isArray(effectiveAuthorizedIds)) {
+            const authSet = new Set(effectiveAuthorizedIds);
+            merged = merged.filter(
+              (session) =>
+                authSet.has(session.session_id) &&
+                !effectiveRemovedSet.has(session.session_id) &&
+                !scopeState.latestRemovedIds.has(session.session_id),
+            );
+            const deltaRemovedLookup = stepStartCursor !== '' ? new Set(step.removedIds) : null;
+            for (const prevId of Array.from(accountedSet)) {
+              const continuouslyAuthorized =
+                step.consistentAuthorizedIds !== null
+                  ? step.consistentAuthorizedIds.has(prevId) && authSet.has(prevId)
+                  : authSet.has(prevId);
+              if (!continuouslyAuthorized || (deltaRemovedLookup && deltaRemovedLookup.has(prevId))) {
+                accountedSet.delete(prevId);
+              }
+            }
+            for (const returnedId of stepReturnedIds) {
+              if (
+                authSet.has(returnedId) &&
+                !effectiveRemovedSet.has(returnedId) &&
+                !scopeState.latestRemovedIds.has(returnedId)
+              ) {
+                accountedSet.add(returnedId);
+              }
+            }
+            if (step.consistentAuthorizedIds !== null) {
+              for (const session of merged) {
+                const id = session.session_id;
+                if (step.consistentAuthorizedIds.has(id) && authSet.has(id)) {
+                  accountedSet.add(id);
+                }
+              }
+            }
+            if (step.fullScanConsistentAuthorizedIds) {
+              for (const consistentId of step.fullScanConsistentAuthorizedIds) {
+                if (authSet.has(consistentId)) {
+                  accountedSet.add(consistentId);
+                }
+              }
+            }
+          } else {
+            merged = merged.filter(
+              (session) =>
+                !effectiveRemovedSet.has(session.session_id) &&
+                !scopeState.latestRemovedIds.has(session.session_id),
+            );
+          }
+
+          if (step.cursor && (!finalCursor || compareMobileInboxCursors(step.cursor, finalCursor) > 0)) {
+            finalCursor = step.cursor;
+          }
+        };
+
+        applyDrainStep(startCursor, drained);
+
+        // Whenever ANY authorized ID is not yet proven accounted-for in this archive view
+        // (including mid-bootstrap grants arriving on Page 2..N or incremental re-grants),
+        // run bounded catch-up scans from cursor=""!
+        const maxCatchUpPasses = 2;
+        for (let pass = 0; pass < maxCatchUpPasses; pass += 1) {
+          if (!Array.isArray(effectiveAuthorizedIds)) break;
+          const unaccountedGrants = effectiveAuthorizedIds.filter((id) => !accountedSet.has(id));
+          if (unaccountedGrants.length === 0) break;
+          const catchUp = await drainPages('', myGeneration);
+          if (scopeState.syncGeneration !== myGeneration) {
+            return scopeState.sessions;
+          }
+          if (catchUp.unconfiguredMock) break;
+          applyDrainStep('', catchUp);
+        }
+
+        const latestAuthSet = Array.isArray(effectiveAuthorizedIds)
+          ? new Set(effectiveAuthorizedIds)
+          : scopeState.latestAuthorizedIds;
+        if (latestAuthSet) {
+          merged = merged.filter((session) => latestAuthSet.has(session.session_id));
+        }
+
+        // Persist accounted set ONLY AFTER drain + catch-up completed without error
+        scopeState.checkedAuthorizedIds = accountedSet;
+        for (const accountedId of accountedSet) {
+          if (!latestAuthSet || latestAuthSet.has(accountedId)) {
+            scopeState.evictedSessionIds.delete(accountedId);
+          }
+        }
+        scopeState.sessions = merged;
+        scopeState.cursor = finalCursor;
+        scopeState.bootstrapped = true;
+
+        if (activeSyncScopeKeyRef.current === requestScopeKey) {
+          setSelectedSession((current) => {
+            if (!current) return null;
+            if (effectiveRemovedSet.has(current.session_id) || scopeState.latestRemovedIds.has(current.session_id)) {
+              return null;
+            }
+            if (latestAuthSet && !latestAuthSet.has(current.session_id)) {
+              return null;
+            }
+            return current;
+          });
+        }
+
+        return merged;
+      } catch (error) {
+        const status =
+          error instanceof AgentHubApiError
+            ? error.status
+            : (error as { status?: number } | null | undefined)?.status;
+
+        if (status === 401 || status === 403) {
+          scopeState.syncGeneration += 1;
+          scopeState.sessions = [];
+          scopeState.cursor = '';
+          scopeState.bootstrapped = false;
+          scopeState.latestAuthorizedIds = null;
+          scopeState.latestRemovedIds.clear();
+          scopeState.checkedAuthorizedIds.clear();
+          scopeState.knownSeenIds.clear();
+          scopeState.evictedSessionIds.clear();
+          scopeState.pendingMovedOutIds.clear();
+          for (const pending of pendingSessionOpensRef.current) {
+            if (pending.scopeKey === requestScopeKey || pending.identityKey === identityScopeKey) {
+              pending.invalidated = true;
+            }
+          }
+          if (activeSyncScopeKeyRef.current === requestScopeKey) {
+            setSelectedSession(null);
+            setSelectedSessionIds((current) => (current.size === 0 ? current : new Set()));
+          }
+          throw error;
+        }
+
+        if (status === 404 || status === 405 || status === 501) {
+          if (scopeState.syncGeneration !== myGeneration) {
+            return scopeState.sessions;
+          }
+          scopeState.unsupported = true;
+          const listed = await api.listSessions({ archived: isArchived, include_subagents: true });
+          if (scopeState.syncGeneration !== myGeneration) {
+            return scopeState.sessions;
+          }
+          return applyFallbackList(listed.items, myGeneration);
+        }
+
+        throw error;
+      }
+    })();
+
+    scopeState.inFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (scopeState.inFlight === task) {
+        scopeState.inFlight = null;
+      }
+    }
+  }, [api, archiveView, getOrCreateScopeState, syncScopeKey]);
+
+  const resource = useAsyncResource(loadSessions, {
+    onError: onRequestError,
+    resetKey: syncScopeKey,
+  });
+  updateRenderedSessionsRef.current = resource.updateData;
   const loadOverviewContext = useCallback(async () => {
     const [workersPayload, permissionsPayload, tasksPayload] = await Promise.all([
       api.listWorkers(),
@@ -256,7 +1421,10 @@ export function SessionsScreen({
       tasks: tasksPayload.items,
     };
   }, [api]);
-  const overviewResource = useAsyncResource(loadOverviewContext, { onError: onRequestError });
+  const overviewResource = useAsyncResource(loadOverviewContext, {
+    onError: onRequestError,
+    resetKey: identityScopeKey,
+  });
   const sessions = useMemo(
     () => sortSessionsByRecentActivity(resource.data ?? []),
     [resource.data],
@@ -384,25 +1552,155 @@ export function SessionsScreen({
   }, [loadComposerPreferences, overviewResource.reloadSilently, resource.reloadSilently, viewMode]);
 
   useEffect(() => {
-    if (!requestedSessionId) return;
-    let active = true;
-    void api.getSession(requestedSessionId)
-      .then((payload) => {
-        if (active) setSelectedSession(payload.session);
-      })
-      .catch((error) => onRequestError?.(error))
-      .finally(() => onRequestedSessionHandled?.(requestedSessionId));
+    mountedRef.current = true;
     return () => {
-      active = false;
+      mountedRef.current = false;
+      for (const pending of pendingSessionOpensRef.current) {
+        pending.invalidated = true;
+      }
+      pendingSessionOpensRef.current.clear();
     };
-  }, [api, onRequestError, onRequestedSessionHandled, requestedSessionId]);
+  }, []);
+
+  const previousIdentityScopeKeyRef = useRef(identityScopeKey);
+  useEffect(() => {
+    if (Object.is(previousIdentityScopeKeyRef.current, identityScopeKey)) return;
+    previousIdentityScopeKeyRef.current = identityScopeKey;
+    for (const pending of pendingSessionOpensRef.current) {
+      if (pending.identityKey !== identityScopeKey) {
+        pending.invalidated = true;
+      }
+    }
+    setSelectedSession(null);
+    setSelectedSessionIds((current) => (current.size === 0 ? current : new Set()));
+  }, [identityScopeKey]);
+
+  const openSessionAsync = useCallback(
+    (
+      targetId: string,
+      options?: {
+        isCancelled?: () => boolean;
+        onSettled?: () => void;
+      },
+    ) => {
+      const capturedScopeKey = activeSyncScopeKeyRef.current;
+      const capturedIdentityKey = activeIdentityScopeKeyRef.current;
+      const pending: PendingSessionOpen = {
+        requestedId: targetId,
+        scopeKey: capturedScopeKey,
+        identityKey: capturedIdentityKey,
+        invalidated: false,
+        needsRecheck: false,
+      };
+      pendingSessionOpensRef.current.add(pending);
+
+      const isStillValid = () =>
+        mountedRef.current &&
+        !options?.isCancelled?.() &&
+        !pending.invalidated &&
+        activeSyncScopeKeyRef.current === capturedScopeKey &&
+        activeIdentityScopeKeyRef.current === capturedIdentityKey;
+
+      void (async () => {
+        try {
+          let payload = await api.getSession(targetId);
+          if (!isStillValid()) {
+            return;
+          }
+
+          let recheckPasses = 0;
+          while (pending.needsRecheck && recheckPasses < 3) {
+            pending.needsRecheck = false;
+            recheckPasses += 1;
+            try {
+              payload = await api.getSession(targetId);
+            } catch (recheckError) {
+              if (!isStillValid()) {
+                return;
+              }
+              const recheckStatus =
+                recheckError instanceof AgentHubApiError
+                  ? recheckError.status
+                  : (recheckError as { status?: number } | null | undefined)?.status;
+              if (recheckStatus === 403 || recheckStatus === 404 || recheckStatus === 410) {
+                inboxStatesByScopeRef.current.get(capturedScopeKey)?.evictedSessionIds.add(targetId);
+              } else if (recheckStatus === 401) {
+                onRequestError?.(recheckError);
+              }
+              return;
+            }
+            if (!isStillValid()) {
+              return;
+            }
+          }
+          if (pending.needsRecheck) {
+            return;
+          }
+
+          const resolvedSession = payload?.session;
+          if (!resolvedSession || typeof resolvedSession.session_id !== 'string') {
+            return;
+          }
+          const resolvedId = resolvedSession.session_id;
+          const currentScope = inboxStatesByScopeRef.current.get(capturedScopeKey);
+          if (currentScope) {
+            if (
+              currentScope.evictedSessionIds.has(targetId) ||
+              currentScope.evictedSessionIds.has(resolvedId)
+            ) {
+              return;
+            }
+            if (
+              currentScope.latestAuthorizedIds !== null &&
+              ((currentScope.knownSeenIds.has(targetId) && !currentScope.latestAuthorizedIds.has(targetId)) ||
+                (currentScope.knownSeenIds.has(resolvedId) && !currentScope.latestAuthorizedIds.has(resolvedId)))
+            ) {
+              return;
+            }
+          }
+          setSelectedSession(resolvedSession);
+        } catch (error) {
+          if (isStillValid()) {
+            onRequestError?.(error);
+          }
+        } finally {
+          pendingSessionOpensRef.current.delete(pending);
+          options?.onSettled?.();
+        }
+      })();
+
+      return () => {
+        pending.invalidated = true;
+        pendingSessionOpensRef.current.delete(pending);
+      };
+    },
+    [api, onRequestError],
+  );
 
   useEffect(() => {
+    if (!requestedSessionId) return;
+    let cancelled = false;
+    const cancelPending = openSessionAsync(requestedSessionId, {
+      isCancelled: () => cancelled,
+      onSettled: () => onRequestedSessionHandled?.(requestedSessionId),
+    });
+    return () => {
+      cancelled = true;
+      cancelPending();
+    };
+  }, [onRequestedSessionHandled, openSessionAsync, requestedSessionId]);
+
+  useEffect(() => {
+    for (const pending of pendingSessionOpensRef.current) {
+      if (pending.scopeKey !== syncScopeKey) {
+        pending.invalidated = true;
+      }
+    }
     setBatchSelecting(false);
     setSelectedSessionIds(new Set());
     setBatchConfirmOpen(false);
     setBatchError(null);
-  }, [archiveView]);
+  }, [archiveView, syncScopeKey]);
 
   function toggleBatchSession(sessionId: string) {
     setSelectedSessionIds((current) => {
@@ -416,25 +1714,141 @@ export function SessionsScreen({
   async function submitBatchArchive() {
     const sessionIds = [...selectedSessionIds];
     if (sessionIds.length === 0) return;
+    const capturedScopeKey = syncScopeKey;
+    const capturedIdentityKey = identityScopeKey;
+    const capturedArchiveView = archiveView;
     setBatchBusy(true);
     setBatchError(null);
     try {
-      const mutate = archiveView === 'archived' ? api.unarchiveSession : api.archiveSession;
-      await Promise.all(sessionIds.map((sessionId) => mutate(sessionId, csrfToken)));
-      setBatchConfirmOpen(false);
-      setBatchSelecting(false);
-      setSelectedSessionIds(new Set());
-      setLaunchNotice(archiveView === 'archived' ? `已恢复 ${sessionIds.length} 个会话` : `已归档 ${sessionIds.length} 个会话`);
-      await resource.reload();
-    } catch (error) {
-      onRequestError?.(error);
-      setBatchError(errorMessage(error));
+      const mutate = capturedArchiveView === 'archived' ? api.unarchiveSession : api.archiveSession;
+      const originScopeBefore = inboxStatesByScopeRef.current.get(capturedScopeKey);
+      const localUpdatedById = new Map<string, string>();
+      if (originScopeBefore) {
+        for (const existing of originScopeBefore.sessions) {
+          if (typeof existing.updated_at === 'string' && existing.updated_at.length > 0) {
+            localUpdatedById.set(existing.session_id, existing.updated_at);
+          }
+        }
+      }
+
+      const succeededIds = new Set<string>();
+      const oppositeScopeKey = `${capturedIdentityKey}|${capturedArchiveView === 'archived' ? 'active' : 'archived'}`;
+
+      const reconcileAcknowledgedMove = (targetId: string, response: unknown) => {
+        succeededIds.add(targetId);
+        const mutatedSession = (
+          response as { session?: NativeSessionSummary } | null | undefined
+        )?.session;
+        const candidates = [
+          mutatedSession?.archived_at,
+          mutatedSession?.updated_at,
+          localUpdatedById.get(targetId),
+        ].filter((ts): ts is string => typeof ts === 'string' && ts.length > 0);
+        let watermark: string | null = null;
+        for (const candidate of candidates) {
+          if (watermark === null || compareMobileTimestamps(candidate, watermark) > 0) {
+            watermark = candidate;
+          }
+        }
+
+        for (const pending of pendingSessionOpensRef.current) {
+          if (pending.scopeKey === capturedScopeKey && pending.requestedId === targetId) {
+            pending.invalidated = true;
+          }
+        }
+        const originScope = inboxStatesByScopeRef.current.get(capturedScopeKey);
+        if (originScope) {
+          originScope.syncGeneration += 1;
+          originScope.inFlight = null;
+          originScope.sessions = originScope.sessions.filter((item) => item.session_id !== targetId);
+          originScope.latestRemovedIds.add(targetId);
+          originScope.evictedSessionIds.add(targetId);
+          originScope.pendingMovedOutIds.set(targetId, watermark);
+        }
+        const oppositeScope = inboxStatesByScopeRef.current.get(oppositeScopeKey);
+        if (oppositeScope) {
+          oppositeScope.syncGeneration += 1;
+          oppositeScope.inFlight = null;
+          oppositeScope.latestRemovedIds.delete(targetId);
+          oppositeScope.evictedSessionIds.delete(targetId);
+          oppositeScope.checkedAuthorizedIds.delete(targetId);
+          oppositeScope.pendingMovedOutIds.delete(targetId);
+        }
+        if (mountedRef.current && activeSyncScopeKeyRef.current === capturedScopeKey) {
+          updateRenderedSessionsRef.current?.((current) => {
+            if (!current || current.length === 0) return current;
+            if (!current.some((item) => item.session_id === targetId)) return current;
+            return current.filter((item) => item.session_id !== targetId);
+          });
+          setSelectedSession((current) => (current && current.session_id === targetId ? null : current));
+          setSelectedSessionIds((current) => {
+            if (!current.has(targetId)) return current;
+            const next = new Set(current);
+            next.delete(targetId);
+            return next;
+          });
+        }
+      };
+
+      const outcomes = await Promise.allSettled(
+        sessionIds.map(async (sessionId) => {
+          const response = await mutate(sessionId, csrfToken);
+          reconcileAcknowledgedMove(sessionId, response);
+          return { sessionId, response };
+        }),
+      );
+
+      const failedIds = new Set<string>();
+      let firstError: unknown = undefined;
+      let hasError = false;
+
+      for (let idx = 0; idx < outcomes.length; idx += 1) {
+        const outcome = outcomes[idx]!;
+        const targetId = sessionIds[idx]!;
+        if (outcome.status === 'rejected') {
+          failedIds.add(targetId);
+          if (!hasError) {
+            hasError = true;
+            firstError = outcome.reason;
+          }
+        }
+      }
+
+      if (failedIds.size === 0) {
+        if (mountedRef.current && activeSyncScopeKeyRef.current === capturedScopeKey) {
+          setBatchConfirmOpen(false);
+          setBatchSelecting(false);
+          setSelectedSessionIds((current) => (current.size === 0 ? current : new Set()));
+          setLaunchNotice(
+            capturedArchiveView === 'archived'
+              ? `已恢复 ${succeededIds.size} 个会话`
+              : `已归档 ${succeededIds.size} 个会话`,
+          );
+          await resource.reload();
+        }
+      } else if (mountedRef.current && activeIdentityScopeKeyRef.current === capturedIdentityKey) {
+        onRequestError?.(firstError);
+        if (activeSyncScopeKeyRef.current === capturedScopeKey) {
+          if (succeededIds.size > 0) {
+            const actionVerb = capturedArchiveView === 'archived' ? '恢复' : '归档';
+            setBatchError(
+              `已${actionVerb} ${succeededIds.size} 个会话，其余 ${failedIds.size} 个失败：${errorMessage(firstError)}`,
+            );
+            await resource.reloadSilently();
+          } else {
+            setBatchError(errorMessage(firstError));
+          }
+        }
+      }
     } finally {
-      setBatchBusy(false);
+      if (mountedRef.current) {
+        setBatchBusy(false);
+      }
     }
   }
 
   async function openLaunch() {
+    const capturedIdentityKey = activeIdentityScopeKeyRef.current;
     setLaunchOpen(true);
     setLaunchLoading(true);
     setLaunchError(null);
@@ -443,6 +1857,9 @@ export function SessionsScreen({
         api.listWorkers(),
         api.listProviderSnapshots(),
       ]);
+      if (!mountedRef.current || activeIdentityScopeKeyRef.current !== capturedIdentityKey) {
+        return;
+      }
       const workers = workersPayload.items.filter((worker) => (
         worker.status !== 'offline' && normalizedBackends(worker).length > 0
       ));
@@ -472,10 +1889,14 @@ export function SessionsScreen({
         }));
       }
     } catch (error) {
-      onRequestError?.(error);
-      setLaunchError(errorMessage(error));
+      if (mountedRef.current && activeIdentityScopeKeyRef.current === capturedIdentityKey) {
+        onRequestError?.(error);
+        setLaunchError(errorMessage(error));
+      }
     } finally {
-      setLaunchLoading(false);
+      if (mountedRef.current) {
+        setLaunchLoading(false);
+      }
     }
   }
 
@@ -520,6 +1941,7 @@ export function SessionsScreen({
       setLaunchError('请选择节点、后端和工作目录，并填写初始提示词');
       return;
     }
+    const capturedIdentityKey = activeIdentityScopeKeyRef.current;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
@@ -546,15 +1968,22 @@ export function SessionsScreen({
         ...(Object.keys(controls).length > 0 ? { controls } : {}),
       };
       await api.startSession(payload, csrfToken);
+      if (!mountedRef.current || activeIdentityScopeKeyRef.current !== capturedIdentityKey) {
+        return;
+      }
       setLaunchOpen(false);
       setLaunchDraft(emptyLaunchDraft);
       setLaunchNotice('创建请求已排队，节点会在可用后启动会话');
       await resource.reload();
     } catch (error) {
-      onRequestError?.(error);
-      setLaunchError(errorMessage(error));
+      if (mountedRef.current && activeIdentityScopeKeyRef.current === capturedIdentityKey) {
+        onRequestError?.(error);
+        setLaunchError(errorMessage(error));
+      }
     } finally {
-      setLaunchBusy(false);
+      if (mountedRef.current) {
+        setLaunchBusy(false);
+      }
     }
   }
 
@@ -603,14 +2032,16 @@ export function SessionsScreen({
           void resource.reloadSilently();
         }}
         onOpenRelatedSession={(sessionId) => {
+          const currentScope = inboxStatesByScopeRef.current.get(activeSyncScopeKeyRef.current);
+          if (currentScope?.evictedSessionIds.has(sessionId)) {
+            return;
+          }
           const found = sessions.find((item) => item.session_id === sessionId);
           if (found) {
             setSelectedSession(found);
             return;
           }
-          void api.getSession(sessionId)
-            .then((payload) => setSelectedSession(payload.session))
-            .catch((error) => onRequestError?.(error));
+          openSessionAsync(sessionId);
         }}
         onRequestError={onRequestError}
         focusedPermissionId={requestedPermissionId}

@@ -3,7 +3,8 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -12,7 +13,8 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-from typing import Any
+import threading
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 from agenthub_protocol.models import AgentTimelineItem, SessionSnapshot
@@ -274,11 +276,68 @@ def _parse_agy_transcript(transcript_path: Path, fallback_dt: datetime) -> list[
     return messages
 
 
-def discover_agy_sessions(
-    search_roots: list[Path] | None = None,
-    *,
-    limit: int = 80,
-) -> list[SessionSnapshot]:
+@dataclass
+class _ExtendedCandidate:
+    backend: str
+    cache_path: Path
+    stat: Any
+    workspace_hint: str | None
+    parse_fn: Callable[[], SessionSnapshot | None]
+
+
+_agy_db_row_cache: dict[str, tuple[tuple[int, int, int], list[tuple[dict[str, Any], str]], float]] = {}
+_dsh_projcache_memo: dict[str, tuple[tuple[int, int], dict[str, dict[str, Any]]]] = {}
+_gemini_projects_memo: dict[str, tuple[tuple[int, int], tuple[dict[str, str], dict[str, str]]]] = {}
+_scanner_memo_lock = threading.Lock()
+
+
+def _clear_extended_scanner_caches() -> None:
+    with _scanner_memo_lock:
+        _agy_db_row_cache.clear()
+        _dsh_projcache_memo.clear()
+        _gemini_projects_memo.clear()
+
+
+def reset_discovery_snapshot_cache() -> None:
+    from agenthub_worker import discovery as _discovery
+
+    _clear_extended_scanner_caches()
+    _discovery.reset_discovery_snapshot_cache()
+
+
+def _agy_conversation_stat(
+    row_dict: dict[str, Any],
+    parent_id: str,
+    transcript_path: Path,
+    fallback_mtime: float,
+) -> Any:
+    from agenthub_worker.discovery import _CacheStat
+
+    digest = hashlib.sha256()
+    row_bytes = json.dumps(
+        {"row": row_dict, "parent_id": parent_id},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8", errors="surrogatepass")
+    digest.update(row_bytes)
+    total_size = len(row_bytes)
+    latest_mtime = fallback_mtime
+    try:
+        tst = transcript_path.stat()
+        tsize = int(tst.st_size)
+        tmtime_ns = int(getattr(tst, "st_mtime_ns", int(tst.st_mtime * 1_000_000_000)))
+        total_size += tsize
+        latest_mtime = max(latest_mtime, tst.st_mtime)
+        digest.update(f"|transcript:{tsize}:{tmtime_ns}".encode("utf-8"))
+    except OSError:
+        digest.update(b"|transcript:missing")
+    sig = int.from_bytes(digest.digest()[:8], "big") & ((1 << 63) - 1)
+    return _CacheStat(st_size=total_size, st_mtime=latest_mtime, st_mtime_ns=sig)
+
+
+def _find_agy_db_candidates(search_roots: list[Path] | None) -> list[Path]:
     db_candidates: list[Path] = []
     seen_dbs: set[str] = set()
 
@@ -293,123 +352,255 @@ def discover_agy_sessions(
     explicit_dir = os.getenv("AGENTHUB_AGY_DATA_DIR", "").strip()
     if explicit_dir:
         add_db(Path(explicit_dir) / "conversation_summaries.db")
+        add_db(Path(explicit_dir) / "state.vscdb")
 
     for root in search_roots or []:
-        if root.is_file() and root.name.lower() == "conversation_summaries.db":
+        if root.is_file() and root.name.lower() in {"conversation_summaries.db", "state.vscdb"}:
             add_db(root)
         elif root.is_dir():
-            add_db(root / "conversation_summaries.db")
-            add_db(root / "antigravity-cli" / "conversation_summaries.db")
-            add_db(root / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
+            for db_name in ("conversation_summaries.db", "state.vscdb"):
+                add_db(root / db_name)
+                add_db(root / "antigravity-cli" / db_name)
+                add_db(root / ".gemini" / "antigravity-cli" / db_name)
 
     if not search_roots:
         home = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home()))
         add_db(home / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
+        add_db(home / ".gemini" / "antigravity-cli" / "state.vscdb")
 
-    snapshots: list[SessionSnapshot] = []
+    return db_candidates
+
+
+def _load_agy_db_rows(db_path: Path, limit: int) -> tuple[list[tuple[dict[str, Any], str]], float]:
+    from agenthub_worker.discovery import _sqlite_wal_stat, discovery_cache_disabled
+
+    wal_stat = _sqlite_wal_stat(db_path)
+    sig = (wal_stat.st_size, wal_stat.st_mtime_ns, int(limit))
+    cache_key = str(db_path.resolve()).lower()
+    if not discovery_cache_disabled():
+        with _scanner_memo_lock:
+            cached = _agy_db_row_cache.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return list(cached[1]), cached[2]
+
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "conversation_summaries" not in tables:
+            return [], wal_stat.st_mtime
+        columns = {
+            str(r[1])
+            for r in conn.execute('PRAGMA table_info("conversation_summaries")').fetchall()
+        }
+        if "conversation_id" not in columns:
+            return [], wal_stat.st_mtime
+        wanted = [
+            col
+            for col in (
+                "conversation_id",
+                "title",
+                "preview",
+                "last_modified_time",
+                "workspace_uris",
+                "status",
+                "parent_conversation_id",
+                "nesting_depth",
+                "agent_name",
+                "app_data_dir",
+            )
+            if col in columns
+        ]
+        order_clause = "ORDER BY last_modified_time DESC" if "last_modified_time" in columns else ""
+        query = f"SELECT {', '.join(wanted)} FROM conversation_summaries {order_clause} LIMIT ?"
+        rows = conn.execute(query, (limit,)).fetchall()
+        parent_lookup: dict[str, str] = {}
+        if "conversation_parents" in tables:
+            try:
+                for prow in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall():
+                    if prow[0] and prow[1]:
+                        parent_lookup[str(prow[0])] = str(prow[1])
+            except sqlite3.Error:
+                pass
+    except (OSError, sqlite3.Error):
+        return [], wal_stat.st_mtime
+    finally:
+        if conn is not None:
+            conn.close()
+
+    extracted: list[tuple[dict[str, Any], str]] = []
+    for row in rows:
+        rdict = dict(row)
+        cid = str(rdict.get("conversation_id") or "").strip()
+        if not cid:
+            continue
+        pid = str(rdict.get("parent_conversation_id") or parent_lookup.get(cid) or "").strip()
+        extracted.append((rdict, pid))
+
+    fallback_mtime = wal_stat.st_mtime or db_path.stat().st_mtime
+    if not discovery_cache_disabled():
+        with _scanner_memo_lock:
+            _agy_db_row_cache[cache_key] = (sig, list(extracted), fallback_mtime)
+    return extracted, fallback_mtime
+
+
+def _build_agy_snapshot_uncached(
+    *,
+    conv_id: str,
+    row_dict: dict[str, Any],
+    parent_id: str,
+    db_path: Path,
+    agy_root: Path,
+    transcript_path: Path,
+    workspace_root: str,
+    fallback_mtime_ts: float,
+) -> SessionSnapshot:
+    from agenthub_worker import discovery as _discovery
+
+    fallback_mtime = datetime.fromtimestamp(fallback_mtime_ts)
+    last_dt = _parse_ts(row_dict.get("last_modified_time"), fallback_mtime)
+    latest_file_ts = fallback_mtime_ts
+    if transcript_path.is_file():
+        try:
+            latest_file_ts = max(latest_file_ts, transcript_path.stat().st_mtime)
+        except OSError:
+            pass
+    latest_file_utc = datetime.fromtimestamp(latest_file_ts, tz=timezone.utc).replace(tzinfo=None)
+    effective_activity_utc = max(last_dt, latest_file_utc)
+
+    raw_status = str(row_dict.get("status") or "").strip()
+    explicit_status: str | None = None
+    if raw_status == "CASCADE_RUN_STATUS_RUNNING":
+        stale_secs = _discovery._env_int(
+            "AGENTHUB_DISCOVERY_RUNNING_STALE_SECONDS",
+            _discovery.DEFAULT_RUNNING_STALE_SECONDS,
+        )
+        now_naive = _discovery.datetime.now(timezone.utc).replace(tzinfo=None)
+        if effective_activity_utc >= now_naive - timedelta(seconds=stale_secs):
+            explicit_status = "running"
+
+    try:
+        nesting_depth = int(row_dict.get("nesting_depth") or 0)
+    except (TypeError, ValueError):
+        nesting_depth = 0
+    agent_name = str(row_dict.get("agent_name") or "").strip()
+    is_subagent = nesting_depth > 0 or bool(parent_id) or bool(agent_name)
+    messages = _parse_agy_transcript(transcript_path, last_dt)
+
+    snapshot = _build_session_snapshot(
+        session_id=conv_id,
+        backend="agy",
+        workspace_root=workspace_root,
+        runtime_session_ref=str(transcript_path if transcript_path.is_file() else db_path),
+        messages=messages,
+        fallback_mtime=last_dt,
+        metadata={
+            "source": "agy_sqlite",
+            "db_path": str(db_path),
+            "transcript_path": str(transcript_path) if transcript_path.is_file() else None,
+            "nesting_depth": nesting_depth,
+        },
+        explicit_title=str(row_dict.get("title") or ""),
+        explicit_preview=str(row_dict.get("preview") or ""),
+        explicit_status=explicit_status,
+        session_role="subagent" if is_subagent else "primary",
+        parent_session_id=parent_id or None,
+        subagent_role=(agent_name or "subagent") if is_subagent else None,
+    )
+    if (
+        explicit_status == "running"
+        and snapshot.last_activity_at is not None
+        and snapshot.last_activity_at < effective_activity_utc
+    ):
+        snapshot.last_activity_at = effective_activity_utc
+    return snapshot
+
+
+def _collect_agy_candidates(
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 80,
+) -> list[_ExtendedCandidate]:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
+    db_candidates = _find_agy_db_candidates(search_roots)
+    candidates: list[_ExtendedCandidate] = []
     seen_ids: set[str] = set()
 
     for db_path in db_candidates:
         agy_root = db_path.parent
-        conn: sqlite3.Connection | None = None
-        try:
-            uri = db_path.resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=1.5)
-            conn.row_factory = sqlite3.Row
-            tables = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            if "conversation_summaries" not in tables:
-                continue
-            columns = {
-                str(r[1])
-                for r in conn.execute('PRAGMA table_info("conversation_summaries")').fetchall()
-            }
-            if "conversation_id" not in columns:
-                continue
-            wanted = [
-                col
-                for col in (
-                    "conversation_id",
-                    "title",
-                    "preview",
-                    "last_modified_time",
-                    "workspace_uris",
-                    "status",
-                    "parent_conversation_id",
-                    "nesting_depth",
-                    "agent_name",
-                    "app_data_dir",
-                )
-                if col in columns
-            ]
-            order_clause = "ORDER BY last_modified_time DESC" if "last_modified_time" in columns else ""
-            query = f"SELECT {', '.join(wanted)} FROM conversation_summaries {order_clause} LIMIT ?"
-            rows = conn.execute(query, (limit,)).fetchall()
-            parent_lookup: dict[str, str] = {}
-            if "conversation_parents" in tables:
-                try:
-                    for prow in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall():
-                        if prow[0] and prow[1]:
-                            parent_lookup[str(prow[0])] = str(prow[1])
-                except sqlite3.Error:
-                    pass
-        except (OSError, sqlite3.Error):
-            continue
-        finally:
-            if conn is not None:
-                conn.close()
-
-        fallback_mtime = datetime.fromtimestamp(db_path.stat().st_mtime)
-        for row in rows:
-            row_dict = dict(row)
+        rows_and_parents, fallback_mtime_ts = _load_agy_db_rows(db_path, limit)
+        for row_dict, parent_id in rows_and_parents:
             conv_id = str(row_dict.get("conversation_id") or "").strip()
             if not conv_id or conv_id in seen_ids:
                 continue
             seen_ids.add(conv_id)
 
             workspace_root = _parse_agy_workspace_uris(row_dict.get("workspace_uris")) or str(agy_root)
-            last_dt = _parse_ts(row_dict.get("last_modified_time"), fallback_mtime)
-            raw_status = str(row_dict.get("status") or "").strip()
-            explicit_status = "running" if raw_status == "CASCADE_RUN_STATUS_RUNNING" else None
-
-            parent_id = str(row_dict.get("parent_conversation_id") or parent_lookup.get(conv_id) or "").strip()
-            try:
-                nesting_depth = int(row_dict.get("nesting_depth") or 0)
-            except (TypeError, ValueError):
-                nesting_depth = 0
-            agent_name = str(row_dict.get("agent_name") or "").strip()
-            is_subagent = nesting_depth > 0 or bool(parent_id) or bool(agent_name)
-
             data_dir_raw = str(row_dict.get("app_data_dir") or "").strip()
             data_dir = Path(data_dir_raw) if data_dir_raw and Path(data_dir_raw).is_dir() else agy_root
             transcript_path = data_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-            messages = _parse_agy_transcript(transcript_path, last_dt)
+            vpath = Path(f"{db_path}::agy::{conv_id}")
+            conv_stat = _agy_conversation_stat(row_dict, parent_id, transcript_path, fallback_mtime_ts)
 
-            snapshots.append(
-                _build_session_snapshot(
-                    session_id=conv_id,
+            def _make_thunk(
+                _vpath: Path = vpath,
+                _stat: Any = conv_stat,
+                _cid: str = conv_id,
+                _row: dict[str, Any] = row_dict,
+                _pid: str = parent_id,
+                _db: Path = db_path,
+                _aroot: Path = agy_root,
+                _tpath: Path = transcript_path,
+                _wroot: str = workspace_root,
+                _fmtime: float = fallback_mtime_ts,
+            ) -> Callable[[], SessionSnapshot | None]:
+                return lambda: _cached_session_snapshot(
+                    _vpath,
+                    "agy",
+                    lambda _p, _s: _build_agy_snapshot_uncached(
+                        conv_id=_cid,
+                        row_dict=_row,
+                        parent_id=_pid,
+                        db_path=_db,
+                        agy_root=_aroot,
+                        transcript_path=_tpath,
+                        workspace_root=_wroot,
+                        fallback_mtime_ts=_fmtime,
+                    ),
+                    stat=_stat,
+                )
+
+            candidates.append(
+                _ExtendedCandidate(
                     backend="agy",
-                    workspace_root=workspace_root,
-                    runtime_session_ref=str(transcript_path if transcript_path.is_file() else db_path),
-                    messages=messages,
-                    fallback_mtime=last_dt,
-                    metadata={
-                        "source": "agy_sqlite",
-                        "db_path": str(db_path),
-                        "transcript_path": str(transcript_path) if transcript_path.is_file() else None,
-                        "nesting_depth": nesting_depth,
-                    },
-                    explicit_title=str(row_dict.get("title") or ""),
-                    explicit_preview=str(row_dict.get("preview") or ""),
-                    explicit_status=explicit_status,
-                    session_role="subagent" if is_subagent else "primary",
-                    parent_session_id=parent_id or None,
-                    subagent_role=(agent_name or "subagent") if is_subagent else None,
+                    cache_path=vpath,
+                    stat=conv_stat,
+                    workspace_hint=workspace_root,
+                    parse_fn=_make_thunk(),
                 )
             )
+    return candidates
 
+
+def discover_agy_sessions(
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 80,
+) -> list[SessionSnapshot]:
+    snapshots: list[SessionSnapshot] = []
+    for cand in _collect_agy_candidates(search_roots, limit=limit):
+        try:
+            snap = cand.parse_fn()
+        except Exception:
+            continue
+        if snap is not None:
+            snapshots.append(snap)
     return snapshots
 
 
@@ -499,8 +690,15 @@ def decompress_concatenated_zstd(data: bytes) -> bytes:
 
         dctx = zstandard.ZstdDecompressor()
         if frames:
-            return b"".join(dctx.decompress(data[s:e]) for s, e in frames)
-        with dctx.stream_reader(io.BytesIO(data)) as reader:
+            chunks: list[bytes] = []
+            for s, e in frames:
+                try:
+                    chunks.append(dctx.decompress(data[s:e]))
+                except zstandard.ZstdError:
+                    with dctx.stream_reader(io.BytesIO(data[s:e])) as reader:
+                        chunks.append(reader.read())
+            return b"".join(chunks)
+        with dctx.stream_reader(io.BytesIO(data), read_across_frames=True) as reader:
             return reader.read()
     except Exception:
         pass
@@ -587,8 +785,49 @@ def _load_dsh_projcache(dsh_root: Path) -> dict[str, dict[str, Any]]:
     return extracted
 
 
-def parse_dsh_session_file(path: Path, *, projcache: dict[str, dict[str, Any]] | None = None) -> SessionSnapshot:
-    stat = path.stat()
+def _load_dsh_projcache_memoized(dsh_root: Path) -> dict[str, dict[str, Any]]:
+    from agenthub_worker.discovery import discovery_cache_disabled
+
+    cache_path = dsh_root / "storages" / "session_projcache.json"
+    try:
+        st = cache_path.stat()
+    except OSError:
+        return {}
+    sig = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))))
+    key = str(cache_path.resolve()).lower()
+    if not discovery_cache_disabled():
+        with _scanner_memo_lock:
+            cached = _dsh_projcache_memo.get(key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+    loaded = _load_dsh_projcache(dsh_root)
+    if not discovery_cache_disabled():
+        with _scanner_memo_lock:
+            _dsh_projcache_memo[key] = (sig, loaded)
+    return loaded
+
+
+def _dsh_file_stat(path: Path, projcache: dict[str, dict[str, Any]] | None) -> Any:
+    from agenthub_worker.discovery import _CacheStat
+
+    st = path.stat()
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    cached_info = (projcache or {}).get(path.parent.name)
+    if not cached_info:
+        return st
+    marker = f"{mtime_ns}|{cached_info.get('cwd') or ''}|{cached_info.get('title') or ''}".encode(
+        "utf-8", errors="surrogatepass"
+    )
+    sig = int.from_bytes(hashlib.sha256(marker).digest()[:8], "big") & ((1 << 63) - 1)
+    return _CacheStat(st_size=int(st.st_size), st_mtime=st.st_mtime, st_mtime_ns=sig)
+
+
+def _parse_dsh_session_file_uncached(
+    path: Path,
+    stat: Any,
+    *,
+    projcache: dict[str, dict[str, Any]] | None = None,
+) -> SessionSnapshot:
     fallback_dt = datetime.fromtimestamp(stat.st_mtime)
     if path.name.lower().endswith(".zstd"):
         raw_text = decompress_concatenated_zstd(path.read_bytes()).decode("utf-8", errors="replace")
@@ -687,11 +926,23 @@ def parse_dsh_session_file(path: Path, *, projcache: dict[str, dict[str, Any]] |
     )
 
 
-def discover_dsh_sessions(
+def parse_dsh_session_file(path: Path, *, projcache: dict[str, dict[str, Any]] | None = None) -> SessionSnapshot:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
+    stat = _dsh_file_stat(path, projcache)
+    return _cached_session_snapshot(
+        path,
+        "dsh",
+        lambda _p, _s: _parse_dsh_session_file_uncached(path, _s, projcache=projcache),
+        stat=stat,
+    )
+
+
+def _collect_dsh_candidates(
     search_roots: list[Path] | None = None,
     *,
     limit: int = 60,
-) -> list[SessionSnapshot]:
+) -> list[_ExtendedCandidate]:
     dsh_roots: list[Path] = []
     seen_roots: set[str] = set()
 
@@ -726,32 +977,59 @@ def discover_dsh_sessions(
         add_root(home / ".dsh")
         add_root(Path("E:/dsh-home"))
 
-    snapshots: list[SessionSnapshot] = []
-    seen_ids: set[str] = set()
-
+    result: list[_ExtendedCandidate] = []
+    seen_files: set[str] = set()
     for dsh_root in dsh_roots:
-        projcache = _load_dsh_projcache(dsh_root)
+        projcache = _load_dsh_projcache_memoized(dsh_root)
         sessions_dir = dsh_root / "sessions"
-        candidates: list[tuple[float, Path]] = []
+        file_candidates: list[tuple[float, Path]] = []
         scan_base = sessions_dir if sessions_dir.is_dir() else dsh_root
         try:
             for pattern in ("*/*/session.jsonl.zstd", "*/*/session.jsonl", "session.jsonl.zstd", "session.jsonl"):
                 for file_path in scan_base.glob(pattern):
                     if file_path.is_file():
-                        candidates.append((file_path.stat().st_mtime, file_path))
+                        file_candidates.append((file_path.stat().st_mtime, file_path))
         except OSError:
             continue
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _mtime, file_path in candidates[:limit]:
+        file_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, file_path in file_candidates[:limit]:
+            fkey = str(file_path.resolve()).lower()
+            if fkey in seen_files:
+                continue
+            seen_files.add(fkey)
             try:
-                snap = parse_dsh_session_file(file_path, projcache=projcache)
-            except Exception:
+                fstat = _dsh_file_stat(file_path, projcache)
+            except OSError:
                 continue
-            if snap.session_id in seen_ids:
-                continue
-            seen_ids.add(snap.session_id)
-            snapshots.append(snap)
+            hint_cwd = str((projcache.get(file_path.parent.name) or {}).get("cwd") or "").strip() or None
+            result.append(
+                _ExtendedCandidate(
+                    backend="dsh",
+                    cache_path=file_path,
+                    stat=fstat,
+                    workspace_hint=hint_cwd,
+                    parse_fn=lambda _fp=file_path, _pc=projcache: parse_dsh_session_file(_fp, projcache=_pc),
+                )
+            )
+    return result
 
+
+def discover_dsh_sessions(
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 60,
+) -> list[SessionSnapshot]:
+    snapshots: list[SessionSnapshot] = []
+    seen_ids: set[str] = set()
+    for cand in _collect_dsh_candidates(search_roots, limit=limit):
+        try:
+            snap = cand.parse_fn()
+        except Exception:
+            continue
+        if snap is None or snap.session_id in seen_ids:
+            continue
+        seen_ids.add(snap.session_id)
+        snapshots.append(snap)
     return snapshots
 
 
@@ -760,12 +1038,24 @@ def discover_dsh_sessions(
 # ---------------------------------------------------------------------------
 
 
-def parse_grok_session_dir(session_dir: Path) -> SessionSnapshot | None:
+def _grok_dir_source(session_dir: Path) -> tuple[Path, Any] | None:
+    from agenthub_worker.discovery import _combined_cache_stat
+
     summary_path = session_dir / "summary.json"
     history_path = session_dir / "chat_history.jsonl"
     events_path = session_dir / "events.jsonl"
     if not (summary_path.is_file() or history_path.is_file()):
         return None
+    cache_path = history_path if history_path.is_file() else summary_path
+    return cache_path, _combined_cache_stat([summary_path, history_path, events_path])
+
+
+def _parse_grok_session_dir_uncached(session_dir: Path, _stat: Any) -> SessionSnapshot:
+    summary_path = session_dir / "summary.json"
+    history_path = session_dir / "chat_history.jsonl"
+    events_path = session_dir / "events.jsonl"
+    if not (summary_path.is_file() or history_path.is_file()):
+        raise ValueError(f"missing grok session files in {session_dir}")
 
     stat_target = history_path if history_path.is_file() else summary_path
     fallback_dt = datetime.fromtimestamp(stat_target.stat().st_mtime)
@@ -798,7 +1088,7 @@ def parse_grok_session_dir(session_dir: Path) -> SessionSnapshot | None:
             lines = history_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             lines = []
-        for idx, raw_line in enumerate(lines):
+        for _idx, raw_line in enumerate(lines):
             line = raw_line.strip()
             if not line:
                 continue
@@ -876,11 +1166,29 @@ def parse_grok_session_dir(session_dir: Path) -> SessionSnapshot | None:
     )
 
 
-def discover_grok_sessions(
+def parse_grok_session_dir(session_dir: Path) -> SessionSnapshot | None:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
+    src = _grok_dir_source(session_dir)
+    if src is None:
+        return None
+    cache_path, stat = src
+    try:
+        return _cached_session_snapshot(
+            cache_path,
+            "grok",
+            lambda _p, _s: _parse_grok_session_dir_uncached(session_dir, _s),
+            stat=stat,
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _collect_grok_candidates(
     search_roots: list[Path] | None = None,
     *,
     limit: int = 60,
-) -> list[SessionSnapshot]:
+) -> list[_ExtendedCandidate]:
     sessions_roots: list[Path] = []
     seen_roots: set[str] = set()
 
@@ -907,21 +1215,49 @@ def discover_grok_sessions(
         grok_home = Path(os.getenv("GROK_HOME") or (Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home())) / ".grok"))
         add_root(grok_home / "sessions")
 
-    candidates: list[tuple[float, Path]] = []
+    dir_candidates: list[tuple[float, Path]] = []
     for sroot in sessions_roots:
         try:
             for session_dir in sroot.glob("*/*"):
                 if session_dir.is_dir() and ((session_dir / "summary.json").is_file() or (session_dir / "chat_history.jsonl").is_file()):
                     target = (session_dir / "chat_history.jsonl") if (session_dir / "chat_history.jsonl").is_file() else (session_dir / "summary.json")
-                    candidates.append((target.stat().st_mtime, session_dir))
+                    dir_candidates.append((target.stat().st_mtime, session_dir))
         except OSError:
             continue
 
-    candidates.sort(key=lambda item: item[0], reverse=True)
+    dir_candidates.sort(key=lambda item: item[0], reverse=True)
+    result: list[_ExtendedCandidate] = []
+    seen_dirs: set[str] = set()
+    for _mtime, session_dir in dir_candidates[:limit]:
+        dkey = str(session_dir.resolve()).lower()
+        if dkey in seen_dirs:
+            continue
+        seen_dirs.add(dkey)
+        src = _grok_dir_source(session_dir)
+        if src is None:
+            continue
+        cache_path, stat = src
+        result.append(
+            _ExtendedCandidate(
+                backend="grok",
+                cache_path=cache_path,
+                stat=stat,
+                workspace_hint=None,
+                parse_fn=lambda _sd=session_dir: parse_grok_session_dir(_sd),
+            )
+        )
+    return result
+
+
+def discover_grok_sessions(
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 60,
+) -> list[SessionSnapshot]:
     snapshots: list[SessionSnapshot] = []
     seen_ids: set[str] = set()
-    for _mtime, session_dir in candidates[:limit]:
-        snap = parse_grok_session_dir(session_dir)
+    for cand in _collect_grok_candidates(search_roots, limit=limit):
+        snap = cand.parse_fn()
         if snap is None or snap.session_id in seen_ids:
             continue
         seen_ids.add(snap.session_id)
@@ -1016,7 +1352,6 @@ def _load_gemini_projects_map(provider_home: Path) -> tuple[dict[str, str], dict
     for raw_k, raw_v in projects.items():
         if not isinstance(raw_k, str) or not isinstance(raw_v, str):
             continue
-        # Handle both `{"e:\\work": "work"}` (Gemini CLI default) and `{"work": "E:/work"}`
         k_is_path = ("/" in raw_k or "\\" in raw_k or (len(raw_k) >= 2 and raw_k[1] == ":"))
         v_is_path = ("/" in raw_v or "\\" in raw_v or (len(raw_v) >= 2 and raw_v[1] == ":"))
         if k_is_path and not v_is_path:
@@ -1034,25 +1369,55 @@ def _load_gemini_projects_map(provider_home: Path) -> tuple[dict[str, str], dict
     return slug_map, hash_map
 
 
-def parse_gemini_family_session_file(
+def _load_gemini_projects_map_memoized(provider_home: Path) -> tuple[dict[str, str], dict[str, str]]:
+    from agenthub_worker.discovery import discovery_cache_disabled
+
+    projects_file = provider_home / "projects.json"
+    try:
+        st = projects_file.stat()
+    except OSError:
+        return {}, {}
+    sig = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))))
+    key = str(projects_file.resolve()).lower()
+    if not discovery_cache_disabled():
+        with _scanner_memo_lock:
+            cached = _gemini_projects_memo.get(key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+    loaded = _load_gemini_projects_map(provider_home)
+    if not discovery_cache_disabled():
+        with _scanner_memo_lock:
+            _gemini_projects_memo[key] = (sig, loaded)
+    return loaded
+
+
+def _gemini_file_stat(path: Path, slug_map: dict[str, str] | None) -> Any:
+    from agenthub_worker.discovery import _CacheStat
+
+    st = path.stat()
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    slug = path.parent.parent.name if path.parent.name.lower() == "chats" else path.parent.name
+    mapped_root = (slug_map or {}).get(slug) or (slug_map or {}).get(slug.lower()) or ""
+    if not mapped_root:
+        return st
+    marker = f"{mtime_ns}|{mapped_root}".encode("utf-8", errors="surrogatepass")
+    sig = int.from_bytes(hashlib.sha256(marker).digest()[:8], "big") & ((1 << 63) - 1)
+    return _CacheStat(st_size=int(st.st_size), st_mtime=st.st_mtime, st_mtime_ns=sig)
+
+
+def _parse_gemini_family_session_file_uncached(
     path: Path,
+    stat: Any,
     *,
     backend: str = "gemini",
     slug_map: dict[str, str] | None = None,
     hash_map: dict[str, str] | None = None,
-) -> SessionSnapshot | None:
-    stat = path.stat()
+) -> SessionSnapshot:
     fallback_dt = datetime.fromtimestamp(stat.st_mtime)
-    try:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
 
     if path.suffix.lower() == ".json":
-        try:
-            parsed = json.loads(raw_text)
-        except ValueError:
-            return None
+        parsed = json.loads(raw_text)
         state = parsed if isinstance(parsed, dict) else {}
     else:
         rows: list[dict[str, Any]] = []
@@ -1065,12 +1430,12 @@ def parse_gemini_family_session_file(
                 except ValueError:
                     continue
         if not rows:
-            return None
+            raise ValueError(f"empty {backend} session file: {path}")
         state = materialize_gemini_session_state(rows)
 
     session_id = str(state.get("sessionId") or state.get("id") or path.stem).strip()
     if not session_id:
-        return None
+        raise ValueError(f"missing session_id in {path}")
 
     slug = path.parent.parent.name if path.parent.name.lower() == "chats" else path.parent.name
     proj_hash = str(state.get("projectHash") or "").strip()
@@ -1134,12 +1499,35 @@ def parse_gemini_family_session_file(
     )
 
 
-def discover_gemini_family_sessions(
+def parse_gemini_family_session_file(
+    path: Path,
+    *,
+    backend: str = "gemini",
+    slug_map: dict[str, str] | None = None,
+    hash_map: dict[str, str] | None = None,
+) -> SessionSnapshot | None:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
+    try:
+        stat = _gemini_file_stat(path, slug_map)
+        return _cached_session_snapshot(
+            path,
+            backend,
+            lambda _p, _s: _parse_gemini_family_session_file_uncached(
+                path, _s, backend=backend, slug_map=slug_map, hash_map=hash_map
+            ),
+            stat=stat,
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _collect_gemini_family_candidates(
     backend: str,
     search_roots: list[Path] | None = None,
     *,
     limit: int = 60,
-) -> list[SessionSnapshot]:
+) -> list[_ExtendedCandidate]:
     marker = f".{backend}"
     env_var = "GEMINI_CLI_HOME" if backend == "gemini" else "QWEN_HOME"
     provider_homes: list[Path] = []
@@ -1171,39 +1559,67 @@ def discover_gemini_family_sessions(
         home = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home()))
         add_home(home / marker)
 
-    snapshots: list[SessionSnapshot] = []
-    seen_ids: set[str] = set()
+    result: list[_ExtendedCandidate] = []
+    seen_files: set[str] = set()
 
     for phome in provider_homes:
-        slug_map, hash_map = _load_gemini_projects_map(phome)
-        candidates: list[tuple[float, Path]] = []
+        slug_map, hash_map = _load_gemini_projects_map_memoized(phome)
+        file_candidates: list[tuple[float, Path]] = []
         tmp_dir = phome / "tmp"
         if tmp_dir.is_dir():
             try:
                 for pattern in ("*/chats/session-*.jsonl", "*/chats/session-*.json"):
                     for fpath in tmp_dir.glob(pattern):
                         if fpath.is_file():
-                            candidates.append((fpath.stat().st_mtime, fpath))
+                            file_candidates.append((fpath.stat().st_mtime, fpath))
             except OSError:
                 pass
         if backend == "qwen" and (phome / "projects").is_dir():
             try:
                 for fpath in (phome / "projects").glob("*/*.jsonl"):
                     if fpath.is_file():
-                        candidates.append((fpath.stat().st_mtime, fpath))
+                        file_candidates.append((fpath.stat().st_mtime, fpath))
             except OSError:
                 pass
 
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _mtime, fpath in candidates[:limit]:
-            snap = parse_gemini_family_session_file(
-                fpath, backend=backend, slug_map=slug_map, hash_map=hash_map
-            )
-            if snap is None or snap.session_id in seen_ids:
+        file_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, fpath in file_candidates[:limit]:
+            fkey = str(fpath.resolve()).lower()
+            if fkey in seen_files:
                 continue
-            seen_ids.add(snap.session_id)
-            snapshots.append(snap)
+            seen_files.add(fkey)
+            try:
+                fstat = _gemini_file_stat(fpath, slug_map)
+            except OSError:
+                continue
+            result.append(
+                _ExtendedCandidate(
+                    backend=backend,
+                    cache_path=fpath,
+                    stat=fstat,
+                    workspace_hint=None,
+                    parse_fn=lambda _fp=fpath, _b=backend, _sm=slug_map, _hm=hash_map: parse_gemini_family_session_file(
+                        _fp, backend=_b, slug_map=_sm, hash_map=_hm
+                    ),
+                )
+            )
+    return result
 
+
+def discover_gemini_family_sessions(
+    backend: str,
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 60,
+) -> list[SessionSnapshot]:
+    snapshots: list[SessionSnapshot] = []
+    seen_ids: set[str] = set()
+    for cand in _collect_gemini_family_candidates(backend, search_roots, limit=limit):
+        snap = cand.parse_fn()
+        if snap is None or snap.session_id in seen_ids:
+            continue
+        seen_ids.add(snap.session_id)
+        snapshots.append(snap)
     return snapshots
 
 
@@ -1212,13 +1628,9 @@ def discover_gemini_family_sessions(
 # ---------------------------------------------------------------------------
 
 
-def parse_pi_session_jsonl(path: Path) -> SessionSnapshot | None:
-    stat = path.stat()
+def _parse_pi_session_jsonl_uncached(path: Path, stat: Any) -> SessionSnapshot:
     fallback_dt = datetime.fromtimestamp(stat.st_mtime)
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     session_id = path.stem
     workspace_root = ""
     parent_sid = ""
@@ -1263,13 +1675,19 @@ def parse_pi_session_jsonl(path: Path) -> SessionSnapshot | None:
     )
 
 
-def parse_buddy_session_jsonl(path: Path, *, backend: str) -> SessionSnapshot | None:
-    stat = path.stat()
-    fallback_dt = datetime.fromtimestamp(stat.st_mtime)
+def parse_pi_session_jsonl(path: Path) -> SessionSnapshot | None:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+        stat = path.stat()
+        return _cached_session_snapshot(path, "pi", _parse_pi_session_jsonl_uncached, stat=stat)
+    except (OSError, ValueError):
         return None
+
+
+def _parse_buddy_session_jsonl_uncached(path: Path, stat: Any, *, backend: str) -> SessionSnapshot:
+    fallback_dt = datetime.fromtimestamp(stat.st_mtime)
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     session_id = path.stem
     workspace_root = ""
     explicit_title = ""
@@ -1322,14 +1740,26 @@ def parse_buddy_session_jsonl(path: Path, *, backend: str) -> SessionSnapshot | 
     )
 
 
-def discover_pi_and_buddy_sessions(
+def parse_buddy_session_jsonl(path: Path, *, backend: str) -> SessionSnapshot | None:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
+    try:
+        stat = path.stat()
+        return _cached_session_snapshot(
+            path,
+            backend,
+            lambda _p, _s: _parse_buddy_session_jsonl_uncached(path, _s, backend=backend),
+            stat=stat,
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _collect_pi_and_buddy_candidates(
     search_roots: list[Path] | None = None,
     *,
     limit: int = 40,
-) -> list[SessionSnapshot]:
-    snapshots: list[SessionSnapshot] = []
-    seen_ids: set[tuple[str, str]] = set()
-
+) -> list[_ExtendedCandidate]:
     pi_dirs: list[Path] = []
     buddy_dirs: list[tuple[str, Path]] = []
 
@@ -1360,6 +1790,9 @@ def discover_pi_and_buddy_sessions(
                 if cand.is_dir():
                     buddy_dirs.append((bname, cand))
 
+    result: list[_ExtendedCandidate] = []
+    seen_files: set[str] = set()
+
     pi_files: list[tuple[float, Path]] = []
     for pdir in pi_dirs:
         try:
@@ -1370,10 +1803,23 @@ def discover_pi_and_buddy_sessions(
             continue
     pi_files.sort(key=lambda item: item[0], reverse=True)
     for _m, f in pi_files[:limit]:
-        snap = parse_pi_session_jsonl(f)
-        if snap and ("pi", snap.session_id) not in seen_ids:
-            seen_ids.add(("pi", snap.session_id))
-            snapshots.append(snap)
+        fkey = str(f.resolve()).lower()
+        if fkey in seen_files:
+            continue
+        seen_files.add(fkey)
+        try:
+            fstat = f.stat()
+        except OSError:
+            continue
+        result.append(
+            _ExtendedCandidate(
+                backend="pi",
+                cache_path=f,
+                stat=fstat,
+                workspace_hint=None,
+                parse_fn=lambda _f=f: parse_pi_session_jsonl(_f),
+            )
+        )
 
     for bname, bdir in buddy_dirs:
         bfiles: list[tuple[float, Path]] = []
@@ -1385,19 +1831,86 @@ def discover_pi_and_buddy_sessions(
             continue
         bfiles.sort(key=lambda item: item[0], reverse=True)
         for _m, f in bfiles[:limit]:
-            snap = parse_buddy_session_jsonl(f, backend=bname)
-            if snap and (bname, snap.session_id) not in seen_ids:
-                seen_ids.add((bname, snap.session_id))
-                snapshots.append(snap)
+            fkey = f"{bname}:{str(f.resolve()).lower()}"
+            if fkey in seen_files:
+                continue
+            seen_files.add(fkey)
+            try:
+                fstat = f.stat()
+            except OSError:
+                continue
+            result.append(
+                _ExtendedCandidate(
+                    backend=bname,
+                    cache_path=f,
+                    stat=fstat,
+                    workspace_hint=None,
+                    parse_fn=lambda _f=f, _b=bname: parse_buddy_session_jsonl(_f, backend=_b),
+                )
+            )
 
-    return snapshots
+    return result
 
 
-def discover_aoap_plugin_sessions(
+def discover_pi_and_buddy_sessions(
     search_roots: list[Path] | None = None,
     *,
     limit: int = 40,
 ) -> list[SessionSnapshot]:
+    snapshots: list[SessionSnapshot] = []
+    seen_ids: set[tuple[str, str]] = set()
+    for cand in _collect_pi_and_buddy_candidates(search_roots, limit=limit):
+        snap = cand.parse_fn()
+        if snap and (cand.backend, snap.session_id) not in seen_ids:
+            seen_ids.add((cand.backend, snap.session_id))
+            snapshots.append(snap)
+    return snapshots
+
+
+def _parse_aoap_session_jsonl_uncached(f: Path, stat: Any) -> SessionSnapshot:
+    lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    fallback_dt = datetime.fromtimestamp(stat.st_mtime)
+    session_id = f.stem
+    backend = f.parent.name
+    workspace_root = "."
+    messages: list[dict[str, Any]] = []
+    for raw_line in lines:
+        if not raw_line.strip():
+            continue
+        try:
+            row = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        ts = _parse_ts(row.get("timestamp"), fallback_dt)
+        if row.get("type") == "session":
+            session_id = str(row.get("session_id") or session_id)
+            backend = str(row.get("backend") or backend)
+            workspace_root = str(row.get("workspace_root") or workspace_root)
+        elif row.get("type") == "message":
+            role = str(row.get("role") or "assistant")
+            text = str(row.get("text") or "").strip()
+            if text:
+                messages.append({"role": role, "kind": role, "text": text, "created_at": ts})
+    return _build_session_snapshot(
+        session_id=session_id,
+        backend=backend,
+        workspace_root=workspace_root,
+        runtime_session_ref=str(f),
+        messages=messages,
+        fallback_mtime=fallback_dt,
+        metadata={"source": "aoap_session", "path": str(f)},
+    )
+
+
+def _collect_aoap_candidates(
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 40,
+) -> list[_ExtendedCandidate]:
+    from agenthub_worker.discovery import _cached_session_snapshot
+
     candidate_dirs: list[Path] = []
     if search_roots is None:
         base_dir = aoap_sessions_dir()
@@ -1424,47 +1937,50 @@ def discover_aoap_plugin_sessions(
         except OSError:
             continue
     files.sort(key=lambda item: item[0], reverse=True)
-    snapshots: list[SessionSnapshot] = []
+    result: list[_ExtendedCandidate] = []
+    seen_files: set[str] = set()
     for _m, f in files[:limit]:
+        fkey = str(f.resolve()).lower()
+        if fkey in seen_files:
+            continue
+        seen_files.add(fkey)
         try:
-            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            fstat = f.stat()
         except OSError:
             continue
-        fallback_dt = datetime.fromtimestamp(f.stat().st_mtime)
-        session_id = f.stem
-        backend = f.parent.name
-        workspace_root = "."
-        messages: list[dict[str, Any]] = []
-        for raw_line in lines:
-            if not raw_line.strip():
-                continue
-            try:
-                row = json.loads(raw_line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            ts = _parse_ts(row.get("timestamp"), fallback_dt)
-            if row.get("type") == "session":
-                session_id = str(row.get("session_id") or session_id)
-                backend = str(row.get("backend") or backend)
-                workspace_root = str(row.get("workspace_root") or workspace_root)
-            elif row.get("type") == "message":
-                role = str(row.get("role") or "assistant")
-                text = str(row.get("text") or "").strip()
-                if text:
-                    messages.append({"role": role, "kind": role, "text": text, "created_at": ts})
-        snapshots.append(
-            _build_session_snapshot(
-                session_id=session_id,
-                backend=backend,
-                workspace_root=workspace_root,
-                runtime_session_ref=str(f),
-                messages=messages,
-                fallback_mtime=fallback_dt,
-                metadata={"source": "aoap_session", "path": str(f)},
+        backend_hint = f.parent.name.strip().lower() or "aoap"
+
+        def _make_aoap_thunk(_f: Path = f, _b: str = backend_hint, _s: Any = fstat) -> Callable[[], SessionSnapshot | None]:
+            def _load() -> SessionSnapshot | None:
+                try:
+                    return _cached_session_snapshot(_f, _b, _parse_aoap_session_jsonl_uncached, stat=_s)
+                except (OSError, ValueError):
+                    return None
+
+            return _load
+
+        result.append(
+            _ExtendedCandidate(
+                backend=backend_hint,
+                cache_path=f,
+                stat=fstat,
+                workspace_hint=None,
+                parse_fn=_make_aoap_thunk(),
             )
         )
+    return result
+
+
+def discover_aoap_plugin_sessions(
+    search_roots: list[Path] | None = None,
+    *,
+    limit: int = 40,
+) -> list[SessionSnapshot]:
+    snapshots: list[SessionSnapshot] = []
+    for cand in _collect_aoap_candidates(search_roots, limit=limit):
+        snap = cand.parse_fn()
+        if snap is not None:
+            snapshots.append(snap)
     return snapshots
 
 
@@ -1479,3 +1995,64 @@ def discover_all_extended_sessions(search_roots: list[Path] | None = None) -> li
     results.extend(discover_pi_and_buddy_sessions(search_roots))
     results.extend(discover_aoap_plugin_sessions(search_roots))
     return results
+
+
+def discover_extended_publication_sessions(
+    search_roots: list[Path] | None = None,
+    *,
+    workspace_roots: list[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover dirty/unpublished extended scanner sessions with `_SnapshotCache` & publication markers."""
+    from agenthub_worker.discovery import (
+        attach_session_publication_marker,
+        filter_publication_markers,
+        publication_marker_from_stat,
+        session_within_workspace_roots,
+    )
+
+    all_candidates: list[_ExtendedCandidate] = []
+    all_candidates.extend(_collect_agy_candidates(search_roots))
+    all_candidates.extend(_collect_dsh_candidates(search_roots))
+    all_candidates.extend(_collect_grok_candidates(search_roots))
+    all_candidates.extend(_collect_gemini_family_candidates("gemini", search_roots))
+    all_candidates.extend(_collect_gemini_family_candidates("qwen", search_roots))
+    all_candidates.extend(_collect_pi_and_buddy_candidates(search_roots))
+    all_candidates.extend(_collect_aoap_candidates(search_roots))
+
+    if not all_candidates:
+        return []
+
+    filtered_candidates: list[tuple[_ExtendedCandidate, dict[str, Any]]] = []
+    for cand in all_candidates:
+        if cand.workspace_hint and not session_within_workspace_roots(cand.workspace_hint, workspace_roots):
+            continue
+        marker = publication_marker_from_stat(cand.backend, cand.cache_path, cand.stat)
+        filtered_candidates.append((cand, marker))
+
+    if not filtered_candidates:
+        return []
+
+    dirty_ids = filter_publication_markers([marker for _cand, marker in filtered_candidates])
+    sessions: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for cand, marker in filtered_candidates:
+        if id(marker) not in dirty_ids:
+            continue
+        try:
+            snap = cand.parse_fn()
+        except Exception:
+            continue
+        if snap is None:
+            continue
+        if not session_within_workspace_roots(snap.workspace_root, workspace_roots):
+            continue
+        key = (snap.backend, snap.session_id)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        session_dict = snap.model_dump(mode="json")
+        if snap.backend != marker["backend"]:
+            marker = dict(marker, backend=snap.backend)
+        attach_session_publication_marker(session_dict, snap.backend, cand.cache_path, marker=marker)
+        sessions.append(session_dict)
+    return sessions

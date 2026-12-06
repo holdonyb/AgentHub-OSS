@@ -166,13 +166,37 @@ def test_expired_file_job_bodies_are_removed_from_database(client: TestClient) -
         job.completed_at = utcnow() - timedelta(days=2)
         db.commit()
 
-    listed = client.get("/api/jobs", headers=headers)
-    assert listed.status_code == 200, listed.text
+    from sqlalchemy import event as sa_event
+    from app.core.file_transfer_cleanup import run_control_plane_maintenance_once
 
-    detail = client.get(f"/api/jobs/{job_id}", headers=headers)
-    assert detail.status_code == 200, detail.text
+    dml: list[str] = []
+
+    def _capture_dml(_conn, _cursor, statement, _params, _ctx, _executemany):
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            dml.append(statement)
+
+    sa_event.listen(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    try:
+        listed = client.get("/api/jobs", headers=headers)
+        assert listed.status_code == 200, listed.text
+
+        detail = client.get(f"/api/jobs/{job_id}", headers=headers)
+        assert detail.status_code == 200, detail.text
+    finally:
+        sa_event.remove(client.app.state.db_engine, "before_cursor_execute", _capture_dml)
+    assert dml == []
+
     job = detail.json()["job"]
     assert "data_base64" not in job["payload"]
     assert job["payload"]["body_expired"] is True
     result = json.loads(job["result_text"])
     assert result == {"body_expired": True, "path": "secret.env"}
+
+    run_control_plane_maintenance_once(client.app)
+
+    with client.app.state.SessionLocal() as db:
+        db_job = db.query(Job).filter(Job.job_id == job_id).one()
+        assert db_job.body_pruned_at is not None
+        assert "data_base64" not in json.loads(db_job.payload_json)
+        assert json.loads(db_job.result_text or "{}") == {"body_expired": True, "path": "secret.env"}

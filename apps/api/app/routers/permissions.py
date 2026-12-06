@@ -3,6 +3,7 @@ from __future__ import annotations
 from app.core.resource_access import capture_job_authorization, require_session_access, visible_session_ids
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import and_, or_
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
@@ -12,7 +13,7 @@ from app.core.session_state import set_session_status
 from app.models import AgentPermission, AgentSession, Job, utcnow
 from app.routers.internal import _assert_worker_binding, _touch_session_activity
 from app.schemas import PermissionRequestedIn, PermissionResolvedIn, PermissionRespondIn
-from app.services import permission_out, reconcile_stale_plan_exit_permissions
+from app.services import is_pending_plan_exit_superseded_in_memory, permission_out
 
 router = APIRouter()
 
@@ -194,17 +195,55 @@ def list_permissions(
     status: str | None = None,
     session_id: str | None = None,
 ):
-    if status in {None, "pending"}:
-        expired = reconcile_stale_plan_exit_permissions(db, space_id=actor.space_id, session_id=session_id)
-        if expired:
-            db.commit()
-    query = db.query(AgentPermission).filter(AgentPermission.space_id == actor.space_id, AgentPermission.session_id.in_(visible_session_ids(db, actor)))
-    if status:
-        query = query.filter(AgentPermission.status == status)
+    allowed_sids = visible_session_ids(db, actor)
+    if not allowed_sids:
+        return {"items": []}
+    if session_id and session_id not in set(allowed_sids):
+        return {"items": []}
+    query = db.query(AgentPermission).filter(AgentPermission.space_id == actor.space_id)
     if session_id:
         query = query.filter(AgentPermission.session_id == session_id)
-    rows = query.order_by(AgentPermission.created_at.desc()).limit(200).all()
-    return {"items": [permission_out(row) for row in rows]}
+    else:
+        query = query.filter(AgentPermission.session_id.in_(allowed_sids))
+    if status == "expired":
+        query = query.filter(
+            or_(
+                AgentPermission.status == "expired",
+                and_(
+                    AgentPermission.status == "pending",
+                    AgentPermission.kind == "plan_exit",
+                ),
+            )
+        )
+    elif status:
+        query = query.filter(AgentPermission.status == status)
+    ordered = query.order_by(AgentPermission.created_at.desc(), AgentPermission.id.desc())
+    plan_cache: dict = {}
+    items = []
+    target_limit = 200
+    chunk_size = 200
+    offset = 0
+    while len(items) < target_limit:
+        batch = ordered.offset(offset).limit(chunk_size).all()
+        if not batch:
+            break
+        for row in batch:
+            superseded = is_pending_plan_exit_superseded_in_memory(db, row, _cache=plan_cache)
+            if status == "pending" and superseded:
+                continue
+            if status == "expired" and row.status != "expired" and not superseded:
+                continue
+            out = permission_out(row)
+            if superseded:
+                out["status"] = "expired"
+                out["response"] = {"action": "expired", "reason": "timeline_no_longer_waiting"}
+            items.append(out)
+            if len(items) >= target_limit:
+                break
+        if len(batch) < chunk_size:
+            break
+        offset += chunk_size
+    return {"items": items}
 
 
 @router.post("/api/permissions/{permission_id}/respond")

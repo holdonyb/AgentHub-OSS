@@ -212,6 +212,24 @@ export interface NativeTimelinePayload {
   next_after_cursor?: string;
 }
 
+export interface NativeInboxSyncInput {
+  archived?: boolean;
+  cursor?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface NativeInboxSyncPayload {
+  archived: boolean;
+  cursor: string;
+  has_more?: boolean;
+  items: NativeSessionSummary[];
+  removed_session_ids: string[];
+  authorized_session_ids?: string[] | null;
+}
+
+export type InboxSyncOut = NativeInboxSyncPayload;
+
 export interface NativeSessionSyncPayload {
   session: NativeSessionSummary;
   items: NativeTimelineItem[];
@@ -647,7 +665,10 @@ export interface MobileApi {
   login(email: string, password: string): Promise<NativeAuthPayload>;
   me(): Promise<NativeAuthPayload>;
   logout(csrfToken: string, deviceId?: string): Promise<{ ok: boolean }>;
-  listSessions(input?: { archived?: boolean }): Promise<NativeListPayload<NativeSessionSummary>>;
+  listSessions(input?: { archived?: boolean; include_subagents?: boolean }): Promise<NativeListPayload<NativeSessionSummary>>;
+  getInboxSync(input?: NativeInboxSyncInput): Promise<NativeInboxSyncPayload>;
+  syncInbox?(input?: NativeInboxSyncInput): Promise<NativeInboxSyncPayload>;
+  getSyncScopeKey?(): string;
   startSession(payload: NativeSessionStartInput, csrfToken: string): Promise<{ job: NativeJob }>;
   getSession(sessionId: string): Promise<{ session: NativeSessionSummary }>;
   getSessionTimeline(
@@ -851,6 +872,7 @@ export function resolveAbsoluteServerUrl(baseUrl: string, path: string): string 
 export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpaceId?: string | null): MobileApi {
   // Undefined is the legacy server contract; null explicitly has no accessible Space.
   let spaceId = initialSpaceId;
+  let activeUserId = '';
   const fetchTransport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
   const transport: FetchLike = async (input, init) => {
     try {
@@ -873,6 +895,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     return transport(input, { ...init, headers });
   } });
   const bindAuth = (auth: NativeAuthPayload): NativeAuthPayload => {
+    activeUserId = auth.user?.id ?? '';
     if (auth.space === null) {
       spaceId = null;
       throw new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
@@ -905,17 +928,53 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       `/api/organization/assignments/${encodeURIComponent(assignmentId)}/accept`, payload, { csrfToken }),
     login: async (email, password) => {
       spaceId = undefined;
+      activeUserId = '';
       return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
     },
     me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),
-    logout: (csrfToken, deviceId) =>
-      client.post<{ ok: boolean }>(
-        '/api/auth/logout',
-        deviceId ? { device_id: deviceId } : {},
-        { csrfToken },
-      ),
-    listSessions: (input) =>
-      client.get<NativeListPayload<NativeSessionSummary>>(input?.archived ? '/api/sessions?archived=true' : '/api/sessions'),
+    logout: async (csrfToken, deviceId) => {
+      try {
+        return await client.post<{ ok: boolean }>(
+          '/api/auth/logout',
+          deviceId ? { device_id: deviceId } : {},
+          { csrfToken },
+        );
+      } finally {
+        activeUserId = '';
+      }
+    },
+    listSessions: (input) => {
+      const query = [
+        ...(input?.archived ? ['archived=true'] : []),
+        ...(input?.include_subagents ? ['include_subagents=true'] : []),
+      ];
+      return client.get<NativeListPayload<NativeSessionSummary>>(
+        `/api/sessions${query.length > 0 ? `?${query.join('&')}` : ''}`,
+      );
+    },
+    getInboxSync: (input = {}) => {
+      const query = [
+        ...(input.archived ? ['archived=true'] : []),
+        ...(input.cursor ? [`cursor=${encodeURIComponent(input.cursor)}`] : []),
+        ...(typeof input.limit === 'number' ? [`limit=${encodeURIComponent(String(input.limit))}`] : []),
+      ];
+      return client.get<NativeInboxSyncPayload>(
+        `/api/sync/inbox${query.length > 0 ? `?${query.join('&')}` : ''}`,
+        input.signal ? { signal: input.signal } : undefined,
+      );
+    },
+    syncInbox: (input = {}) => {
+      const query = [
+        ...(input.archived ? ['archived=true'] : []),
+        ...(input.cursor ? [`cursor=${encodeURIComponent(input.cursor)}`] : []),
+        ...(typeof input.limit === 'number' ? [`limit=${encodeURIComponent(String(input.limit))}`] : []),
+      ];
+      return client.get<NativeInboxSyncPayload>(
+        `/api/sync/inbox${query.length > 0 ? `?${query.join('&')}` : ''}`,
+        input.signal ? { signal: input.signal } : undefined,
+      );
+    },
+    getSyncScopeKey: () => `${baseUrl}|${activeUserId}|${spaceId ?? ''}`,
     startSession: (payload, csrfToken) =>
       client.post<{ job: NativeJob }>('/api/sessions/start', payload, { csrfToken }),
     getSession: (sessionId) =>

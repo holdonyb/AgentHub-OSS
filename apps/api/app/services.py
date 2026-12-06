@@ -4,17 +4,22 @@ import asyncio
 import base64
 import hashlib
 import re
+import threading
 import uuid
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import write_event
 from app.core.config import get_settings
+from app.core.file_job_retention import FILE_JOB_KINDS, _strip_body
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import ensure_session_state, set_session_status
-from app.models import AgentArtifact, AgentPermission, AgentSession, AgentTask, AgentTaskExecution, AgentTimeline, Event, Job, Memory, ProviderSnapshot, Schedule, User, Worker, utcnow
+from app.models import AgentArtifact, AgentPermission, AgentSession, AgentTask, AgentTaskExecution, AgentTimeline, Event, Job, Memory, ProviderSnapshot, Schedule, User, Worker, new_id, utcnow
 
 
 ALLOWED_JOB_KINDS = {
@@ -70,6 +75,8 @@ CODEX_PLAN_EXIT_CHOICES = [
 
 
 def strip_ansi(value: str) -> str:
+    if not value or "[" not in value:
+        return value
     return ANSI_ESCAPE_RE.sub("", value)
 
 
@@ -327,18 +334,25 @@ def session_summary_out(session: AgentSession) -> dict[str, Any]:
     }
 
 
-def timeline_item_out(item: AgentTimeline) -> dict[str, Any]:
+def timeline_item_out(item: Any) -> dict[str, Any]:
+    raw_text = item.text or ""
+    clean_text = strip_ansi(raw_text)
+    raw_payload = item.payload_json
+    if not raw_payload or raw_payload == "{}":
+        payload: Any = {}
+    else:
+        payload = sanitize_text(loads_json(raw_payload, {}))
     return {
         "space_id": item.space_id,
         "session_id": item.session_id,
         "seq": item.seq,
         "item_type": item.item_type,
         "role": item.role,
-        "text": strip_ansi(item.text),
+        "text": clean_text,
         "tool_call_id": item.tool_call_id,
         "tool_name": item.tool_name,
         "status": item.status,
-        "payload": sanitize_text(loads_json(item.payload_json, {})),
+        "payload": payload,
         "created_at": item.created_at,
         "updated_at": item.updated_at,
     }
@@ -745,29 +759,31 @@ def _session_has_pending_interaction_permission(db: Any, session: AgentSession) 
 def reconcile_stale_plan_exit_permissions(
     db: Any,
     *,
-    space_id: str | None,
+    space_id: str | None = None,
     session_id: str | None = None,
     limit: int = 200,
 ) -> int:
     query = (
         db.query(AgentPermission)
-        .filter(AgentPermission.space_id == space_id)
         .filter(AgentPermission.status == "pending")
         .filter(AgentPermission.kind == "plan_exit")
     )
+    if space_id is not None:
+        query = query.filter(AgentPermission.space_id == space_id)
     if session_id:
         query = query.filter(AgentPermission.session_id == session_id)
     query = query.order_by(AgentPermission.created_at.desc()).limit(max(1, min(limit, 500)))
     permissions = query.all()
     expired = 0
-    checked_sessions: set[str] = set()
+    checked_sessions: set[tuple[str | None, str]] = set()
     for permission in permissions:
-        if permission.session_id in checked_sessions:
+        key = (permission.space_id, permission.session_id)
+        if key in checked_sessions:
             continue
-        checked_sessions.add(permission.session_id)
+        checked_sessions.add(key)
         session = (
             db.query(AgentSession)
-            .filter(AgentSession.space_id == space_id)
+            .filter(AgentSession.space_id == permission.space_id)
             .filter(AgentSession.session_id == permission.session_id)
             .one_or_none()
         )
@@ -783,6 +799,93 @@ def reconcile_stale_plan_exit_permissions(
         )
         expired += expire_pending_plan_exit_permissions_no_longer_waiting_on_timeline(db, session, rows)
     return expired
+
+
+def is_pending_plan_exit_superseded_in_memory(
+    db: Any,
+    permission: AgentPermission,
+    *,
+    _cache: dict[tuple[str | None, str], tuple[AgentSession | None, list[AgentTimeline]]] | None = None,
+) -> bool:
+    if permission.status != "pending" or permission.kind != "plan_exit":
+        return False
+    key = (permission.space_id, permission.session_id)
+    if _cache is not None and key in _cache:
+        session, rows = _cache[key]
+    else:
+        session = (
+            db.query(AgentSession)
+            .filter(
+                AgentSession.space_id == permission.space_id,
+                AgentSession.session_id == permission.session_id,
+            )
+            .one_or_none()
+        )
+        rows = (
+            db.query(AgentTimeline)
+            .filter(
+                AgentTimeline.space_id == permission.space_id,
+                AgentTimeline.session_id == permission.session_id,
+            )
+            .order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc())
+            .limit(500)
+            .all()
+            if session is not None
+            else []
+        )
+        if _cache is not None:
+            _cache[key] = (session, rows)
+    if session is None or not rows:
+        return False
+    plan_item = _plan_exit_permission_plan_item(session, permission, rows)
+    if plan_item is None:
+        return False
+    return any(_timeline_item_supersedes_plan(session, item, plan_item) for item in rows)
+
+
+def reconcile_missing_codex_plan_exit_permissions(
+    db: Any,
+    *,
+    space_id: str | None = None,
+    session_id: str | None = None,
+    source_type: str = "timeline_reconcile",
+    limit: int = 200,
+) -> int:
+    from app.privacy_deletion import session_content_deleted
+
+    changed = reconcile_stale_plan_exit_permissions(
+        db,
+        space_id=space_id,
+        session_id=session_id,
+        limit=limit,
+    )
+    query = db.query(AgentSession).filter(
+        AgentSession.backend.in_(("codex", "Codex", "CODEX")),
+        AgentSession.archived_at.is_(None),
+    )
+    if space_id is not None:
+        query = query.filter(AgentSession.space_id == space_id)
+    if session_id is not None:
+        query = query.filter(AgentSession.session_id == session_id)
+    else:
+        query = query.filter(
+            AgentSession.last_message.is_not(None),
+            AgentSession.last_message != "",
+            AgentSession.last_role != "user",
+        )
+    sessions = query.order_by(AgentSession.updated_at.desc()).limit(max(1, min(limit, 500))).all()
+    for session in sessions:
+        if session_content_deleted(db, session.space_id, session.session_id):
+            continue
+        perm, expired = ensure_missing_codex_plan_exit_permission_from_session_timeline(
+            db,
+            session,
+            source_type=source_type,
+        )
+        if perm is not None:
+            changed += 1
+        changed += expired
+    return changed
 
 
 def ensure_codex_plan_exit_permission_from_timeline(
@@ -992,6 +1095,28 @@ def upsert_timeline_items(
         existing_query.delete()
         db.flush()
         existing_rows = []
+    elif existing_rows and items:
+        # If the current highest-seq row is a provisional session_summary_reconciliation row
+        # and auto-sequenced incoming items carry the real turn containing that text, supersede it
+        # instead of leaving a duplicate summary row ahead of the user prompt.
+        tail_row = max(existing_rows, key=lambda r: r.seq)
+        tail_payload = loads_json(tail_row.payload_json, {})
+        if isinstance(tail_payload, dict) and tail_payload.get("source") == "session_summary_reconciliation":
+            incoming_payloads = [_timeline_payload(raw) for raw in items]
+            has_auto_seq = any(
+                not (isinstance(p.get("seq"), int) or (isinstance(p.get("seq"), str) and str(p.get("seq")).isdigit()))
+                for p in incoming_payloads
+            )
+            tail_key = _timeline_text_key(tail_row.text)
+            incoming_covers_tail = bool(tail_key) and any(
+                str(p.get("item_type") or "") != "user_message"
+                and _timeline_text_key(p.get("text")) == tail_key
+                for p in incoming_payloads
+            )
+            if has_auto_seq and incoming_covers_tail:
+                db.delete(tail_row)
+                db.flush()
+                existing_rows = [r for r in existing_rows if r.id != tail_row.id]
     existing = {item.seq: item for item in existing_rows}
     next_seq = (max(existing) + 1) if existing else 1
     saved: list[AgentTimeline] = []
@@ -1113,6 +1238,392 @@ def sync_session_from_timeline(db: Any, session: AgentSession) -> None:
         session.updated_at = utcnow()
 
 
+def _timeline_type_for_summary_role(role: str) -> str:
+    if role == "system":
+        return "error"
+    return "assistant_message"
+
+
+def ensure_session_summary_timeline_row(
+    db: Any,
+    session: AgentSession,
+) -> AgentTimeline | None:
+    """Write-side idempotent allocation of a real seq row for summary-only non-user messages."""
+    last_message = (session.last_message or "").strip()
+    if not last_message:
+        return None
+    if (session.last_role or "").strip() == "user":
+        return None
+    from app.privacy_deletion import guard_session_content
+
+    stripped_target = strip_ansi(last_message).strip()
+    if not stripped_target:
+        return None
+
+    space_pred = (
+        AgentTimeline.space_id.is_(None)
+        if session.space_id is None
+        else (AgentTimeline.space_id == session.space_id)
+    )
+    top_by_seq = (
+        db.query(AgentTimeline)
+        .filter(space_pred, AgentTimeline.session_id == session.session_id)
+        .order_by(AgentTimeline.seq.desc())
+        .first()
+    )
+    if (
+        top_by_seq is not None
+        and top_by_seq.item_type != "user_message"
+        and (
+            (top_by_seq.text or "").strip() == last_message
+            or strip_ansi(top_by_seq.text or "").strip() == stripped_target
+        )
+    ):
+        return None
+
+    role = (session.last_role or "").strip() or "assistant"
+    created_at = session.last_activity_at or session.updated_at or utcnow()
+    updated_at = session.updated_at or session.last_activity_at or utcnow()
+    payload_str = dumps_json({"source": "session_summary_reconciliation"})
+
+    for _ in range(2):
+        current_max_seq = (
+            db.query(AgentTimeline.seq)
+            .filter(space_pred, AgentTimeline.session_id == session.session_id)
+            .order_by(AgentTimeline.seq.desc())
+            .limit(1)
+            .scalar()
+            or 0
+        )
+        row = AgentTimeline(
+            space_id=session.space_id,
+            session_id=session.session_id,
+            seq=int(current_max_seq) + 1,
+            item_type=_timeline_type_for_summary_role(role),
+            role=role,
+            text=last_message,
+            status="completed",
+            payload_json=payload_str,
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+        try:
+            with db.begin_nested():
+                guard_session_content(db, session.space_id, session.session_id, lock=True)
+                db.add(row)
+                db.flush()
+            return row
+        except IntegrityError:
+            latest_row = (
+                db.query(AgentTimeline)
+                .filter(space_pred, AgentTimeline.session_id == session.session_id)
+                .order_by(AgentTimeline.seq.desc())
+                .first()
+            )
+            if (
+                latest_row is not None
+                and latest_row.item_type != "user_message"
+                and (
+                    (latest_row.text or "").strip() == last_message
+                    or strip_ansi(latest_row.text or "").strip() == stripped_target
+                )
+            ):
+                return latest_row
+    return None
+
+
+SUMMARY_REPAIR_MAX_BATCH = 500
+SUMMARY_REPAIR_MAX_INSPECTED = 2500
+_SUMMARY_REPAIR_WATERMARK_LOCK = threading.Lock()
+_SUMMARY_REPAIR_WATERMARKS: weakref.WeakKeyDictionary[Any, dict[str, tuple[str, str]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _resolve_repair_watermark_engine(bind: Any) -> Any:
+    if bind is None:
+        return None
+    return getattr(bind, "engine", bind)
+
+
+def _get_summary_repair_watermark(bind: Any, scope_key: str) -> tuple[str, str] | None:
+    eng = _resolve_repair_watermark_engine(bind)
+    if eng is None:
+        return None
+    with _SUMMARY_REPAIR_WATERMARK_LOCK:
+        per_scope = _SUMMARY_REPAIR_WATERMARKS.get(eng)
+        return per_scope.get(scope_key) if per_scope is not None else None
+
+
+def _set_summary_repair_watermark(
+    bind: Any,
+    scope_key: str,
+    cursor: tuple[str, str] | None,
+) -> None:
+    eng = _resolve_repair_watermark_engine(bind)
+    if eng is None:
+        return
+    with _SUMMARY_REPAIR_WATERMARK_LOCK:
+        if cursor is None:
+            per_scope = _SUMMARY_REPAIR_WATERMARKS.get(eng)
+            if per_scope is not None:
+                per_scope.pop(scope_key, None)
+        else:
+            per_scope = _SUMMARY_REPAIR_WATERMARKS.get(eng)
+            if per_scope is None:
+                per_scope = {}
+                _SUMMARY_REPAIR_WATERMARKS[eng] = per_scope
+            per_scope[scope_key] = cursor
+
+
+def reconcile_missing_summary_timeline_rows(
+    db: Any,
+    *,
+    space_id: str | None = None,
+    limit: int = SUMMARY_REPAIR_MAX_BATCH,
+    max_inspected: int = SUMMARY_REPAIR_MAX_INSPECTED,
+) -> int:
+    """Bounded, keyset-advancing, tombstone-fenced summary timeline repair.
+
+    Advances deterministically by ``(COALESCE(space_id, ''), session_id)`` both within a single
+    call and across calls via a per-Engine resume watermark so ANSI-normalized matches never
+    stall subsequent sessions past the first 500 candidates.
+    """
+    from fastapi import HTTPException
+    from sqlalchemy import and_, func, or_
+    from app.privacy_deletion import session_content_deleted
+
+    effective_limit = max(1, min(int(limit or SUMMARY_REPAIR_MAX_BATCH), SUMMARY_REPAIR_MAX_BATCH))
+    effective_max_inspected = max(1, int(max_inspected or SUMMARY_REPAIR_MAX_INSPECTED))
+    bind = db.get_bind()
+    scope_key = f"space:{space_id}" if space_id is not None else "*"
+    initial_watermark = _get_summary_repair_watermark(bind, scope_key)
+    cursor: tuple[str, str] | None = initial_watermark
+    started_with_watermark = initial_watermark is not None
+    wrapped = False
+
+    if bind is not None and bind.dialect.name == "sqlite":
+        sess_cols = {
+            str(r[1])
+            for r in db.execute(text("PRAGMA table_info('agent_sessions')")).all()
+        }
+        tl_cols = {
+            str(r[1])
+            for r in db.execute(text("PRAGMA table_info('agent_timeline')")).all()
+        }
+        required_sess_cols = {
+            "id",
+            "space_id",
+            "session_id",
+            "last_message",
+            "last_role",
+            "last_activity_at",
+            "updated_at",
+        }
+        required_tl_cols = {"id", "space_id", "session_id", "seq", "item_type", "role", "text", "updated_at"}
+        if not required_sess_cols.issubset(sess_cols) or not required_tl_cols.issubset(tl_cols):
+            return 0
+        has_tombstones = bool(
+            db.execute(
+                text(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'session_privacy_tombstones'"
+                )
+            ).first()
+        )
+        tombstone_clause = (
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM session_privacy_tombstones AS t "
+            "    WHERE t.space_id IS s.space_id AND t.session_id = s.session_id"
+            "  ) "
+            if has_tombstones
+            else ""
+        )
+        space_clause = "AND s.space_id = :space_id " if space_id is not None else ""
+
+        repaired = 0
+        inspected = 0
+        reached_end = False
+
+        while repaired < effective_limit and inspected < effective_max_inspected:
+            chunk_limit = min(SUMMARY_REPAIR_MAX_BATCH, effective_max_inspected - inspected)
+            params: dict[str, Any] = {"limit_rows": chunk_limit}
+            if space_id is not None:
+                params["space_id"] = space_id
+            keyset_clause = ""
+            if cursor is not None:
+                params["after_space"] = cursor[0]
+                params["after_sid"] = cursor[1]
+                keyset_clause = (
+                    "  AND ("
+                    "    COALESCE(s.space_id, '') > :after_space "
+                    "    OR (COALESCE(s.space_id, '') = :after_space AND s.session_id > :after_sid)"
+                    "  ) "
+                )
+            rows = db.execute(
+                text(
+                    "SELECT "
+                    "  s.id AS id, "
+                    "  COALESCE(s.space_id, '') AS space_key, "
+                    "  s.session_id AS session_id, "
+                    "  s.last_message AS last_message, "
+                    "  ("
+                    "    SELECT tl_top.item_type FROM agent_timeline AS tl_top "
+                    "    WHERE tl_top.space_id IS s.space_id AND tl_top.session_id = s.session_id "
+                    "    ORDER BY tl_top.seq DESC LIMIT 1"
+                    "  ) AS top_item_type, "
+                    "  ("
+                    "    SELECT tl_top2.text FROM agent_timeline AS tl_top2 "
+                    "    WHERE tl_top2.space_id IS s.space_id AND tl_top2.session_id = s.session_id "
+                    "    ORDER BY tl_top2.seq DESC LIMIT 1"
+                    "  ) AS top_text "
+                    "FROM agent_sessions AS s "
+                    "WHERE s.last_message IS NOT NULL "
+                    "  AND trim(s.last_message) != '' "
+                    "  AND COALESCE(s.last_role, '') != 'user' "
+                    f"  {space_clause}"
+                    f"{tombstone_clause}"
+                    f"{keyset_clause}"
+                    "  AND NOT EXISTS ("
+                    "    SELECT 1 FROM agent_timeline AS tl "
+                    "    WHERE tl.space_id IS s.space_id "
+                    "      AND tl.session_id = s.session_id "
+                    "      AND tl.item_type != 'user_message' "
+                    "      AND trim(tl.text) = trim(s.last_message) "
+                    "      AND tl.seq = ("
+                    "        SELECT MAX(tl2.seq) FROM agent_timeline AS tl2 "
+                    "        WHERE tl2.space_id IS s.space_id AND tl2.session_id = s.session_id"
+                    "      )"
+                    "  ) "
+                    "ORDER BY COALESCE(s.space_id, '') ASC, s.session_id ASC "
+                    "LIMIT :limit_rows"
+                ),
+                params,
+            ).mappings().all()
+
+            if not rows:
+                if started_with_watermark and not wrapped:
+                    cursor = None
+                    wrapped = True
+                    continue
+                reached_end = True
+                break
+
+            actionable: list[tuple[str, str, str]] = []
+            for r in rows:
+                r_space = str(r["space_key"] or "")
+                r_sid = str(r["session_id"])
+                cursor = (r_space, r_sid)
+                inspected += 1
+                raw_last = str(r["last_message"] or "").strip()
+                stripped_last = strip_ansi(raw_last).strip()
+                if not raw_last or not stripped_last:
+                    continue
+                top_type = r["top_item_type"]
+                top_text = r["top_text"]
+                if (
+                    top_type is not None
+                    and str(top_type) != "user_message"
+                    and (
+                        str(top_text or "").strip() == raw_last
+                        or strip_ansi(str(top_text or "")).strip() == stripped_last
+                    )
+                ):
+                    continue
+                actionable.append((str(r["id"]), r_space, r_sid))
+
+            if actionable:
+                needed_ids = [item[0] for item in actionable]
+                sessions_by_id = {
+                    sess.id: sess
+                    for sess in db.query(AgentSession).filter(AgentSession.id.in_(needed_ids)).all()
+                }
+                stop_early_cursor: tuple[str, str] | None = None
+                for idx, (row_id, r_space, r_sid) in enumerate(actionable):
+                    sess_obj = sessions_by_id.get(row_id)
+                    if sess_obj is not None:
+                        try:
+                            if ensure_session_summary_timeline_row(db, sess_obj) is not None:
+                                repaired += 1
+                        except HTTPException as exc:
+                            if exc.status_code != 410:
+                                raise
+                    if repaired >= effective_limit and idx + 1 < len(actionable):
+                        stop_early_cursor = (r_space, r_sid)
+                        break
+                if stop_early_cursor is not None:
+                    cursor = stop_early_cursor
+                    break
+
+            if len(rows) < chunk_limit:
+                if started_with_watermark and not wrapped and repaired < effective_limit and inspected < effective_max_inspected:
+                    cursor = None
+                    wrapped = True
+                    continue
+                if not started_with_watermark or wrapped:
+                    reached_end = True
+                break
+
+        _set_summary_repair_watermark(bind, scope_key, None if reached_end else cursor)
+        return repaired
+
+    repaired = 0
+    inspected = 0
+    reached_end = False
+    space_col = func.coalesce(AgentSession.space_id, "")
+    while repaired < effective_limit and inspected < effective_max_inspected:
+        chunk_limit = min(SUMMARY_REPAIR_MAX_BATCH, effective_max_inspected - inspected)
+        query = db.query(AgentSession).filter(
+            AgentSession.last_message.is_not(None),
+            AgentSession.last_message != "",
+            AgentSession.last_role != "user",
+        )
+        if space_id is not None:
+            query = query.filter(AgentSession.space_id == space_id)
+        if cursor is not None:
+            query = query.filter(
+                or_(
+                    space_col > cursor[0],
+                    and_(space_col == cursor[0], AgentSession.session_id > cursor[1]),
+                )
+            )
+        batch = (
+            query.order_by(space_col.asc(), AgentSession.session_id.asc())
+            .limit(chunk_limit)
+            .all()
+        )
+        if not batch:
+            if started_with_watermark and not wrapped:
+                cursor = None
+                wrapped = True
+                continue
+            reached_end = True
+            break
+        for idx, session in enumerate(batch):
+            cursor = (session.space_id or "", session.session_id)
+            inspected += 1
+            if session_content_deleted(db, session.space_id, session.session_id):
+                continue
+            try:
+                if ensure_session_summary_timeline_row(db, session) is not None:
+                    repaired += 1
+            except HTTPException as exc:
+                if exc.status_code != 410:
+                    raise
+            if repaired >= effective_limit:
+                break
+        if len(batch) < chunk_limit and repaired < effective_limit:
+            if started_with_watermark and not wrapped and inspected < effective_max_inspected:
+                cursor = None
+                wrapped = True
+                continue
+            if not started_with_watermark or wrapped:
+                reached_end = True
+            break
+    _set_summary_repair_watermark(bind, scope_key, None if reached_end else cursor)
+    return repaired
+
+
 def _job_queue_reason(job: Job, payload: dict[str, Any]) -> tuple[str | None, str | None]:
     if job.status != "queued":
         return None, None
@@ -1136,6 +1647,36 @@ def _file_job_payload_metadata(payload: Any) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if key in FILE_JOB_METADATA_FIELDS}
 
 
+def _is_expired_file_job(job: Any, *, now: datetime | None = None) -> bool:
+    if job.kind not in FILE_JOB_KINDS:
+        return False
+    job_dict = getattr(job, "__dict__", None)
+    if isinstance(job_dict, dict) and job_dict.get("body_pruned_at") is not None:
+        return True
+    completed_at = job.completed_at
+    if completed_at is None:
+        return False
+    if completed_at.tzinfo is not None:
+        completed_at = completed_at.astimezone(timezone.utc).replace(tzinfo=None)
+    ttl_seconds = max(60, int(get_settings().legacy_file_job_body_ttl_seconds))
+    cutoff = (now or utcnow()) - timedelta(seconds=ttl_seconds)
+    return completed_at < cutoff
+
+
+def _redacted_expired_file_result_text(raw_result: str | None) -> str | None:
+    if raw_result is None:
+        return None
+    if not raw_result:
+        return ""
+    parsed_result = loads_json(raw_result, [])
+    if not isinstance(parsed_result, dict):
+        return None
+    stripped, changed = _strip_body(parsed_result)
+    if changed:
+        return dumps_json(sanitize_text(stripped))
+    return strip_ansi(raw_result)
+
+
 def job_out(
     job: Job,
     *,
@@ -1145,7 +1686,7 @@ def job_out(
     subagent_role: str | None = None,
 ) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
-    payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
+    expired_file_body = _is_expired_file_job(job)
     effective_session_role = session_role or (
         str(raw_payload.get("session_role")).strip()
         if isinstance(raw_payload, dict) and raw_payload.get("session_role")
@@ -1156,12 +1697,29 @@ def job_out(
         if isinstance(raw_payload, dict) and raw_payload.get("subagent_role")
         else None
     )
+    if expired_file_body and isinstance(raw_payload, dict):
+        raw_payload, _ = _strip_body(raw_payload)
+    payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
     hide_file_body = job.kind.startswith("file_") and not include_private_payload and (
         not reader_id or reader_id != job.created_by
     )
     if hide_file_body:
         payload = _file_job_payload_metadata(payload)
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
+    if hide_file_body:
+        result_text = None
+    elif expired_file_body:
+        result_text = _redacted_expired_file_result_text(job.result_text)
+    elif job.result_text is not None:
+        result_text = strip_ansi(job.result_text or "")
+    else:
+        result_text = None
+    if (hide_file_body or expired_file_body) and job.error_text:
+        error_text: str | None = "Workspace file operation failed"
+    elif job.error_text is not None:
+        error_text = strip_ansi(job.error_text or "")
+    else:
+        error_text = None
     return {
         "space_id": job.space_id,
         "job_id": job.job_id,
@@ -1180,8 +1738,8 @@ def job_out(
         "queue_reason": queue_reason,
         "queue_reason_text": queue_reason_text,
         "payload": payload,
-        "result_text": None if hide_file_body else strip_ansi(job.result_text or "") if job.result_text is not None else None,
-        "error_text": "Workspace file operation failed" if hide_file_body and job.error_text else strip_ansi(job.error_text or "") if job.error_text is not None else None,
+        "result_text": result_text,
+        "error_text": error_text,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -1189,6 +1747,9 @@ def job_out(
 
 def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
+    expired_file_body = _is_expired_file_job(job)
+    if expired_file_body and isinstance(raw_payload, dict):
+        raw_payload, _ = _strip_body(raw_payload)
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
     hide_file_body = job.kind.startswith("file_") and not include_private_payload
     if hide_file_body:
@@ -1209,7 +1770,7 @@ def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[
         "queue_reason_text": queue_reason_text,
         "payload": payload,
         "result_text": None,
-        "error_text": "Workspace file operation failed" if hide_file_body and job.error_text else _compact(job.error_text or "", 400) if job.error_text is not None else None,
+        "error_text": "Workspace file operation failed" if (hide_file_body or expired_file_body) and job.error_text else _compact(job.error_text or "", 400) if job.error_text is not None else None,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }

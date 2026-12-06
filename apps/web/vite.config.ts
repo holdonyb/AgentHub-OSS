@@ -54,6 +54,7 @@ export default defineConfig({
     environment: 'happy-dom',
     setupFiles: ['./src/test/setup.ts'],
     testTimeout: 15000,
+    maxWorkers: 4,
   },
 });
 

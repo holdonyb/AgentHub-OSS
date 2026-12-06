@@ -16,7 +16,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship
 
 from app.core.database import Base
 
@@ -218,11 +218,12 @@ class AgentSession(Base):
 class NotificationRecord(Base):
     __tablename__ = "notification_records"
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_notification_recipient_transition",
             "space_id",
             "recipient_user_id",
             "transition_key",
-            name="uq_notification_recipient_transition",
+            unique=True,
         ),
     )
 
@@ -421,6 +422,9 @@ class ProviderSnapshot(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_file_body_retention", "kind", "body_pruned_at", "completed_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("job"))
     space_id: Mapped[str | None] = mapped_column(ForeignKey("spaces.space_id"), nullable=True, index=True)
@@ -439,6 +443,7 @@ class Job(Base):
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    body_pruned_at: Mapped[datetime | None] = deferred(mapped_column(DateTime, nullable=True))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
@@ -471,13 +476,14 @@ class FileTransfer(Base):
 class Event(Base):
     __tablename__ = "events"
     __table_args__ = (
+        Index("ix_events_space_created_at", "space_id", text("created_at DESC")),
         Index("ix_events_job_progress", "space_id", "source_id", "created_at",
               sqlite_where=text("source_type = 'job' AND event_type = 'job.progress'"),
               postgresql_where=text("source_type = 'job' AND event_type = 'job.progress'")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("evt"))
-    space_id: Mapped[str | None] = mapped_column(ForeignKey("spaces.space_id"), nullable=True, index=True)
+    space_id: Mapped[str | None] = mapped_column(ForeignKey("spaces.space_id"), nullable=True)
     event_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, default=lambda: new_id("evt"))
     actor_type: Mapped[str] = mapped_column(String(32), nullable=False)
     actor_id: Mapped[str] = mapped_column(String(160), nullable=False)

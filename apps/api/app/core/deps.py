@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.spaces import resolve_actor_space, require_space_role
 from app.core.json import loads_json
 from app.core.security import constant_time_equal, hash_token
+from app.core.token_usage import record_request_token_usage
 from app.models import AccessToken, SessionToken, Space, SpaceMembership, User, Worker, utcnow
 
 
@@ -74,8 +75,6 @@ def authenticate_actor(request: Request, db: Session) -> Actor | None:
         if access_token:
             user = db.get(User, access_token.user_id)
             if user and user.is_active:
-                access_token.last_used_at = now
-                db.commit()
                 return Actor("user", user.id, "pat", user=user, access_token=access_token)
         worker = db.query(Worker).filter(Worker.token_hash == token_hash).one_or_none()
         if worker:
@@ -110,7 +109,17 @@ def _require_csrf(request: Request, actor: Actor) -> None:
         raise HTTPException(status_code=403, detail={"message": "Invalid CSRF token", "code": "CSRF_INVALID"})
 
 
+def _clear_staged_pat_usage(request: Request) -> None:
+    setattr(request.state, "_authorized_pat_usage", None)
+
+
+def _stage_authorized_pat_usage(request: Request, actor: Actor) -> None:
+    if actor.auth_mode == "pat" and actor.access_token is not None:
+        setattr(request.state, "_authorized_pat_usage", (actor.access_token.id, utcnow()))
+
+
 def require_account_user(request: Request, db: DbSession) -> Actor:
+    _clear_staged_pat_usage(request)
     actor = authenticate_actor(request, db)
     if actor is None:
         raise HTTPException(status_code=401, detail={"message": "Authentication required", "code": "AUTH_REQUIRED"})
@@ -119,22 +128,32 @@ def require_account_user(request: Request, db: DbSession) -> Actor:
     if actor.access_token is not None and loads_json(actor.access_token.scopes_json, None) != []:
         raise HTTPException(status_code=403, detail={"message": "Token scopes are not supported; sign in to manage access", "code": "TOKEN_SCOPE_UNSUPPORTED"})
     _require_csrf(request, actor)
+    _stage_authorized_pat_usage(request, actor)
     return actor
 
 
 def require_user(request: Request, db: DbSession) -> Actor:
     actor = require_account_user(request, db)
-    return resolve_actor_space(request, db, actor, required=False)
+    _clear_staged_pat_usage(request)
+    resolved = resolve_actor_space(request, db, actor, required=False)
+    _stage_authorized_pat_usage(request, resolved)
+    return resolved
 
 
 def require_space_user(request: Request, db: DbSession) -> Actor:
     actor = require_user(request, db)
-    return resolve_actor_space(request, db, actor, required=True)
+    _clear_staged_pat_usage(request)
+    resolved = resolve_actor_space(request, db, actor, required=True)
+    _stage_authorized_pat_usage(request, resolved)
+    return resolved
 
 
 def require_min_role(min_role: str):
-    def dependency(actor: Annotated[Actor, Depends(require_space_user)]) -> Actor:
-        return require_space_role(actor, min_role)
+    def dependency(request: Request, actor: Annotated[Actor, Depends(require_space_user)]) -> Actor:
+        _clear_staged_pat_usage(request)
+        checked = require_space_role(actor, min_role)
+        _stage_authorized_pat_usage(request, checked)
+        return checked
 
     return dependency
 

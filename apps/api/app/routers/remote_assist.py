@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -705,19 +705,38 @@ def _step_up_status(
     return True, verified_at, expires_at
 
 
-def _expire_stale_sessions(
+def _effective_session_state_fields(
+    session: RemoteAssistSession,
+    *,
+    now: datetime | None = None,
+) -> tuple[str, str, datetime | None]:
+    current = now or utcnow()
+    if session.state in {"active", "pending_consent"}:
+        consent_cutoff = current - CONSENT_TIMEOUT
+        consent_timed_out = session.state == "pending_consent" and session.created_at <= consent_cutoff
+        if session.expires_at <= current or consent_timed_out:
+            effective_reason = "consent_timeout" if consent_timed_out else "expired"
+            effective_stopped_at = session.stopped_at or (
+                session.created_at + CONSENT_TIMEOUT if consent_timed_out else session.expires_at
+            )
+            return "expired", effective_reason, effective_stopped_at
+    return session.state, session.stop_reason, session.stopped_at
+
+
+def expire_stale_remote_assist_sessions(
     db: Session,
     *,
     space_id: str | None = None,
     worker_id: str | None = None,
     hub: RemoteAssistHub | None = None,
-) -> bool:
+) -> int:
     now = utcnow()
     ticket_cutoff = now - timedelta(hours=1)
-    deleted_tickets = (
+    deleted_tickets = int(
         db.query(RemoteAssistTicket)
         .filter(RemoteAssistTicket.expires_at < ticket_cutoff)
         .delete(synchronize_session=False)
+        or 0
     )
     consent_cutoff = now - CONSENT_TIMEOUT
     query = db.query(RemoteAssistSession).filter(
@@ -749,7 +768,22 @@ def _expire_stale_sessions(
                     "reason": row.stop_reason,
                 },
             )
-    return bool(expired_rows or deleted_tickets)
+    return len(expired_rows) + deleted_tickets
+
+
+def _expire_stale_sessions(
+    db: Session,
+    *,
+    space_id: str | None = None,
+    worker_id: str | None = None,
+    hub: RemoteAssistHub | None = None,
+) -> bool:
+    return expire_stale_remote_assist_sessions(
+        db,
+        space_id=space_id,
+        worker_id=worker_id,
+        hub=hub,
+    ) > 0
 
 
 def _serialize_session(
@@ -758,7 +792,12 @@ def _serialize_session(
     hub: RemoteAssistHub | None = None,
     *,
     email_cache: dict[str, str] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
+    effective_state, effective_stop_reason, effective_stopped_at = _effective_session_state_fields(
+        session,
+        now=now,
+    )
     initiator_email = ""
     if email_cache is not None and session.initiator_user_id in email_cache:
         initiator_email = email_cache[session.initiator_user_id]
@@ -770,7 +809,7 @@ def _serialize_session(
                 email_cache[session.initiator_user_id] = initiator_email
     worker_connected = (
         hub.is_worker_connected(session.assist_session_id)
-        if hub is not None
+        if hub is not None and effective_state in {"active", "pending_consent"}
         else False
     )
     worker_standby_connected = (
@@ -783,18 +822,18 @@ def _serialize_session(
         "space_id": session.space_id,
         "worker_id": session.worker_id,
         "mode": session.mode,
-        "state": session.state,
+        "state": effective_state,
         "clipboard_enabled": bool(session.clipboard_enabled),
         "initiator_user_id": session.initiator_user_id,
         "initiator_email": initiator_email,
         "approved_by_user_id": session.approved_by_user_id,
         "linked_session_id": session.linked_session_id,
         "reason": session.reason,
-        "stop_reason": session.stop_reason,
+        "stop_reason": effective_stop_reason,
         "created_at": _iso(session.created_at),
         "started_at": _iso(session.started_at),
         "expires_at": _iso(session.expires_at),
-        "stopped_at": _iso(session.stopped_at),
+        "stopped_at": _iso(effective_stopped_at),
         "last_activity_at": _iso(session.last_activity_at),
         "worker_connected": worker_connected,
         "worker_standby_connected": worker_standby_connected,
@@ -806,12 +845,16 @@ def active_worker_remote_assist_directives(
     db: Session,
     worker: Worker,
     hub: RemoteAssistHub | None = None,
+    *,
+    mutate: bool = True,
 ) -> list[dict[str, Any]]:
     if not worker.space_id:
         return []
     try:
-        _expire_stale_sessions(db, space_id=worker.space_id, worker_id=worker.worker_id, hub=hub)
+        if mutate:
+            _expire_stale_sessions(db, space_id=worker.space_id, worker_id=worker.worker_id, hub=hub)
         now = utcnow()
+        consent_cutoff = now - CONSENT_TIMEOUT
         rows = (
             db.query(RemoteAssistSession)
             .filter(
@@ -823,8 +866,13 @@ def active_worker_remote_assist_directives(
             .order_by(RemoteAssistSession.created_at.asc())
             .all()
         )
+        live_rows = [
+            row
+            for row in rows
+            if not (row.state == "pending_consent" and row.created_at <= consent_cutoff)
+        ]
         email_cache: dict[str, str] = {}
-        return [_serialize_session(db, row, hub, email_cache=email_cache) for row in rows]
+        return [_serialize_session(db, row, hub, email_cache=email_cache, now=now) for row in live_rows]
     except OperationalError:
         return []
 
@@ -1108,8 +1156,6 @@ def list_remote_assist_sessions(
     response.headers["Cache-Control"] = "no-store"
     assert actor.space_id is not None
     hub = get_remote_assist_hub(request.app)
-    if _expire_stale_sessions(db, space_id=actor.space_id, hub=hub):
-        db.commit()
     allowed_workers = set(visible_worker_ids(db, actor, "worker.read"))
     if not allowed_workers:
         return {"items": []}
@@ -1121,15 +1167,24 @@ def list_remote_assist_sessions(
     else:
         target_workers = allowed_workers
 
+    now = utcnow()
     query = db.query(RemoteAssistSession).filter(
         RemoteAssistSession.space_id == actor.space_id,
         RemoteAssistSession.worker_id.in_(target_workers),
     )
     if active_only:
-        query = query.filter(RemoteAssistSession.state.in_(("active", "pending_consent")))
+        consent_cutoff = now - CONSENT_TIMEOUT
+        query = query.filter(
+            RemoteAssistSession.state.in_(("active", "pending_consent")),
+            RemoteAssistSession.expires_at > now,
+            or_(
+                RemoteAssistSession.state != "pending_consent",
+                RemoteAssistSession.created_at > consent_cutoff,
+            ),
+        )
     rows = query.order_by(RemoteAssistSession.created_at.desc()).limit(100).all()
     email_cache: dict[str, str] = {}
-    return {"items": [_serialize_session(db, row, hub, email_cache=email_cache) for row in rows]}
+    return {"items": [_serialize_session(db, row, hub, email_cache=email_cache, now=now) for row in rows]}
 
 
 def _get_space_assist_session(
@@ -1167,11 +1222,9 @@ def get_remote_assist_session(
     response.headers["Cache-Control"] = "no-store"
     assert actor.space_id is not None
     hub = get_remote_assist_hub(request.app)
-    if _expire_stale_sessions(db, space_id=actor.space_id, hub=hub):
-        db.commit()
     session = _get_space_assist_session(db, str(actor.space_id), assist_session_id)
     require_worker_access(db, actor, session.worker_id, "worker.read")
-    return _serialize_session(db, session, hub)
+    return _serialize_session(db, session, hub, now=utcnow())
 
 
 @router.post("/api/remote-assist/sessions/{assist_session_id}/approve")
@@ -1993,8 +2046,7 @@ def get_worker_remote_assist_directives(
     response.headers["Cache-Control"] = "no-store"
     assert actor.worker is not None
     hub = get_remote_assist_hub(request.app)
-    items = active_worker_remote_assist_directives(db, actor.worker, hub)
-    db.commit()
+    items = active_worker_remote_assist_directives(db, actor.worker, hub, mutate=False)
     return {"items": items}
 
 

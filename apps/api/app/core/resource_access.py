@@ -117,9 +117,14 @@ def initialize_space_access(db: Session, space_id: str) -> ResourceAccessBootstr
 
 def bootstrap_resource_access(engine) -> None:
     with Session(engine) as db:
+        flushed_changes = False
         for space_id in db.scalars(select(Space.space_id)).all():
+            if db.get(ResourceAccessBootstrap, space_id) is not None:
+                continue
             if db.scalar(select(SpaceMembership.id).where(SpaceMembership.space_id == space_id).limit(1)):
                 initialize_space_access(db, space_id)
+                if db.get(ResourceAccessBootstrap, space_id) is not None:
+                    flushed_changes = True
         for grant, worker, membership in db.execute(
             select(WorkerGrant, Worker, SpaceMembership)
             .join(
@@ -148,7 +153,8 @@ def bootstrap_resource_access(engine) -> None:
                 continue
             if not REMOTE_ADMIN_BACKFILL_CAPABILITIES.issubset(current_caps):
                 grant.capabilities_json = dumps_json(sorted(current_caps | REMOTE_ADMIN_BACKFILL_CAPABILITIES))
-        db.commit()
+        if flushed_changes or db.new or db.dirty or db.deleted:
+            db.commit()
 
 
 def grant_worker_creator(db: Session, worker: Worker, user_id: str | None) -> WorkerGrant | None:
@@ -235,7 +241,12 @@ def require_project_access(db: Session, actor: Actor, project_id: str, action: s
 
 
 def _path_parts(value: str):
-    windows = bool("\\" in value or (len(value) > 1 and value[1] == ":"))
+    is_forward_unc = (
+        value.startswith("//")
+        and not value.startswith("///")
+        and bool(PureWindowsPath(value).drive)
+    )
+    windows = bool("\\" in value or (len(value) > 1 and value[1] == ":") or is_forward_unc)
     path = PureWindowsPath(value) if windows else PurePosixPath(value)
     if not path.is_absolute() or ".." in path.parts:
         _deny("Invalid workspace root")
@@ -476,8 +487,112 @@ def visible_project_ids(db: Session, actor: Actor, action: str = "project.read")
         ProjectGrant.space_id == actor.space_id, ProjectGrant.user_id == actor.actor_id)) if _capable(g, action)]
 
 
+class _PrefixTrieNode:
+    __slots__ = ("is_terminal", "children")
+
+    def __init__(self) -> None:
+        self.is_terminal = False
+        self.children: dict[str, _PrefixTrieNode] = {}
+
+
+class _PathPrefixTrie:
+    """Component-accurate path prefix lookup keyed by (is_windows, normalized_parts)."""
+
+    __slots__ = ("exact", "roots")
+
+    def __init__(self) -> None:
+        self.exact: set[tuple[bool, tuple[str, ...]]] = set()
+        self.roots: dict[bool, _PrefixTrieNode] = {}
+
+    def add(self, key: tuple[bool, tuple[str, ...]]) -> None:
+        self.exact.add(key)
+        win, parts = key
+        node = self.roots.get(win)
+        if node is None:
+            node = _PrefixTrieNode()
+            self.roots[win] = node
+        for part in parts:
+            if node.is_terminal:
+                return
+            child = node.children.get(part)
+            if child is None:
+                child = _PrefixTrieNode()
+                node.children[part] = child
+            node = child
+        node.is_terminal = True
+
+    def contains_ancestor_or_equal(self, key: tuple[bool, tuple[str, ...]]) -> bool:
+        if key in self.exact:
+            return True
+        win, parts = key
+        node = self.roots.get(win)
+        if node is None:
+            return False
+        if node.is_terminal:
+            return True
+        for part in parts:
+            node = node.children.get(part)
+            if node is None:
+                return False
+            if node.is_terminal:
+                return True
+        return node.is_terminal
+
+
+class _BindingTrieNode:
+    __slots__ = ("terminal_projects", "subtree_projects", "children")
+
+    def __init__(self) -> None:
+        self.terminal_projects: set[str] = set()
+        self.subtree_projects: set[str] = set()
+        self.children: dict[str, _BindingTrieNode] = {}
+
+
+class _BindingOverlapTrie:
+    """Component-accurate ancestor-or-descendant overlap lookup for WorkspaceBindings."""
+
+    __slots__ = ("roots",)
+
+    def __init__(self) -> None:
+        self.roots: dict[bool, _BindingTrieNode] = {}
+
+    def add(self, project_id: str, key: tuple[bool, tuple[str, ...]]) -> None:
+        win, parts = key
+        node = self.roots.get(win)
+        if node is None:
+            node = _BindingTrieNode()
+            self.roots[win] = node
+        node.subtree_projects.add(project_id)
+        for part in parts:
+            child = node.children.get(part)
+            if child is None:
+                child = _BindingTrieNode()
+                node.children[part] = child
+            node = child
+            node.subtree_projects.add(project_id)
+        node.terminal_projects.add(project_id)
+
+    def overlapping_projects(self, key: tuple[bool, tuple[str, ...]]) -> set[str]:
+        win, parts = key
+        node = self.roots.get(win)
+        if node is None:
+            return set()
+        matched: set[str] = set()
+        if node.terminal_projects:
+            matched.update(node.terminal_projects)
+        for part in parts:
+            node = node.children.get(part)
+            if node is None:
+                return matched
+            if node.terminal_projects:
+                matched.update(node.terminal_projects)
+        if node.subtree_projects:
+            matched.update(node.subtree_projects)
+        return matched
+
+
 class _ListingAccessSnapshot:
-    """Request-local authorization snapshot for read listings (4 batched SQL queries).
+    """Request-local authorization snapshot for read listings.
 
     Never shared across requests or used for mutations. Preserves live membership,
     worker/project grant expiry, inference-only capability isolation, and inactive
@@ -490,52 +605,199 @@ class _ListingAccessSnapshot:
         self.space_id = str(actor.space_id)
         _member(db, actor, base_action)
         self._checked_actions: set[str] = {base_action}
+        self._parts_cache: dict[str, tuple[bool, tuple[str, ...]] | None] = {}
+        self._project_cache: dict[tuple[str, str], bool] = {}
+        self._worker_base_cache: dict[tuple[str, str], bool] = {}
+        self._root_cache: dict[tuple[str, str, str | None], bool] = {}
+
         self._workers: dict[str, tuple[Worker, WorkerGrant]] = {}
+        self._worker_raw_roots: dict[str, list[str]] = {}
+        self._worker_unrestricted_roots: dict[str, bool] = {}
+        self._worker_registered_tries: dict[str, _PathPrefixTrie] = {}
         for grant, worker in db.execute(
             select(WorkerGrant, Worker)
             .join(Worker, and_(Worker.space_id == WorkerGrant.space_id, Worker.worker_id == WorkerGrant.worker_id))
             .where(WorkerGrant.space_id == actor.space_id, WorkerGrant.user_id == actor.actor_id)
         ):
-            self._workers[worker.worker_id] = (worker, grant)
-        self._projects: dict[str, tuple[WorkProject, ProjectGrant]] = {}
-        for grant, project in db.execute(
-            select(ProjectGrant, WorkProject)
-            .join(WorkProject, and_(WorkProject.space_id == ProjectGrant.space_id, WorkProject.project_id == ProjectGrant.project_id))
-            .where(ProjectGrant.space_id == actor.space_id, ProjectGrant.user_id == actor.actor_id)
-        ):
-            self._projects[project.project_id] = (project, grant)
-        self._bindings_by_worker: dict[str, list[tuple[str, str]]] = {}
-        self._session_roots_by_worker: dict[str, list[str]] = {}
-        if self._workers:
-            from app.privacy_deletion_models import SessionPrivacyTombstone
+            wid = worker.worker_id
+            self._workers[wid] = (worker, grant)
+            raw_roots = loads_json(worker.workspace_roots_json, [])
+            if not isinstance(raw_roots, list):
+                self._worker_unrestricted_roots[wid] = True
+            else:
+                reg_roots = [r.strip() for r in raw_roots if isinstance(r, str) and r.strip()]
+                if not reg_roots:
+                    self._worker_unrestricted_roots[wid] = True
+                else:
+                    self._worker_unrestricted_roots[wid] = False
+                    self._worker_raw_roots[wid] = reg_roots
 
-            worker_keys = list(self._workers.keys())
-            for worker_id, project_id, workspace_root in db.execute(
-                select(WorkspaceBinding.worker_id, WorkspaceBinding.project_id, WorkspaceBinding.workspace_root)
-                .where(
-                    WorkspaceBinding.space_id == actor.space_id,
-                    WorkspaceBinding.worker_id.in_(worker_keys),
-                )
-            ):
-                self._bindings_by_worker.setdefault(worker_id, []).append((project_id, workspace_root))
-            for worker_id, s_root in db.execute(
-                select(AgentSession.worker_id, AgentSession.workspace_root)
-                .where(
-                    AgentSession.space_id == actor.space_id,
-                    AgentSession.worker_id.in_(worker_keys),
-                    AgentSession.workspace_root.is_not(None),
-                    AgentSession.workspace_root != "",
-                    ~AgentSession.session_id.in_(
-                        select(SessionPrivacyTombstone.session_id).where(
-                            SessionPrivacyTombstone.space_id == actor.space_id
-                        )
-                    ),
-                )
-                .distinct()
-            ):
-                if isinstance(s_root, str) and s_root.strip():
-                    self._session_roots_by_worker.setdefault(worker_id, []).append(s_root.strip())
-        self._root_cache: dict[tuple[str, str, str | None], bool] = {}
+        self._projects_loaded = False
+        self._project_scalars: dict[str, tuple[str, str, datetime | None]] = {}
+
+        self._bindings_loaded = False
+        self._bindings_by_worker: dict[str, list[tuple[str, str]]] = {}
+        self._binding_tries_by_worker: dict[str, _BindingOverlapTrie] = {}
+        self._worker_has_invalid_binding: set[str] = set()
+        self._session_roots_loaded = False
+        self._session_roots_by_worker: dict[str, list[str]] = {}
+        self._discovered_tries_by_worker: dict[str, _PathPrefixTrie] = {}
+
+    def _ensure_worker_registered_trie(self, wid: str) -> _PathPrefixTrie | None:
+        trie = self._worker_registered_tries.get(wid)
+        if trie is not None:
+            return trie
+        reg_roots = self._worker_raw_roots.get(wid)
+        if not reg_roots:
+            return None
+        trie = _PathPrefixTrie()
+        for reg in reg_roots:
+            norm = self._normalized_parts(reg)
+            if norm is not None:
+                trie.add(norm)
+        self._worker_registered_tries[wid] = trie
+        return trie
+
+    def _ensure_projects_loaded(self) -> None:
+        if self._projects_loaded:
+            return
+        self._projects_loaded = True
+        for project_id, state, capabilities_json, archived_at in self.db.execute(
+            select(
+                ProjectGrant.project_id,
+                ProjectGrant.state,
+                ProjectGrant.capabilities_json,
+                WorkProject.archived_at,
+            )
+            .join(
+                WorkProject,
+                and_(
+                    WorkProject.space_id == ProjectGrant.space_id,
+                    WorkProject.project_id == ProjectGrant.project_id,
+                ),
+            )
+            .where(
+                ProjectGrant.space_id == self.actor.space_id,
+                ProjectGrant.user_id == self.actor.actor_id,
+            )
+        ):
+            self._project_scalars[project_id] = (
+                state,
+                capabilities_json,
+                archived_at,
+            )
+
+    @property
+    def _projects(self) -> dict[str, tuple[str, str, datetime | None]]:
+        self._ensure_projects_loaded()
+        return self._project_scalars
+
+    def _ensure_bindings_loaded(self) -> None:
+        if self._bindings_loaded:
+            return
+        self._bindings_loaded = True
+        if not self._workers:
+            return
+        worker_keys = list(self._workers.keys())
+        for worker_id, project_id, workspace_root in self.db.execute(
+            select(WorkspaceBinding.worker_id, WorkspaceBinding.project_id, WorkspaceBinding.workspace_root)
+            .where(
+                WorkspaceBinding.space_id == self.actor.space_id,
+                WorkspaceBinding.worker_id.in_(worker_keys),
+            )
+        ):
+            self._bindings_by_worker.setdefault(worker_id, []).append((project_id, workspace_root))
+            norm_bound = self._normalized_parts(workspace_root) if isinstance(workspace_root, str) else None
+            if norm_bound is None:
+                self._worker_has_invalid_binding.add(worker_id)
+            else:
+                btrie = self._binding_tries_by_worker.get(worker_id)
+                if btrie is None:
+                    btrie = _BindingOverlapTrie()
+                    self._binding_tries_by_worker[worker_id] = btrie
+                btrie.add(project_id, norm_bound)
+
+    def _normalized_parts(self, raw_path: str) -> tuple[bool, tuple[str, ...]] | None:
+        if raw_path in self._parts_cache:
+            return self._parts_cache[raw_path]
+        try:
+            parsed = _path_parts(raw_path)
+        except HTTPException:
+            parsed = None
+        self._parts_cache[raw_path] = parsed
+        return parsed
+
+    def seed_session_roots_from_rows(
+        self,
+        session_rows: Iterable[tuple[Any, ...]],
+        tombstoned_ids: set[str],
+    ) -> None:
+        if self._session_roots_loaded:
+            return
+        self._session_roots_loaded = True
+        if not self._workers:
+            return
+        seen_per_worker: dict[str, set[str]] = {}
+        for row in session_rows:
+            sid, wid, s_root = row[0], row[1], row[2]
+            if sid in tombstoned_ids or wid not in self._workers:
+                continue
+            if self._worker_unrestricted_roots.get(wid, True):
+                continue
+            if not isinstance(s_root, str):
+                continue
+            cleaned = s_root.strip()
+            if not cleaned:
+                continue
+            worker_seen = seen_per_worker.setdefault(wid, set())
+            if cleaned in worker_seen:
+                continue
+            worker_seen.add(cleaned)
+            self._session_roots_by_worker.setdefault(wid, []).append(cleaned)
+            norm = self._normalized_parts(cleaned)
+            if norm is not None:
+                dtrie = self._discovered_tries_by_worker.get(wid)
+                if dtrie is None:
+                    dtrie = _PathPrefixTrie()
+                    self._discovered_tries_by_worker[wid] = dtrie
+                dtrie.add(norm)
+
+    def _ensure_session_roots_loaded(self) -> None:
+        if self._session_roots_loaded:
+            return
+        self._session_roots_loaded = True
+        restricted_worker_keys = [
+            wid for wid in self._workers if not self._worker_unrestricted_roots.get(wid, True)
+        ]
+        if not restricted_worker_keys:
+            return
+        from app.privacy_deletion_models import SessionPrivacyTombstone
+
+        for worker_id, s_root in self.db.execute(
+            select(AgentSession.worker_id, AgentSession.workspace_root)
+            .where(
+                AgentSession.space_id == self.actor.space_id,
+                AgentSession.worker_id.in_(restricted_worker_keys),
+                AgentSession.workspace_root.is_not(None),
+                AgentSession.workspace_root != "",
+                ~AgentSession.session_id.in_(
+                    select(SessionPrivacyTombstone.session_id).where(
+                        SessionPrivacyTombstone.space_id == self.actor.space_id
+                    )
+                ),
+            )
+            .distinct()
+        ):
+            if isinstance(s_root, str) and s_root.strip():
+                cleaned = s_root.strip()
+                self._session_roots_by_worker.setdefault(worker_id, []).append(cleaned)
+                norm = self._normalized_parts(cleaned)
+                if norm is not None:
+                    dtrie = self._discovered_tries_by_worker.get(worker_id)
+                    if dtrie is None:
+                        dtrie = _PathPrefixTrie()
+                        self._discovered_tries_by_worker[worker_id] = dtrie
+                    dtrie.add(norm)
 
     def _ensure_action_role(self, action: str) -> None:
         if action not in self._checked_actions:
@@ -554,24 +816,64 @@ class _ListingAccessSnapshot:
         return visible
 
     def project_allowed(self, project_id: str, action: str = "project.read") -> bool:
+        pkey = (project_id, action)
+        if pkey in self._project_cache:
+            return self._project_cache[pkey]
+        allowed = self._compute_project_allowed(project_id, action)
+        self._project_cache[pkey] = allowed
+        return allowed
+
+    def _compute_project_allowed(self, project_id: str, action: str) -> bool:
         if action not in PROJECT_CAPABILITIES:
             return False
         try:
             self._ensure_action_role(action)
         except HTTPException:
             return False
-        entry = self._projects.get(project_id)
+        self._ensure_projects_loaded()
+        entry = self._project_scalars.get(project_id)
         if entry is None:
             return False
-        project, grant = entry
-        if not _capable(grant, action):
+        state, capabilities_json, archived_at = entry
+        if state != "active":
             return False
-        if project.archived_at is not None and action not in READ_ACTIONS | {"project.manage"}:
+        capabilities = loads_json(capabilities_json, [])
+        if action == "project.read":
+            if not (set(capabilities) & PROJECT_CAPABILITIES):
+                return False
+        elif action not in capabilities:
+            return False
+        if archived_at is not None and action not in READ_ACTIONS | {"project.manage"}:
             return False
         return True
 
     def worker_inference_allowed(self, worker_id: str) -> bool:
         return self.worker_allowed(worker_id, "worker.infer") or self.worker_allowed(worker_id, "worker.execute")
+
+    def _worker_base_allowed(self, worker_id: str, action: str) -> bool:
+        bkey = (worker_id, action)
+        if bkey in self._worker_base_cache:
+            return self._worker_base_cache[bkey]
+        if action not in WORKER_CAPABILITIES:
+            self._worker_base_cache[bkey] = False
+            return False
+        try:
+            self._ensure_action_role(action)
+        except HTTPException:
+            self._worker_base_cache[bkey] = False
+            return False
+        entry = self._workers.get(worker_id)
+        if entry is None:
+            self._worker_base_cache[bkey] = False
+            return False
+        worker, grant = entry
+        is_inf = inference_only_worker(worker)
+        if is_inf and action not in INFERENCE_ONLY_CAPABILITIES:
+            self._worker_base_cache[bkey] = False
+            return False
+        ok = _capable(grant, action, inference_only=is_inf)
+        self._worker_base_cache[bkey] = ok
+        return ok
 
     def worker_allowed(self, worker_id: str, action: str, workspace_root: str | None = None) -> bool:
         cache_key = (worker_id, action, workspace_root)
@@ -582,59 +884,42 @@ class _ListingAccessSnapshot:
         return allowed
 
     def _compute_worker_allowed(self, worker_id: str, action: str, workspace_root: str | None) -> bool:
-        if action not in WORKER_CAPABILITIES:
-            return False
-        try:
-            self._ensure_action_role(action)
-        except HTTPException:
-            return False
-        entry = self._workers.get(worker_id)
-        if entry is None:
-            return False
-        worker, grant = entry
-        is_inf = inference_only_worker(worker)
-        if is_inf and action not in INFERENCE_ONLY_CAPABILITIES:
-            return False
-        if not _capable(grant, action, inference_only=is_inf):
+        if not self._worker_base_allowed(worker_id, action):
             return False
         if workspace_root:
-            try:
-                _path_parts(workspace_root)
-            except HTTPException:
+            ws_norm = self._normalized_parts(workspace_root)
+            if ws_norm is None:
                 return False
-            extra_roots = (
-                self._session_roots_by_worker.get(worker_id, ())
-                if action.startswith("session.")
-                else ()
-            )
-            if not _worker_allows_workspace_root(
-                worker,
-                workspace_root,
-                extra_allowed_roots=extra_roots,
-            ):
-                return False
+            if not self._worker_unrestricted_roots.get(worker_id, True):
+                reg_trie = self._ensure_worker_registered_trie(worker_id)
+                in_reg = reg_trie is not None and reg_trie.contains_ancestor_or_equal(ws_norm)
+                if not in_reg:
+                    if not action.startswith("session."):
+                        return False
+                    self._ensure_session_roots_loaded()
+                    disc_trie = self._discovered_tries_by_worker.get(worker_id)
+                    if disc_trie is None or not disc_trie.contains_ancestor_or_equal(ws_norm):
+                        return False
             project_action = "work.dispatch" if action == "worker.execute" else "project.read" if action == "worker.read" else action
             if project_action in PROJECT_CAPABILITIES:
-                overlapping: set[str] = set()
-                for project_id, bound_root in self._bindings_by_worker.get(worker_id, ()):
-                    try:
-                        if _contains_root(bound_root, workspace_root) or _contains_root(workspace_root, bound_root):
-                            overlapping.add(project_id)
-                    except HTTPException:
-                        return False
-                for project_id in overlapping:
-                    if not self.project_allowed(project_id, project_action):
-                        return False
+                self._ensure_bindings_loaded()
+                if worker_id in self._worker_has_invalid_binding:
+                    return False
+                btrie = self._binding_tries_by_worker.get(worker_id)
+                if btrie is not None:
+                    for project_id in btrie.overlapping_projects(ws_norm):
+                        if not self.project_allowed(project_id, project_action):
+                            return False
         return True
 
 
-def _authorized_session_ids(
+def _authorized_session_scope(
     db: Session,
     actor: Actor,
     action: str = "session.read",
     *,
     snapshot: _ListingAccessSnapshot | None = None,
-) -> list[str]:
+) -> tuple[list[str], bool]:
     from app.privacy_deletion_models import SessionPrivacyTombstone
     snap = snapshot or _ListingAccessSnapshot(db, actor, action)
     worker_ids = set(snap.visible_worker_ids(action))
@@ -645,7 +930,7 @@ def _authorized_session_ids(
         except HTTPException:
             allow_open_ingest = False
     if not worker_ids and not allow_open_ingest:
-        return []
+        return [], False
     tombstoned_ids = set(
         db.scalars(
             select(SessionPrivacyTombstone.session_id).where(
@@ -663,7 +948,14 @@ def _authorized_session_ids(
             AgentSession.parent_session_id,
         ).where(AgentSession.space_id == actor.space_id)
     ).all()
-    by_id = {row[0]: row for row in rows}
+    if not rows:
+        return [], True
+    if action.startswith("session."):
+        snap.seed_session_roots_from_rows(rows, tombstoned_ids)
+
+    wid_root_cache: dict[tuple[str, str | None], bool] = {}
+    has_subagents = any(r[4] == "subagent" or r[5] for r in rows)
+    by_id = {row[0]: row for row in rows} if has_subagents else {}
 
     def _row_allowed(row_tuple) -> bool:
         sid, wid, root, mode, _srole, _pid = row_tuple
@@ -671,7 +963,14 @@ def _authorized_session_ids(
             return False
         if mode == "open_ingest" and not (wid or "").strip():
             return allow_open_ingest
-        return wid in worker_ids and snap.worker_allowed(wid, action, root)
+        if wid not in worker_ids:
+            return False
+        wr_key = (wid, root)
+        allowed = wid_root_cache.get(wr_key)
+        if allowed is None:
+            allowed = snap.worker_allowed(wid, action, root)
+            wid_root_cache[wr_key] = allowed
+        return allowed
 
     ids: list[str] = []
     for row_tuple in rows:
@@ -702,11 +1001,27 @@ def _authorized_session_ids(
             if not ancestors_ok:
                 continue
         ids.append(session_id)
+    all_space_authorized = (not tombstoned_ids) and (len(ids) == len(rows))
+    return ids, all_space_authorized
+
+
+def _authorized_session_ids(
+    db: Session,
+    actor: Actor,
+    action: str = "session.read",
+    *,
+    snapshot: _ListingAccessSnapshot | None = None,
+) -> list[str]:
+    ids, _ = _authorized_session_scope(db, actor, action, snapshot=snapshot)
     return ids
 
 
 def filter_sessions_query(db: Session, actor: Actor, query, action: str = "session.read"):
-    ids = _authorized_session_ids(db, actor, action)
+    ids, all_space_authorized = _authorized_session_scope(db, actor, action)
+    if not ids:
+        return query.filter(AgentSession.space_id == actor.space_id, AgentSession.session_id.in_([]))
+    if all_space_authorized:
+        return query.filter(AgentSession.space_id == actor.space_id)
     return query.filter(AgentSession.space_id == actor.space_id, AgentSession.session_id.in_(ids))
 
 
@@ -885,7 +1200,16 @@ def filter_jobs_query(
     if not worker_ids:
         return query.filter(Job.space_id == actor.space_id, Job.job_id.in_([]))
     listing = _JobListingAccess(db, actor, _session_ids, snapshot=snap)
-    stmt = select(Job).where(
+    stmt = select(
+        Job.space_id,
+        Job.job_id,
+        Job.worker_id,
+        Job.kind,
+        Job.target_session_id,
+        Job.workspace_root,
+        Job.payload_json,
+        Job.created_by,
+    ).where(
         Job.space_id == actor.space_id,
         Job.worker_id.in_(worker_ids),
     )
@@ -893,19 +1217,15 @@ def filter_jobs_query(
         stmt = stmt.where(Job.target_session_id == target_session_id)
     if order_by is not None:
         stmt = stmt.order_by(*order_by)
-    stmt = stmt.options(load_only(
-        Job.space_id, Job.job_id, Job.worker_id, Job.kind, Job.target_session_id,
-        Job.workspace_root, Job.payload_json, Job.created_by, raiseload=True,
-    ))
     ids: list[str] = []
-    # Stream bounded batches; stop early once `limit` authorized jobs are gathered.
+    # Stream bounded scalar rows (zero ORM InstanceState cycles); stop early once `limit` authorized jobs are gathered.
     batch_size = max(16, min((limit or 64) * 2, 200))
-    stream = db.scalars(stmt.execution_options(yield_per=batch_size))
+    stream = db.execute(stmt.execution_options(yield_per=batch_size))
     try:
-        for job in stream:
+        for job_row in stream:
             try:
-                require_job_access(db, actor, job, _listing=listing)
-                ids.append(job.job_id)
+                require_job_access(db, actor, job_row, _listing=listing)
+                ids.append(job_row.job_id)
                 if limit is not None and len(ids) >= limit:
                     break
             except HTTPException:

@@ -112,17 +112,38 @@ type NavigatorWithKeyboardLock = Navigator & {
   };
 };
 
-const INITIAL_TELEMETRY: AhrfTelemetrySnapshot = {
+interface TelemetryUiState {
+  hasFirstFrame: boolean;
+  losslessPolished: boolean;
+  screenWidth: number;
+  screenHeight: number;
+  fps: number;
+  kbps: number;
+  rttMs: number | null;
+  flags: {
+    cursorVisible: boolean;
+    isSecureDesktop: boolean;
+    uacElevationNeeded: boolean;
+    inputEnabled: boolean;
+  };
+}
+
+interface TelemetryHudStats {
+  fps: number;
+  kbps: number;
+  rttMs: number | null;
+}
+
+const TELEMETRY_HUD_THROTTLE_MS = 400;
+
+const INITIAL_TELEMETRY_UI: TelemetryUiState = {
+  hasFirstFrame: false,
+  losslessPolished: false,
+  screenWidth: 0,
+  screenHeight: 0,
   fps: 0,
   kbps: 0,
   rttMs: null,
-  losslessPolished: false,
-  lastFrameSeq: null,
-  screenWidth: 0,
-  screenHeight: 0,
-  monitorIndex: 0,
-  cursorX: 0,
-  cursorY: 0,
   flags: {
     cursorVisible: false,
     isSecureDesktop: false,
@@ -278,7 +299,8 @@ export function RemoteAssistModal({
   const [systemBridgeRequestedWorkers, setSystemBridgeRequestedWorkers] = useState<Record<string, boolean>>({});
   const [pendingSystemBridgeAfterStepUp, setPendingSystemBridgeAfterStepUp] = useState<boolean>(false);
 
-  const [telemetry, setTelemetry] = useState<AhrfTelemetrySnapshot>(INITIAL_TELEMETRY);
+  const [telemetryControl, setTelemetryControl] = useState<TelemetryUiState>(INITIAL_TELEMETRY_UI);
+  const hudStats = telemetryControl;
   const [canvasRect, setCanvasRect] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [localLaser, setLocalLaser] = useState<{ nx: number; ny: number; active: boolean }>({
     nx: 0.5,
@@ -290,6 +312,22 @@ export function RemoteAssistModal({
 
   const stageShellRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const remoteCursorRef = useRef<HTMLDivElement | null>(null);
+  const cachedCanvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
+  const canvasRectDirtyRef = useRef<boolean>(true);
+  const canvasRectStateRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const selectedMonitorRef = useRef<number>(selectedMonitor);
+  const telemetryUiRef = useRef<TelemetryUiState>(telemetryControl);
+  const scaleModeRef = useRef<'fit' | 'actual'>(scaleMode);
+  const latestScreenGeomRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const latestCursorRef = useRef<{ x: number; y: number; visible: boolean }>({ x: 0, y: 0, visible: false });
+  const statsThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastStatsCommitAtRef = useRef<number>(0);
+  const pendingHudStatsRef = useRef<TelemetryHudStats | null>(null);
+  const pointerMoveRafRef = useRef<number | null>(null);
+  const pendingPointerMoveRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const isLaserInteractionRef = useRef<boolean>(false);
+  const canInjectInputRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef<number>(0);
   const fileToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -313,6 +351,169 @@ export function RemoteAssistModal({
   csrfTokenRef.current = csrfToken;
   spaceIdRef.current = spaceId;
   qualityOptionRef.current = qualityOption;
+  selectedMonitorRef.current = selectedMonitor;
+  telemetryUiRef.current = telemetryControl;
+  scaleModeRef.current = scaleMode;
+  canvasRectStateRef.current = canvasRect;
+
+  const updateRemoteCursorTransform = useCallback(() => {
+    const cursorEl = remoteCursorRef.current;
+    const cursorState = latestCursorRef.current;
+    const screenGeom = latestScreenGeomRef.current;
+    if (!cursorEl || !cursorState.visible || screenGeom.width <= 0 || screenGeom.height <= 0) return;
+    const rectState = canvasRectStateRef.current;
+    const box = {
+      width: rectState.width || screenGeom.width || 1920,
+      height: rectState.height || screenGeom.height || 1080,
+    };
+    const pos = projectNormalizedPointToOverlay(
+      cursorState.x / Math.max(1, screenGeom.width),
+      cursorState.y / Math.max(1, screenGeom.height),
+      box,
+      screenGeom.width,
+      screenGeom.height,
+      scaleModeRef.current,
+    );
+    cursorEl.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+  }, []);
+
+  const bindRemoteCursorRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      remoteCursorRef.current = node;
+      if (node) {
+        updateRemoteCursorTransform();
+      }
+    },
+    [updateRemoteCursorTransform],
+  );
+
+  const cancelPendingPointerMove = useCallback(() => {
+    if (pointerMoveRafRef.current !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(pointerMoveRafRef.current);
+      }
+      pointerMoveRafRef.current = null;
+    }
+    pendingPointerMoveRef.current = null;
+  }, []);
+
+  const clearStatsThrottle = useCallback(() => {
+    if (statsThrottleTimerRef.current !== null) {
+      clearTimeout(statsThrottleTimerRef.current);
+      statsThrottleTimerRef.current = null;
+    }
+    pendingHudStatsRef.current = null;
+    lastStatsCommitAtRef.current = 0;
+  }, []);
+
+  const commitHudStatsIfChanged = useCallback((next: TelemetryHudStats) => {
+    const prev = telemetryUiRef.current;
+    if (prev.fps === next.fps && prev.kbps === next.kbps && prev.rttMs === next.rttMs) {
+      return;
+    }
+    const nextUi: TelemetryUiState = {
+      ...prev,
+      fps: next.fps,
+      kbps: next.kbps,
+      rttMs: next.rttMs,
+    };
+    telemetryUiRef.current = nextUi;
+    setTelemetryControl(nextUi);
+  }, []);
+
+  const handleIncomingTelemetryThrottled = useCallback(
+    (snapshot: AhrfTelemetrySnapshot) => {
+      latestScreenGeomRef.current = {
+        width: snapshot.screenWidth,
+        height: snapshot.screenHeight,
+      };
+      latestCursorRef.current = {
+        x: snapshot.cursorX,
+        y: snapshot.cursorY,
+        visible: snapshot.flags.cursorVisible,
+      };
+      updateRemoteCursorTransform();
+
+      if (snapshot.flags.inputEnabled === false) {
+        cancelPendingPointerMove();
+      }
+
+      if (selectedMonitorRef.current !== snapshot.monitorIndex) {
+        selectedMonitorRef.current = snapshot.monitorIndex;
+        setSelectedMonitor(snapshot.monitorIndex);
+      }
+
+      const hasFirstFrame = snapshot.lastFrameSeq !== null;
+      const nextStats: TelemetryHudStats = {
+        fps: snapshot.fps,
+        kbps: snapshot.kbps,
+        rttMs: snapshot.rttMs,
+      };
+      const now = Date.now();
+      const elapsed = now - lastStatsCommitAtRef.current;
+      const shouldCommitStatsNow = lastStatsCommitAtRef.current === 0 || elapsed >= TELEMETRY_HUD_THROTTLE_MS;
+
+      if (shouldCommitStatsNow) {
+        if (statsThrottleTimerRef.current !== null) {
+          clearTimeout(statsThrottleTimerRef.current);
+          statsThrottleTimerRef.current = null;
+        }
+        pendingHudStatsRef.current = null;
+        lastStatsCommitAtRef.current = now;
+      } else {
+        pendingHudStatsRef.current = nextStats;
+        if (statsThrottleTimerRef.current === null) {
+          const remainingMs = Math.max(1, TELEMETRY_HUD_THROTTLE_MS - elapsed);
+          statsThrottleTimerRef.current = setTimeout(() => {
+            statsThrottleTimerRef.current = null;
+            const pending = pendingHudStatsRef.current;
+            pendingHudStatsRef.current = null;
+            if (pending) {
+              lastStatsCommitAtRef.current = Date.now();
+              commitHudStatsIfChanged(pending);
+            }
+          }, remainingMs);
+        }
+      }
+
+      const prev = telemetryUiRef.current;
+      const controlUnchanged =
+        prev.hasFirstFrame === hasFirstFrame &&
+        prev.losslessPolished === snapshot.losslessPolished &&
+        prev.screenWidth === snapshot.screenWidth &&
+        prev.screenHeight === snapshot.screenHeight &&
+        prev.flags.cursorVisible === snapshot.flags.cursorVisible &&
+        prev.flags.isSecureDesktop === snapshot.flags.isSecureDesktop &&
+        prev.flags.uacElevationNeeded === snapshot.flags.uacElevationNeeded &&
+        prev.flags.inputEnabled === snapshot.flags.inputEnabled;
+      const targetFps = shouldCommitStatsNow ? nextStats.fps : prev.fps;
+      const targetKbps = shouldCommitStatsNow ? nextStats.kbps : prev.kbps;
+      const targetRttMs = shouldCommitStatsNow ? nextStats.rttMs : prev.rttMs;
+      const statsUnchanged =
+        prev.fps === targetFps && prev.kbps === targetKbps && prev.rttMs === targetRttMs;
+
+      if (!controlUnchanged || !statsUnchanged) {
+        const nextUi: TelemetryUiState = {
+          hasFirstFrame,
+          losslessPolished: snapshot.losslessPolished,
+          screenWidth: snapshot.screenWidth,
+          screenHeight: snapshot.screenHeight,
+          fps: targetFps,
+          kbps: targetKbps,
+          rttMs: targetRttMs,
+          flags: {
+            cursorVisible: snapshot.flags.cursorVisible,
+            isSecureDesktop: snapshot.flags.isSecureDesktop,
+            uacElevationNeeded: snapshot.flags.uacElevationNeeded,
+            inputEnabled: snapshot.flags.inputEnabled,
+          },
+        };
+        telemetryUiRef.current = nextUi;
+        setTelemetryControl(nextUi);
+      }
+    },
+    [cancelPendingPointerMove, commitHudStatsIfChanged, updateRemoteCursorTransform],
+  );
 
   const sendWsJson = useCallback((payload: Record<string, unknown>) => {
     const socket = wsRef.current;
@@ -330,6 +531,8 @@ export function RemoteAssistModal({
   }, [sendWsJson]);
 
   const teardownLiveTransport = useCallback(() => {
+    cancelPendingPointerMove();
+    clearStatsThrottle();
     releaseAllHeldKeys();
     if (pingTimerRef.current) {
       clearInterval(pingTimerRef.current);
@@ -373,7 +576,7 @@ export function RemoteAssistModal({
     } catch {
       // Optional browser capability.
     }
-  }, [releaseAllHeldKeys]);
+  }, [cancelPendingPointerMove, clearStatsThrottle, releaseAllHeldKeys]);
 
   // Select default machine when opening or when workers update.
   useEffect(() => {
@@ -475,8 +678,7 @@ export function RemoteAssistModal({
             sendWsJson(ack as unknown as Record<string, unknown>);
           },
           onTelemetry: (snapshot) => {
-            setTelemetry(snapshot);
-            setSelectedMonitor(snapshot.monitorIndex);
+            handleIncomingTelemetryThrottled(snapshot);
           },
         });
         rendererRef.current = renderer;
@@ -532,6 +734,7 @@ export function RemoteAssistModal({
                   setMonitors(parsedMonitors);
                 }
                 if (typeof msg.active_monitor === 'number') {
+                  selectedMonitorRef.current = msg.active_monitor;
                   setSelectedMonitor(msg.active_monitor);
                 }
                 if (typeof msg.clipboard_enabled === 'boolean') {
@@ -540,20 +743,23 @@ export function RemoteAssistModal({
               } else if (msgType === 'pong') {
                 renderer.recordPong(typeof msg.client_ts === 'number' ? msg.client_ts : undefined);
               } else if (msgType === 'desktop_changed') {
-                setTelemetry((prev) => ({
-                  ...prev,
+                const prevUi = telemetryUiRef.current;
+                const nextUi: TelemetryUiState = {
+                  ...prevUi,
                   flags: {
-                    ...prev.flags,
+                    ...prevUi.flags,
                     isSecureDesktop:
                       typeof msg.is_secure_desktop === 'boolean'
                         ? msg.is_secure_desktop
-                        : prev.flags.isSecureDesktop,
+                        : prevUi.flags.isSecureDesktop,
                     uacElevationNeeded:
                       typeof msg.uac_elevation_needed === 'boolean'
                         ? msg.uac_elevation_needed
-                        : prev.flags.uacElevationNeeded,
+                        : prevUi.flags.uacElevationNeeded,
                   },
-                }));
+                };
+                telemetryUiRef.current = nextUi;
+                setTelemetryControl(nextUi);
               } else if (msgType === 'peer_laser' || msgType === 'pointer_laser') {
                 const nx = typeof msg.nx === 'number' ? msg.nx : 0.5;
                 const ny = typeof msg.ny === 'number' ? msg.ny : 0.5;
@@ -627,7 +833,7 @@ export function RemoteAssistModal({
         );
       }
     },
-    [csrfToken, sendWsJson, spaceId, spawnRipple, teardownLiveTransport, tr],
+    [csrfToken, handleIncomingTelemetryThrottled, sendWsJson, spaceId, spawnRipple, teardownLiveTransport, tr],
   );
 
   // Attach canvas ref whenever connected stage mounts or updates.
@@ -698,19 +904,50 @@ export function RemoteAssistModal({
     };
   }, [open, stage, activeSession, spaceId, connectSessionStream, tr]);
 
-  // Track canvas bounding box for accurate cursor & peer laser overlays.
+  // Track & cache canvas bounding box for accurate cursor, peer laser, and rAF pointer coalescing.
   useEffect(() => {
-    if (stage !== 'connected') return;
+    if (stage !== 'connected') {
+      cachedCanvasRectRef.current = null;
+      canvasRectDirtyRef.current = true;
+      return;
+    }
     const updateRect = () => {
       const el = canvasRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      setCanvasRect({ width: rect.width, height: rect.height });
+      cachedCanvasRectRef.current = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
+      canvasRectDirtyRef.current = rect.width <= 0 || rect.height <= 0;
+      setCanvasRect((prev) =>
+        prev.width === rect.width && prev.height === rect.height
+          ? prev
+          : { width: rect.width, height: rect.height },
+      );
+      updateRemoteCursorTransform();
+    };
+    const markRectDirty = () => {
+      canvasRectDirtyRef.current = true;
     };
     updateRect();
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && canvasRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        updateRect();
+      });
+      resizeObserver.observe(canvasRef.current);
+    }
     window.addEventListener('resize', updateRect);
-    return () => window.removeEventListener('resize', updateRect);
-  }, [stage, scaleMode, isFullscreen, telemetry.screenWidth, telemetry.screenHeight]);
+    window.addEventListener('scroll', markRectDirty, { capture: true, passive: true });
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', updateRect);
+      window.removeEventListener('scroll', markRectDirty, true);
+    };
+  }, [stage, scaleMode, isFullscreen, updateRemoteCursorTransform]);
 
   // Track browser/Electron fullscreen state and release held keys on window blur.
   useEffect(() => {
@@ -919,7 +1156,10 @@ export function RemoteAssistModal({
     setActiveSession(null);
     setStage('launcher');
     setOpenPopover(null);
-    setTelemetry(INITIAL_TELEMETRY);
+    telemetryUiRef.current = INITIAL_TELEMETRY_UI;
+    setTelemetryControl(INITIAL_TELEMETRY_UI);
+    latestScreenGeomRef.current = { width: 0, height: 0 };
+    latestCursorRef.current = { x: 0, y: 0, visible: false };
     ownedSessionRef.current = false;
     if (current) {
       try {
@@ -965,12 +1205,14 @@ export function RemoteAssistModal({
   };
 
   const handleMonitorChange = (nextIndex: number) => {
+    flushPendingPointerMove();
     setSelectedMonitor(nextIndex);
     sendWsJson({ type: 'select_monitor', monitor_index: nextIndex });
     sendWsJson({ type: 'request_keyframe' });
   };
 
   const handleQualityChange = (nextQuality: string) => {
+    flushPendingPointerMove();
     const nextOption = normalizeQualityModeOption(nextQuality);
     setQualityOption(nextOption);
     sendWsJson({ type: 'quality_mode', mode: nextOption });
@@ -980,7 +1222,7 @@ export function RemoteAssistModal({
     clientMode === 'controller' &&
     activeSession !== null &&
     (activeSession.mode === 'control' || activeSession.mode === 'unattended') &&
-    !telemetry.flags.isSecureDesktop;
+    !telemetryControl.flags.isSecureDesktop;
 
   const handleUploadFiles = useCallback(
     async (fileList: File[] | FileList | null) => {
@@ -1127,6 +1369,7 @@ export function RemoteAssistModal({
   };
 
   const handleSendKeyCombo = (combo: 'ctrl_alt_del' | 'alt_tab' | 'win' | 'ctrl_shift_esc') => {
+    flushPendingPointerMove();
     sendWsJson({ type: 'key_combo', combo });
     setOpenPopover(null);
     canvasRef.current?.focus();
@@ -1134,6 +1377,7 @@ export function RemoteAssistModal({
 
   const handleSendTextSubmit = (event: FormEvent) => {
     event.preventDefault();
+    flushPendingPointerMove();
     const chunks = chunkTextInputPayload(textInputDraft, TEXT_INPUT_CHUNK_CHARS);
     if (chunks.length === 0) return;
     for (const chunk of chunks) {
@@ -1145,7 +1389,7 @@ export function RemoteAssistModal({
   };
 
   const handleToggleClipboardSync = async () => {
-    if (!activeSession || clipboardBusy || telemetry.flags.isSecureDesktop || clientMode !== 'controller') return;
+    if (!activeSession || clipboardBusy || telemetryControl.flags.isSecureDesktop || clientMode !== 'controller') return;
     const nextEnabled = !clipboardEnabled;
     setClipboardBusy(true);
     try {
@@ -1163,12 +1407,12 @@ export function RemoteAssistModal({
   };
 
   const handleReadRemoteClipboard = () => {
-    if (!clipboardEnabled || telemetry.flags.isSecureDesktop) return;
+    if (!clipboardEnabled || telemetryControl.flags.isSecureDesktop) return;
     sendWsJson({ type: 'clipboard_get' });
   };
 
   const handleWriteRemoteClipboard = async () => {
-    if (!clipboardEnabled || telemetry.flags.isSecureDesktop) return;
+    if (!clipboardEnabled || telemetryControl.flags.isSecureDesktop) return;
     let textToSend = clipboardDraft;
     if (!textToSend && navigator.clipboard?.readText) {
       try {
@@ -1210,7 +1454,7 @@ export function RemoteAssistModal({
 
   const scheduleAutoCollapse = useCallback(() => {
     if (hudPinned) {
-      setHudCollapsed(false);
+      setHudCollapsed((prev) => (prev ? false : prev));
       return;
     }
     if (collapseTimerRef.current) clearTimeout(collapseTimerRef.current);
@@ -1220,31 +1464,84 @@ export function RemoteAssistModal({
   }, [hudPinned]);
 
   const isLaserInteraction = clientMode === 'viewer' || laserToolActive;
-  const canInjectInput = clientMode === 'controller' && !laserToolActive && telemetry.flags.inputEnabled !== false;
+  const canInjectInput = clientMode === 'controller' && !laserToolActive && telemetryControl.flags.inputEnabled !== false;
+  isLaserInteractionRef.current = isLaserInteraction;
+  canInjectInputRef.current = canInjectInput;
+
+  useEffect(() => {
+    if (!canInjectInput && !isLaserInteraction) {
+      cancelPendingPointerMove();
+    }
+  }, [canInjectInput, isLaserInteraction, cancelPendingPointerMove]);
+
+  const getCachedCanvasRect = () => {
+    const cached = cachedCanvasRectRef.current;
+    if (!canvasRectDirtyRef.current && cached && cached.width > 0 && cached.height > 0) {
+      return cached;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      return { left: 0, top: 0, width: 0, height: 0 };
+    }
+    const rect = canvas.getBoundingClientRect();
+    const nextRect = {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    cachedCanvasRectRef.current = nextRect;
+    canvasRectDirtyRef.current = rect.width <= 0 || rect.height <= 0;
+    return nextRect;
+  };
 
   const resolveEventPoint = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
-    const rect = canvas?.getBoundingClientRect() ?? { left: 0, top: 0, width: 0, height: 0 };
-    const screenW = telemetry.screenWidth || canvas?.width || 1920;
-    const screenH = telemetry.screenHeight || canvas?.height || 1080;
-    return computeNormalizedCanvasPoint(clientX, clientY, rect, screenW, screenH, scaleMode);
+    const rect = getCachedCanvasRect();
+    const screenW = telemetryControl.screenWidth || latestScreenGeomRef.current.width || canvas?.width || 1920;
+    const screenH = telemetryControl.screenHeight || latestScreenGeomRef.current.height || canvas?.height || 1080;
+    return computeNormalizedCanvasPoint(clientX, clientY, rect, screenW, screenH, scaleModeRef.current);
   };
 
-  const handleCanvasPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+  function flushPendingPointerMove() {
+    if (pointerMoveRafRef.current !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(pointerMoveRafRef.current);
+      }
+      pointerMoveRafRef.current = null;
+    }
+    const pending = pendingPointerMoveRef.current;
+    pendingPointerMoveRef.current = null;
+    if (!pending) return;
     scheduleAutoCollapse();
-    const point = resolveEventPoint(event.clientX, event.clientY);
+    const point = resolveEventPoint(pending.clientX, pending.clientY);
     lastPointerNormRef.current = { nx: point.nx, ny: point.ny };
-    if (isLaserInteraction) {
+    if (isLaserInteractionRef.current) {
       setLocalLaser({ nx: point.nx, ny: point.ny, active: true });
       sendWsJson({ type: 'pointer_laser', nx: point.nx, ny: point.ny, active: true, click_ripple: false });
       return;
     }
-    if (canInjectInput) {
+    if (canInjectInputRef.current) {
       sendWsJson({ type: 'mouse_move', nx: point.nx, ny: point.ny });
+    }
+  }
+
+  const handleCanvasPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!isLaserInteraction && !canInjectInput) return;
+    pendingPointerMoveRef.current = { clientX: event.clientX, clientY: event.clientY };
+    if (pointerMoveRafRef.current !== null) return;
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      pointerMoveRafRef.current = globalThis.requestAnimationFrame(() => {
+        pointerMoveRafRef.current = null;
+        flushPendingPointerMove();
+      });
+    } else {
+      flushPendingPointerMove();
     }
   };
 
   const handleCanvasPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    flushPendingPointerMove();
     canvasRef.current?.focus();
     setOpenPopover(null);
     const point = resolveEventPoint(event.clientX, event.clientY);
@@ -1272,6 +1569,7 @@ export function RemoteAssistModal({
   };
 
   const handleCanvasPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    flushPendingPointerMove();
     if (isLaserInteraction) return;
     if (canInjectInput) {
       const point = resolveEventPoint(event.clientX, event.clientY);
@@ -1286,6 +1584,7 @@ export function RemoteAssistModal({
   };
 
   const handleCanvasPointerLeave = () => {
+    cancelPendingPointerMove();
     if (isLaserInteraction && localLaser.active) {
       setLocalLaser((current) => ({ ...current, active: false }));
       sendWsJson({ type: 'pointer_laser', nx: localLaser.nx, ny: localLaser.ny, active: false, click_ripple: false });
@@ -1293,6 +1592,7 @@ export function RemoteAssistModal({
   };
 
   const handleCanvasWheel = (event: ReactWheelEvent<HTMLCanvasElement>) => {
+    flushPendingPointerMove();
     if (isLaserInteraction || !canInjectInput) return;
     event.preventDefault();
     const hasWheelCoords =
@@ -1312,6 +1612,7 @@ export function RemoteAssistModal({
   };
 
   const handleCanvasKeyDown = (event: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    flushPendingPointerMove();
     if (isLaserInteraction || !canInjectInput) return;
     const vk = mapKeyboardEventToWindowsVk(event.code, event.key);
     if (vk === null) return;
@@ -1322,6 +1623,7 @@ export function RemoteAssistModal({
   };
 
   const handleCanvasKeyUp = (event: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    flushPendingPointerMove();
     if (isLaserInteraction || !canInjectInput) return;
     const vk = mapKeyboardEventToWindowsVk(event.code, event.key);
     if (vk === null) return;
@@ -1360,30 +1662,23 @@ export function RemoteAssistModal({
       : [
           {
             index: 0,
-            width: telemetry.screenWidth || 1920,
-            height: telemetry.screenHeight || 1080,
+            width: telemetryControl.screenWidth || 1920,
+            height: telemetryControl.screenHeight || 1080,
             primary: true,
           },
         ];
 
   const overlayBox = {
-    width: canvasRect.width || telemetry.screenWidth || 1920,
-    height: canvasRect.height || telemetry.screenHeight || 1080,
+    width: canvasRect.width || telemetryControl.screenWidth || 1920,
+    height: canvasRect.height || telemetryControl.screenHeight || 1080,
   };
-  const screenW = telemetry.screenWidth || 1920;
-  const screenH = telemetry.screenHeight || 1080;
+  const screenW = telemetryControl.screenWidth || 1920;
+  const screenH = telemetryControl.screenHeight || 1080;
 
-  const remoteCursorPos =
-    telemetry.flags.cursorVisible && telemetry.screenWidth > 0 && telemetry.screenHeight > 0
-      ? projectNormalizedPointToOverlay(
-          telemetry.cursorX / Math.max(1, telemetry.screenWidth),
-          telemetry.cursorY / Math.max(1, telemetry.screenHeight),
-          overlayBox,
-          screenW,
-          screenH,
-          scaleMode,
-        )
-      : null;
+  const showRemoteCursor =
+    telemetryControl.flags.cursorVisible &&
+    telemetryControl.screenWidth > 0 &&
+    telemetryControl.screenHeight > 0;
 
   const localLaserPos = localLaser.active
     ? projectNormalizedPointToOverlay(localLaser.nx, localLaser.ny, overlayBox, screenW, screenH, scaleMode)
@@ -1866,7 +2161,7 @@ export function RemoteAssistModal({
                   </button>
                   <span className="ra-machine-title">{machineLabel}</span>
                   <span className={`ra-mode-pill ${clientMode === 'viewer' ? 'is-view' : ''}`}>{modeBadgeLabel}</span>
-                  {telemetry.flags.isSecureDesktop ? (
+                  {telemetryControl.flags.isSecureDesktop ? (
                     <span className="ra-secure-pill">
                       {tr('🔒 Winlogon/UAC 安全桌面', '🔒 Winlogon/UAC Secure Desktop')}
                     </span>
@@ -1937,7 +2232,10 @@ export function RemoteAssistModal({
                       <button
                         type="button"
                         className={`ra-hud-btn ${laserToolActive ? 'is-active' : ''}`}
-                        onClick={() => setLaserToolActive((value) => !value)}
+                        onClick={() => {
+                          flushPendingPointerMove();
+                          setLaserToolActive((value) => !value);
+                        }}
                       >
                         <Crosshair size={13} />
                         {tr('激光笔', 'Laser', '雷射筆')}
@@ -2016,9 +2314,9 @@ export function RemoteAssistModal({
                         <button
                           type="button"
                           className={`ra-hud-btn ${clipboardEnabled ? 'is-active' : ''}`}
-                          disabled={telemetry.flags.isSecureDesktop}
+                          disabled={telemetryControl.flags.isSecureDesktop}
                           title={
-                            telemetry.flags.isSecureDesktop
+                            telemetryControl.flags.isSecureDesktop
                               ? tr('锁屏/UAC 安全桌面下已物理隔离剪贴板', 'Clipboard isolated on Winlogon/UAC desktop')
                               : tr('剪贴板同步', 'Clipboard sync')
                           }
@@ -2033,12 +2331,12 @@ export function RemoteAssistModal({
                               <input
                                 type="checkbox"
                                 checked={clipboardEnabled}
-                                disabled={clipboardBusy || telemetry.flags.isSecureDesktop}
+                                disabled={clipboardBusy || telemetryControl.flags.isSecureDesktop}
                                 onChange={() => void handleToggleClipboardSync()}
                               />
                               <span>{tr('允许当前会话读写剪贴板', 'Enable clipboard sync for this session')}</span>
                             </label>
-                            {clipboardEnabled && !telemetry.flags.isSecureDesktop ? (
+                            {clipboardEnabled && !telemetryControl.flags.isSecureDesktop ? (
                               <>
                                 <textarea
                                   aria-label={tr('剪贴板内容', 'Clipboard text')}
@@ -2084,7 +2382,7 @@ export function RemoteAssistModal({
                         className={`ra-hud-btn ${fileDropBusy ? 'is-active' : ''}`}
                         disabled={!canDropFiles || fileDropBusy}
                         title={
-                          telemetry.flags.isSecureDesktop
+                          telemetryControl.flags.isSecureDesktop
                             ? tr('锁屏或安全桌面下已禁止投递文件', 'File transfer disabled on locked/secure desktop')
                             : tr('投递文件至远端 Downloads/AgentHub-RemoteDrop（上限 50 MB）', 'Send files to remote Downloads/AgentHub-RemoteDrop (max 50 MB)')
                         }
@@ -2111,16 +2409,16 @@ export function RemoteAssistModal({
 
                 <div className="ra-hud-group">
                   <span className="ra-telemetry-pill" aria-live="off">
-                    <span>{telemetry.rttMs !== null ? `${telemetry.rttMs} ms` : '-- ms'}</span>
+                    <span>{hudStats.rttMs !== null ? `${hudStats.rttMs} ms` : '-- ms'}</span>
                     <span>·</span>
-                    <span>{telemetry.fps} FPS</span>
-                    {telemetry.kbps > 0 ? (
+                    <span>{hudStats.fps} FPS</span>
+                    {hudStats.kbps > 0 ? (
                       <>
                         <span>·</span>
-                        <span>{telemetry.kbps} KB/s</span>
+                        <span>{hudStats.kbps} KB/s</span>
                       </>
                     ) : null}
-                    {telemetry.losslessPolished ? (
+                    {telemetryControl.losslessPolished ? (
                       <span className="ra-lossless-badge">
                         <Sparkles size={10} style={{ display: 'inline', marginRight: 3 }} />
                         {tr('无损文字', 'Lossless Text', '無損文字')}
@@ -2140,7 +2438,7 @@ export function RemoteAssistModal({
               </div>
             </div>
 
-            {telemetry.flags.uacElevationNeeded && !uacBannerDismissed ? (
+            {telemetryControl.flags.uacElevationNeeded && !uacBannerDismissed ? (
               <div className="ra-uac-banner" role="status">
                 <ShieldAlert size={16} />
                 <span>
@@ -2223,6 +2521,8 @@ export function RemoteAssistModal({
                   onPointerMove={handleCanvasPointerMove}
                   onPointerDown={handleCanvasPointerDown}
                   onPointerUp={handleCanvasPointerUp}
+                  onMouseDown={() => flushPendingPointerMove()}
+                  onMouseUp={() => flushPendingPointerMove()}
                   onPointerLeave={handleCanvasPointerLeave}
                   onWheel={handleCanvasWheel}
                   onKeyDown={handleCanvasKeyDown}
@@ -2231,10 +2531,11 @@ export function RemoteAssistModal({
                 />
 
                 <div className="ra-overlay-layer" aria-hidden="true">
-                  {remoteCursorPos ? (
+                  {showRemoteCursor ? (
                     <div
+                      ref={bindRemoteCursorRef}
                       className="ra-remote-cursor"
-                      style={{ left: `${remoteCursorPos.x}px`, top: `${remoteCursorPos.y}px` }}
+                      style={{ left: '0px', top: '0px' }}
                     />
                   ) : null}
 
@@ -2284,7 +2585,7 @@ export function RemoteAssistModal({
                   })}
                 </div>
 
-                {stage === 'connecting' || telemetry.lastFrameSeq === null ? (
+                {stage === 'connecting' || !telemetryControl.hasFirstFrame ? (
                   <div className="ra-stage-placeholder">
                     <RefreshCw className="spin-icon" size={22} />
                     <span>

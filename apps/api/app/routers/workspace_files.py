@@ -65,7 +65,13 @@ def _transfer_storage_path(request: Request, transfer_id: str) -> Path:
     return root / transfer_id
 
 
-def _require_user_transfer(db: DbSession, actor: Actor, transfer_id: str) -> FileTransfer:
+def _require_user_transfer(
+    db: DbSession,
+    actor: Actor,
+    transfer_id: str,
+    *,
+    mutate: bool = False,
+) -> FileTransfer:
     transfer = (
         db.query(FileTransfer)
         .filter(
@@ -78,8 +84,9 @@ def _require_user_transfer(db: DbSession, actor: Actor, transfer_id: str) -> Fil
     if transfer is None:
         raise HTTPException(status_code=404, detail={"message": "Transfer not found", "code": "TRANSFER_NOT_FOUND"})
     if transfer.expires_at <= utcnow() or transfer.status == "expired":
-        expire_file_transfer(transfer)
-        db.commit()
+        if mutate:
+            expire_file_transfer(transfer)
+            db.commit()
         raise HTTPException(status_code=410, detail={"message": "Transfer expired", "code": "TRANSFER_EXPIRED"})
     revalidate_transfer_authorization(db, transfer)
     require_worker_access(db, actor, transfer.worker_id, "file.write" if transfer.direction == "upload" else "file.download", transfer.workspace_root)
@@ -706,15 +713,8 @@ def download_workspace_file_transfer(
     actor: Actor = Depends(require_min_role("operator")),
     range_header: str = Header(default="", alias="Range"),
 ):
-    transfer = _require_user_transfer(db, actor, transfer_id)
-    try:
-        return _transfer_content_response(transfer, range_header=range_header)
-    except HTTPException as exc:
-        if exc.status_code != 410:
-            raise
-        transfer.status = "failed"
-        db.commit()
-        raise
+    transfer = _require_user_transfer(db, actor, transfer_id, mutate=False)
+    return _transfer_content_response(transfer, range_header=range_header)
 
 
 @router.post("/api/workspaces/files/transfers/{transfer_id}/download-ticket")
@@ -724,7 +724,7 @@ def create_workspace_file_download_ticket(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
-    transfer = _require_user_transfer(db, actor, transfer_id)
+    transfer = _require_user_transfer(db, actor, transfer_id, mutate=True)
     return transfer_download_ticket(transfer, request)
 
 
@@ -776,7 +776,7 @@ async def upload_user_workspace_file_transfer(
     db: DbSession,
     actor: Actor = Depends(require_min_role("operator")),
 ):
-    transfer = _require_user_transfer(db, actor, transfer_id)
+    transfer = _require_user_transfer(db, actor, transfer_id, mutate=True)
     if transfer.direction != "upload" or transfer.status != "awaiting_upload":
         raise HTTPException(status_code=409, detail={"message": "Transfer cannot accept content", "code": "TRANSFER_STATE_INVALID"})
     _claim_transfer_upload(db, transfer, expected_status="awaiting_upload")
@@ -831,9 +831,7 @@ def download_worker_workspace_file_transfer(
         raise HTTPException(status_code=404, detail={"message": "Transfer not found", "code": "TRANSFER_NOT_FOUND"})
     if transfer.worker_id != worker.worker_id:
         raise HTTPException(status_code=403, detail={"message": "Transfer is bound to another worker", "code": "TRANSFER_WORKER_MISMATCH"})
-    if transfer.expires_at <= utcnow():
-        expire_file_transfer(transfer)
-        db.commit()
+    if transfer.expires_at <= utcnow() or transfer.status == "expired":
         raise HTTPException(status_code=410, detail={"message": "Transfer expired", "code": "TRANSFER_EXPIRED"})
     revalidate_transfer_authorization(db, transfer)
     if transfer.direction != "upload":
@@ -865,9 +863,7 @@ async def upload_workspace_file_transfer(
             status_code=403,
             detail={"message": "Transfer is bound to another worker", "code": "TRANSFER_WORKER_MISMATCH"},
         )
-    if transfer.expires_at <= utcnow():
-        expire_file_transfer(transfer)
-        db.commit()
+    if transfer.expires_at <= utcnow() or transfer.status == "expired":
         raise HTTPException(status_code=410, detail={"message": "Transfer expired", "code": "TRANSFER_EXPIRED"})
     if transfer.status != "queued":
         raise HTTPException(status_code=409, detail={"message": "Transfer cannot accept content", "code": "TRANSFER_STATE_INVALID"})

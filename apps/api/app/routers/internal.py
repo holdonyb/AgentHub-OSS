@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_worker
+from app.core.event_retention import should_emit_sampled_telemetry_event
 from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_running_jobs
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import purpose_hmac
@@ -37,7 +38,7 @@ from app.models import (
     utcnow,
 )
 from app.orchestration_service import OrchestrationServiceError, WorkStepLeaseService
-from app.routers.sessions import upsert_session
+from app.routers.sessions import _session_visibility_fingerprint, upsert_session
 from app.runtime_fabric_service import (
     CAPABILITY_SCHEMA,
     STATE_SCHEMAS,
@@ -60,7 +61,16 @@ from app.schemas import (
     WorkspaceFileTargetIn,
 )
 from app.routers.workspace_files import _require_workspace
-from app.services import ALLOWED_JOB_KINDS, ensure_codex_plan_exit_permission, job_out, sync_session_from_timeline, upsert_timeline_items
+from app.services import (
+    ALLOWED_JOB_KINDS,
+    ensure_codex_plan_exit_permission,
+    ensure_missing_codex_plan_exit_permission_from_session_timeline,
+    ensure_session_summary_timeline_row,
+    job_out,
+    strip_ansi,
+    sync_session_from_timeline,
+    upsert_timeline_items,
+)
 from app.task_lifecycle import project_task_job_lifecycle
 
 router = APIRouter()
@@ -780,6 +790,17 @@ def complete_job(
             )
             if not _create_plan_choice_permission(db, job, session, payload.result_text or ""):
                 set_session_status(session, "ready", source="job", at=now)
+            ensure_session_summary_timeline_row(db, session)
+            if (
+                (session.backend or "").strip().lower() == "codex"
+                and session.archived_at is None
+                and re.search(r"</?\s*proposed_plan\b", strip_ansi(payload.result_text or ""), flags=re.IGNORECASE)
+            ):
+                ensure_missing_codex_plan_exit_permission_from_session_timeline(
+                    db,
+                    session,
+                    source_type="job",
+                )
     project_task_job_lifecycle(
         db,
         job,
@@ -879,6 +900,7 @@ def fail_job(
                 role="system",
                 summary=payload.error_text or session.activity_summary,
             )
+            ensure_session_summary_timeline_row(db, session)
     project_task_job_lifecycle(
         db,
         job,
@@ -909,6 +931,19 @@ def fail_job(
     return {"job": job_out(job)}
 
 
+def _discovered_session_change_fingerprint(session: AgentSession) -> tuple[object, ...]:
+    return (
+        _session_visibility_fingerprint(session),
+        session.execution_status,
+        session.execution_status_seq,
+        session.attention_status,
+        session.attention_reason,
+        session.attention_revision,
+        session.runtime_metadata_json,
+        session.metadata_json,
+    )
+
+
 @router.post("/api/internal/sessions/discovered")
 def discovered_sessions(
     payload: DiscoveredSessionsIn,
@@ -919,22 +954,47 @@ def discovered_sessions(
     worker = _assert_worker_binding(actor, payload.worker_id)
     from app.privacy_deletion import session_content_deleted
     sessions = []
+    changed_count = 0
     unique_sessions = {}
     for item in payload.sessions:
         unique_sessions.setdefault(item.session_id, item)
+    candidate_sids = [
+        sid for sid, item in unique_sessions.items() if item.worker_id == worker.worker_id
+    ]
+    existing_by_sid: dict[str, AgentSession] = {}
+    if candidate_sids:
+        for chunk_start in range(0, len(candidate_sids), 500):
+            chunk = candidate_sids[chunk_start : chunk_start + 500]
+            for row in (
+                db.query(AgentSession)
+                .filter(
+                    AgentSession.space_id == worker.space_id,
+                    AgentSession.session_id.in_(chunk),
+                )
+                .all()
+            ):
+                existing_by_sid[row.session_id] = row
     for item in unique_sessions.values():
         if item.worker_id != worker.worker_id:
             raise HTTPException(status_code=400, detail={"message": "Discovered session worker mismatch", "code": "SESSION_WORKER_MISMATCH"})
         if session_content_deleted(db, worker.space_id, item.session_id):
             continue
-        sessions.append(
-            upsert_session(
-                db,
-                item,
-                space_id=worker.space_id,
-                sanitize_subagent_privileges=True,
-            )
+        existing = existing_by_sid.get(item.session_id)
+        before_fp = None if existing is None else _discovered_session_change_fingerprint(existing)
+        before_updated_at = None if existing is None else existing.updated_at
+        upserted = upsert_session(
+            db,
+            item,
+            space_id=worker.space_id,
+            sanitize_subagent_privileges=True,
         )
+        if (
+            before_fp is None
+            or upserted.updated_at != before_updated_at
+            or _discovered_session_change_fingerprint(upserted) != before_fp
+        ):
+            changed_count += 1
+        sessions.append(upserted)
     for session in sessions:
         run_shadow_operation(
             db,
@@ -947,16 +1007,25 @@ def discovered_sessions(
                 limits=_runtime_limits(request),
             ).observe_session(session),
         )
-    write_event(
+    now = utcnow()
+    if should_emit_sampled_telemetry_event(
         db,
         space_id=worker.space_id,
-        actor_type="worker",
-        actor_id=worker.worker_id,
-        source_type="session",
         source_id=worker.worker_id,
         event_type="session.discovery",
-        payload={"count": len(sessions)},
-    )
+        force=(changed_count > 0),
+        now=now,
+    ):
+        write_event(
+            db,
+            space_id=worker.space_id,
+            actor_type="worker",
+            actor_id=worker.worker_id,
+            source_type="session",
+            source_id=worker.worker_id,
+            event_type="session.discovery",
+            payload={"count": len(sessions), "changed_count": changed_count},
+        )
     db.commit()
     return {"items": [{"session_id": session.session_id} for session in sessions]}
 
