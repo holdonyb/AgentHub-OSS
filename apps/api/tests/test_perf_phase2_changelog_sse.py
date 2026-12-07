@@ -6482,6 +6482,7 @@ def test_g21_r3_v220_to_v221_init_database_boot_upgrade_and_idempotency(
     import subprocess
     import sys
     import types
+    import app.core.phase2_ddl as live_p2_ddl
     from app.core.phase2_ddl import PHASE2_DDL_MARKER, has_phase2_changelog_schema
 
     dialect, _url, engine, SessionLocal = dual_db
@@ -6489,12 +6490,33 @@ def test_g21_r3_v220_to_v221_init_database_boot_upgrade_and_idempotency(
     now = datetime(2026, 2, 5, 10, 0, 0)
 
     repo_root = Path(__file__).resolve().parents[3]
-    v220_src = subprocess.check_output(
-        ["git", "show", "030b89452f81d57ac00efe1e80e02b2aa5ace465:apps/api/app/core/phase2_ddl.py"],
-        cwd=str(repo_root),
-        text=True,
-        encoding="utf-8",
-    )
+    try:
+        v220_src = subprocess.check_output(
+            ["git", "show", "030b89452f81d57ac00efe1e80e02b2aa5ace465:apps/api/app/core/phase2_ddl.py"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        # Shallow CI checkouts (`fetch-depth: 1`) or gitless tarballs do not have base commit `030b8945`;
+        # reconstruct genuine v220 DDL (marker `ah_phase2_ddl_v220`, name-only readiness check, and pre-v221 s_view).
+        v220_src = Path(live_p2_ddl.__file__).read_text(encoding="utf-8")
+        v220_src = v220_src.replace('PHASE2_DDL_MARKER = "ah_phase2_ddl_v221"', 'PHASE2_DDL_MARKER = "ah_phase2_ddl_v220"')
+        v220_src = v220_src.replace('if PHASE2_DDL_MARKER not in trig_info[1]:\n                    return False', 'pass')
+        v220_src = v220_src.replace('if not bool(meta["has_marker"]):\n                    return False', 'pass')
+        v220_src = v220_src.replace(
+            '"runtime_metadata_json", "metadata_json", "archived_at", "updated_at",',
+            '"runtime_metadata_json", "metadata_json", "archived_at",',
+        )
+        v220_src = v220_src.replace(
+            "OLD.runtime_metadata_json, OLD.metadata_json, OLD.archived_at, OLD.updated_at",
+            "OLD.runtime_metadata_json, OLD.metadata_json, OLD.archived_at",
+        )
+        v220_src = v220_src.replace(
+            "NEW.runtime_metadata_json, NEW.metadata_json, NEW.archived_at, NEW.updated_at",
+            "NEW.runtime_metadata_json, NEW.metadata_json, NEW.archived_at",
+        )
     v220_mod = types.ModuleType("_test_v220_phase2_ddl")
     sys.modules["_test_v220_phase2_ddl"] = v220_mod
     try:
