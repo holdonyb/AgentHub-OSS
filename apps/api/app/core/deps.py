@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import inspect
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
@@ -107,6 +108,29 @@ def authenticate_actor(
     return None
 
 
+_DEFAULT_AUTHENTICATE_ACTOR = authenticate_actor
+
+
+def _call_authenticate_actor(
+    request: Request,
+    db: Session,
+    *,
+    now: datetime,
+) -> Actor | None:
+    if authenticate_actor is _DEFAULT_AUTHENTICATE_ACTOR:
+        return authenticate_actor(request, db, now=now)
+    try:
+        params = inspect.signature(authenticate_actor).parameters.values()
+    except (TypeError, ValueError):
+        return authenticate_actor(request, db, now=now)
+    if any(
+        param.name == "now" or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in params
+    ):
+        return authenticate_actor(request, db, now=now)
+    return authenticate_actor(request, db)
+
+
 def _require_csrf(request: Request, actor: Actor) -> None:
     if actor.auth_mode != "cookie":
         return
@@ -143,7 +167,7 @@ def verify_viewer_in_snapshot(
     """Authenticate and verify viewer role inside an already-opened read-only snapshot (`0` DML)."""
     eff_now = now or utcnow()
     _clear_staged_pat_usage(request)
-    actor = authenticate_actor(request, db, now=eff_now)
+    actor = _call_authenticate_actor(request, db, now=eff_now)
     if actor is None:
         raise HTTPException(
             status_code=401,

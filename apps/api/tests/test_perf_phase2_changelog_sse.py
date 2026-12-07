@@ -7297,3 +7297,70 @@ def test_g21_r3_small_space_100_msgs_10_cold_jobs_zero_cold_sql(
         app.state.db_engine.dispose()
         get_settings.cache_clear()
 
+
+def test_g2_live_r2_verify_viewer_in_snapshot_supports_two_arg_authenticate_actor_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure Phase 0 benchmark 2-arg authenticate_actor(request, db) monkeypatch works on /api/sync/inbox while preserving now forwarding."""
+    import app.core.deps as deps_mod
+
+    db_file = tmp_path / "bench_compat.db"
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("AGENTHUB_BOOTSTRAP_TOKEN", "bootstrap-test-token")
+    get_settings.cache_clear()
+    clear_phase2_sync_caches()
+    app = create_app()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "bench-compat-owner@example.com")
+            owner_uid = owner["user"]["id"]
+            space_id = owner["space"]["space_id"]
+
+            # 1) 2-argument override (exact signature used by bench-perf-baseline.py line 1298)
+            orig_auth = deps_mod.authenticate_actor
+
+            def _two_arg_ro_bench_auth(request, db):
+                bench_uid = request.headers.get("x-bench-ro-user-id")
+                if bench_uid:
+                    user = db.get(User, bench_uid)
+                    if user and user.is_active:
+                        return deps_mod.Actor("user", user.id, "cookie", user=user)
+                    return None
+                return orig_auth(request, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _two_arg_ro_bench_auth)
+            bench_headers = {
+                "X-Bench-RO-User-Id": owner_uid,
+                "X-AgentHub-Space": space_id,
+                "Accept-Encoding": "identity",
+            }
+            r_first = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_first.status_code == 200, r_first.text
+            body_first = r_first.json()
+            assert "items" in body_first and "acl_token" in body_first
+
+            r_known = tc.get(
+                "/api/sync/inbox",
+                params={"limit": 50, "known_acl_token": body_first["acl_token"]},
+                headers=bench_headers,
+            )
+            assert r_known.status_code == 200, r_known.text
+
+            # 2) Keyword-aware override still receives deterministic `now`
+            seen_nows: list[datetime | None] = []
+
+            def _kw_aware_auth(request, db, *, now=None):
+                seen_nows.append(now)
+                return _two_arg_ro_bench_auth(request, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _kw_aware_auth)
+            r_kw = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_kw.status_code == 200, r_kw.text
+            assert len(seen_nows) == 1 and isinstance(seen_nows[0], datetime)
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
+
+
