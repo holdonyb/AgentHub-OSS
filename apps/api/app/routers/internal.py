@@ -16,6 +16,7 @@ from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_worker
 from app.core.event_retention import should_emit_sampled_telemetry_event
+from app.core.job_blobs import resolve_job_payload_json, set_job_bodies, update_job_bodies
 from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_running_jobs
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import purpose_hmac
@@ -238,9 +239,9 @@ def _enqueue_due_schedules(db: DbSession, worker: Worker) -> None:
             backend=schedule.backend,
             workspace_root=raw_root.strip() if isinstance(raw_root, str) and raw_root.strip() else None,
             namespace=schedule.namespace,
-            payload_json=dumps_json(payload),
             created_by=schedule.created_by,
         )
+        set_job_bodies(db, job, payload_json=dumps_json(payload))
         db.add(job)
         db.flush()
         capture_job_authorization(db, job, delegated_actor)
@@ -308,7 +309,7 @@ def _fence_invalid_work_step_job(
     now = utcnow()
     code = str(error)
     job.status = "failed"
-    job.error_text = code
+    update_job_bodies(db, job, error_text=code)
     job.completed_at = now
     job.updated_at = now
     execution = (
@@ -407,7 +408,7 @@ def _touch_session_activity(
 
 
 def _attach_btw_result(db: DbSession, job: Job, session: AgentSession, result_text: str) -> None:
-    payload = loads_json(job.payload_json, {})
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     if not isinstance(payload, dict):
         payload = {}
     prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
@@ -491,7 +492,7 @@ def _extract_plan_choices(result_text: str) -> list[dict[str, str]]:
 def _ensure_plan_result_timeline_item(db: DbSession, job: Job, session: AgentSession, result_text: str) -> None:
     if not result_text.strip():
         return
-    payload = loads_json(job.payload_json, {})
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     if not isinstance(payload, dict) or payload.get("reply_mode") != "plan":
         return
     existing = (
@@ -527,7 +528,7 @@ def _ensure_plan_result_timeline_item(db: DbSession, job: Job, session: AgentSes
 
 
 def _create_plan_choice_permission(db: DbSession, job: Job, session: AgentSession, result_text: str) -> bool:
-    payload = loads_json(job.payload_json, {})
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     if not isinstance(payload, dict) or payload.get("reply_mode") != "plan":
         return False
     if payload.get("native_plan_mode") is True:
@@ -625,7 +626,7 @@ def claim_job(
             revalidate_job_authorization(db, candidate)
         except HTTPException:
             candidate.status = "failed"
-            candidate.error_text = "Job authorization is no longer valid; submit a new job"
+            update_job_bodies(db, candidate, error_text="Job authorization is no longer valid; submit a new job")
             candidate.completed_at = candidate.updated_at = utcnow()
             write_event(db, space_id=worker.space_id, actor_type="system", actor_id="resource-access", source_type="job", source_id=candidate.job_id, event_type="job.fail", level="warning", payload={"code": "RESOURCE_ACCESS_REVOKED"})
             continue
@@ -645,7 +646,7 @@ def claim_job(
             except (HTTPException, ValueError) as exc:
                 code = exc.detail.get("code", "WORKSPACE_ROOT_NOT_ALLOWED") if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) else "WORKSPACE_ROOT_NOT_ALLOWED"
                 candidate.status = "failed"
-                candidate.error_text = "File job authorization is no longer valid"
+                update_job_bodies(db, candidate, error_text="File job authorization is no longer valid")
                 candidate.completed_at = candidate.updated_at = utcnow()
                 write_event(db, space_id=worker.space_id, actor_type="system", actor_id="file-access",
                             source_type="job", source_id=candidate.job_id, event_type="job.fail",
@@ -748,11 +749,13 @@ def complete_job(
             now = utcnow()
             changed = db.query(Job).filter(Job.space_id == worker.space_id, Job.job_id == job_id,
                 Job.worker_id == worker.worker_id, Job.kind == "workspace_prepare", Job.status == "running").update(
-                    {Job.status: "failed", Job.result_text: None, Job.error_text: code,
-                     Job.completed_at: now, Job.updated_at: now}, synchronize_session=False)
+                    {Job.status: "failed", Job.completed_at: now, Job.updated_at: now}, synchronize_session=False)
             if changed != 1:
                 db.rollback()
                 raise HTTPException(status_code=409, detail={"code": "JOB_STATE_INVALID", "message": "Job is not running"}) from None
+            db.refresh(job)
+            update_job_bodies(db, job, result_text=None, error_text=code)
+            job.updated_at = now
             write_event(db, space_id=worker.space_id, actor_type="worker", actor_id=worker.worker_id,
                 source_type="job", source_id=job_id, event_type="job.fail", level="warning",
                 payload={"kind": "workspace_prepare", "code": code})
@@ -761,8 +764,7 @@ def complete_job(
                 "message": "Workspace preparation was rejected; prepare again after resolving the conflict",
                 "job_id": job_id, "job_terminal_status": "failed"}) from None
     job.status = "succeeded"
-    job.result_text = payload.result_text
-    job.error_text = None
+    update_job_bodies(db, job, result_text=payload.result_text, error_text=None)
     now = utcnow()
     job.completed_at = now
     job.updated_at = now
@@ -848,7 +850,7 @@ def fail_job(
     _require_valid_work_step_lease(db, job, worker)
     now = utcnow()
     should_retry, retry_attempt = schedule_snapshot_job_retry(
-        job, error_text=payload.error_text, at=now
+        job, error_text=payload.error_text, at=now, db=db
     )
     if should_retry:
         write_event(
@@ -869,7 +871,7 @@ def fail_job(
         db.commit()
         return {"job": job_out(job)}
     job.status = "failed"
-    job.error_text = payload.error_text
+    update_job_bodies(db, job, error_text=payload.error_text)
     job.completed_at = now
     job.updated_at = now
     if job.target_session_id and _job_updates_runtime_metadata(job):

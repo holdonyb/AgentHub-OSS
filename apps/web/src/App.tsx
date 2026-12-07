@@ -68,9 +68,10 @@ import type {
   Worker,
 } from '@agenthub/protocol';
 import { AgentHubApiError } from '@agenthub/client-core';
-import { apiGet, apiPatch, apiPost, apiPutRaw, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
-import { clearAgentHubSessionStorage, invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
+import { apiGet, apiPatch, apiPost, apiPutRaw, buildInboxSyncUrl, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
+import { clearAgentHubSessionStorage, fenceRevokedAccessContext, invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
 export { clearAgentHubSessionStorage } from './accessRecovery';
+import { useSpaceEventStream } from './features/sync/useSpaceEventStream';
 import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
 import { clearPrivacyRecoveryForUser } from './privacyRecovery';
@@ -890,8 +891,22 @@ interface InboxSyncPayload {
   cursor: string;
   has_more?: boolean;
   items: AgentSession[];
+  sessions?: AgentSession[];
   removed_session_ids: string[];
   authorized_session_ids?: string[] | null;
+  authorized_session_ids_omitted?: boolean;
+  acl_token?: string;
+  stream_cursor?: string;
+  next_updated_after?: string | null;
+  next_session_after?: string | null;
+  server_time?: string | null;
+}
+
+interface LoadInboxDeltaOptions {
+  forceFullAclSync?: boolean;
+  fullScan?: boolean;
+  inPlaceReconcile?: boolean;
+  deferStreamCursorPromotion?: boolean;
 }
 
 interface SessionSyncPayload {
@@ -3966,7 +3981,41 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const inboxCursorByScopeRef = useRef<Record<string, string>>({});
   const inboxInFlightByScopeRef = useRef<Record<string, Promise<InboxSyncPayload>>>({});
   const checkedAuthorizedByScopeRef = useRef<Record<string, Set<string>>>({});
+  const [authSessionEpoch, setAuthSessionEpoch] = useState(0);
+  const [streamBaselineReady, setStreamBaselineReady] = useState(false);
+  const [streamAnchorCursor, setStreamAnchorCursor] = useState('');
+  const streamAnchorCursorRef = useRef('');
+  const aclTokenByScopeRef = useRef<Record<string, string>>({});
+  const provenAuthorizedByScopeRef = useRef<Record<string, Set<string>>>({});
+  const inboxBootstrappedByScopeRef = useRef<Record<string, boolean>>({});
+  const forceFullAclOnNextSyncRef = useRef(false);
   const inboxUnsupportedByScopeRef = useRef<Record<string, boolean>>({});
+  const prevSyncScopePrefixRef = useRef(syncScopePrefix);
+  if (prevSyncScopePrefixRef.current !== syncScopePrefix) {
+    prevSyncScopePrefixRef.current = syncScopePrefix;
+    const validKeyPrefix = `${syncScopePrefix}|`;
+    for (const store of [
+      inboxCursorByScopeRef.current,
+      inboxInFlightByScopeRef.current,
+      checkedAuthorizedByScopeRef.current,
+      aclTokenByScopeRef.current,
+      provenAuthorizedByScopeRef.current,
+      inboxBootstrappedByScopeRef.current,
+      inboxUnsupportedByScopeRef.current,
+    ] as Array<Record<string, unknown>>) {
+      for (const key of Object.keys(store)) {
+        if (!key.startsWith(validKeyPrefix)) {
+          delete store[key];
+        }
+      }
+    }
+    forceFullAclOnNextSyncRef.current = false;
+    streamAnchorCursorRef.current = '';
+  }
+  useEffect(() => {
+    setStreamAnchorCursor(streamAnchorCursorRef.current);
+    setStreamBaselineReady(false);
+  }, [syncScopePrefix]);
   const permissionCursorRef = useRef('');
   const sessionAfterSeqRef = useRef<Record<string, number>>({});
   const sessionAfterCursorRef = useRef<Record<string, string>>({});
@@ -4944,7 +4993,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
   }
 
-  async function loadNotificationLedger() {
+  async function loadNotificationLedger(options: { throwOnError?: boolean } = {}) {
     try {
       const payload = await apiGet<{ items?: NotificationRecord[] }>('/api/notifications');
       if (!Array.isArray(payload.items)) {
@@ -4955,39 +5004,52 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setServerNotifications((current) => (sameNotificationRecords(current, incoming) ? current : incoming));
       return incoming;
     } catch (error) {
-      if ((error as { status?: number }).status === 404) {
+      const status = (error as { status?: number })?.status;
+      const code = error instanceof AgentHubApiError ? error.code : (error as { code?: string })?.code;
+      if (status === 404 && code !== 'RESOURCE_ACCESS_DENIED') {
         setServerNotifications(null);
         return null;
+      }
+      if (options.throwOnError) {
+        throw error;
       }
       setServerNotifications((current) => current ?? []);
       return [];
     }
   }
 
-  async function loadTimelineForSession(sessionId: string, options: { force?: boolean } = {}) {
-    if (!options.force && timelineBySessionRef.current[sessionId]) return;
-    if (!options.force && timelineLoadingRef.current.has(sessionId)) return;
+  async function loadTimelineForSession(sessionId: string, options: { force?: boolean; replace?: boolean } = {}) {
+    if (!options.force && !options.replace && timelineBySessionRef.current[sessionId]) return;
+    if (!options.force && !options.replace && timelineLoadingRef.current.has(sessionId)) return;
     const keepPinnedToBottom =
       selectedIdRef.current === sessionId && (transcriptPinnedToBottomRef.current || transcriptNearBottom());
     timelineLoadingRef.current.add(sessionId);
     try {
       const payload = await apiGet<TimelinePayload>(`/api/sessions/${encodeURIComponent(sessionId)}/timeline`);
-      const merged = mergeServerTimeline(sessionId, timelineBySessionRef.current[sessionId] ?? [], payload.items);
+      const existingBase = options.replace ? [] : (timelineBySessionRef.current[sessionId] ?? []);
+      const merged = mergeServerTimeline(sessionId, existingBase, payload.items);
       if (keepPinnedToBottom) {
         shouldScrollTranscriptToBottomRef.current = true;
       }
       setTimelineBySession((current) => ({
         ...current,
-        [sessionId]: mergeServerTimeline(sessionId, current[sessionId] ?? [], payload.items),
+        [sessionId]: mergeServerTimeline(sessionId, options.replace ? [] : (current[sessionId] ?? []), payload.items),
       }));
       timelineBySessionRef.current = {
         ...timelineBySessionRef.current,
         [sessionId]: merged,
       };
-      setTimelineHasOlder((current) => (sessionId in current ? current : { ...current, [sessionId]: Boolean(payload.has_more) }));
+      setTimelineHasOlder((current) =>
+        options.replace || !(sessionId in current)
+          ? { ...current, [sessionId]: Boolean(payload.has_more) }
+          : current,
+      );
       sessionAfterSeqRef.current[sessionId] = payload.next_after_seq ?? Math.max(0, ...merged.map((item) => Number(item.seq) || 0));
       sessionAfterCursorRef.current[sessionId] =
-        payload.next_after_cursor || timelineCursorForItems(payload.items) || timelineCursorForItems(merged);
+        payload.next_after_cursor || timelineCursorForItems(payload.items) || (options.replace ? '' : timelineCursorForItems(merged));
+      if (options.replace) {
+        delete selectedTimelineDigestRef.current[sessionId];
+      }
       if (keepPinnedToBottom) {
         window.setTimeout(() => scrollTranscriptToBottom('auto'), 0);
       }
@@ -5141,6 +5203,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     initialCursor: string,
     requestScopePrefix: string,
     scopeKey: string,
+    options: LoadInboxDeltaOptions = {},
   ): Promise<{
     cursor: string;
     items: AgentSession[];
@@ -5148,6 +5211,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     authorizedSessionIds: string[] | null | undefined;
     consistentAuthorizedIds: Set<string> | null;
     fullScanConsistentAuthorizedIds: Set<string> | null;
+    page1StreamCursor: string | null;
+    candidateAclToken: string;
+    omittedPage1RequiresContinuationAuth: boolean;
+    terminatedByCycle: boolean;
     lastPayload: InboxSyncPayload;
   }> {
     let cursor = initialCursor;
@@ -5155,28 +5222,118 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (initialCursor) {
       seenCursors.add(initialCursor);
     }
+    const isColdOrResync =
+      initialCursor === '' ||
+      !inboxBootstrappedByScopeRef.current[scopeKey] ||
+      Boolean(options.forceFullAclSync) ||
+      Boolean(options.fullScan) ||
+      forceFullAclOnNextSyncRef.current;
+    const existingProvenSet = provenAuthorizedByScopeRef.current[scopeKey];
+    const callerProvenAclToken =
+      !isColdOrResync && aclTokenByScopeRef.current[scopeKey] && existingProvenSet
+        ? aclTokenByScopeRef.current[scopeKey]!
+        : '';
+    const callerProvenAuthorized = existingProvenSet ? new Set(existingProvenSet) : null;
+    const preferInPlaceAuthReconcile =
+      Boolean(options.inPlaceReconcile) || typeof globalThis.EventSource === 'function';
+
     let aggregatedItems: AgentSession[] = [];
     const aggregatedRemoved = new Set<string>();
     let latestAuthorizedIds: string[] | null | undefined = undefined;
     let consistentAuthSet: Set<string> | null | undefined = undefined;
     let terminatedByCycle = false;
+    let page1StreamCursor: string | null = null;
+    let candidateAclToken = '';
+    let omittedPage1RequiresContinuationAuth = false;
     let lastPayload: InboxSyncPayload | null = null;
+
+    const purgeRevokedFromLocalCache = (authorized: ReadonlySet<string>) => {
+      if (syncScopePrefixRef.current !== requestScopePrefix) return;
+      if (sessionsRef.current.some((session) => !authorized.has(session.session_id))) {
+        const filteredSessionsList = sessionsRef.current.filter((session) => authorized.has(session.session_id));
+        sessionsRef.current = filteredSessionsList;
+        setSessions(filteredSessionsList);
+      }
+      const cachedTimelineKeys = Object.keys(timelineBySessionRef.current);
+      if (cachedTimelineKeys.some((id) => !authorized.has(id))) {
+        setTimelineBySession((current) => {
+          const next: Record<string, AgentTimelineItem[]> = {};
+          for (const [id, items] of Object.entries(current)) {
+            if (authorized.has(id)) {
+              next[id] = items;
+            }
+          }
+          timelineBySessionRef.current = next;
+          return next;
+        });
+      }
+      if (selectedIdRef.current && !authorized.has(selectedIdRef.current)) {
+        const nextSelected =
+          sessionsRef.current.find((session) => (session.session_role ?? 'primary') !== 'subagent')?.session_id ??
+          sessionsRef.current[0]?.session_id ??
+          null;
+        selectedIdRef.current = nextSelected;
+        setSelectedId(nextSelected);
+      }
+    };
 
     for (let page = 0; ; page += 1) {
       const prevCursor = cursor;
-      const params = new URLSearchParams();
-      if (archiveView === 'archived') params.set('archived', 'true');
-      if (prevCursor) params.set('cursor', prevCursor);
-      const path = params.toString() ? `/api/sync/inbox?${params.toString()}` : '/api/sync/inbox';
+      // Rule 1 & Rule 2: Cold fetch, recovery resync, and ANY continuation page (page > 0) MUST send known_acl_token = "".
+      const pageKnownAclToken = page === 0 ? callerProvenAclToken : '';
+      const path = buildInboxSyncUrl({
+        archived: archiveView === 'archived',
+        cursor: prevCursor || undefined,
+        known_acl_token: pageKnownAclToken || undefined,
+      });
       const pagePayload = await apiGet<InboxSyncPayload>(path);
       if (syncScopePrefixRef.current !== requestScopePrefix) {
         throw new DOMException('Sync scope changed', 'AbortError');
       }
       lastPayload = pagePayload;
 
+      // Pin Page 1's pre-query stream_cursor as the round's sync anchor so mid-pagination mutations are never skipped.
+      if (page === 0 && typeof pagePayload.stream_cursor === 'string') {
+        page1StreamCursor = pagePayload.stream_cursor;
+      }
+
+      const rawPageItems = Array.isArray(pagePayload.items)
+        ? pagePayload.items
+        : Array.isArray(pagePayload.sessions)
+          ? pagePayload.sessions
+          : [];
+
       let pageAuthSet: Set<string> | null = null;
-      if (Array.isArray(pagePayload.authorized_session_ids)) {
+      if (pagePayload.authorized_session_ids_omitted === true) {
+        // Rule 2 & Rule 3: authorized_session_ids_omitted === true preserves proven set; never treat omitted as [] revocation!
+        if (callerProvenAuthorized !== null) {
+          latestAuthorizedIds = Array.from(callerProvenAuthorized);
+          pageAuthSet = new Set(callerProvenAuthorized);
+          candidateAclToken =
+            typeof pagePayload.acl_token === 'string' && pagePayload.acl_token.length > 0
+              ? pagePayload.acl_token
+              : callerProvenAclToken;
+          if (page === 0 && pagePayload.has_more === true) {
+            omittedPage1RequiresContinuationAuth = true;
+          }
+          if (consistentAuthSet === undefined) {
+            consistentAuthSet = new Set(callerProvenAuthorized);
+          } else if (consistentAuthSet !== null) {
+            for (const id of Array.from(consistentAuthSet)) {
+              if (!pageAuthSet.has(id)) {
+                consistentAuthSet.delete(id);
+              }
+            }
+          }
+        } else {
+          consistentAuthSet = null;
+          candidateAclToken = '';
+          omittedPage1RequiresContinuationAuth = true;
+        }
+      } else if (Array.isArray(pagePayload.authorized_session_ids)) {
+        omittedPage1RequiresContinuationAuth = false;
         latestAuthorizedIds = pagePayload.authorized_session_ids;
+        candidateAclToken = typeof pagePayload.acl_token === 'string' ? pagePayload.acl_token : '';
         const authorized = new Set(pagePayload.authorized_session_ids);
         pageAuthSet = authorized;
         if (syncScopePrefixRef.current === requestScopePrefix) {
@@ -5201,8 +5358,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           ...Object.keys(timelineBySessionRef.current),
         ];
         if (cachedIds.some((id) => !authorized.has(id))) {
-          invalidateAccessContext();
-          throw new DOMException('Access context changed', 'AbortError');
+          for (const id of cachedIds) {
+            if (!authorized.has(id)) {
+              aggregatedRemoved.add(id);
+            }
+          }
+          purgeRevokedFromLocalCache(authorized);
+          if (!preferInPlaceAuthReconcile) {
+            delete aclTokenByScopeRef.current[scopeKey];
+            delete provenAuthorizedByScopeRef.current[scopeKey];
+            invalidateAccessContext();
+            throw new DOMException('Access context changed', 'AbortError');
+          }
         }
         if (consistentAuthSet === undefined) {
           consistentAuthSet = new Set(pagePayload.authorized_session_ids);
@@ -5215,6 +5382,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         }
       } else {
         consistentAuthSet = null;
+        candidateAclToken = '';
         if (pagePayload.authorized_session_ids === null) {
           latestAuthorizedIds = null;
         }
@@ -5223,8 +5391,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       if (Array.isArray(pagePayload.removed_session_ids) && pagePayload.removed_session_ids.length > 0) {
         pagePayload.removed_session_ids.forEach((id) => aggregatedRemoved.add(id));
       }
-      if (Array.isArray(pagePayload.items) && pagePayload.items.length > 0) {
-        for (const item of pagePayload.items) {
+      if (rawPageItems.length > 0) {
+        for (const item of rawPageItems) {
           if (pageAuthSet && !pageAuthSet.has(item.session_id)) {
             aggregatedRemoved.add(item.session_id);
             continue;
@@ -5234,7 +5402,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         }
       }
 
-      const nextCursor = typeof pagePayload.cursor === 'string' ? pagePayload.cursor : prevCursor;
+      const nextCursor =
+        typeof pagePayload.cursor === 'string' && pagePayload.cursor.length > 0
+          ? pagePayload.cursor
+          : typeof pagePayload.next_updated_after === 'string' && pagePayload.next_updated_after.length > 0
+            ? `${pagePayload.next_updated_after}|${pagePayload.next_session_after ?? ''}`
+            : typeof pagePayload.cursor === 'string'
+              ? pagePayload.cursor
+              : prevCursor;
       cursor = nextCursor;
 
       if (typeof pagePayload.has_more === 'boolean') {
@@ -5249,7 +5424,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         const untimestampedFixtureEmptyDelta =
           page === 0 &&
           prevCursor.startsWith('|') &&
-          (pagePayload.items?.length ?? 0) === 0 &&
+          rawPageItems.length === 0 &&
           (pagePayload.removed_session_ids?.length ?? 0) === 0;
         if (untimestampedFixtureEmptyDelta || !nextCursor || nextCursor === prevCursor) {
           break;
@@ -5293,6 +5468,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       authorizedSessionIds: latestAuthorizedIds,
       consistentAuthorizedIds,
       fullScanConsistentAuthorizedIds,
+      page1StreamCursor,
+      candidateAclToken,
+      omittedPage1RequiresContinuationAuth,
+      terminatedByCycle,
       lastPayload: fallbackPayload,
     };
   }
@@ -5315,6 +5494,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     const computedCursor = inboxCursorForSessions(fullItems);
     inboxCursorByScopeRef.current[scopeKey] = computedCursor;
     checkedAuthorizedByScopeRef.current[scopeKey] = new Set(presentIds);
+    inboxBootstrappedByScopeRef.current[scopeKey] = true;
 
     if (syncScopePrefixRef.current === requestScopePrefix && sessionArchiveViewRef.current === archiveView) {
       if (removedIds.length > 0) {
@@ -5359,19 +5539,43 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     };
   }
 
-  async function loadInboxDelta(archiveView: SessionArchiveView = sessionArchiveView) {
+  async function loadInboxDelta(
+    archiveView: SessionArchiveView = sessionArchiveView,
+    options: LoadInboxDeltaOptions = {},
+  ) {
     const requestScopePrefix = syncScopePrefixRef.current;
     const scopeKey = getInboxScopeKey(archiveView, requestScopePrefix);
     const existingInFlight = inboxInFlightByScopeRef.current[scopeKey];
-    if (existingInFlight) return existingInFlight;
+    if (existingInFlight) {
+      if (!options.forceFullAclSync && !options.fullScan && !options.inPlaceReconcile) {
+        return existingInFlight;
+      }
+      await existingInFlight.catch(() => undefined);
+    }
+
+    const preferInPlaceAuthReconcile =
+      Boolean(options.inPlaceReconcile) || typeof globalThis.EventSource === 'function';
 
     const task = (async (): Promise<InboxSyncPayload> => {
       if (inboxUnsupportedByScopeRef.current[scopeKey]) {
-        return fallbackListSessionsForInbox(archiveView, scopeKey, requestScopePrefix);
+        const fallback = await fallbackListSessionsForInbox(archiveView, scopeKey, requestScopePrefix);
+        if (!options.deferStreamCursorPromotion && syncScopePrefixRef.current === requestScopePrefix) {
+          setStreamBaselineReady(true);
+        }
+        return fallback;
       }
       try {
-        const startCursor = inboxCursorByScopeRef.current[scopeKey] ?? '';
-        const drained = await drainInboxSyncPages(archiveView, startCursor, requestScopePrefix, scopeKey);
+        const startCursor = options.fullScan ? '' : (inboxCursorByScopeRef.current[scopeKey] ?? '');
+        const drained = await drainInboxSyncPages(
+          archiveView,
+          startCursor,
+          requestScopePrefix,
+          scopeKey,
+          options,
+        );
+        let roundPage1StreamCursor = drained.page1StreamCursor;
+        let latestCandidateAclToken = drained.candidateAclToken;
+        let roundTerminatedByCycle = drained.terminatedByCycle;
         let finalCursor = drained.cursor;
         let accumulatedItems: AgentSession[] = [];
         const finalRemovedSet = new Set<string>();
@@ -5384,6 +5588,13 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           step: Awaited<ReturnType<typeof drainInboxSyncPages>>,
         ) => {
           lastPayload = step.lastPayload;
+          latestCandidateAclToken = step.candidateAclToken;
+          if (step.terminatedByCycle) {
+            roundTerminatedByCycle = true;
+          }
+          if (roundPage1StreamCursor === null && step.page1StreamCursor !== null) {
+            roundPage1StreamCursor = step.page1StreamCursor;
+          }
           const stepReturnedIds = new Set(step.items.map((item) => item.session_id));
           for (const removedId of step.removedSessionIds) {
             finalRemovedSet.add(removedId);
@@ -5415,8 +5626,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               ...Object.keys(timelineBySessionRef.current),
             ];
             if (cachedIds.some((id) => !authSet.has(id))) {
-              invalidateAccessContext();
-              throw new DOMException('Access context changed', 'AbortError');
+              for (const id of cachedIds) {
+                if (!authSet.has(id)) {
+                  finalRemovedSet.add(id);
+                }
+              }
+              if (!preferInPlaceAuthReconcile) {
+                delete aclTokenByScopeRef.current[scopeKey];
+                delete provenAuthorizedByScopeRef.current[scopeKey];
+                invalidateAccessContext();
+                throw new DOMException('Access context changed', 'AbortError');
+              }
             }
             for (const item of accumulatedItems) {
               if (!authSet.has(item.session_id)) {
@@ -5468,19 +5688,54 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
         applyDrainStep(startCursor, drained);
 
+        let needsAuthoritativeCatchUp = drained.omittedPage1RequiresContinuationAuth;
+
         // Whenever ANY authorized ID is not yet proven accounted-for in this archive view
         // (including mid-drain grants arriving on Page 2..N of a cursor="" scan or re-grants),
-        // run bounded catch-up scans from cursor=""!
+        // or if Page 1 omitted authorized_session_ids on a multi-page response without authoritative continuation,
+        // run bounded catch-up scans from cursor="" with known_acl_token = ""!
         const maxCatchUpPasses = 2;
         for (let pass = 0; pass < maxCatchUpPasses; pass += 1) {
-          if (!Array.isArray(effectiveAuthorizedIds)) break;
-          const unaccountedGrants = effectiveAuthorizedIds.filter((id) => !accountedSet.has(id));
-          if (unaccountedGrants.length === 0) break;
-          const catchUp = await drainInboxSyncPages(archiveView, '', requestScopePrefix, scopeKey);
+          const unaccountedGrants = Array.isArray(effectiveAuthorizedIds)
+            ? effectiveAuthorizedIds.filter((id) => !accountedSet.has(id))
+            : [];
+          if (!needsAuthoritativeCatchUp && unaccountedGrants.length === 0) break;
+          needsAuthoritativeCatchUp = false;
+          const catchUp = await drainInboxSyncPages(archiveView, '', requestScopePrefix, scopeKey, {
+            ...options,
+            forceFullAclSync: true,
+          });
           applyDrainStep('', catchUp);
         }
 
+        if (startCursor === '' && !roundTerminatedByCycle) {
+          const fullScanIds = new Set(accumulatedItems.map((item) => item.session_id));
+          for (const existing of sessionsRef.current) {
+            if (!fullScanIds.has(existing.session_id)) {
+              finalRemovedSet.add(existing.session_id);
+            }
+          }
+        }
+
+        // Atomically promote (aclToken, fullAuthorizedSessionIdSet, page1StreamCursor) ONLY after final page & catch-up succeed!
         checkedAuthorizedByScopeRef.current[scopeKey] = accountedSet;
+        inboxBootstrappedByScopeRef.current[scopeKey] = true;
+        forceFullAclOnNextSyncRef.current = false;
+        if (!roundTerminatedByCycle && Array.isArray(effectiveAuthorizedIds)) {
+          provenAuthorizedByScopeRef.current[scopeKey] = new Set(effectiveAuthorizedIds);
+          aclTokenByScopeRef.current[scopeKey] = latestCandidateAclToken;
+        } else {
+          delete provenAuthorizedByScopeRef.current[scopeKey];
+          delete aclTokenByScopeRef.current[scopeKey];
+        }
+        if (!options.deferStreamCursorPromotion && syncScopePrefixRef.current === requestScopePrefix) {
+          if (!roundTerminatedByCycle && roundPage1StreamCursor !== null) {
+            streamAnchorCursorRef.current = roundPage1StreamCursor;
+            setStreamAnchorCursor(roundPage1StreamCursor);
+          }
+          setStreamBaselineReady(true);
+        }
+
         const finalRemovedIds = Array.from(finalRemovedSet);
         inboxCursorByScopeRef.current[scopeKey] = finalCursor;
         const mergedPayload: InboxSyncPayload = {
@@ -5489,18 +5744,46 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           has_more: false,
           items: accumulatedItems,
           removed_session_ids: finalRemovedIds,
+          ...(roundPage1StreamCursor !== null ? { stream_cursor: roundPage1StreamCursor } : {}),
         };
 
         if (syncScopePrefixRef.current !== requestScopePrefix || sessionArchiveViewRef.current !== archiveView) {
           return mergedPayload;
         }
-        if (accumulatedItems.length === 0 && finalRemovedIds.length === 0) {
+        const effectiveAuthFilter = Array.isArray(effectiveAuthorizedIds) ? new Set(effectiveAuthorizedIds) : null;
+        const hasLocalRevocation =
+          effectiveAuthFilter !== null &&
+          sessionsRef.current.some((session) => !effectiveAuthFilter.has(session.session_id));
+        if (accumulatedItems.length === 0 && finalRemovedIds.length === 0 && !hasLocalRevocation) {
           return mergedPayload;
         }
-        const effectiveAuthFilter = Array.isArray(effectiveAuthorizedIds) ? new Set(effectiveAuthorizedIds) : null;
         const merged = mergeSessionList(sessionsRef.current, accumulatedItems, finalRemovedIds).filter(
           (session) => !effectiveAuthFilter || effectiveAuthFilter.has(session.session_id),
         );
+        if (finalRemovedIds.length > 0 || hasLocalRevocation) {
+          const survivingLookup = new Set(merged.map((session) => session.session_id));
+          setTimelineBySession((current) => {
+            const next: Record<string, AgentTimelineItem[]> = {};
+            let changed = false;
+            for (const [id, items] of Object.entries(current)) {
+              if (survivingLookup.has(id) && (!effectiveAuthFilter || effectiveAuthFilter.has(id))) {
+                next[id] = items;
+              } else {
+                changed = true;
+              }
+            }
+            if (changed) timelineBySessionRef.current = next;
+            return changed ? next : current;
+          });
+          if (selectedIdRef.current && !survivingLookup.has(selectedIdRef.current)) {
+            const fallbackSelected =
+              merged.find((session) => (session.session_role ?? 'primary') !== 'subagent')?.session_id ??
+              merged[0]?.session_id ??
+              null;
+            selectedIdRef.current = fallbackSelected;
+            setSelectedId(fallbackSelected);
+          }
+        }
         if (archiveView === 'active' && serverNotifications === null) {
           alertNewNeedsReplySessions(merged, permissions);
         }
@@ -5523,8 +5806,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             : (error as { code?: string | null } | null | undefined)?.code;
         if ((status === 404 || status === 405 || status === 501) && code !== 'RESOURCE_ACCESS_DENIED') {
           inboxUnsupportedByScopeRef.current[scopeKey] = true;
-          return fallbackListSessionsForInbox(archiveView, scopeKey, requestScopePrefix);
+          const fallback = await fallbackListSessionsForInbox(archiveView, scopeKey, requestScopePrefix);
+          if (!options.deferStreamCursorPromotion && syncScopePrefixRef.current === requestScopePrefix) {
+            setStreamBaselineReady(true);
+          }
+          return fallback;
         }
+        // Any mid-drain failure forces full ACL verification on the next retry.
+        delete aclTokenByScopeRef.current[scopeKey];
         throw error;
       }
     })();
@@ -6198,104 +6487,314 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     void loadEvents().catch(() => undefined);
   }, [loadState]);
 
+  const incrementalSyncPromiseRef = useRef<Promise<void> | null>(null);
+
+  const runSingleIncrementalSyncPass = async () => {
+    const selectedSessionId = selectedIdRef.current;
+    const currentArchiveView = sessionArchiveViewRef.current;
+    const sessionsBeforeSync = sessionsRef.current;
+    const selectedBeforeSync =
+      selectedSessionId
+        ? sessionsBeforeSync.find((session) => session.session_id === selectedSessionId) ?? null
+        : null;
+    const timelineBeforeDelta = selectedSessionId ? (timelineBySessionRef.current[selectedSessionId] ?? []) : [];
+    const [inboxDelta, , , sessionDelta] = await Promise.all([
+      loadInboxDelta(currentArchiveView),
+      loadPermissionDelta(),
+      loadNotificationLedger(),
+      selectedSessionId ? loadSessionDelta(selectedSessionId) : Promise.resolve(null),
+    ]);
+    let sessionChanged = false;
+    if (selectedSessionId && sessionDelta) {
+      sessionChanged = sessionDelta.items.length > 0;
+      const selectedInboxSession =
+        inboxDelta?.items.find((session) => session.session_id === selectedSessionId) ?? null;
+      const selectedSyncedSession = selectedInboxSession ?? sessionDelta.session;
+      const summaryChanged =
+        Boolean(selectedSyncedSession && selectedBeforeSync) &&
+        (
+          selectedSyncedSession.last_activity_at !== selectedBeforeSync?.last_activity_at ||
+          selectedSyncedSession.last_message !== selectedBeforeSync?.last_message ||
+          selectedSyncedSession.activity_summary !== selectedBeforeSync?.activity_summary ||
+          selectedSyncedSession.status !== selectedBeforeSync?.status
+        );
+      const mergedDeltaTimeline = mergeTimelineItems(timelineBeforeDelta, sessionDelta.items);
+      const timelineStillMissingSummary =
+        summaryChanged && !timelineReflectsSessionLastMessage(selectedSyncedSession, mergedDeltaTimeline);
+      const timelineStillBehindSession =
+        Boolean(selectedSyncedSession) &&
+        sessionSummaryOutrunsTimeline(selectedSyncedSession, mergedDeltaTimeline) &&
+        !timelineReflectsSessionLastMessage(selectedSyncedSession, mergedDeltaTimeline);
+      if (
+        (summaryChanged && (sessionDelta.items.length === 0 || timelineStillMissingSummary)) ||
+        timelineStillBehindSession
+      ) {
+        sessionChanged = true;
+        await loadTimelineForSession(selectedSessionId, { force: true });
+      }
+      const deltaHasConversationItem = sessionDelta.items.some((item) =>
+        ['user_message', 'assistant_message', 'reasoning'].includes(item.item_type),
+      );
+      const allowFullReload = sessionDelta.items.length === 0 || !deltaHasConversationItem;
+      if (sessionDelta.timeline_digest) {
+        const nextDigest = sessionDelta.timeline_digest;
+        const previousDigest = selectedTimelineDigestRef.current[selectedSessionId];
+        const hasLoadedTimeline = Boolean(timelineBySessionRef.current[selectedSessionId]);
+        if (
+          allowFullReload &&
+          ((previousDigest && previousDigest !== nextDigest) || (!previousDigest && hasLoadedTimeline))
+        ) {
+          sessionChanged = true;
+          await loadTimelineForSession(selectedSessionId, { force: true });
+        }
+        selectedTimelineDigestRef.current[selectedSessionId] = nextDigest;
+      } else {
+        await refreshSelectedTimelineIfDigestChanged(selectedSessionId, {
+          allowFullReload,
+        });
+      }
+    }
+    const now = Date.now();
+    const dataChanged =
+      sessionChanged
+      || sessionsRef.current !== sessionsBeforeSync
+      || (inboxDelta?.items.length ?? 0) > 0
+      || (inboxDelta?.removed_session_ids.length ?? 0) > 0;
+    if (
+      dataChanged
+      || statusDetailsOpenRef.current
+      || mobilePaneRef.current === 'me'
+      || now - lastSyncedAtStateUpdatedRef.current >= 55_000
+    ) {
+      lastSyncedAtStateUpdatedRef.current = now;
+      setLastSyncedAt(new Date(now).toISOString());
+    }
+  };
+  const runSingleIncrementalSyncPassRef = useRef(runSingleIncrementalSyncPass);
+  runSingleIncrementalSyncPassRef.current = runSingleIncrementalSyncPass;
+
+  const handleStreamIncrementalChange = useCallback(async () => {
+    if (incrementalSyncPromiseRef.current) {
+      await incrementalSyncPromiseRef.current.catch(() => undefined);
+    }
+    const pass = runSingleIncrementalSyncPassRef.current();
+    incrementalSyncPromiseRef.current = pass;
+    try {
+      await pass;
+    } finally {
+      if (incrementalSyncPromiseRef.current === pass) {
+        incrementalSyncPromiseRef.current = null;
+      }
+    }
+  }, []);
+
+  const performFullStreamResync = async (): Promise<{ streamCursor?: string | null }> => {
+    const currentArchiveView = sessionArchiveViewRef.current;
+    const requestScopePrefix = syncScopePrefixRef.current;
+    const scopeKey = getInboxScopeKey(currentArchiveView, requestScopePrefix);
+    try {
+      // 1) Authoritative inbox sync with known_acl_token = "" and cursor = ""
+      const inboxPayload = await loadInboxDelta(currentArchiveView, {
+        forceFullAclSync: true,
+        fullScan: true,
+        inPlaceReconcile: true,
+        deferStreamCursorPromotion: true,
+      });
+      // 2) Full permissions list refresh
+      const permissionPayload = await apiGet<{ items: AgentPermission[] }>('/api/permissions');
+      if (syncScopePrefixRef.current !== requestScopePrefix) {
+        throw new DOMException('Sync scope changed', 'AbortError');
+      }
+      setPermissions(permissionPayload.items);
+      permissionCursorRef.current = permissionCursorForItems(permissionPayload.items);
+
+      // 3) Full notifications list refresh (rethrow on error so mid-recovery failure keeps recoveryPending = true!)
+      const notificationPayload = await loadNotificationLedger({ throwOnError: true });
+      if (syncScopePrefixRef.current !== requestScopePrefix) {
+        throw new DOMException('Sync scope changed', 'AbortError');
+      }
+      if (notificationPayload === null) {
+        alertNewPendingPermissions(permissionPayload.items);
+      }
+
+      // 4) If selectedSessionId is active, full timeline replacement (purging deleted timeline rows!)
+      const activeSelectedId = selectedIdRef.current;
+      setTimelineBySession((current) => {
+        if (!activeSelectedId) {
+          timelineBySessionRef.current = {};
+          return {};
+        }
+        const existingSelected = current[activeSelectedId];
+        const next: Record<string, AgentTimelineItem[]> = existingSelected ? { [activeSelectedId]: existingSelected } : {};
+        timelineBySessionRef.current = next;
+        return next;
+      });
+      if (activeSelectedId) {
+        await loadTimelineForSession(activeSelectedId, { force: true, replace: true });
+      }
+
+      const promotedStreamCursor =
+        typeof inboxPayload.stream_cursor === 'string'
+          ? inboxPayload.stream_cursor
+          : streamAnchorCursorRef.current;
+      streamAnchorCursorRef.current = promotedStreamCursor;
+      setStreamAnchorCursor(promotedStreamCursor);
+      setStreamBaselineReady(true);
+      const now = Date.now();
+      lastSyncedAtStateUpdatedRef.current = now;
+      setLastSyncedAt(new Date(now).toISOString());
+      return { streamCursor: promotedStreamCursor };
+    } catch (error) {
+      delete aclTokenByScopeRef.current[scopeKey];
+      forceFullAclOnNextSyncRef.current = true;
+      throw error;
+    }
+  };
+  const performFullStreamResyncRef = useRef(performFullStreamResync);
+  performFullStreamResyncRef.current = performFullStreamResync;
+
+  const handleStreamFullResync = useCallback(() => performFullStreamResyncRef.current(), []);
+
+  const handleStreamDisconnect = useCallback(() => {
+    forceFullAclOnNextSyncRef.current = true;
+    aclTokenByScopeRef.current = {};
+  }, []);
+
+  const handleStreamAuthRevoked = useCallback(() => {
+    if (user?.id) clearPrivacyRecoveryForUser(user.id);
+    if (user?.id) clearAssistantRecovery(user.id);
+    stopNativeNotificationService();
+    fenceRevokedAccessContext();
+    clearActiveSpace();
+    setAuthenticatedSpace(null, false);
+    setAuthenticatedUser(null, true);
+    setAssistantOpen(false);
+    setAssistantVisited(false);
+    setAssistantReading(null);
+    setActiveSpace(null);
+    setAvailableSpaces(undefined);
+    setUser(null);
+    setCsrfToken('');
+    sessionsRef.current = [];
+    setSessions([]);
+    setWorkers([]);
+    setJobs([]);
+    setEvents([]);
+    setSchedules([]);
+    setProviders([]);
+    setPermissions([]);
+    setServerNotifications(null);
+    setSecrets([]);
+    setTasks([]);
+    setTaskDetail(null);
+    selectedTaskIdRef.current = null;
+    setSelectedTaskId(null);
+    replyComposerRef.current?.clearAllDrafts();
+    islandComposerRef.current?.clearAllDrafts();
+    setComposerAttachments([]);
+    inboxCursorByScopeRef.current = {};
+    inboxInFlightByScopeRef.current = {};
+    checkedAuthorizedByScopeRef.current = {};
+    aclTokenByScopeRef.current = {};
+    provenAuthorizedByScopeRef.current = {};
+    inboxBootstrappedByScopeRef.current = {};
+    inboxUnsupportedByScopeRef.current = {};
+    forceFullAclOnNextSyncRef.current = false;
+    streamAnchorCursorRef.current = '';
+    setStreamAnchorCursor('');
+    setStreamBaselineReady(false);
+    permissionCursorRef.current = '';
+    sessionAfterSeqRef.current = {};
+    sessionAfterCursorRef.current = {};
+    sessionDeltaSyncedAtRef.current = {};
+    selectedTimelineDigestRef.current = {};
+    timelineBySessionRef.current = {};
+    setTimelineBySession({});
+    pendingOptimisticTimelineRef.current = {};
+    selectedIdRef.current = null;
+    setSelectedId(null);
+    setAuthError(
+      pickLocale(
+        locale,
+        '当前访问权限已失效，请重新登录或切换工作空间。',
+        'Your access to this workspace has ended. Please sign in again or switch spaces.',
+      ),
+    );
+    setLoadState('login');
+  }, [locale, user?.id]);
+
+  const spaceStream = useSpaceEventStream({
+    enabled:
+      loadState === 'ready' &&
+      Boolean(user?.id) &&
+      Boolean(activeSpace?.space_id) &&
+      streamBaselineReady &&
+      typeof globalThis.EventSource === 'function',
+    spaceId: activeSpace?.space_id,
+    userId: user?.id,
+    authSessionEpoch,
+    initialCursor: streamAnchorCursor,
+    onCursorChange: (nextCursor) => {
+      streamAnchorCursorRef.current = nextCursor;
+      setStreamAnchorCursor(nextCursor);
+    },
+    onIncrementalChange: handleStreamIncrementalChange,
+    onFullResync: handleStreamFullResync,
+    onAuthRevoked: handleStreamAuthRevoked,
+    onStreamDisconnect: handleStreamDisconnect,
+  });
+
+  // Establish initial baseline inbox sync anchor when EventSource is available and space is ready.
   useEffect(() => {
-    if (loadState !== 'ready') return undefined;
+    if (
+      loadState !== 'ready' ||
+      !user?.id ||
+      !activeSpace?.space_id ||
+      streamBaselineReady ||
+      spaceStream.permanentlyRevoked ||
+      typeof globalThis.EventSource !== 'function'
+    ) {
+      return undefined;
+    }
+    let cancelled = false;
+    void loadInboxDelta(sessionArchiveViewRef.current, { forceFullAclSync: true }).catch(() => {
+      if (!cancelled) {
+        // Even if initial inbox sync fails transiently, keep 15s HTTP fallback polling active.
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSpace?.space_id, authSessionEpoch, loadState, spaceStream.permanentlyRevoked, streamBaselineReady, user?.id]);
+
+  useEffect(() => {
+    if (loadState !== 'ready' || spaceStream.permanentlyRevoked) return undefined;
     let stopped = false;
-    let inFlight = false;
 
     const syncNow = async () => {
-      if (stopped || inFlight) return;
-      inFlight = true;
+      if (stopped || spaceStream.permanentlyRevoked) return;
+      if (spaceStream.recoveryPending) {
+        await spaceStream.retryRecoveryIfPending();
+        return;
+      }
+      if (incrementalSyncPromiseRef.current) return;
+      const pass = runSingleIncrementalSyncPassRef.current();
+      incrementalSyncPromiseRef.current = pass;
       try {
-        const selectedSessionId = selectedIdRef.current;
-        const sessionsBeforeSync = sessionsRef.current;
-        const selectedBeforeSync =
-          selectedSessionId
-            ? sessionsBeforeSync.find((session) => session.session_id === selectedSessionId) ?? null
-            : null;
-        const timelineBeforeDelta = selectedSessionId ? (timelineBySessionRef.current[selectedSessionId] ?? []) : [];
-        const [inboxDelta, , , sessionDelta] = await Promise.all([
-          loadInboxDelta(sessionArchiveView),
-          loadPermissionDelta(),
-          loadNotificationLedger(),
-          selectedSessionId ? loadSessionDelta(selectedSessionId) : Promise.resolve(null),
-        ]);
-        let sessionChanged = false;
-        if (selectedSessionId && sessionDelta) {
-          sessionChanged = sessionDelta.items.length > 0;
-          const selectedInboxSession =
-            inboxDelta?.items.find((session) => session.session_id === selectedSessionId) ?? null;
-          const selectedSyncedSession = selectedInboxSession ?? sessionDelta.session;
-          const summaryChanged =
-            Boolean(selectedSyncedSession && selectedBeforeSync) &&
-            (
-              selectedSyncedSession.last_activity_at !== selectedBeforeSync?.last_activity_at ||
-              selectedSyncedSession.last_message !== selectedBeforeSync?.last_message ||
-              selectedSyncedSession.activity_summary !== selectedBeforeSync?.activity_summary ||
-              selectedSyncedSession.status !== selectedBeforeSync?.status
-            );
-          const mergedDeltaTimeline = mergeTimelineItems(timelineBeforeDelta, sessionDelta.items);
-          const timelineStillMissingSummary =
-            summaryChanged && !timelineReflectsSessionLastMessage(selectedSyncedSession, mergedDeltaTimeline);
-          const timelineStillBehindSession =
-            Boolean(selectedSyncedSession) &&
-            sessionSummaryOutrunsTimeline(selectedSyncedSession, mergedDeltaTimeline) &&
-            !timelineReflectsSessionLastMessage(selectedSyncedSession, mergedDeltaTimeline);
-          if (
-            (summaryChanged && (sessionDelta.items.length === 0 || timelineStillMissingSummary)) ||
-            timelineStillBehindSession
-          ) {
-            sessionChanged = true;
-            await loadTimelineForSession(selectedSessionId, { force: true });
-          }
-          const deltaHasConversationItem = sessionDelta.items.some((item) =>
-            ['user_message', 'assistant_message', 'reasoning'].includes(item.item_type),
-          );
-          const allowFullReload = sessionDelta.items.length === 0 || !deltaHasConversationItem;
-          if (sessionDelta.timeline_digest) {
-            const nextDigest = sessionDelta.timeline_digest;
-            const previousDigest = selectedTimelineDigestRef.current[selectedSessionId];
-            const hasLoadedTimeline = Boolean(timelineBySessionRef.current[selectedSessionId]);
-            if (
-              allowFullReload &&
-              ((previousDigest && previousDigest !== nextDigest) || (!previousDigest && hasLoadedTimeline))
-            ) {
-              sessionChanged = true;
-              await loadTimelineForSession(selectedSessionId, { force: true });
-            }
-            selectedTimelineDigestRef.current[selectedSessionId] = nextDigest;
-          } else {
-            await refreshSelectedTimelineIfDigestChanged(selectedSessionId, {
-              allowFullReload,
-            });
-          }
-        }
-        const now = Date.now();
-        const dataChanged =
-          sessionChanged
-          || sessionsRef.current !== sessionsBeforeSync
-          || (inboxDelta?.items.length ?? 0) > 0
-          || (inboxDelta?.removed_session_ids.length ?? 0) > 0;
-        if (
-          dataChanged
-          || statusDetailsOpenRef.current
-          || mobilePaneRef.current === 'me'
-          || now - lastSyncedAtStateUpdatedRef.current >= 55_000
-        ) {
-          lastSyncedAtStateUpdatedRef.current = now;
-          setLastSyncedAt(new Date(now).toISOString());
-        }
+        await pass;
       } catch (error) {
         if ((error as { name?: string })?.name === 'AbortError') return;
         if (!stopped) setNotice('同步失败，稍后重试');
       } finally {
-        inFlight = false;
+        if (incrementalSyncPromiseRef.current === pass) {
+          incrementalSyncPromiseRef.current = null;
+        }
       }
     };
 
     const intervalId = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') void syncNow();
-    }, 15000);
+    }, spaceStream.pollIntervalMs);
     const handleFocus = () => void syncNow();
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') void syncNow();
@@ -6308,7 +6807,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [loadState, selectedId, sessionArchiveView, user]);
+  }, [
+    loadState,
+    selectedId,
+    sessionArchiveView,
+    spaceStream.permanentlyRevoked,
+    spaceStream.pollIntervalMs,
+    spaceStream.recoveryPending,
+    spaceStream.retryRecoveryIfPending,
+    user,
+  ]);
 
 
 
@@ -6329,6 +6837,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       clearLocalSignOut();
       setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
       setAuthenticatedUser(payload.user.id ?? null);
+      setAuthSessionEpoch((epoch) => epoch + 1);
       const scopedUser = userForSpace(payload);
       setUser(scopedUser);
       setActiveSpace(payload.space ?? null);
@@ -6504,7 +7013,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       inboxCursorByScopeRef.current = {};
       inboxInFlightByScopeRef.current = {};
       checkedAuthorizedByScopeRef.current = {};
+      aclTokenByScopeRef.current = {};
+      provenAuthorizedByScopeRef.current = {};
+      inboxBootstrappedByScopeRef.current = {};
       inboxUnsupportedByScopeRef.current = {};
+      forceFullAclOnNextSyncRef.current = false;
+      streamAnchorCursorRef.current = '';
+      setStreamAnchorCursor('');
+      setStreamBaselineReady(false);
       sessionDeltaSyncedAtRef.current = {};
       setTimelineBySession({});
       pendingOptimisticTimelineRef.current = {};

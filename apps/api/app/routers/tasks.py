@@ -19,6 +19,7 @@ from sqlalchemy.exc import OperationalError
 from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_min_role
+from app.core.job_blobs import set_job_bodies
 from app.core.json import dumps_json, loads_json
 from app.models import (
     AgentArtifact,
@@ -408,6 +409,11 @@ def _dispatch_task(
         workspace_root=task.workspace_root,
         namespace=task.namespace or "default",
         priority=task.priority,
+        created_by=actor.actor_id,
+    )
+    set_job_bodies(
+        db,
+        job,
         payload_json=dumps_json(
             {
                 "task_id": task.task_id,
@@ -426,7 +432,6 @@ def _dispatch_task(
                 "timeout_seconds": get_settings().default_session_job_timeout_seconds,
             }
         ),
-        created_by=actor.actor_id,
     )
     db.add(job)
     db.flush()

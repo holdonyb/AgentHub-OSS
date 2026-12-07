@@ -12,6 +12,12 @@ from sqlalchemy.orm import Session
 from app.agent_pool_service import AgentPoolService
 from app.core.audit import write_event
 from app.core.config import get_settings
+from app.core.job_blobs import (
+    resolve_job_bodies_batch,
+    resolve_job_payload_json,
+    set_job_bodies,
+    update_job_bodies,
+)
 from app.core.json import loads_json
 from app.core.orchestration import (
     StepDependencyInput,
@@ -1511,7 +1517,7 @@ class WorkStepLeaseService:
             if not supports_strict_work(worker, preparation=True):
                 raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
             return None
-        payload = loads_json(job.payload_json, {})
+        payload = loads_json(resolve_job_payload_json(self.db, job), {})
         if not isinstance(payload, dict) or "work_execution" not in payload:
             return None
         envelope = payload.get("work_execution")
@@ -1695,7 +1701,7 @@ class WorkStepLeaseService:
 
     def job_lease_watchdog(self, *, space_id: str, worker_id: str, job: Job) -> dict | None:
         """Server-owned claim/heartbeat metadata, never accepted from Job payload."""
-        payload = loads_json(job.payload_json, {})
+        payload = loads_json(resolve_job_payload_json(self.db, job), {})
         envelope = payload.get("work_execution") if isinstance(payload, dict) else None
         if not isinstance(envelope, dict) or envelope.get("enforce_workspace_controls") is not True:
             return None
@@ -1793,9 +1799,11 @@ class WorkStepLeaseService:
             Job.job_id.in_(reported_ids), Job.status == "running",
             Job.claimed_at.is_not(None),
         ).all()
+        resolved_bodies = resolve_job_bodies_batch(self.db, jobs)
         renewed = 0
         for job in jobs:
-            payload = loads_json(job.payload_json, {})
+            raw_p = resolved_bodies.get(job.job_id, (job.payload_json, None, None))[0]
+            payload = loads_json(raw_p, {})
             if not isinstance(payload, dict) or "work_execution" not in payload:
                 continue
             try:
@@ -1869,7 +1877,7 @@ class WorkStepLeaseService:
     def fence_job_lease(
         self, *, space_id: str, job: Job, terminal_reason: str
     ) -> WorkStepLease | None:
-        payload = loads_json(job.payload_json, {})
+        payload = loads_json(resolve_job_payload_json(self.db, job), {})
         envelope = payload.get("work_execution") if isinstance(payload, dict) else None
         lease_id = envelope.get("lease_id") if isinstance(envelope, dict) else None
         if not isinstance(lease_id, str):
@@ -2076,7 +2084,7 @@ class WorkStepLeaseService:
         if job is None or job.status not in {"queued", "running"}:
             return
         job.status = "cancelled"
-        job.error_text = f"Superseded by Work Step reassignment: {reason}"[:500]
+        update_job_bodies(self.db, job, error_text=f"Superseded by Work Step reassignment: {reason}"[:500])
         job.completed_at = at
         job.updated_at = at
         execution = (
@@ -2147,7 +2155,7 @@ class WorkStepLeaseService:
             cancelled_job_ids = [job.job_id for job in jobs]
             for job in jobs:
                 job.status = "cancelled"
-                job.error_text = f"Work Run cancelled: {reason}"[:500]
+                update_job_bodies(self.db, job, error_text=f"Work Run cancelled: {reason}"[:500])
                 job.completed_at = at
                 job.updated_at = at
             if cancelled_job_ids:
@@ -3003,6 +3011,11 @@ class WorkStepLeaseService:
             namespace=task.namespace or "default",
             priority=task.priority,
             status="queued",
+            created_by=actor_id,
+        )
+        set_job_bodies(
+            self.db,
+            job,
             payload_json=json.dumps(
                 {
                     "task_id": task.task_id,
@@ -3019,7 +3032,6 @@ class WorkStepLeaseService:
                 sort_keys=True,
                 separators=(",", ":"),
             ),
-            created_by=actor_id,
         )
         self.db.add(job)
         self.db.flush()
@@ -3211,7 +3223,7 @@ class WorkStepLeaseService:
             )
             if job is not None and job.status in {"queued", "running"}:
                 job.status = "failed"
-                job.error_text = "Work Step lease expired before completion"
+                update_job_bodies(self.db, job, error_text="Work Step lease expired before completion")
                 job.completed_at = now
                 job.updated_at = now
                 timed_out_job_ids.add(job.job_id)

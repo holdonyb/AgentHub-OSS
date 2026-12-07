@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.job_blobs import set_job_bodies
 from app.core.json import dumps_json, loads_json
 from app.models import Job, ProviderSnapshot, Worker, utcnow
 from app.routers.internal import _assert_worker_binding
@@ -97,9 +98,9 @@ def _create_provider_job(action: str, worker_id: str, backend: str, db: DbSessio
         worker_id=worker_id,
         backend=backend_name,
         namespace="default",
-        payload_json=dumps_json({"backend": backend_name, "action": action}),
         created_by=actor.actor_id,
     )
+    set_job_bodies(db, job, payload_json=dumps_json({"backend": backend_name, "action": action}))
     db.add(job)
     db.flush()
     capture_job_authorization(db, job, actor)

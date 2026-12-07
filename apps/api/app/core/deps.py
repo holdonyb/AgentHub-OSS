@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
@@ -58,22 +58,28 @@ def _bearer_token(request: Request) -> str | None:
     return authorization.split(" ", 1)[1].strip()
 
 
-def authenticate_actor(request: Request, db: Session) -> Actor | None:
+def authenticate_actor(
+    request: Request,
+    db: Session,
+    *,
+    now: datetime | None = None,
+) -> Actor | None:
+    eff_now = now or utcnow()
     bearer = _bearer_token(request)
     if bearer:
         token_hash = hash_token(bearer)
-        now = utcnow()
-        access_token = (
-            db.query(AccessToken)
+        tok_row = (
+            db.query(AccessToken, User)
+            .join(User, User.id == AccessToken.user_id)
             .filter(
                 AccessToken.token_hash == token_hash,
                 AccessToken.revoked_at.is_(None),
-                or_(AccessToken.expires_at.is_(None), AccessToken.expires_at > now),
+                or_(AccessToken.expires_at.is_(None), AccessToken.expires_at > eff_now),
             )
             .one_or_none()
         )
-        if access_token:
-            user = db.get(User, access_token.user_id)
+        if tok_row is not None:
+            access_token, user = tok_row
             if user and user.is_active:
                 return Actor("user", user.id, "pat", user=user, access_token=access_token)
         worker = db.query(Worker).filter(Worker.token_hash == token_hash).one_or_none()
@@ -84,14 +90,18 @@ def authenticate_actor(request: Request, db: Session) -> Actor | None:
     cookie_token = request.cookies.get(SESSION_COOKIE)
     if cookie_token:
         token_hash = hash_token(cookie_token)
-        session_token = (
-            db.query(SessionToken)
-            .filter(SessionToken.token_hash == token_hash, SessionToken.revoked_at.is_(None),
-                    SessionToken.created_at > utcnow() - timedelta(seconds=SESSION_MAX_AGE_SECONDS))
+        sess_row = (
+            db.query(SessionToken, User)
+            .join(User, User.id == SessionToken.user_id)
+            .filter(
+                SessionToken.token_hash == token_hash,
+                SessionToken.revoked_at.is_(None),
+                SessionToken.created_at > eff_now - timedelta(seconds=SESSION_MAX_AGE_SECONDS),
+            )
             .one_or_none()
         )
-        if session_token:
-            user = db.get(User, session_token.user_id)
+        if sess_row is not None:
+            session_token, user = sess_row
             if user and user.is_active:
                 return Actor("user", user.id, "cookie", user=user, session_token=session_token)
     return None
@@ -113,9 +123,56 @@ def _clear_staged_pat_usage(request: Request) -> None:
     setattr(request.state, "_authorized_pat_usage", None)
 
 
-def _stage_authorized_pat_usage(request: Request, actor: Actor) -> None:
+def _stage_authorized_pat_usage(
+    request: Request,
+    actor: Actor,
+    *,
+    now: datetime | None = None,
+) -> None:
     if actor.auth_mode == "pat" and actor.access_token is not None:
-        setattr(request.state, "_authorized_pat_usage", (actor.access_token.id, utcnow()))
+        setattr(request.state, "_authorized_pat_usage", (actor.access_token.id, now or utcnow()))
+
+
+def verify_viewer_in_snapshot(
+    request: Request,
+    db: Session,
+    *,
+    now: datetime | None = None,
+    explicit_space_id: str = "",
+) -> Actor:
+    """Authenticate and verify viewer role inside an already-opened read-only snapshot (`0` DML)."""
+    eff_now = now or utcnow()
+    _clear_staged_pat_usage(request)
+    actor = authenticate_actor(request, db, now=eff_now)
+    if actor is None:
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Authentication required", "code": "AUTH_REQUIRED"},
+        )
+    if actor.actor_type != "user" or actor.user is None:
+        raise HTTPException(
+            status_code=403,
+            detail={"message": "User token required", "code": "USER_REQUIRED"},
+        )
+    if actor.access_token is not None and loads_json(actor.access_token.scopes_json, None) != []:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "Token scopes are not supported; sign in to manage access",
+                "code": "TOKEN_SCOPE_UNSUPPORTED",
+            },
+        )
+    _require_csrf(request, actor)
+    resolved = resolve_actor_space(
+        request,
+        db,
+        actor,
+        required=True,
+        explicit_space_id=explicit_space_id,
+    )
+    checked = require_space_role(resolved, "viewer")
+    _stage_authorized_pat_usage(request, checked, now=eff_now)
+    return checked
 
 
 def require_account_user(request: Request, db: DbSession) -> Actor:

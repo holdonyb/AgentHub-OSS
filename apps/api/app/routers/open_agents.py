@@ -25,6 +25,7 @@ from app.core.deps import (
     authenticate_actor,
     require_min_role,
 )
+from app.core.job_blobs import set_job_bodies
 from app.core.json import dumps_json, loads_json
 from app.core.resource_access import (
     _bound_projects,
@@ -1517,6 +1518,13 @@ def stream_open_agent_connector_turn(
                     workspace_root="",
                     namespace=session_row.namespace,
                     status="succeeded",
+                    claimed_at=now,
+                    completed_at=now,
+                    created_by=actor_id_snapshot,
+                )
+                set_job_bodies(
+                    write_db,
+                    job,
                     payload_json=dumps_json(
                         {
                             "prompt": turn_prompt,
@@ -1527,9 +1535,6 @@ def stream_open_agent_connector_turn(
                         }
                     ),
                     result_text=completed_text,
-                    claimed_at=now,
-                    completed_at=now,
-                    created_by=actor_id_snapshot,
                 )
                 write_db.add(job)
                 write_db.flush()

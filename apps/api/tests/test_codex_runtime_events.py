@@ -234,18 +234,22 @@ def test_transcript_backfill_persists_identity_offset_and_hash_with_bounded_read
     assert sum(read_sizes) < 4096
 
 
-def test_runtime_outbox_v1_state_without_identity_map_is_adopted(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reopen_backend", ["sqlite", "json"])
+def test_runtime_outbox_v1_state_without_identity_map_is_adopted(
+    tmp_path: Path,
+    reopen_backend: str,
+) -> None:
     from agenthub_worker.runtime_events import RuntimeEventOutbox
 
-    state_root = tmp_path / "outbox"
-    first = RuntimeEventOutbox(state_root)
+    state_root = tmp_path / f"outbox-{reopen_backend}"
+    first = RuntimeEventOutbox(state_root, backend="json")
     first.close()
     state_path = state_root / "outbox-v1.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state.pop("identities")
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
-    reopened = RuntimeEventOutbox(state_root)
+    reopened = RuntimeEventOutbox(state_root, backend=reopen_backend)
     try:
         assert reopened.health()["status"] == "healthy"
     finally:

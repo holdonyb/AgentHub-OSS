@@ -94,6 +94,10 @@ class Settings(BaseSettings):
     max_session_attachment_bytes: Annotated[int, Field(ge=1024)] = 8 * 1024 * 1024
     max_voice_audio_bytes: Annotated[int, Field(ge=1024)] = 12 * 1024 * 1024
     secret_encryption_key: str = ""
+    sync_signing_key: str | None = None
+    sync_stream_enabled: bool = True
+    inbox_acl_omission_enabled: bool = True
+    job_blobs_split_enabled: bool = False
     voice_asr_provider: Literal["doubao", "openai"] = "doubao"
     doubao_asr_api_key: str = ""
     doubao_asr_app_key: str = ""

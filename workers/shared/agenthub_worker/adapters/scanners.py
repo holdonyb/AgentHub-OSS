@@ -1759,19 +1759,38 @@ def _collect_pi_and_buddy_candidates(
     search_roots: list[Path] | None = None,
     *,
     limit: int = 40,
+    only_providers: set[str] | frozenset[str] | None = None,
 ) -> list[_ExtendedCandidate]:
+    from agenthub_worker.fs_watcher import filter_roots_for_providers, normalize_only_providers
+
+    allowed = normalize_only_providers(only_providers)
+    want_pi = allowed is None or "pi" in allowed
+    wanted_buddies = tuple(b for b in ("codebuddy", "workbuddy") if allowed is None or b in allowed)
+    if not want_pi and not wanted_buddies:
+        return []
+
+    target_set = frozenset(({"pi"} if want_pi else set()) | set(wanted_buddies))
+    effective_roots = (
+        filter_roots_for_providers(search_roots, target_set)
+        if search_roots is not None and allowed is not None
+        else search_roots
+    )
+    if search_roots and not effective_roots:
+        return []
+
     pi_dirs: list[Path] = []
     buddy_dirs: list[tuple[str, Path]] = []
 
-    for root in search_roots or []:
+    for root in effective_roots or []:
         if not root.is_dir():
             continue
         lower_parts = [p.lower() for p in root.parts]
-        if ".pi" in lower_parts:
-            pi_dirs.append(root)
-        elif (root / ".pi" / "agent" / "sessions").is_dir():
-            pi_dirs.append(root / ".pi" / "agent" / "sessions")
-        for bname in ("codebuddy", "workbuddy"):
+        if want_pi:
+            if ".pi" in lower_parts:
+                pi_dirs.append(root)
+            elif (root / ".pi" / "agent" / "sessions").is_dir():
+                pi_dirs.append(root / ".pi" / "agent" / "sessions")
+        for bname in wanted_buddies:
             marker = f".{bname}"
             if marker in lower_parts:
                 buddy_dirs.append((bname, root))
@@ -1782,9 +1801,9 @@ def _collect_pi_and_buddy_candidates(
 
     if not search_roots:
         home = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or str(Path.home()))
-        if (home / ".pi" / "agent" / "sessions").is_dir():
+        if want_pi and (home / ".pi" / "agent" / "sessions").is_dir():
             pi_dirs.append(home / ".pi" / "agent" / "sessions")
-        for bname in ("codebuddy", "workbuddy"):
+        for bname in wanted_buddies:
             for sub in ("projects", "sessions"):
                 cand = home / f".{bname}" / sub
                 if cand.is_dir():
@@ -1908,16 +1927,47 @@ def _collect_aoap_candidates(
     search_roots: list[Path] | None = None,
     *,
     limit: int = 40,
+    only_providers: set[str] | frozenset[str] | None = None,
 ) -> list[_ExtendedCandidate]:
     from agenthub_worker.discovery import _cached_session_snapshot
+    from agenthub_worker.fs_watcher import (
+        KNOWN_STATIC_PROVIDERS,
+        filter_roots_for_providers,
+        normalize_only_providers,
+    )
+
+    allowed = normalize_only_providers(only_providers)
+    want_all_aoap = allowed is None or "aoap" in allowed
+    custom_aoap_plugins: tuple[str, ...] = ()
+    if allowed is not None and not want_all_aoap:
+        custom_aoap_plugins = tuple(
+            sorted(
+                p
+                for p in allowed
+                if p not in KNOWN_STATIC_PROVIDERS
+                and "/" not in p
+                and "\\" not in p
+                and p not in {".", ".."}
+            )
+        )
+        if not custom_aoap_plugins:
+            return []
+
+    effective_roots = (
+        filter_roots_for_providers(search_roots, frozenset({"aoap", *custom_aoap_plugins}))
+        if search_roots is not None and allowed is not None
+        else search_roots
+    )
+    if search_roots and not effective_roots:
+        return []
 
     candidate_dirs: list[Path] = []
-    if search_roots is None:
+    if effective_roots is None:
         base_dir = aoap_sessions_dir()
         if base_dir.is_dir():
             candidate_dirs.append(base_dir)
     else:
-        for root in search_roots:
+        for root in effective_roots:
             if not root.is_dir():
                 continue
             if root.name == "aoap_sessions":
@@ -1931,7 +1981,16 @@ def _collect_aoap_candidates(
     files: list[tuple[float, Path]] = []
     for base_dir in candidate_dirs:
         try:
-            for f in base_dir.glob("*/*.jsonl"):
+            if want_all_aoap:
+                matched_iter = base_dir.glob("*/*.jsonl")
+            else:
+                matched_files: list[Path] = []
+                for plugin_name in custom_aoap_plugins:
+                    plugin_dir = base_dir / plugin_name
+                    if plugin_dir.is_dir():
+                        matched_files.extend(plugin_dir.glob("*.jsonl"))
+                matched_iter = iter(matched_files)
+            for f in matched_iter:
                 if f.is_file():
                     files.append((f.stat().st_mtime, f))
         except OSError:
@@ -1984,16 +2043,55 @@ def discover_aoap_plugin_sessions(
     return snapshots
 
 
-def discover_all_extended_sessions(search_roots: list[Path] | None = None) -> list[SessionSnapshot]:
+def discover_all_extended_sessions(
+    search_roots: list[Path] | None = None,
+    *,
+    only_providers: set[str] | frozenset[str] | None = None,
+) -> list[SessionSnapshot]:
     """Run all extended v1.3.0 native CLI and AOAP plugin session scanners."""
+    from agenthub_worker.fs_watcher import filter_roots_for_providers, normalize_only_providers
+
+    allowed = normalize_only_providers(only_providers)
+    if allowed is not None and not allowed:
+        return []
+
+    def _roots_for(provider: str) -> tuple[bool, list[Path] | None]:
+        if allowed is not None and provider not in allowed:
+            return False, None
+        if search_roots is None or allowed is None:
+            return True, search_roots
+        scoped = filter_roots_for_providers(search_roots, frozenset({provider}))
+        if search_roots and not scoped:
+            return False, None
+        return True, scoped
+
     results: list[SessionSnapshot] = []
-    results.extend(discover_agy_sessions(search_roots))
-    results.extend(discover_dsh_sessions(search_roots))
-    results.extend(discover_grok_sessions(search_roots))
-    results.extend(discover_gemini_family_sessions("gemini", search_roots))
-    results.extend(discover_gemini_family_sessions("qwen", search_roots))
-    results.extend(discover_pi_and_buddy_sessions(search_roots))
-    results.extend(discover_aoap_plugin_sessions(search_roots))
+    ok, r = _roots_for("agy")
+    if ok:
+        results.extend(discover_agy_sessions(r))
+    ok, r = _roots_for("dsh")
+    if ok:
+        results.extend(discover_dsh_sessions(r))
+    ok, r = _roots_for("grok")
+    if ok:
+        results.extend(discover_grok_sessions(r))
+    ok, r = _roots_for("gemini")
+    if ok:
+        results.extend(discover_gemini_family_sessions("gemini", r))
+    ok, r = _roots_for("qwen")
+    if ok:
+        results.extend(discover_gemini_family_sessions("qwen", r))
+    if allowed is None or (allowed & {"pi", "codebuddy", "workbuddy"}):
+        seen_pb: set[tuple[str, str]] = set()
+        for cand in _collect_pi_and_buddy_candidates(search_roots, only_providers=allowed):
+            snap = cand.parse_fn()
+            if snap and (cand.backend, snap.session_id) not in seen_pb:
+                seen_pb.add((cand.backend, snap.session_id))
+                results.append(snap)
+    for cand in _collect_aoap_candidates(search_roots, only_providers=allowed):
+        snap = cand.parse_fn()
+        if snap is not None:
+            results.append(snap)
     return results
 
 
@@ -2001,6 +2099,7 @@ def discover_extended_publication_sessions(
     search_roots: list[Path] | None = None,
     *,
     workspace_roots: list[Path] | None = None,
+    only_providers: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Discover dirty/unpublished extended scanner sessions with `_SnapshotCache` & publication markers."""
     from agenthub_worker.discovery import (
@@ -2009,15 +2108,41 @@ def discover_extended_publication_sessions(
         publication_marker_from_stat,
         session_within_workspace_roots,
     )
+    from agenthub_worker.fs_watcher import filter_roots_for_providers, normalize_only_providers
+
+    allowed = normalize_only_providers(only_providers)
+    if allowed is not None and not allowed:
+        return []
+
+    def _roots_for(provider: str) -> tuple[bool, list[Path] | None]:
+        if allowed is not None and provider not in allowed:
+            return False, None
+        if search_roots is None or allowed is None:
+            return True, search_roots
+        scoped = filter_roots_for_providers(search_roots, frozenset({provider}))
+        if search_roots and not scoped:
+            return False, None
+        return True, scoped
 
     all_candidates: list[_ExtendedCandidate] = []
-    all_candidates.extend(_collect_agy_candidates(search_roots))
-    all_candidates.extend(_collect_dsh_candidates(search_roots))
-    all_candidates.extend(_collect_grok_candidates(search_roots))
-    all_candidates.extend(_collect_gemini_family_candidates("gemini", search_roots))
-    all_candidates.extend(_collect_gemini_family_candidates("qwen", search_roots))
-    all_candidates.extend(_collect_pi_and_buddy_candidates(search_roots))
-    all_candidates.extend(_collect_aoap_candidates(search_roots))
+    ok, r = _roots_for("agy")
+    if ok:
+        all_candidates.extend(_collect_agy_candidates(r))
+    ok, r = _roots_for("dsh")
+    if ok:
+        all_candidates.extend(_collect_dsh_candidates(r))
+    ok, r = _roots_for("grok")
+    if ok:
+        all_candidates.extend(_collect_grok_candidates(r))
+    ok, r = _roots_for("gemini")
+    if ok:
+        all_candidates.extend(_collect_gemini_family_candidates("gemini", r))
+    ok, r = _roots_for("qwen")
+    if ok:
+        all_candidates.extend(_collect_gemini_family_candidates("qwen", r))
+    if allowed is None or (allowed & {"pi", "codebuddy", "workbuddy"}):
+        all_candidates.extend(_collect_pi_and_buddy_candidates(search_roots, only_providers=allowed))
+    all_candidates.extend(_collect_aoap_candidates(search_roots, only_providers=allowed))
 
     if not all_candidates:
         return []

@@ -193,7 +193,9 @@ class _SnapshotCache:
         self._acl_identity: str | None = None
         self._acl_secured_paths: set[str] = set()
         self._acl_secured_tokens: dict[str, tuple[int, int, int]] = {}
+        self._acl_backoff_until: float = 0.0
         self._memory_meta: dict[str, str] = {}
+        self._memory_publications: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def _is_corruption_error(error: sqlite3.DatabaseError) -> bool:
@@ -489,11 +491,20 @@ foreach ($requiredSid in $allowedSids) {
             self._local.slot = None
             self._close_slot(slot)
 
+        if (
+            not self._slots
+            and self._acl_backoff_until > time.monotonic()
+            and not self._db_path.exists()
+        ):
+            raise PermissionError(f"discovery cache ACL backoff for {self._db_path}")
+
         self._db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             self._ensure_secured()
-        except Exception:
+        except Exception as exc:
             self._purge_on_privacy_failure()
+            if isinstance(exc, PermissionError):
+                self._acl_backoff_until = time.monotonic() + 30.0
             raise
         connection: sqlite3.Connection | None = None
         with self._write_lock:
@@ -522,19 +533,23 @@ foreach ($requiredSid in $allowedSids) {
                     self._initialized = False
                     self._discard_cache_files()
                     raise
-            except Exception:
+            except Exception as exc:
                 if connection is not None:
                     connection.close()
                 self._initialized = False
                 self._discard_cache_files()
+                if isinstance(exc, PermissionError):
+                    self._acl_backoff_until = time.monotonic() + 30.0
                 raise
             try:
                 self._ensure_secured()
-            except Exception:
+            except Exception as exc:
                 if connection is not None:
                     connection.close()
                 self._initialized = False
                 self._discard_cache_files()
+                if isinstance(exc, PermissionError):
+                    self._acl_backoff_until = time.monotonic() + 30.0
                 raise
             db_token = self._path_acl_token(self._db_path)
             new_slot = _ThreadConnSlot(connection, generation, db_token)
@@ -676,6 +691,8 @@ foreach ($requiredSid in $allowedSids) {
 
     def get_meta(self, key: str) -> str | None:
         if discovery_cache_disabled():
+            return self._memory_meta.get(key)
+        if key in self._memory_meta and self._acl_backoff_until > time.monotonic():
             return self._memory_meta.get(key)
         connection: sqlite3.Connection | None = None
         try:
@@ -935,15 +952,56 @@ foreach ($requiredSid in $allowedSids) {
                 _scan(connection)
         except sqlite3.Error as error:
             self._handle_sqlite_error(connection, error)
-            return markers
+            with self._lock:
+                return [
+                    marker
+                    for marker in markers
+                    if _publication_row_needs_reconcile(
+                        marker,
+                        self._memory_publications.get(
+                            hashlib.sha256(
+                                f"{marker['scope']}\0{marker['path']}".encode("utf-8", errors="surrogatepass")
+                            ).hexdigest()
+                        ),
+                        reconcile_seconds,
+                    )
+                ]
         except (OSError, subprocess.SubprocessError):
-            return markers
+            with self._lock:
+                return [
+                    marker
+                    for marker in markers
+                    if _publication_row_needs_reconcile(
+                        marker,
+                        self._memory_publications.get(
+                            hashlib.sha256(
+                                f"{marker['scope']}\0{marker['path']}".encode("utf-8", errors="surrogatepass")
+                            ).hexdigest()
+                        ),
+                        reconcile_seconds,
+                    )
+                ]
         return candidates
 
     def mark_publications(self, markers: list[dict[str, Any]]) -> None:
         if not markers or discovery_cache_disabled():
             return
         published_at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            for marker in markers:
+                mem_key = hashlib.sha256(
+                    f"{marker['scope']}\0{marker['path']}".encode("utf-8", errors="surrogatepass")
+                ).hexdigest()
+                self._memory_publications[mem_key] = {
+                    "status": str(marker.get("status") or "ready"),
+                    "last_activity_at": marker.get("last_activity_at"),
+                    "published_size": int(marker["size"]),
+                    "published_mtime_ns": int(marker["mtime_ns"]),
+                    "published_cache_version": int(marker["cache_version"]),
+                    "published_at": published_at,
+                }
+                if len(self._memory_publications) > 4096:
+                    self._memory_publications.pop(next(iter(self._memory_publications)))
         values = [
             (
                 str(marker["scope"]),
@@ -1221,7 +1279,9 @@ foreach ($requiredSid in $allowedSids) {
                 self._initialized = False
                 self._acl_secured_paths.clear()
                 self._acl_secured_tokens.clear()
+                self._acl_backoff_until = 0.0
                 self._memory_meta.clear()
+                self._memory_publications.clear()
             self._discard_cache_files()
 
 
@@ -1326,20 +1386,41 @@ class _RecentSessionIndex:
             self._states.clear()
             _reset_direct_probe_cursors()
 
-    def recent_files(self, search_roots: list[Path], per_backend_limit: int) -> list[tuple[str, Path]]:
+    def recent_files(
+        self,
+        search_roots: list[Path],
+        per_backend_limit: int,
+        *,
+        only_providers: frozenset[str] | None = None,
+    ) -> list[tuple[str, Path]]:
+        from agenthub_worker.fs_watcher import filter_roots_for_providers
+
+        core_allowed = (
+            frozenset({"codex", "claude", "kimi"})
+            if only_providers is None
+            else (only_providers & frozenset({"codex", "claude", "kimi"}))
+        )
+        if not core_allowed:
+            return []
+        scoped_roots = filter_roots_for_providers(search_roots, core_allowed)
+        if not scoped_roots:
+            return []
+
         now = time.time()
         with self._lock:
             candidates: list[_SessionFileRecord] = []
-            for root in search_roots:
+            for root in scoped_roots:
                 if not root.exists():
                     continue
                 state = self._states.setdefault(str(root), _RootScanState(root=root))
                 if not state.records:
-                    self._seed_scan(state, now, per_backend_limit)
+                    self._seed_scan(state, now, per_backend_limit, only_providers=only_providers)
                 else:
-                    self._refresh_known_files(state)
-                    self._probe_new_files(state, per_backend_limit)
-                candidates.extend(state.records.values())
+                    self._refresh_known_files(state, only_providers=only_providers)
+                    self._probe_new_files(state, per_backend_limit, only_providers=only_providers)
+                for record in state.records.values():
+                    if only_providers is None or record.backend in only_providers:
+                        candidates.append(record)
         candidates.sort(key=lambda item: (item.mtime, str(item.path).lower()), reverse=True)
         selected: list[tuple[str, Path]] = []
         backend_counts: dict[str, int] = {}
@@ -1379,20 +1460,36 @@ class _RecentSessionIndex:
         state.last_full_scan_at = now
         _get_snapshot_cache().replace_file_records(state.root, list(state.records.values()))
 
-    def _seed_scan(self, state: _RootScanState, now: float, per_backend_limit: int) -> None:
+    def _seed_scan(
+        self,
+        state: _RootScanState,
+        now: float,
+        per_backend_limit: int,
+        *,
+        only_providers: frozenset[str] | None = None,
+    ) -> None:
         state.records = {
             str(record.path): record
             for record in _get_snapshot_cache().load_file_records(state.root)
         }
-        self._refresh_known_files(state)
-        self._probe_new_files(state, per_backend_limit)
-        state.last_full_scan_at = now
+        self._refresh_known_files(state, only_providers=only_providers)
+        self._probe_new_files(state, per_backend_limit, only_providers=only_providers)
+        if only_providers is None:
+            state.last_full_scan_at = now
 
-    def _refresh_known_files(self, state: _RootScanState) -> None:
+    def _refresh_known_files(
+        self,
+        state: _RootScanState,
+        *,
+        only_providers: frozenset[str] | None = None,
+    ) -> None:
         refreshed: dict[str, _SessionFileRecord] = {}
         changed: list[_SessionFileRecord] = []
         deleted: list[Path] = []
         for key, record in state.records.items():
+            if only_providers is not None and record.backend not in only_providers:
+                refreshed[key] = record
+                continue
             try:
                 stat = record.path.stat()
             except OSError:
@@ -1409,14 +1506,25 @@ class _RecentSessionIndex:
                 changed.append(next_record)
         state.records = refreshed
         cache = _get_snapshot_cache()
-        cache.upsert_file_records(state.root, changed)
-        cache.delete_file_records(state.root, deleted)
+        if changed:
+            cache.upsert_file_records(state.root, changed)
+        if deleted:
+            cache.delete_file_records(state.root, deleted)
 
-    def _probe_new_files(self, state: _RootScanState, per_backend_limit: int) -> None:
+    def _probe_new_files(
+        self,
+        state: _RootScanState,
+        per_backend_limit: int,
+        *,
+        only_providers: frozenset[str] | None = None,
+    ) -> None:
         changed: list[_SessionFileRecord] = []
         superseded: list[Path] = []
         for record in self._iter_root_candidates(
-            state.root, full_scan=False, probe_limit=per_backend_limit
+            state.root,
+            full_scan=False,
+            probe_limit=per_backend_limit,
+            only_providers=only_providers,
         ):
             key = str(record.path)
             if record.backend == "kimi" and record.path.name.lower() == "wire.jsonl":
@@ -1428,8 +1536,10 @@ class _RecentSessionIndex:
             state.records[key] = record
             changed.append(record)
         cache = _get_snapshot_cache()
-        cache.upsert_file_records(state.root, changed)
-        cache.delete_file_records(state.root, superseded)
+        if changed:
+            cache.upsert_file_records(state.root, changed)
+        if superseded:
+            cache.delete_file_records(state.root, superseded)
         trimmed = self._select_recent_records(state.records.values(), per_backend_limit)
         if trimmed.keys() != state.records.keys():
             state.records = trimmed
@@ -1451,20 +1561,37 @@ class _RecentSessionIndex:
         return selected
 
     def _iter_root_candidates(
-        self, root: Path, *, full_scan: bool, probe_limit: int
+        self,
+        root: Path,
+        *,
+        full_scan: bool,
+        probe_limit: int,
+        only_providers: frozenset[str] | None = None,
     ) -> list[_SessionFileRecord]:
         records: list[_SessionFileRecord] = []
         subagent_groups: dict[str, list[_SessionFileRecord]] = {}
-        iterator = _iter_jsonl_paths(root) if full_scan else _probe_recent_jsonl_paths(root, probe_limit)
+        if full_scan:
+            iterator = _iter_jsonl_paths(root)
+        elif only_providers is None:
+            iterator = _probe_recent_jsonl_paths(root, probe_limit)
+        else:
+            try:
+                iterator = _probe_recent_jsonl_paths(root, probe_limit, only_providers=only_providers)
+            except TypeError:
+                iterator = _probe_recent_jsonl_paths(root, probe_limit)
         for path in iterator:
             lower_parts = [part.lower() for part in path.parts]
             is_subagent = "subagents" in lower_parts
             if is_subagent:
+                if only_providers is not None and "claude" not in only_providers:
+                    continue
                 if not (_is_claude_subagent_path(path) and _claude_subagent_has_markers(path)):
                     continue
             backend = backend_for_session_path(path)
             if is_subagent and not backend:
                 backend = "claude"
+            if only_providers is not None and backend not in only_providers:
+                continue
             if path.name.lower() == "wire.jsonl" and ".kimi" not in lower_parts:
                 continue
             if backend == "kimi" and path.name.lower() == "context.jsonl" and (path.parent / "wire.jsonl").exists():
@@ -1863,16 +1990,24 @@ def _probe_kimi_recent_paths(root: Path, limit: int) -> list[Path]:
     return results
 
 
-def _probe_recent_jsonl_paths(root: Path, limit: int):
+def _probe_recent_jsonl_paths(
+    root: Path,
+    limit: int,
+    *,
+    only_providers: frozenset[str] | None = None,
+):
     backend = backend_for_session_path(root)
     if backend == "codex":
-        yield from _probe_codex_recent_paths(root, limit)
+        if only_providers is None or "codex" in only_providers:
+            yield from _probe_codex_recent_paths(root, limit)
         return
     if backend == "claude":
-        yield from _probe_claude_recent_paths(root, limit)
+        if only_providers is None or "claude" in only_providers:
+            yield from _probe_claude_recent_paths(root, limit)
         return
     if backend == "kimi":
-        yield from _probe_kimi_recent_paths(root, limit)
+        if only_providers is None or "kimi" in only_providers:
+            yield from _probe_kimi_recent_paths(root, limit)
         return
     seen: set[str] = set()
 
@@ -1888,17 +2023,21 @@ def _probe_recent_jsonl_paths(root: Path, limit: int):
     direct_limit = limit * 4
     for path in _bounded_direct_jsonl_paths(root, direct_limit):
         backend = backend_for_session_path(path)
+        if only_providers is not None and backend not in only_providers:
+            continue
         count = direct_counts.get(backend, 0)
         if count >= limit:
             continue
         direct_counts[backend] = count + 1
         yield from emit([path])
     known_roots = (
-        (root / ".codex" / "sessions", _probe_codex_recent_paths),
-        (root / ".claude" / "projects", _probe_claude_recent_paths),
-        (root / ".kimi" / "sessions", _probe_kimi_recent_paths),
+        ("codex", root / ".codex" / "sessions", _probe_codex_recent_paths),
+        ("claude", root / ".claude" / "projects", _probe_claude_recent_paths),
+        ("kimi", root / ".kimi" / "sessions", _probe_kimi_recent_paths),
     )
-    for provider_root, probe in known_roots:
+    for provider_name, provider_root, probe in known_roots:
+        if only_providers is not None and provider_name not in only_providers:
+            continue
         if not provider_root.exists():
             continue
         yield from emit(probe(provider_root, limit))
@@ -1918,9 +2057,20 @@ def backend_for_session_path(path: Path) -> str:
     return ""
 
 
-def recent_session_files(search_roots: list[Path], max_files: int | None = None) -> list[tuple[str, Path]]:
+def recent_session_files(
+    search_roots: list[Path],
+    max_files: int | None = None,
+    *,
+    only_providers: set[str] | frozenset[str] | None = None,
+) -> list[tuple[str, Path]]:
+    from agenthub_worker.fs_watcher import normalize_only_providers
+
     per_backend_limit = max_files or _env_int("AGENTHUB_DISCOVERY_MAX_FILES", DEFAULT_DISCOVERY_MAX_FILES)
-    return _recent_session_index.recent_files(search_roots, per_backend_limit)
+    return _recent_session_index.recent_files(
+        search_roots,
+        per_backend_limit,
+        only_providers=normalize_only_providers(only_providers),
+    )
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -3851,8 +4001,17 @@ def _discover_historical_subagents_once(
     *,
     effective_workspace_roots: list[Path] | None,
     parsers: dict[str, Any],
+    only_providers: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    if not search_roots:
+    from agenthub_worker.fs_watcher import filter_roots_for_providers
+
+    want_codex = only_providers is None or "codex" in only_providers
+    want_claude = only_providers is None or "claude" in only_providers
+    if not want_codex and not want_claude:
+        return []
+    target_hist = frozenset(({"codex"} if want_codex else set()) | ({"claude"} if want_claude else set()))
+    scoped_roots = filter_roots_for_providers(search_roots, target_hist)
+    if not scoped_roots:
         return []
     cache = _get_snapshot_cache()
     raw_meta = cache.get_meta(HISTORICAL_SUBAGENTS_META_KEY)
@@ -3869,7 +4028,7 @@ def _discover_historical_subagents_once(
         except (ValueError, TypeError):
             return []
 
-    existing_roots = [root for root in search_roots if root.exists()]
+    existing_roots = [root for root in scoped_roots if root.exists()]
     if not existing_roots:
         return []
     pending_roots = [
@@ -3882,23 +4041,30 @@ def _discover_historical_subagents_once(
 
     codex_scan_roots: list[Path] = []
     claude_scan_roots: list[Path] = []
+    completed_roots: list[Path] = []
     for root in pending_roots:
         backend = backend_for_session_path(root)
         if backend == "codex":
-            codex_scan_roots.append((root / "sessions") if (root / "sessions").is_dir() else root)
+            if want_codex:
+                codex_scan_roots.append((root / "sessions") if (root / "sessions").is_dir() else root)
+                completed_roots.append(root)
         elif backend == "claude":
-            claude_scan_roots.append((root / "projects") if (root / "projects").is_dir() else root)
+            if want_claude:
+                claude_scan_roots.append((root / "projects") if (root / "projects").is_dir() else root)
+                completed_roots.append(root)
         else:
-            if (root / ".codex" / "sessions").is_dir():
+            if want_codex and (root / ".codex" / "sessions").is_dir():
                 codex_scan_roots.append(root / ".codex" / "sessions")
-            if (root / ".claude" / "projects").is_dir():
+            if want_claude and (root / ".claude" / "projects").is_dir():
                 claude_scan_roots.append(root / ".claude" / "projects")
+            if want_codex and want_claude:
+                completed_roots.append(root)
 
     discovered: list[dict[str, Any]] = []
     codex_parser = parsers.get("codex", parse_codex_jsonl)
     claude_parser = parsers.get("claude", parse_claude_jsonl)
 
-    if codex_scan_roots and codex_parser is not None:
+    if want_codex and codex_scan_roots and codex_parser is not None:
         for path in _scandir_jsonl_files_bounded(codex_scan_roots, HISTORICAL_CODEX_SUBAGENT_SCAN_LIMIT):
             if not _codex_first_line_has_subagent_marker(path):
                 continue
@@ -3917,7 +4083,7 @@ def _discover_historical_subagents_once(
                 pass
             discovered.append(session_dict)
 
-    if claude_scan_roots and claude_parser is not None:
+    if want_claude and claude_scan_roots and claude_parser is not None:
         for path in _scandir_jsonl_files_bounded(
             claude_scan_roots,
             HISTORICAL_CLAUDE_SUBAGENT_SCAN_LIMIT,
@@ -3940,13 +4106,14 @@ def _discover_historical_subagents_once(
                 pass
             discovered.append(session_dict)
 
-    updated_roots = sorted(
-        reconciled_roots | {normalize_workspace_root(str(root)).casefold() for root in pending_roots}
-    )
-    cache.set_meta(
-        HISTORICAL_SUBAGENTS_META_KEY,
-        json.dumps({"reconciled": True, "roots": updated_roots}, separators=(",", ":")),
-    )
+    if completed_roots:
+        updated_roots = sorted(
+            reconciled_roots | {normalize_workspace_root(str(root)).casefold() for root in completed_roots}
+        )
+        cache.set_meta(
+            HISTORICAL_SUBAGENTS_META_KEY,
+            json.dumps({"reconciled": True, "roots": updated_roots}, separators=(",", ":")),
+        )
     return discovered
 
 
@@ -3955,12 +4122,19 @@ def discover_worker_sessions(
     *,
     opencode_roots: list[Path] | None = None,
     workspace_roots: list[Path] | None = None,
+    only_providers: set[str] | frozenset[str] | None = None,
     recent_session_files_fn: Any = None,
     discover_opencode_sessions_fn: Any = None,
     jsonl_parsers: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Unified session discovery across Windows, Linux, and macOS workers."""
+    import inspect
     from agenthub_worker.adapters.scanners import discover_extended_publication_sessions
+    from agenthub_worker.fs_watcher import filter_roots_for_providers, normalize_only_providers
+
+    allowed = normalize_only_providers(only_providers)
+    if allowed is not None and not allowed:
+        return []
 
     effective_workspace_roots = workspace_roots if workspace_roots is not None else opencode_roots
     files_fn = recent_session_files if recent_session_files_fn is None else recent_session_files_fn
@@ -3975,8 +4149,41 @@ def discover_worker_sessions(
 
     sessions: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
-    session_files = files_fn(search_roots)
+
+    core_providers = frozenset(parsers.keys())
+    if allowed is None or (allowed & core_providers):
+        scoped_core_roots = (
+            filter_roots_for_providers(search_roots, allowed & core_providers)
+            if allowed is not None
+            else search_roots
+        )
+        if scoped_core_roots or not search_roots:
+            if files_fn is recent_session_files:
+                session_files = recent_session_files(scoped_core_roots, only_providers=allowed)
+            else:
+                accepts_only = False
+                try:
+                    sig = inspect.signature(files_fn)
+                    accepts_only = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "only_providers"
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_only = False
+                if accepts_only and allowed is not None:
+                    session_files = files_fn(scoped_core_roots, only_providers=allowed)
+                else:
+                    session_files = files_fn(scoped_core_roots)
+                if allowed is not None:
+                    session_files = [(b, p) for b, p in session_files if b in allowed]
+        else:
+            session_files = []
+    else:
+        session_files = []
+
     for backend, path, marker in session_publication_candidates(session_files):
+        if allowed is not None and backend not in allowed:
+            continue
         parser_fn = parsers.get(backend)
         if parser_fn is None:
             continue
@@ -3992,49 +4199,70 @@ def discover_worker_sessions(
         except OSError:
             continue
 
-    if opencode_fn is _BUILTIN_DISCOVER_OPENCODE_SESSIONS and discover_opencode_sessions is _BUILTIN_DISCOVER_OPENCODE_SESSIONS:
-        for oc_session in _discover_opencode_publication_sessions(
-            effective_workspace_roots or search_roots,
-            extra_db_roots=search_roots if effective_workspace_roots else None,
-            workspace_roots=effective_workspace_roots,
-        ):
-            sid = str(oc_session.get("session_id") or "")
-            key = ("opencode", sid)
-            if not sid or key in seen_keys:
-                continue
-            seen_keys.add(key)
-            sessions.append(oc_session)
-    else:
-        for snapshot in opencode_fn(effective_workspace_roots or search_roots):
-            if not session_within_workspace_roots(snapshot.workspace_root, effective_workspace_roots):
-                continue
-            key = (snapshot.backend, snapshot.session_id)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            session_dict = snapshot.model_dump(mode="json")
-            snap_stat = _opencode_entry_stat(
-                {
-                    "id": snapshot.session_id,
-                    "workspace_root": snapshot.workspace_root,
-                    "title": snapshot.title,
-                    "summary": snapshot.activity_summary,
-                    "last_activity_at": snapshot.last_activity_at.isoformat() if snapshot.last_activity_at else "",
-                },
-                [],
-                0.0,
+    if allowed is None or "opencode" in allowed:
+        oc_extra_roots = (
+            filter_roots_for_providers(search_roots, frozenset({"opencode"}))
+            if effective_workspace_roots and allowed is not None
+            else (search_roots if effective_workspace_roots else None)
+        )
+        oc_primary_roots = (
+            effective_workspace_roots
+            if effective_workspace_roots
+            else (
+                filter_roots_for_providers(search_roots, frozenset({"opencode"}))
+                if allowed is not None
+                else search_roots
             )
-            vpath = Path(f"opencode_custom::{snapshot.session_id}")
-            marker = publication_marker_from_stat("opencode", vpath, snap_stat)
-            if marker.get("scope") and not publication_marker_needs_publication(marker):
-                continue
-            _get_snapshot_cache().store(vpath, "opencode", snap_stat, snapshot)
-            attach_session_publication_marker(session_dict, "opencode", vpath, marker=marker)
-            sessions.append(session_dict)
+        )
+        should_run_opencode = bool(
+            oc_primary_roots
+            or oc_extra_roots
+            or (not effective_workspace_roots and not search_roots)
+        )
+        if should_run_opencode and opencode_fn is _BUILTIN_DISCOVER_OPENCODE_SESSIONS and discover_opencode_sessions is _BUILTIN_DISCOVER_OPENCODE_SESSIONS:
+            for oc_session in _discover_opencode_publication_sessions(
+                oc_primary_roots,
+                extra_db_roots=oc_extra_roots,
+                workspace_roots=effective_workspace_roots,
+            ):
+                sid = str(oc_session.get("session_id") or "")
+                key = ("opencode", sid)
+                if not sid or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                sessions.append(oc_session)
+        elif should_run_opencode:
+            for snapshot in opencode_fn(oc_primary_roots):
+                if not session_within_workspace_roots(snapshot.workspace_root, effective_workspace_roots):
+                    continue
+                key = (snapshot.backend, snapshot.session_id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                session_dict = snapshot.model_dump(mode="json")
+                snap_stat = _opencode_entry_stat(
+                    {
+                        "id": snapshot.session_id,
+                        "workspace_root": snapshot.workspace_root,
+                        "title": snapshot.title,
+                        "summary": snapshot.activity_summary,
+                        "last_activity_at": snapshot.last_activity_at.isoformat() if snapshot.last_activity_at else "",
+                    },
+                    [],
+                    0.0,
+                )
+                vpath = Path(f"opencode_custom::{snapshot.session_id}")
+                marker = publication_marker_from_stat("opencode", vpath, snap_stat)
+                if marker.get("scope") and not publication_marker_needs_publication(marker):
+                    continue
+                _get_snapshot_cache().store(vpath, "opencode", snap_stat, snapshot)
+                attach_session_publication_marker(session_dict, "opencode", vpath, marker=marker)
+                sessions.append(session_dict)
 
     for ext_session in discover_extended_publication_sessions(
         search_roots,
         workspace_roots=effective_workspace_roots,
+        only_providers=allowed,
     ):
         backend_name = str(ext_session.get("backend") or "")
         sid = str(ext_session.get("session_id") or "")
@@ -4047,6 +4275,7 @@ def discover_worker_sessions(
         search_roots,
         effective_workspace_roots=effective_workspace_roots,
         parsers=parsers,
+        only_providers=allowed,
     ):
         backend_name = str(hist_session.get("backend") or "")
         sid = str(hist_session.get("session_id") or "")

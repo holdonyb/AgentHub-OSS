@@ -19,6 +19,7 @@ from sqlalchemy import func
 from app.core.audit import write_event
 from app.core.deps import ROLE_RANK, Actor, DbSession, require_min_role, require_worker
 from app.core.file_transfer_cleanup import cleanup_expired_file_transfers, expire_file_transfer
+from app.core.job_blobs import set_job_bodies
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import purpose_hmac
 from app.models import FileTransfer, Job, Space, SpaceMembership, User, Worker, utcnow
@@ -237,9 +238,9 @@ def _queue_file_job(
         backend=None,
         workspace_root=workspace_root,
         namespace="default",
-        payload_json=dumps_json(dict(job_payload)),
         created_by=actor.actor_id,
     )
+    set_job_bodies(db, job, payload_json=dumps_json(dict(job_payload)))
     db.add(job)
     db.flush()
     capture_job_authorization(db, job, actor)
@@ -447,6 +448,11 @@ def create_workspace_file_transfer(
         backend=None,
         workspace_root=workspace_root,
         namespace="default",
+        created_by=actor.actor_id,
+    )
+    set_job_bodies(
+        db,
+        job,
         payload_json=dumps_json(
             {
                 "transfer_id": transfer.transfer_id,
@@ -454,7 +460,6 @@ def create_workspace_file_transfer(
                 **({"reveal_sensitive": True} if payload.reveal_sensitive else {}),
             }
         ),
-        created_by=actor.actor_id,
     )
     db.add(job)
     db.flush()
@@ -789,6 +794,11 @@ async def upload_user_workspace_file_transfer(
         backend=None,
         workspace_root=transfer.workspace_root,
         namespace="default",
+        created_by=actor.actor_id,
+    )
+    set_job_bodies(
+        db,
+        job,
         payload_json=dumps_json(
             {
                 "transfer_id": transfer.transfer_id,
@@ -798,7 +808,6 @@ async def upload_user_workspace_file_transfer(
                 "overwrite": transfer.overwrite,
             }
         ),
-        created_by=actor.actor_id,
     )
     db.add(job)
     db.flush()

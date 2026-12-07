@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.job_blobs import resolve_job_payload_json, resolve_job_result_text
 from app.core.json import loads_json
 from app.core.resource_access import require_job_access, revalidate_job_authorization
 from app.models import AgentPermission, Event, Job, Worker, utcnow
@@ -40,7 +41,7 @@ def receipt(db, job, *, offline_seconds=180):
     reason = None
     if job.status == "queued":
         stage = "queued"
-        payload = loads_json(job.payload_json, {})
+        payload = loads_json(resolve_job_payload_json(db, job), {})
         reason = "worker_offline" if not online else "session_busy" if payload.get("defer_until_session_ready") else "worker_queue"
     elif job.status == "running":
         waiting = job.target_session_id and db.scalar(select(AgentPermission.permission_id).where(
@@ -51,8 +52,9 @@ def receipt(db, job, *, offline_seconds=180):
         elif not online:
             reason = "worker_disconnected"
     elif job.status == "succeeded":
-        stage = "delivered" if job.kind == "session_input" and (not (job.result_text or "").strip()
-            or (job.result_text or "").startswith(DELIVERY_PREFIXES)) else "result_received"
+        full_result = resolve_job_result_text(db, job) or ""
+        stage = "delivered" if job.kind == "session_input" and (not full_result.strip()
+            or full_result.startswith(DELIVERY_PREFIXES)) else "result_received"
     elif job.status in {"failed", "cancelled", "canceled"}:
         stage = "cancelled" if job.status != "failed" else "failed"
     if job.completed_at:

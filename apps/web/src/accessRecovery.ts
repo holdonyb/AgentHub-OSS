@@ -44,6 +44,12 @@ export function invalidateAccessContext() {
   for (const listener of current) listener();
 }
 
+export function fenceRevokedAccessContext(): void {
+  ++generation;
+  listeners.clear();
+  clearAgentHubSessionStorage();
+}
+
 const REMOTE_ASSIST_ACTIONABLE_CODES = new Set([
   'STEP_UP_INVALID_PASSWORD',
   'STEP_UP_AUTH_REQUIRED',

@@ -3,8 +3,14 @@ from hashlib import sha256
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import object_session
 
 from app.core.deps import Actor
+from app.core.job_blobs import (
+    resolve_job_error_text,
+    resolve_job_payload_json,
+    set_job_bodies,
+)
 from app.core.json import dumps_json, loads_json
 from app.core.work_capabilities import supports_strict_work
 from app.models import (AgentSession, Job, RepositoryRef, RuntimeConversation, RuntimeInstance,
@@ -49,9 +55,15 @@ def session_runtime(db, space_id, session):
     ).one_or_none()
 
 
-def job_summary(job):
+def job_summary(job, *, db=None):
+    sess = db if db is not None else object_session(job)
+    err = (
+        (resolve_job_error_text(sess, job) if sess is not None else job.error_text)
+        if job.status == "failed"
+        else None
+    )
     return {"job_id": job.job_id, "status": job.status, "session_id": job.target_session_id,
-            "worker_id": job.worker_id, "error_message": job.error_text if job.status == "failed" else None}
+            "worker_id": job.worker_id, "error_message": err}
 
 
 def prepare_workspace(db, actor, project_id, mutation_id, session_id, *, heartbeat_offline_seconds=180):
@@ -75,7 +87,7 @@ def prepare_workspace(db, actor, project_id, mutation_id, session_id, *, heartbe
                     or receipt.operation != "prepare_workspace"):
         fail("WORK_MUTATION_ID_REUSED", "This request identifier is no longer available")
     if existing:
-        previous = loads_json(existing.payload_json, {})
+        previous = loads_json(resolve_job_payload_json(db, existing), {})
         if existing.created_by != actor.actor_id or previous.get("project_id") != project_id or existing.target_session_id != session_id:
             fail("WORK_MUTATION_ID_REUSED", "This request identifier belongs to a different preparation")
         return existing
@@ -91,10 +103,10 @@ def prepare_workspace(db, actor, project_id, mutation_id, session_id, *, heartbe
     runtime = session_runtime(db, actor.space_id, session)
     job = Job(job_id=job_id, space_id=actor.space_id, kind="workspace_prepare",
         worker_id=session.worker_id, target_session_id=session_id, backend=session.backend,
-        workspace_root=session.workspace_root, namespace=session.namespace, created_by=actor.actor_id,
-        payload_json=dumps_json({"schema": "work-graph.prepare-job.v1", "project_id": project_id,
-            "mutation_id": mutation_id, "session_runtime_ref": session.runtime_session_ref,
-            "runtime_id": runtime.runtime_id if runtime else None, "timeout_seconds": 120}))
+        workspace_root=session.workspace_root, namespace=session.namespace, created_by=actor.actor_id)
+    set_job_bodies(db, job, payload_json=dumps_json({"schema": "work-graph.prepare-job.v1", "project_id": project_id,
+        "mutation_id": mutation_id, "session_runtime_ref": session.runtime_session_ref,
+        "runtime_id": runtime.runtime_id if runtime else None, "timeout_seconds": 120}))
     db.add(job)
     db.flush()
     capture_job_authorization(db, job, actor, project_id=project_id)
@@ -119,7 +131,7 @@ def finalize_workspace_preparation(db, job, result_text):
         fail("WORK_PREPARATION_INVALID", "Worker returned an invalid workspace observation", 422)
     if observation.schema != "work-graph.workspace-observation.v1" or observation.dirty:
         fail("WORKSPACE_DIRTY_CONFLICT", "Workspace must be clean before binding")
-    payload = loads_json(job.payload_json, {})
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     membership = db.query(SpaceMembership).filter_by(space_id=job.space_id, user_id=job.created_by).one_or_none()
     user = db.get(User, job.created_by)
     if not membership or not user or not user.is_active:

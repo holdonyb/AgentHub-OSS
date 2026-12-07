@@ -13,10 +13,16 @@ from typing import Any
 import httpx
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import object_session
 
 from app.core.audit import write_event
 from app.core.config import get_settings
-from app.core.file_job_retention import FILE_JOB_KINDS, _strip_body
+from app.core.file_job_retention import FILE_JOB_KINDS, _jobs_has_body_pruned_at, _strip_body
+from app.core.job_blobs import (
+    COLD_MASK_ERROR,
+    _extract_known_cold_mask,
+    resolve_job_body,
+)
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import ensure_session_state, set_session_status
 from app.models import AgentArtifact, AgentPermission, AgentSession, AgentTask, AgentTaskExecution, AgentTimeline, Event, Job, Memory, ProviderSnapshot, Schedule, User, Worker, new_id, utcnow
@@ -1651,7 +1657,10 @@ def _is_expired_file_job(job: Any, *, now: datetime | None = None) -> bool:
     if job.kind not in FILE_JOB_KINDS:
         return False
     job_dict = getattr(job, "__dict__", None)
-    if isinstance(job_dict, dict) and job_dict.get("body_pruned_at") is not None:
+    if isinstance(job_dict, dict):
+        if job_dict.get("body_pruned_at") is not None:
+            return True
+    elif getattr(job, "body_pruned_at", None) is not None:
         return True
     completed_at = job.completed_at
     if completed_at is None:
@@ -1660,7 +1669,20 @@ def _is_expired_file_job(job: Any, *, now: datetime | None = None) -> bool:
         completed_at = completed_at.astimezone(timezone.utc).replace(tzinfo=None)
     ttl_seconds = max(60, int(get_settings().legacy_file_job_body_ttl_seconds))
     cutoff = (now or utcnow()) - timedelta(seconds=ttl_seconds)
-    return completed_at < cutoff
+    if completed_at < cutoff:
+        return True
+    if isinstance(job, Job) and isinstance(job_dict, dict) and "body_pruned_at" not in job_dict and job.id:
+        sess = object_session(job)
+        if sess is not None and _jobs_has_body_pruned_at(sess):
+            row = sess.connection().execute(
+                text("SELECT body_pruned_at FROM jobs WHERE id = :id"),
+                {"id": job.id},
+            ).first()
+            pruned_val = row[0] if row is not None else None
+            job_dict["body_pruned_at"] = pruned_val
+            if pruned_val is not None:
+                return True
+    return False
 
 
 def _redacted_expired_file_result_text(raw_result: str | None) -> str | None:
@@ -1678,14 +1700,23 @@ def _redacted_expired_file_result_text(raw_result: str | None) -> str | None:
 
 
 def job_out(
-    job: Job,
+    job: Any,
     *,
     include_private_payload: bool = False,
     reader_id: str | None = None,
     session_role: str | None = None,
     subagent_role: str | None = None,
+    resolved_body: tuple[str, str | None, str | None] | None = None,
 ) -> dict[str, Any]:
-    raw_payload = loads_json(job.payload_json, {})
+    if resolved_body is not None:
+        raw_payload_json, raw_result_text, raw_error_text = resolved_body
+    elif isinstance(job, Job) and (sess := object_session(job)) is not None:
+        raw_payload_json, raw_result_text, raw_error_text = resolve_job_body(sess, job)
+    else:
+        raw_payload_json = job.payload_json if job.payload_json is not None else "{}"
+        raw_result_text = job.result_text
+        raw_error_text = job.error_text
+    raw_payload = loads_json(raw_payload_json, {})
     expired_file_body = _is_expired_file_job(job)
     effective_session_role = session_role or (
         str(raw_payload.get("session_role")).strip()
@@ -1709,15 +1740,15 @@ def job_out(
     if hide_file_body:
         result_text = None
     elif expired_file_body:
-        result_text = _redacted_expired_file_result_text(job.result_text)
-    elif job.result_text is not None:
-        result_text = strip_ansi(job.result_text or "")
+        result_text = _redacted_expired_file_result_text(raw_result_text)
+    elif raw_result_text is not None:
+        result_text = strip_ansi(raw_result_text or "")
     else:
         result_text = None
-    if (hide_file_body or expired_file_body) and job.error_text:
+    if (hide_file_body or expired_file_body) and raw_error_text:
         error_text: str | None = "Workspace file operation failed"
-    elif job.error_text is not None:
-        error_text = strip_ansi(job.error_text or "")
+    elif raw_error_text is not None:
+        error_text = strip_ansi(raw_error_text or "")
     else:
         error_text = None
     return {
@@ -1747,14 +1778,28 @@ def job_out(
 
 def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[str, Any]:
     raw_payload = loads_json(job.payload_json, {})
+    had_cold_file_body = (
+        isinstance(raw_payload, dict) and bool(raw_payload.pop("_cold_has_file_body", False))
+    )
     expired_file_body = _is_expired_file_job(job)
     if expired_file_body and isinstance(raw_payload, dict):
-        raw_payload, _ = _strip_body(raw_payload)
+        raw_payload, stripped_changed = _strip_body(raw_payload)
+        if had_cold_file_body and not stripped_changed:
+            raw_payload = {**raw_payload, "body_expired": True}
     payload = sanitize_text(raw_payload) if include_private_payload else redact_payload(raw_payload)
     hide_file_body = job.kind.startswith("file_") and not include_private_payload
     if hide_file_body:
         payload = _file_job_payload_metadata(payload)
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
+    known_cm = _extract_known_cold_mask(job)
+    if (hide_file_body or expired_file_body) and job.error_text:
+        error_preview: str | None = "Workspace file operation failed"
+    elif job.error_text is None:
+        error_preview = None
+    elif known_cm is not None and (known_cm & COLD_MASK_ERROR) != 0:
+        error_preview = "" if job.error_text == " " else job.error_text
+    else:
+        error_preview = _compact(job.error_text or "", 400)
     return {
         "space_id": job.space_id,
         "job_id": job.job_id,
@@ -1770,7 +1815,7 @@ def job_summary_out(job: Job, *, include_private_payload: bool = False) -> dict[
         "queue_reason_text": queue_reason_text,
         "payload": payload,
         "result_text": None,
-        "error_text": "Workspace file operation failed" if (hide_file_body or expired_file_body) and job.error_text else _compact(job.error_text or "", 400) if job.error_text is not None else None,
+        "error_text": error_preview,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }

@@ -214,7 +214,11 @@ export interface NativeTimelinePayload {
 
 export interface NativeInboxSyncInput {
   archived?: boolean;
+  include_archived?: boolean;
   cursor?: string;
+  updated_after?: string;
+  session_after?: string;
+  known_acl_token?: string;
   limit?: number;
   signal?: AbortSignal;
 }
@@ -224,8 +228,15 @@ export interface NativeInboxSyncPayload {
   cursor: string;
   has_more?: boolean;
   items: NativeSessionSummary[];
+  sessions?: NativeSessionSummary[];
   removed_session_ids: string[];
   authorized_session_ids?: string[] | null;
+  authorized_session_ids_omitted?: boolean;
+  acl_token?: string;
+  stream_cursor?: string;
+  next_updated_after?: string | null;
+  next_session_after?: string | null;
+  server_time?: string | null;
 }
 
 export type InboxSyncOut = NativeInboxSyncPayload;
@@ -873,6 +884,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
   // Undefined is the legacy server contract; null explicitly has no accessible Space.
   let spaceId = initialSpaceId;
   let activeUserId = '';
+  let authEpoch = 0;
   const fetchTransport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
   const transport: FetchLike = async (input, init) => {
     try {
@@ -927,6 +939,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     acceptTeamAssignment: (assignmentId, payload, csrfToken) => client.post<unknown>(
       `/api/organization/assignments/${encodeURIComponent(assignmentId)}/accept`, payload, { csrfToken }),
     login: async (email, password) => {
+      authEpoch += 1;
       spaceId = undefined;
       activeUserId = '';
       return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
@@ -940,6 +953,8 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
           { csrfToken },
         );
       } finally {
+        authEpoch += 1;
+        spaceId = undefined;
         activeUserId = '';
       }
     },
@@ -955,7 +970,11 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     getInboxSync: (input = {}) => {
       const query = [
         ...(input.archived ? ['archived=true'] : []),
+        ...(input.include_archived ? ['include_archived=true'] : []),
         ...(input.cursor ? [`cursor=${encodeURIComponent(input.cursor)}`] : []),
+        ...(input.updated_after ? [`updated_after=${encodeURIComponent(input.updated_after)}`] : []),
+        ...(input.session_after ? [`session_after=${encodeURIComponent(input.session_after)}`] : []),
+        ...(input.known_acl_token ? [`known_acl_token=${encodeURIComponent(input.known_acl_token)}`] : []),
         ...(typeof input.limit === 'number' ? [`limit=${encodeURIComponent(String(input.limit))}`] : []),
       ];
       return client.get<NativeInboxSyncPayload>(
@@ -966,7 +985,11 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     syncInbox: (input = {}) => {
       const query = [
         ...(input.archived ? ['archived=true'] : []),
+        ...(input.include_archived ? ['include_archived=true'] : []),
         ...(input.cursor ? [`cursor=${encodeURIComponent(input.cursor)}`] : []),
+        ...(input.updated_after ? [`updated_after=${encodeURIComponent(input.updated_after)}`] : []),
+        ...(input.session_after ? [`session_after=${encodeURIComponent(input.session_after)}`] : []),
+        ...(input.known_acl_token ? [`known_acl_token=${encodeURIComponent(input.known_acl_token)}`] : []),
         ...(typeof input.limit === 'number' ? [`limit=${encodeURIComponent(String(input.limit))}`] : []),
       ];
       return client.get<NativeInboxSyncPayload>(
@@ -974,7 +997,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
         input.signal ? { signal: input.signal } : undefined,
       );
     },
-    getSyncScopeKey: () => `${baseUrl}|${activeUserId}|${spaceId ?? ''}`,
+    getSyncScopeKey: () => `${baseUrl}|${activeUserId}|${spaceId ?? ''}|${authEpoch}`,
     startSession: (payload, csrfToken) =>
       client.post<{ job: NativeJob }>('/api/sessions/start', payload, { csrfToken }),
     getSession: (sessionId) =>

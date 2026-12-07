@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.event_retention import DEFAULT_TELEMETRY_BATCH_LIMIT, prune_expired_telemetry_events
 from app.core.file_job_retention import prune_expired_file_job_bodies
+from app.core.job_blobs import (
+    backfill_cold_job_blobs,
+    prune_expired_space_changelog,
+    resolve_job_bodies_batch,
+)
 from app.core.job_recovery import recover_stale_running_jobs_all_spaces
 from app.models import (
     FileTransfer,
@@ -65,12 +70,14 @@ def cleanup_expired_file_transfers(
     spaces = {item.space_id for item in expired if item.space_id is not None}
     if spaces:
         completed_snapshot_ids: set[str] = set()
-        completed_apply_jobs = db.query(Job.payload_json).filter(
+        completed_apply_jobs = db.query(Job).filter(
             Job.space_id.in_(spaces),
             Job.kind == "workspace_snapshot_apply",
             Job.status.in_(("succeeded", "failed", "cancelled")),
         ).all()
-        for (payload_json,) in completed_apply_jobs:
+        resolved_apply = resolve_job_bodies_batch(db, completed_apply_jobs)
+        for apply_job in completed_apply_jobs:
+            payload_json = resolved_apply.get(apply_job.job_id, (apply_job.payload_json, None, None))[0]
             try:
                 payload = json.loads(payload_json)
                 snapshot_id = payload.get("snapshot_id")
@@ -190,6 +197,11 @@ def run_control_plane_maintenance_once(
         )
     if commit and (count > 0 or db.new or db.dirty or db.deleted):
         db.commit()
+    if commit:
+        if settings.job_blobs_split_enabled:
+            backfill_cold_job_blobs(db)
+        cl_res = prune_expired_space_changelog(db, now=now)
+        count += int(cl_res.get("pruned_rows", 0))
     return count
 
 

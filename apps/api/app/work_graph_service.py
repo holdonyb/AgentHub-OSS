@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, defer
 
 from app.core.audit import write_event
+from app.core.job_blobs import resolve_job_payload_json, set_job_bodies
 from app.core.work_graph import (
     WorkGraphContractError,
     WorkGraphLimits,
@@ -2679,7 +2680,7 @@ class WorkGraphService:
             raise WorkGraphServiceError("WORK_GRAPH_EXECUTION_MISMATCH")
         if job is not None:
             try:
-                payload = json.loads(job.payload_json)
+                payload = json.loads(resolve_job_payload_json(self.db, job))
             except (TypeError, ValueError, RecursionError) as exc:
                 raise WorkGraphServiceError("WORK_GRAPH_JOB_MISMATCH") from exc
             if not isinstance(payload, dict) or payload.get("task_id") != run.task_id:
@@ -3231,21 +3232,24 @@ class WorkGraphService:
                 "expected_version": source_binding.version,
                 "base_commit": source_binding.observed_base_commit,
             }
-            self.db.add(
-                Job(
-                    job_id=snapshot_job_id,
-                    space_id=actor.space_id,
-                    kind="workspace_snapshot_prepare",
-                    worker_id=actor.actor_id,
-                    workspace_root=source_binding.workspace_root,
-                    namespace="default",
-                    status="queued",
-                    payload_json=_canonical_json(
-                        snapshot_payload, self.limits.max_handoff_bytes
-                    )[0],
-                    created_by=actor.actor_id,
-                )
+            snap_job = Job(
+                job_id=snapshot_job_id,
+                space_id=actor.space_id,
+                kind="workspace_snapshot_prepare",
+                worker_id=actor.actor_id,
+                workspace_root=source_binding.workspace_root,
+                namespace="default",
+                status="queued",
+                created_by=actor.actor_id,
             )
+            set_job_bodies(
+                self.db,
+                snap_job,
+                payload_json=_canonical_json(
+                    snapshot_payload, self.limits.max_handoff_bytes
+                )[0],
+            )
+            self.db.add(snap_job)
             self.db.flush()
         write_event(
             self.db, space_id=actor.space_id, actor_type=actor.actor_class,

@@ -18,6 +18,7 @@ from app.core.file_transfer_cleanup import FileTransferCleanupWorker
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.push_dispatcher import PushDispatchWorker
 from app.core.security import generate_token
+from app.core.space_changelog import ensure_sqlalchemy_commit_wakeup_listener, get_space_changelog_hub
 from app.core.token_usage import TokenUsageRecorder
 from app.core.work_dispatch import work_dispatch_loop
 from app.external.router import router as external_router
@@ -102,14 +103,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     remote_assist_hub = remote_assist.RemoteAssistHub()
     mcp_transport = None
 
+    class _BgStateProxy:
+        def __getattr__(self, name: str):
+            if name == "SessionLocal":
+                cur = getattr(app.state, "SessionLocal")
+                return app.state.BgSessionLocal if cur is SessionLocal else cur
+            return getattr(app.state, name)
+
+        def __setattr__(self, name: str, value) -> None:
+            setattr(app.state, name, value)
+
+    class _BgAppProxy:
+        def __init__(self) -> None:
+            self.state = _BgStateProxy()
+
+        def __getattr__(self, name: str):
+            return getattr(app, name)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         from app.assistant_execution import loop as assistant_loop
         from app.assistant_api_execution import loop as assistant_api_loop
+        bg_app = _BgAppProxy()
         dispatch_stop = asyncio.Event()
-        assistant_task = asyncio.create_task(assistant_loop(app, dispatch_stop))
-        assistant_api_task = asyncio.create_task(assistant_api_loop(app, dispatch_stop))
-        dispatch_task = asyncio.create_task(work_dispatch_loop(app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
+        assistant_task = asyncio.create_task(assistant_loop(bg_app, dispatch_stop))
+        assistant_api_task = asyncio.create_task(assistant_api_loop(bg_app, dispatch_stop))
+        dispatch_task = asyncio.create_task(work_dispatch_loop(bg_app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
         if push_dispatcher is not None:
             push_dispatcher.start()
         token_usage_recorder.start()
@@ -146,19 +165,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings.bootstrap_token is None:
         logger.warning("AgentHub bootstrap token generated for this process: %s", app.state.bootstrap_token)
     app.state.db_engine = engine
+    app.state.bg_db_engine = bg_engine
     app.state.SessionLocal = SessionLocal
+    app.state.BgSessionLocal = BgSessionLocal
     app.state.push_dispatcher = push_dispatcher
     app.state.file_transfer_cleanup = file_transfer_cleanup
     app.state.token_usage_recorder = token_usage_recorder
     app.state.remote_assist_hub = remote_assist_hub
+    ensure_sqlalchemy_commit_wakeup_listener()
+    app.state.space_changelog_hub = get_space_changelog_hub()
     if settings.external_mcp_enabled:
         from app.external.transport import build_mcp_transport
 
         mcp_transport = build_mcp_transport(app)
         app.router.add_route("/mcp", mcp_transport, methods=["GET", "POST", "DELETE"])
 
-    app.add_middleware(RateLimitMiddleware, settings=settings)
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    class _SseSafeRateLimitMiddleware(RateLimitMiddleware):
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") == "http" and scope.get("path") == "/api/sync/stream":
+                await self.app(scope, receive, send)
+                return
+            await super().__call__(scope, receive, send)
+
+    class _SseSafeGZipMiddleware(GZipMiddleware):
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") == "http" and scope.get("path") == "/api/sync/stream":
+                await self.app(scope, receive, send)
+                return
+            await super().__call__(scope, receive, send)
+
+    app.add_middleware(_SseSafeRateLimitMiddleware, settings=settings)
+    app.add_middleware(_SseSafeGZipMiddleware, minimum_size=1024)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -174,7 +211,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ],
     )
 
-    @app.middleware("http")
+    from starlette.middleware.base import BaseHTTPMiddleware
+
     async def enforce_runtime_fabric_boundary(request: Request, call_next):
         path = request.url.path
         is_orchestration_v1 = path.startswith("/api/orchestration/v1/")
@@ -324,7 +362,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             pat_id, seen_at = staged_pat
             record_request_token_usage(request, pat_id, seen_at)
-        if path.startswith((
+        if path == "/api/sync" or path.startswith((
             "/api/auth/",
             "/api/tokens",
             "/api/invites",
@@ -332,9 +370,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/api/remote-assist/",
             "/api/worker/remote-assist",
             "/api/open-agents/",
+            "/api/sync/",
         )):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    class _BoundaryWithUnbufferedSseMiddleware:
+        def __init__(self, app) -> None:
+            self.app = app
+            self.base_http = BaseHTTPMiddleware(app, dispatch=enforce_runtime_fabric_boundary)
+
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") == "http" and scope.get("path") == "/api/sync/stream":
+                state = scope.setdefault("state", {})
+
+                async def _send_with_no_store(message):
+                    if message.get("type") == "http.response.start":
+                        status = int(message.get("status", 200))
+                        staged_pat = state.get("_authorized_pat_usage")
+                        if staged_pat is not None and status < 400:
+                            from app.core.token_usage import record_request_token_usage
+
+                            req_view = Request(scope)
+                            pat_id, seen_at = staged_pat
+                            record_request_token_usage(req_view, pat_id, seen_at)
+                        raw_headers = list(message.get("headers") or [])
+                        strip_headers = (
+                            {b"cache-control", b"content-length"}
+                            if status == 200
+                            else {b"cache-control"}
+                        )
+                        raw_headers = [
+                            (k, v) for (k, v) in raw_headers if k.lower() not in strip_headers
+                        ]
+                        raw_headers.append((b"cache-control", b"no-store"))
+                        message = {**message, "headers": raw_headers}
+                    await send(message)
+
+                await self.app(scope, receive, _send_with_no_store)
+                return
+            await self.base_http(scope, receive, send)
+
+    app.add_middleware(_BoundaryWithUnbufferedSseMiddleware)
 
     app.include_router(auth.router)
     app.include_router(remote_assist.router)

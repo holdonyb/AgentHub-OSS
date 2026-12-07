@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import datetime
+import json
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -203,10 +204,10 @@ def grant_project_creator(db: Session, project: WorkProject, user_id: str) -> Pr
     return grant
 
 
-def _capable(grant, action: str, *, inference_only: bool = False) -> bool:
+def _capable(grant, action: str, *, inference_only: bool = False, now: datetime | None = None) -> bool:
     if grant is None or grant.state != "active":
         return False
-    if getattr(grant, "expires_at", None) is not None and grant.expires_at <= utcnow():
+    if getattr(grant, "expires_at", None) is not None and grant.expires_at <= (now or utcnow()):
         return False
     capabilities = loads_json(grant.capabilities_json, [])
     # Legacy project grants used work.* without a separate project.read bit.
@@ -599,11 +600,34 @@ class _ListingAccessSnapshot:
     workspace-binding root protection identically to per-row checks.
     """
 
-    def __init__(self, db: Session, actor: Actor, base_action: str = "worker.read"):
+    def __init__(
+        self,
+        db: Session,
+        actor: Actor,
+        base_action: str = "worker.read",
+        *,
+        now: datetime | None = None,
+        _verified_in_snapshot: bool = False,
+    ):
         self.db = db
         self.actor = actor
         self.space_id = str(actor.space_id)
-        _member(db, actor, base_action)
+        self.now = now
+        if _verified_in_snapshot:
+            if (
+                actor.actor_type != "user"
+                or not actor.space_id
+                or actor.user is None
+                or not actor.user.is_active
+                or actor.space is None
+                or actor.space.archived_at is not None
+                or actor.space_membership is None
+            ):
+                _deny("The delegating member no longer has access")
+            self._member_actor = actor
+            self._check_role_for_action(base_action)
+        else:
+            self._member_actor = _member(db, actor, base_action)
         self._checked_actions: set[str] = {base_action}
         self._parts_cache: dict[str, tuple[bool, tuple[str, ...]] | None] = {}
         self._project_cache: dict[tuple[str, str], bool] = {}
@@ -634,9 +658,11 @@ class _ListingAccessSnapshot:
 
         self._projects_loaded = False
         self._project_scalars: dict[str, tuple[str, str, datetime | None]] = {}
+        self._project_versions: dict[str, int] = {}
 
         self._bindings_loaded = False
         self._bindings_by_worker: dict[str, list[tuple[str, str]]] = {}
+        self._binding_rows: list[tuple[str, str, str, str]] = []
         self._binding_tries_by_worker: dict[str, _BindingOverlapTrie] = {}
         self._worker_has_invalid_binding: set[str] = set()
         self._session_roots_loaded = False
@@ -662,12 +688,13 @@ class _ListingAccessSnapshot:
         if self._projects_loaded:
             return
         self._projects_loaded = True
-        for project_id, state, capabilities_json, archived_at in self.db.execute(
+        for project_id, state, capabilities_json, archived_at, version in self.db.execute(
             select(
                 ProjectGrant.project_id,
                 ProjectGrant.state,
                 ProjectGrant.capabilities_json,
                 WorkProject.archived_at,
+                ProjectGrant.version,
             )
             .join(
                 WorkProject,
@@ -686,6 +713,7 @@ class _ListingAccessSnapshot:
                 capabilities_json,
                 archived_at,
             )
+            self._project_versions[project_id] = int(version or 1)
 
     @property
     def _projects(self) -> dict[str, tuple[str, str, datetime | None]]:
@@ -699,14 +727,20 @@ class _ListingAccessSnapshot:
         if not self._workers:
             return
         worker_keys = list(self._workers.keys())
-        for worker_id, project_id, workspace_root in self.db.execute(
-            select(WorkspaceBinding.worker_id, WorkspaceBinding.project_id, WorkspaceBinding.workspace_root)
+        for worker_id, project_id, workspace_root, state in self.db.execute(
+            select(
+                WorkspaceBinding.worker_id,
+                WorkspaceBinding.project_id,
+                WorkspaceBinding.workspace_root,
+                WorkspaceBinding.state,
+            )
             .where(
                 WorkspaceBinding.space_id == self.actor.space_id,
                 WorkspaceBinding.worker_id.in_(worker_keys),
             )
         ):
             self._bindings_by_worker.setdefault(worker_id, []).append((project_id, workspace_root))
+            self._binding_rows.append((worker_id, project_id, workspace_root, state))
             norm_bound = self._normalized_parts(workspace_root) if isinstance(workspace_root, str) else None
             if norm_bound is None:
                 self._worker_has_invalid_binding.add(worker_id)
@@ -799,9 +833,19 @@ class _ListingAccessSnapshot:
                         self._discovered_tries_by_worker[worker_id] = dtrie
                     dtrie.add(norm)
 
+    def _check_role_for_action(self, action: str) -> None:
+        rank = ROLE_RANK.get(self._member_actor.space_role or "", 0)
+        required = 10 if action in READ_ACTIONS else 20
+        if action in {"worker.manage", "worker.remote_unattended"}:
+            required = 30
+        elif action in {"worker.remote_view", "worker.remote_control"}:
+            required = 20
+        if rank < required:
+            _deny("Your current Space role does not permit this action")
+
     def _ensure_action_role(self, action: str) -> None:
         if action not in self._checked_actions:
-            _member(self.db, self.actor, action)
+            self._check_role_for_action(action)
             self._checked_actions.add(action)
 
     def visible_worker_ids(self, action: str = "worker.read") -> list[str]:
@@ -811,7 +855,7 @@ class _ListingAccessSnapshot:
             is_inf = inference_only_worker(worker)
             if is_inf and action not in INFERENCE_ONLY_CAPABILITIES:
                 continue
-            if _capable(grant, action, inference_only=is_inf):
+            if _capable(grant, action, inference_only=is_inf, now=self.now):
                 visible.append(worker_id)
         return visible
 
@@ -871,7 +915,7 @@ class _ListingAccessSnapshot:
         if is_inf and action not in INFERENCE_ONLY_CAPABILITIES:
             self._worker_base_cache[bkey] = False
             return False
-        ok = _capable(grant, action, inference_only=is_inf)
+        ok = _capable(grant, action, inference_only=is_inf, now=self.now)
         self._worker_base_cache[bkey] = ok
         return ok
 
@@ -1103,6 +1147,69 @@ class _JobListingAccess:
         return self.run_projects[run_id]
 
 
+def _exceeds_json_container_depth(raw: str, max_depth: int = 64) -> bool:
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        if in_str:
+            q = raw.find('"', i)
+            bs = raw.find("\\", i)
+            if q == -1 and bs == -1:
+                break
+            if bs != -1 and (q == -1 or bs < q):
+                i = bs + 2
+            else:
+                in_str = False
+                i = q + 1
+        else:
+            ch = raw[i]
+            if ch == '"':
+                in_str = True
+            elif ch == "{" or ch == "[":
+                depth += 1
+                if depth > max_depth:
+                    return True
+            elif ch == "}" or ch == "]":
+                if depth > 0:
+                    depth -= 1
+            i += 1
+    return False
+
+
+def _load_job_payload_object_or_deny(
+    raw: str | None,
+    *,
+    max_depth: int = 64,
+) -> dict[str, Any]:
+    if raw in (None, ""):
+        return {}
+    if "\x00" in raw or _exceeds_json_container_depth(raw, max_depth):
+        _deny(status=404)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    except (ValueError, RecursionError):
+        _deny(status=404)
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
+
+
+def payload_handoff_truthy_py(
+    raw: str | None,
+    *,
+    max_depth: int = 64,
+) -> bool:
+    try:
+        obj = _load_job_payload_object_or_deny(raw, max_depth=max_depth)
+    except HTTPException:
+        return False
+    return bool(obj.get("handoff_authorization"))
+
+
 def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = False,
                        _listing: _JobListingAccess | None = None) -> None:
     if _listing is not None and write:
@@ -1127,7 +1234,8 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
             _deny(status=404)
         check(require_worker_inference, job.worker_id)
         return
-    if job.kind == "session_fork" and loads_json(job.payload_json, {}).get("handoff_authorization"):
+    parsed_payload = _load_job_payload_object_or_deny(job.payload_json)
+    if job.kind == "session_fork" and parsed_payload.get("handoff_authorization"):
         # Explicit handoffs can contain the sender's private model context.
         if job.created_by != actor.actor_id:
             _deny(status=404)
@@ -1142,9 +1250,6 @@ def require_job_access(db: Session, actor: Actor, job: Job, *, write: bool = Fal
         else:
             _listing.session(job.target_session_id)
     read_action = "file.read" if job.kind.startswith("file_") else "worker.manage" if job.kind.startswith("provider_") else "session.read"
-    parsed_payload = loads_json(job.payload_json, {}) if job.payload_json else {}
-    if not isinstance(parsed_payload, dict):
-        parsed_payload = {}
     raw_payload_root = parsed_payload.get("workspace_root")
     effective_root = job.workspace_root or (
         raw_payload_root.strip() if isinstance(raw_payload_root, str) and raw_payload_root.strip() else None

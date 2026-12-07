@@ -22,6 +22,7 @@ from agenthub_protocol.workspace_snapshot import (
 from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 
+from app.core.job_blobs import set_job_bodies
 from app.core.work_graph import WorkGraphContractError, canonical_sha256
 from app.models import (
     FileRef,
@@ -956,24 +957,27 @@ class WorkspaceGraphService:
                     and handoff.receiver_runtime_selector is None
                 ),
             }
-            self.db.add(
-                Job(
-                    job_id=receiver_job_id,
-                    space_id=actor.space_id,
-                    kind="workspace_snapshot_apply",
-                    worker_id=receiver_worker,
-                    workspace_root=receiver_binding.workspace_root,
-                    namespace="default",
-                    status="queued",
-                    payload_json=json.dumps(
-                        receiver_payload,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
-                    created_by=actor.actor_id,
-                )
+            receiver_job = Job(
+                job_id=receiver_job_id,
+                space_id=actor.space_id,
+                kind="workspace_snapshot_apply",
+                worker_id=receiver_worker,
+                workspace_root=receiver_binding.workspace_root,
+                namespace="default",
+                status="queued",
+                created_by=actor.actor_id,
             )
+            set_job_bodies(
+                self.db,
+                receiver_job,
+                payload_json=json.dumps(
+                    receiver_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
+            self.db.add(receiver_job)
             self.db.flush()
         self._store_receipt(
             actor,

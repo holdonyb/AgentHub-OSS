@@ -10,17 +10,47 @@ from app.core.resource_access import (
     visible_worker_ids,
 )
 
+import asyncio
 import hashlib
+import hmac
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import and_, case, func, or_
+import anyio
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
+from sqlalchemy import DateTime, and_, case, func, or_, tuple_, type_coerce
 from sqlalchemy.orm import load_only
 
-from app.core.deps import Actor, DbSession, require_min_role
+from app.core.config import Settings
+from app.core.deps import Actor, DbSession, get_db, require_min_role, verify_viewer_in_snapshot
+from app.core.job_blobs import has_job_blobs_schema, resolve_job_bodies_batch
 from app.core.json import dumps_json
-from app.models import AgentPermission, AgentSession, AgentTimeline, Job, ProviderSnapshot, Schedule, Worker
+from app.core.space_changelog import (
+    BoundedEventStreamResponse,
+    DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
+    DEFAULT_SSE_POLL_INTERVAL_SECONDS,
+    DEFAULT_SSE_SEND_TIMEOUT_SECONDS,
+    StreamStepEvaluation,
+    evaluate_stream_cursor_step,
+    format_sse_frame,
+    get_space_changelog_hub,
+    load_sync_snapshot_meta,
+    load_sync_snapshot_meta_and_acl_state,
+    open_readonly_snapshot_session,
+    resolve_inbox_scope_and_cursor,
+)
+from app.models import (
+    AgentPermission,
+    AgentSession,
+    AgentTimeline,
+    Job,
+    ProviderSnapshot,
+    Schedule,
+    Worker,
+    utcnow,
+)
 from app.schemas import InboxSyncOut, PermissionSyncOut, SessionSyncOut, SyncStatusOut
 from app.services import job_out, permission_out, session_out, session_summary_out, timeline_item_out
 
@@ -453,16 +483,37 @@ def _max_session_timeline_cursor(
     return ""
 
 
-def _session_delta_query(db: DbSession, space_id: str | None, cursor: str | None):
-    updated_after, session_after = _decode_cursor(cursor)
-    query = db.query(AgentSession).options(load_only(*SESSION_SYNC_LOAD_ONLY)).filter(AgentSession.space_id == space_id)
+def _session_delta_query(
+    db: DbSession,
+    space_id: str | None,
+    cursor: str | None,
+    *,
+    updated_after: str = "",
+    session_after: str = "",
+):
+    query = (
+        db.query(AgentSession)
+        .options(load_only(*SESSION_SYNC_LOAD_ONLY))
+        .filter(AgentSession.space_id == space_id)
+    )
     if cursor:
+        ua_dt, cursor_sa = _decode_cursor(cursor)
+        eff_sa = session_after if session_after else cursor_sa
+        ua_naive = ua_dt.astimezone(timezone.utc).replace(tzinfo=None) if ua_dt.tzinfo else ua_dt
         query = query.filter(
-            or_(
-                AgentSession.updated_at > updated_after,
-                and_(AgentSession.updated_at == updated_after, AgentSession.session_id > session_after),
-            )
+            tuple_(AgentSession.updated_at, AgentSession.session_id)
+            > tuple_(type_coerce(ua_naive, DateTime()), eff_sa)
         )
+    elif updated_after:
+        ua_dt, ua_sa = _decode_cursor(updated_after)
+        eff_sa = session_after if session_after else ua_sa
+        ua_naive = ua_dt.astimezone(timezone.utc).replace(tzinfo=None) if ua_dt.tzinfo else ua_dt
+        query = query.filter(
+            tuple_(AgentSession.updated_at, AgentSession.session_id)
+            > tuple_(type_coerce(ua_naive, DateTime()), eff_sa)
+        )
+    elif session_after:
+        query = query.filter(AgentSession.session_id > session_after)
     return query.order_by(AgentSession.updated_at.asc(), AgentSession.session_id.asc())
 
 
@@ -490,10 +541,12 @@ def _permission_delta_query(db: DbSession, space_id: str | None, cursor: str | N
 @router.get("/api/sync/status", response_model=SyncStatusOut)
 def get_sync_status(
     db: DbSession,
+    response: Response,
     archived: bool = Query(default=False),
     selected_session_id: str | None = Query(default=None),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> SyncStatusOut:
+    response.headers["Cache-Control"] = "no-store"
     snapshot = _ListingAccessSnapshot(db, actor, "worker.read")
     session_ids = set(visible_session_ids(db, actor, _snapshot=snapshot))
     worker_ids = set(snapshot.visible_worker_ids("worker.read"))
@@ -532,73 +585,169 @@ def get_sync_status(
 
 @router.get("/api/sync/inbox", response_model=InboxSyncOut)
 def get_inbox_sync(
-    db: DbSession,
+    request: Request,
     response: Response,
     archived: bool = Query(default=False),
     cursor: str = Query(default=""),
+    updated_after: str = Query(default=""),
+    session_after: str = Query(default=""),
+    known_acl_token: str = Query(default=""),
     limit: int = Query(default=200, ge=1, le=1000),
-    actor: Actor = Depends(require_min_role("viewer")),
 ) -> InboxSyncOut:
     response.headers["Cache-Control"] = "no-store"
-    authorized_ids, all_authorized = _authorized_session_scope(db, actor)
-    authorized_ids.sort()
-    fetch_target = limit + 1
-    if not authorized_ids:
-        # Validate cursor format even when actor has 0 authorized sessions
+    settings: Settings = request.app.state.settings
+    session_factory = request.app.state.SessionLocal
+    get_db_override = request.app.dependency_overrides.get(get_db)
+
+    with open_readonly_snapshot_session(
+        session_factory=session_factory,
+        get_db_override=get_db_override,
+    ) as db:
+        now_utc = utcnow()
+        actor = verify_viewer_in_snapshot(request, db, now=now_utc)
         if cursor:
             _decode_cursor(cursor)
-        raw_rows: list[AgentSession] = []
-    elif all_authorized:
-        raw_rows = _session_delta_query(db, actor.space_id, cursor).limit(fetch_target).all()
-    elif len(authorized_ids) <= 900:
-        raw_rows = (
-            _session_delta_query(db, actor.space_id, cursor)
-            .filter(AgentSession.session_id.in_(authorized_ids))
-            .limit(fetch_target)
-            .all()
-        )
-    else:
-        authorized_set = set(authorized_ids)
-        raw_rows = []
-        base_delta = _session_delta_query(db, actor.space_id, cursor)
-        chunk_size = max(fetch_target * 2, 500)
-        offset = 0
-        while len(raw_rows) < fetch_target:
-            batch = base_delta.offset(offset).limit(chunk_size).all()
-            if not batch:
-                break
-            for sess in batch:
-                if sess.session_id in authorized_set:
-                    raw_rows.append(sess)
-                    if len(raw_rows) >= fetch_target:
-                        break
-            if len(batch) < chunk_size:
-                break
-            offset += chunk_size
+        elif updated_after:
+            _decode_cursor(updated_after)
 
-    has_more = len(raw_rows) > limit
-    page_rows = raw_rows[:limit]
-    items = [
-        session_summary_out(session)
-        for session in page_rows
-        if (session.archived_at is not None) == archived
-    ]
-    removed_session_ids = [
-        session.session_id
-        for session in page_rows
-        if (session.archived_at is not None) != archived
-    ]
-    next_cursor = cursor
-    if page_rows:
-        tail = page_rows[-1]
-        next_cursor = _encode_cursor(tail.updated_at, tail.session_id)
+        meta, acl_state = load_sync_snapshot_meta_and_acl_state(
+            db,
+            str(actor.space_id),
+            settings,
+        )
+        is_cold_unfiltered = not cursor and not updated_after and not session_after
+        (
+            authorized_ids,
+            all_authorized,
+            acl_token,
+            stream_cursor,
+            preloaded_sessions,
+        ) = resolve_inbox_scope_and_cursor(
+            db,
+            actor,
+            meta=meta,
+            acl_state=acl_state,
+            now_utc=now_utc,
+            settings=settings,
+            known_acl_token=known_acl_token,
+            preload_full_sessions_on_miss=is_cold_unfiltered,
+        )
+
+        fetch_target = limit + 1
+        if not authorized_ids:
+            raw_rows: list[AgentSession] = []
+        elif is_cold_unfiltered and preloaded_sessions is not None:
+            authorized_set = set(authorized_ids)
+            vis_preloaded = [
+                s for s in preloaded_sessions if s.session_id in authorized_set
+            ]
+            vis_preloaded.sort(
+                key=lambda s: (_cursor_datetime(s.updated_at), s.session_id)
+            )
+            raw_rows = vis_preloaded[:fetch_target]
+        elif all_authorized:
+            raw_rows = (
+                _session_delta_query(
+                    db,
+                    actor.space_id,
+                    cursor,
+                    updated_after=updated_after,
+                    session_after=session_after,
+                )
+                .limit(fetch_target)
+                .all()
+            )
+        elif is_cold_unfiltered and len(authorized_ids) <= 900:
+            raw_rows = (
+                _session_delta_query(db, actor.space_id, "")
+                .filter(AgentSession.session_id.in_(authorized_ids))
+                .limit(fetch_target)
+                .all()
+            )
+        else:
+            authorized_set = set(authorized_ids)
+            raw_rows = []
+            chunk_size = max(fetch_target * 2, 250)
+            cur_cursor = cursor
+            cur_ua = updated_after
+            cur_sa = session_after
+            while len(raw_rows) < fetch_target:
+                batch = (
+                    _session_delta_query(
+                        db,
+                        actor.space_id,
+                        cur_cursor,
+                        updated_after=cur_ua,
+                        session_after=cur_sa,
+                    )
+                    .limit(chunk_size)
+                    .all()
+                )
+                if not batch:
+                    break
+                for sess in batch:
+                    if sess.session_id in authorized_set:
+                        raw_rows.append(sess)
+                        if len(raw_rows) >= fetch_target:
+                            break
+                if len(batch) < chunk_size or len(raw_rows) >= fetch_target:
+                    break
+                tail_b = batch[-1]
+                cur_cursor = _encode_cursor(tail_b.updated_at, tail_b.session_id)
+                cur_ua = ""
+                cur_sa = ""
+
+        has_more = len(raw_rows) > limit
+        page_rows = raw_rows[:limit]
+        items = [
+            session_summary_out(session)
+            for session in page_rows
+            if (session.archived_at is not None) == archived
+        ]
+        removed_session_ids = [
+            session.session_id
+            for session in page_rows
+            if (session.archived_at is not None) != archived
+        ]
+        if page_rows:
+            tail = page_rows[-1]
+            next_cursor = _encode_cursor(tail.updated_at, tail.session_id)
+            next_session_after: str | None = tail.session_id
+        else:
+            if cursor:
+                next_cursor = cursor
+                _, cur_sa_decoded = _decode_cursor(cursor)
+                eff_prev_sa = session_after if session_after else cur_sa_decoded
+                next_session_after = eff_prev_sa or None
+            elif updated_after:
+                ua_dt, ua_sa = _decode_cursor(updated_after)
+                eff_prev_sa = session_after if session_after else ua_sa
+                next_cursor = _encode_cursor(ua_dt, eff_prev_sa)
+                next_session_after = eff_prev_sa or None
+            else:
+                next_cursor = ""
+                next_session_after = session_after or None
+
+        omitted = bool(
+            meta.has_phase2_schema
+            and settings.inbox_acl_omission_enabled
+            and acl_token
+            and known_acl_token
+            and hmac.compare_digest(known_acl_token, acl_token)
+            and not has_more
+        )
+
     return InboxSyncOut(
         archived=archived,
         cursor=next_cursor,
         has_more=has_more,
         items=items,
         removed_session_ids=removed_session_ids,
-        authorized_session_ids=authorized_ids,
+        authorized_session_ids=None if omitted else authorized_ids,
+        acl_token=acl_token,
+        authorized_session_ids_omitted=omitted,
+        stream_cursor=stream_cursor,
+        next_session_after=next_session_after,
     )
 
 
@@ -606,11 +755,13 @@ def get_inbox_sync(
 def get_session_sync(
     session_id: str,
     db: DbSession,
+    response: Response,
     cursor: str = Query(default=""),
     after_seq: int = Query(default=0, ge=0),
     limit: int = Query(default=200, ge=1, le=1000),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> SessionSyncOut:
+    response.headers["Cache-Control"] = "no-store"
     session = require_session_access(db, actor, session_id)
     legacy_updated_since = session.last_activity_at or session.updated_at
     base_tl_query = _timeline_delta_query(
@@ -676,17 +827,30 @@ def get_session_sync(
             ).all()
         ]
         if authorized_job_ids:
-            job_rows = (
-                db.query(*JOB_SYNC_COLUMNS)
-                .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
-                .order_by(Job.updated_at.desc(), Job.created_at.desc())
-                .limit(20)
-                .all()
-            )
+            if has_job_blobs_schema(db):
+                job_rows = (
+                    db.query(*JOB_SYNC_COLUMNS, Job.body_pruned_at, Job.cold_mask)
+                    .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
+                    .order_by(Job.updated_at.desc(), Job.created_at.desc())
+                    .limit(20)
+                    .all()
+                )
+                hydrated_job_bodies = resolve_job_bodies_batch(db, list(job_rows))
+            else:
+                job_rows = (
+                    db.query(*JOB_SYNC_COLUMNS)
+                    .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
+                    .order_by(Job.updated_at.desc(), Job.created_at.desc())
+                    .limit(20)
+                    .all()
+                )
+                hydrated_job_bodies = {}
         else:
             job_rows = []
+            hydrated_job_bodies = {}
     else:
         job_rows = []
+        hydrated_job_bodies = {}
     next_after_seq = after_seq
     if page_rows:
         next_after_seq = max([after_seq, *(row.seq for row in page_rows)])
@@ -732,7 +896,14 @@ def get_session_sync(
     return SessionSyncOut(
         session=session_out(session),
         items=[timeline_item_out(item) for item in page_rows],
-        jobs=[job_out(job, reader_id=actor.actor_id) for job in job_rows],
+        jobs=[
+            job_out(
+                job,
+                reader_id=actor.actor_id,
+                resolved_body=hydrated_job_bodies.get(job.job_id),
+            )
+            for job in job_rows
+        ],
         next_after_seq=next_after_seq,
         next_after_cursor=next_after_cursor,
         has_more=has_more,
@@ -743,10 +914,12 @@ def get_session_sync(
 @router.get("/api/sync/permissions", response_model=PermissionSyncOut)
 def get_permission_sync(
     db: DbSession,
+    response: Response,
     cursor: str = Query(default=""),
     limit: int = Query(default=200, ge=1, le=1000),
     actor: Actor = Depends(require_min_role("viewer")),
 ) -> PermissionSyncOut:
+    response.headers["Cache-Control"] = "no-store"
     rows = _permission_delta_query(db, actor.space_id, cursor).filter(AgentPermission.session_id.in_(visible_session_ids(db, actor))).limit(limit).all()
     next_cursor = cursor
     if rows:
@@ -756,3 +929,262 @@ def get_permission_sync(
         cursor=next_cursor,
         items=[permission_out(permission) for permission, _changed_at in rows],
     )
+
+
+@router.get("/api/sync/stream")
+async def get_sync_stream(
+    request: Request,
+    space_id: str = Query(default=""),
+    cursor: str = Query(default=""),
+    max_events: int = Query(default=100, ge=1, le=500),
+) -> Response:
+    settings: Settings = request.app.state.settings
+    if not settings.sync_stream_enabled:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": {
+                    "message": "Sync event stream is disabled",
+                    "code": "STREAM_DISABLED",
+                }
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    last_event_id = (request.headers.get("last-event-id") or "").strip()
+    effective_cursor = last_event_id if last_event_id else cursor.strip()
+    explicit_space_id = space_id.strip() or None
+
+    session_factory = request.app.state.SessionLocal
+    get_db_override = request.app.dependency_overrides.get(get_db)
+    hub = getattr(request.app.state, "space_changelog_hub", None) or get_space_changelog_hub()
+    loop = asyncio.get_running_loop()
+
+    poll_interval = float(
+        getattr(
+            request.app.state,
+            "sync_stream_poll_interval_seconds",
+            DEFAULT_SSE_POLL_INTERVAL_SECONDS,
+        )
+    )
+    poll_interval = max(0.02, min(poll_interval, 1.0))
+
+    heartbeat_interval = float(
+        getattr(
+            request.app.state,
+            "sync_stream_heartbeat_interval_seconds",
+            DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
+        )
+    )
+    heartbeat_interval = max(0.05, min(heartbeat_interval, 15.0))
+
+    send_timeout = float(
+        getattr(
+            request.app.state,
+            "sync_stream_send_timeout_seconds",
+            DEFAULT_SSE_SEND_TIMEOUT_SECONDS,
+        )
+    )
+
+    # Register waiter BEFORE the handshake snapshot so commits concurrent with handshake are never missed!
+    waiter = hub.register(loop)
+    stream_handed_off = False
+    try:
+        def _handshake_snapshot() -> tuple[str, bool, StreamStepEvaluation | None]:
+            with open_readonly_snapshot_session(
+                session_factory=session_factory,
+                get_db_override=get_db_override,
+            ) as db:
+                now_utc = utcnow()
+                actor = verify_viewer_in_snapshot(
+                    request,
+                    db,
+                    now=now_utc,
+                    explicit_space_id=explicit_space_id,
+                )
+                resolved_sp = str(actor.space_id)
+                meta = load_sync_snapshot_meta(db, settings)
+                if not meta.has_phase2_schema:
+                    return resolved_sp, False, None
+                step = evaluate_stream_cursor_step(
+                    db,
+                    actor,
+                    cursor_token=effective_cursor,
+                    meta=meta,
+                    now_utc=now_utc,
+                    org_enabled=bool(settings.organization_enabled),
+                    max_events=max_events,
+                )
+                return resolved_sp, True, step
+
+        actual_space_id, schema_ready, initial_step = await anyio.to_thread.run_sync(
+            _handshake_snapshot
+        )
+
+        if not schema_ready or initial_step is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "message": "Phase 2 changelog schema is unavailable",
+                        "code": "STREAM_UNAVAILABLE",
+                    }
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        def _wakeup_snapshot(cur_cursor: str) -> tuple[str, int, StreamStepEvaluation | None]:
+            with open_readonly_snapshot_session(
+                session_factory=session_factory,
+                get_db_override=get_db_override,
+            ) as db:
+                now_utc = utcnow()
+                try:
+                    actor = verify_viewer_in_snapshot(
+                        request,
+                        db,
+                        now=now_utc,
+                        explicit_space_id=actual_space_id,
+                    )
+                except HTTPException as exc:
+                    if exc.status_code in (401, 403, 409):
+                        return "auth_revoked", exc.status_code, None
+                    raise
+                meta = load_sync_snapshot_meta(db, settings)
+                if not meta.has_phase2_schema:
+                    return (
+                        "resync_required",
+                        0,
+                        StreamStepEvaluation(kind="resync_required", reason="schema_unavailable"),
+                    )
+                step = evaluate_stream_cursor_step(
+                    db,
+                    actor,
+                    cursor_token=cur_cursor,
+                    meta=meta,
+                    now_utc=now_utc,
+                    org_enabled=bool(settings.organization_enabled),
+                    max_events=max_events,
+                )
+                return step.kind, 200, step
+
+        async def _event_stream() -> Any:
+            try:
+                if initial_step.kind == "resync_required":
+                    yield format_sse_frame(
+                        event="resync_required",
+                        event_id=None,
+                        data={"space_id": actual_space_id, "reason": initial_step.reason},
+                    )
+                    return
+
+                if initial_step.kind == "ready_fresh":
+                    current_cursor = initial_step.internal_cursor
+                    yield format_sse_frame(
+                        event="ready",
+                        event_id=initial_step.cursor_to_emit,
+                        data={"space_id": actual_space_id},
+                    )
+                elif initial_step.kind == "changes":
+                    current_cursor = initial_step.internal_cursor
+                    yield format_sse_frame(
+                        event="ready",
+                        event_id=effective_cursor,
+                        data={"space_id": actual_space_id},
+                    )
+                    yield format_sse_frame(
+                        event="change",
+                        event_id=initial_step.cursor_to_emit,
+                        data={
+                            "space_id": actual_space_id,
+                            "changes": initial_step.changes or [],
+                        },
+                    )
+                    if initial_step.has_more_batches:
+                        waiter.event.set()
+                else:
+                    current_cursor = initial_step.internal_cursor
+                    yield format_sse_frame(
+                        event="ready",
+                        event_id=effective_cursor,
+                        data={"space_id": actual_space_id},
+                    )
+                    if initial_step.has_more_batches:
+                        waiter.event.set()
+
+                heartbeat_deadline = time.monotonic() + heartbeat_interval
+
+                while True:
+                    if not settings.sync_stream_enabled:
+                        return
+                    now_mono = time.monotonic()
+                    wait_seconds = max(0.01, min(poll_interval, heartbeat_deadline - now_mono))
+                    try:
+                        await asyncio.wait_for(waiter.event.wait(), timeout=wait_seconds)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        pass
+
+                    # Clear event BEFORE snapshot so any commit racing with snapshot sets it again!
+                    waiter.event.clear()
+
+                    outcome, status_code, step = await anyio.to_thread.run_sync(
+                        _wakeup_snapshot,
+                        current_cursor,
+                    )
+
+                    if outcome == "auth_revoked":
+                        yield format_sse_frame(
+                            event="auth_revoked",
+                            event_id=None,
+                            data={"space_id": actual_space_id, "status": status_code},
+                        )
+                        return
+
+                    assert step is not None
+                    if outcome == "resync_required" or step.kind == "resync_required":
+                        yield format_sse_frame(
+                            event="resync_required",
+                            event_id=None,
+                            data={"space_id": actual_space_id, "reason": step.reason},
+                        )
+                        return
+
+                    if step.kind == "changes":
+                        current_cursor = step.internal_cursor
+                        heartbeat_deadline = time.monotonic() + heartbeat_interval
+                        yield format_sse_frame(
+                            event="change",
+                            event_id=step.cursor_to_emit,
+                            data={
+                                "space_id": actual_space_id,
+                                "changes": step.changes or [],
+                            },
+                        )
+                        if step.has_more_batches:
+                            waiter.event.set()
+                        continue
+
+                    current_cursor = step.internal_cursor
+                    if step.has_more_batches:
+                        waiter.event.set()
+
+                    if time.monotonic() >= heartbeat_deadline:
+                        heartbeat_deadline = time.monotonic() + heartbeat_interval
+                        yield format_sse_frame(
+                            event="heartbeat",
+                            event_id=None,
+                            data={"space_id": actual_space_id},
+                        )
+            finally:
+                hub.unregister(waiter)
+
+        stream_resp = BoundedEventStreamResponse(
+            _event_stream(),
+            send_timeout_seconds=send_timeout,
+            on_cleanup=lambda: hub.unregister(waiter),
+        )
+        stream_handed_off = True
+        return stream_resp
+    finally:
+        if not stream_handed_off:
+            hub.unregister(waiter)

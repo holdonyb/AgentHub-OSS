@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -8,14 +9,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from threading import RLock
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 
 STATE_VERSION = 1
 MAX_QUARANTINE_ARCHIVE_BYTES = 262_144
+QUARANTINE_RING_MAX_KEYS = 512
+OUTBOX_BACKENDS = frozenset({"sqlite", "json"})
 QUARANTINE_DEGRADED_REASONS = frozenset(
     {
         "generation_continuity_unproven",
@@ -34,6 +38,14 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _resolve_outbox_backend(explicit: str | None = None) -> str:
+    raw = explicit if explicit is not None else os.getenv("AGENTHUB_OUTBOX_BACKEND", "sqlite")
+    normalized = str(raw or "").strip().lower() or "sqlite"
+    if normalized not in OUTBOX_BACKENDS:
+        raise ValueError(f"Unsupported runtime outbox backend: {raw!r}")
+    return normalized
 
 
 class RuntimeOutboxError(RuntimeError):
@@ -110,6 +122,15 @@ def _canonical_bytes(value: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _canonical_text(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
 def _synchronized(method: Any) -> Any:
     @wraps(method)
     def guarded(self: "RuntimeEventOutbox", *args: Any, **kwargs: Any) -> Any:
@@ -120,13 +141,41 @@ def _synchronized(method: Any) -> Any:
 
 
 class RuntimeEventOutbox:
-    def __init__(self, root: Path, *, bounds: RuntimeOutboxBounds = RuntimeOutboxBounds()) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        bounds: RuntimeOutboxBounds = RuntimeOutboxBounds(),
+        backend: str | None = None,
+    ) -> None:
         self._state_lock = RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._lock_handle: Any = None
+        self._lock_acquired = False
+        self._closed = True
+        self._read_only = False
+        self._degraded_reason: str | None = None
+        self.backend = _resolve_outbox_backend(backend)
         self.root = Path(root)
         self.bounds = bounds
         self.state_path = self.root / "outbox-v1.json"
+        self.migrated_state_path = self.root / "outbox-v1.json.migrated"
+        self.sqlite_path = self.root / "outbox-v1.sqlite3"
+        self.retired_sqlite_path = self.root / "outbox-v1.sqlite3.retired"
         self.lock_path = self.root / "outbox-v1.lock"
         self.quarantine_archive_path = self.root / "quarantine-archive-v1.jsonl"
+        self.producer_epoch = str(uuid4())
+        self.previous_producer_epoch: str | None = None
+        self._last_imported_json_sha256: str | None = None
+        self._archived_quarantine_keys_ring: list[str] = []
+        self._entry_count = 0
+        self._stream_next_seq: dict[tuple[str, str], int] = {}
+        self._json_stream_owners: dict[str, str] = {}
+        self._logical_bytes = 145
+        self._bindings_cache: dict[str, dict[str, Any]] = {}
+        self._identities_cache: dict[str, dict[str, Any]] = {}
+        self._state: dict[str, Any] = self._empty_state()
+
         self.root.mkdir(parents=True, exist_ok=True)
         try:
             self.root.chmod(0o700)
@@ -134,11 +183,198 @@ class RuntimeEventOutbox:
             pass
         self._lock_handle = self.lock_path.open("a+b")
         self._acquire_lock()
+        self._lock_acquired = True
         self._closed = False
-        self._read_only = False
-        self._degraded_reason: str | None = None
-        self.producer_epoch = str(uuid4())
-        self._state: dict[str, Any] = self._empty_state()
+        try:
+            if self.backend == "sqlite":
+                self._init_sqlite_backend()
+            else:
+                self._init_json_backend()
+        except BaseException:
+            self._close_handles_unlocked()
+            self._closed = True
+            raise
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Backend initialization & dual migration
+    # ------------------------------------------------------------------
+
+    def _init_sqlite_backend(self) -> None:
+        json_exists = self.state_path.exists()
+        raw_json_bytes: bytes | None = None
+        json_sha256: str | None = None
+        loaded_json: dict[str, Any] | None = None
+
+        if json_exists:
+            try:
+                raw_json_bytes = self.state_path.read_bytes()
+                if len(raw_json_bytes) > self.bounds.max_disk_bytes:
+                    raise ValueError("Runtime outbox state exceeds its configured bound")
+                json_sha256 = hashlib.sha256(raw_json_bytes).hexdigest()
+                parsed = json.loads(raw_json_bytes.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("version") == STATE_VERSION:
+                    parsed.setdefault("identities", {})
+                self._validate_state(parsed)
+                loaded_json = parsed
+            except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+                self._read_only = True
+                self._degraded_reason = "state_corrupt"
+                return
+
+        try:
+            conn = self._open_sqlite_connection(self.sqlite_path)
+            self._conn = conn
+            self._ensure_sqlite_schema(conn)
+            meta = self._load_sqlite_meta(conn)
+        except (OSError, sqlite3.Error, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+            self._close_sqlite_unlocked()
+            self._read_only = True
+            self._degraded_reason = "state_corrupt"
+            return
+
+        persisted_ring = meta.get("archived_quarantine_keys_ring")
+        if isinstance(persisted_ring, list):
+            self._archived_quarantine_keys_ring = [
+                str(item) for item in persisted_ring if isinstance(item, str) and item
+            ][-QUARANTINE_RING_MAX_KEYS:]
+        else:
+            self._archived_quarantine_keys_ring = []
+
+        if loaded_json is not None and json_sha256 is not None:
+            last_imported_sha = meta.get("last_imported_json_sha256")
+            if isinstance(last_imported_sha, str) and last_imported_sha == json_sha256:
+                # Crash recovery strictly AFTER SQLite COMMIT and BEFORE `.migrated` rename:
+                # complete the rename without re-importing, then rotate epoch normally.
+                os.replace(self.state_path, self.migrated_state_path)
+                self._last_imported_json_sha256 = last_imported_sha
+                old_epoch = meta.get("producer_epoch")
+                self.previous_producer_epoch = (
+                    str(old_epoch) if isinstance(old_epoch, str) and old_epoch else None
+                )
+                persisted_reason = meta.get("degraded_reason")
+                self._degraded_reason = (
+                    persisted_reason[:64]
+                    if isinstance(persisted_reason, str) and persisted_reason
+                    else None
+                )
+                with self._sqlite_tx():
+                    conn.execute("DELETE FROM outbox_streams")
+                    conn.execute("UPDATE outbox_entries SET assigned_epoch = NULL, assigned_seq = NULL")
+                    self._write_sqlite_meta_locked(conn)
+            else:
+                # Initial migration OR rollback to legacy JSON which modified `outbox-v1.json`:
+                # rebuild SQLite state atomically, COMMIT SQLite FIRST, then rename `.migrated`.
+                old_json_epoch = loaded_json.get("producer_epoch")
+                self.previous_producer_epoch = (
+                    str(old_json_epoch) if isinstance(old_json_epoch, str) and old_json_epoch else None
+                )
+                persisted_reason = loaded_json.get("degraded_reason")
+                self._degraded_reason = (
+                    persisted_reason[:64]
+                    if isinstance(persisted_reason, str) and persisted_reason
+                    else None
+                )
+                self._last_imported_json_sha256 = json_sha256
+                with self._sqlite_tx():
+                    conn.execute("DELETE FROM outbox_streams")
+                    conn.execute("DELETE FROM outbox_entries")
+                    conn.execute("DELETE FROM outbox_bindings")
+                    conn.execute("DELETE FROM outbox_identities")
+                    for entry in loaded_json["entries"]:
+                        conv_key = str(entry["conversation_key"])
+                        stream_id = str(entry["stream_id"])
+                        ev = entry["event"]
+                        ev_text = _canonical_text(ev)
+                        ev_bytes = len(ev_text.encode("utf-8"))
+                        conn.execute(
+                            """
+                            INSERT INTO outbox_entries(
+                                conversation_key, stream_id, event_id, event_json, event_bytes,
+                                assigned_epoch, assigned_seq
+                            )
+                            VALUES(?, ?, ?, ?, ?, NULL, NULL)
+                            """,
+                            (conv_key, stream_id, str(ev.get("event_id") or ""), ev_text, ev_bytes),
+                        )
+                    for conv_key, binding in loaded_json["bindings"].items():
+                        if not isinstance(binding, dict):
+                            continue
+                        b_text = _canonical_text(binding)
+                        conn.execute(
+                            """
+                            INSERT INTO outbox_bindings(conversation_key, binding_json, byte_size)
+                            VALUES(?, ?, ?)
+                            """,
+                            (str(conv_key), b_text, len(b_text.encode("utf-8"))),
+                        )
+                    for conv_key, ident in loaded_json["identities"].items():
+                        if not isinstance(ident, dict):
+                            continue
+                        i_text = _canonical_text(ident)
+                        conn.execute(
+                            """
+                            INSERT INTO outbox_identities(conversation_key, identity_json, byte_size)
+                            VALUES(?, ?, ?)
+                            """,
+                            (str(conv_key), i_text, len(i_text.encode("utf-8"))),
+                        )
+                    self._write_sqlite_meta_locked(conn)
+                # SQLite COMMIT completed above; ONLY NOW rename `outbox-v1.json` -> `.migrated`.
+                os.replace(self.state_path, self.migrated_state_path)
+        else:
+            last_sha = meta.get("last_imported_json_sha256")
+            self._last_imported_json_sha256 = (
+                str(last_sha) if isinstance(last_sha, str) and last_sha else None
+            )
+            if "producer_epoch" in meta:
+                old_epoch = meta.get("producer_epoch")
+                self.previous_producer_epoch = (
+                    str(old_epoch) if isinstance(old_epoch, str) and old_epoch else None
+                )
+                persisted_reason = meta.get("degraded_reason")
+                self._degraded_reason = (
+                    persisted_reason[:64]
+                    if isinstance(persisted_reason, str) and persisted_reason
+                    else None
+                )
+            else:
+                self.previous_producer_epoch = None
+                self._degraded_reason = None
+
+            with self._sqlite_tx():
+                conn.execute("DELETE FROM outbox_streams")
+                conn.execute("UPDATE outbox_entries SET assigned_epoch = NULL, assigned_seq = NULL")
+                self._write_sqlite_meta_locked(conn)
+
+        try:
+            self._load_sqlite_caches_and_counters_locked(conn)
+        except (sqlite3.Error, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+            self._close_sqlite_unlocked()
+            self._read_only = True
+            self._degraded_reason = "state_corrupt"
+
+    def _init_json_backend(self) -> None:
+        if not self.state_path.exists() and self.sqlite_path.exists():
+            # Automatic downgrade migration when switched to `AGENTHUB_OUTBOX_BACKEND=json`
+            try:
+                exported, ring = self._read_full_state_from_sqlite_file(self.sqlite_path)
+                self._persist(exported)
+                self._archived_quarantine_keys_ring = ring
+                self._retire_sqlite_files_unlocked()
+            except (OSError, sqlite3.Error, UnicodeError, ValueError, TypeError, json.JSONDecodeError, RuntimeOutboxError):
+                self._read_only = True
+                self._degraded_reason = "state_corrupt"
+                return
+        elif self.state_path.exists() and self.sqlite_path.exists():
+            # Recover from interrupted `export_legacy_json` after `outbox-v1.json` was replaced
+            self._retire_sqlite_files_unlocked()
+
         if self.state_path.exists():
             try:
                 if self.state_path.stat().st_size > self.bounds.max_disk_bytes:
@@ -154,21 +390,446 @@ class RuntimeEventOutbox:
                     if isinstance(persisted_reason, str) and persisted_reason
                     else None
                 )
+                ring_raw = loaded.get("archived_quarantine_keys_ring")
+                if isinstance(ring_raw, list):
+                    self._archived_quarantine_keys_ring = [
+                        str(k) for k in ring_raw if isinstance(k, str) and k
+                    ][-QUARANTINE_RING_MAX_KEYS:]
             except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
                 self._read_only = True
                 self._degraded_reason = "state_corrupt"
                 return
-        self._state["previous_producer_epoch"] = self._state.get("producer_epoch")
+            old_epoch = self._state.get("producer_epoch")
+            self.previous_producer_epoch = (
+                str(old_epoch) if isinstance(old_epoch, str) and old_epoch else None
+            )
+        else:
+            self.previous_producer_epoch = None
+
+        self._state["previous_producer_epoch"] = self.previous_producer_epoch
         self._state["producer_epoch"] = self.producer_epoch
         self._state["streams"] = {}
         for entry in self._state["entries"]:
             entry["assignment"] = None
         self._persist(self._state)
+        self._json_stream_owners.clear()
+
+    @staticmethod
+    def _open_sqlite_connection(db_path: Path) -> sqlite3.Connection:
+        try:
+            created = not db_path.exists() or db_path.stat().st_size == 0
+        except OSError:
+            created = not db_path.exists()
+        conn = sqlite3.connect(
+            str(db_path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            if created:
+                conn.execute("PRAGMA page_size = 512")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA wal_autocheckpoint = 8000")
+            conn.execute("PRAGMA schema_version").fetchone()
+        except BaseException:
+            conn.close()
+            raise
+        if created:
+            try:
+                db_path.chmod(0o600)
+            except OSError:
+                pass
+        return conn
+
+    @staticmethod
+    def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outbox_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outbox_entries (
+                    entry_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_key TEXT NOT NULL,
+                    stream_id TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    event_json TEXT NOT NULL,
+                    event_bytes INTEGER NOT NULL,
+                    assigned_epoch TEXT NULL,
+                    assigned_seq INTEGER NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS ix_outbox_entries_conv_stream_seq
+                ON outbox_entries(conversation_key, stream_id, entry_seq ASC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outbox_bindings (
+                    conversation_key TEXT PRIMARY KEY,
+                    binding_json TEXT NOT NULL,
+                    byte_size INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outbox_identities (
+                    conversation_key TEXT PRIMARY KEY,
+                    identity_json TEXT NOT NULL,
+                    byte_size INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outbox_streams (
+                    stream_key TEXT PRIMARY KEY,
+                    conversation_key TEXT NOT NULL,
+                    stream_id TEXT NOT NULL,
+                    next_seq INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    def _load_sqlite_meta(conn: sqlite3.Connection) -> dict[str, Any]:
+        rows = conn.execute("SELECT key, value_json FROM outbox_meta").fetchall()
+        meta: dict[str, Any] = {}
+        for row in rows:
+            meta[str(row["key"])] = json.loads(str(row["value_json"]))
+        if "version" in meta and meta["version"] != STATE_VERSION:
+            raise ValueError("unsupported Runtime outbox SQLite version")
+        return meta
+
+    def _write_sqlite_meta_locked(self, conn: sqlite3.Connection) -> None:
+        items = (
+            ("version", STATE_VERSION),
+            ("producer_epoch", self.producer_epoch),
+            ("previous_producer_epoch", self.previous_producer_epoch),
+            ("degraded_reason", self._degraded_reason),
+            ("last_imported_json_sha256", self._last_imported_json_sha256),
+            ("archived_quarantine_keys_ring", self._archived_quarantine_keys_ring[-QUARANTINE_RING_MAX_KEYS:]),
+        )
+        conn.executemany(
+            """
+            INSERT INTO outbox_meta(key, value_json)
+            VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            """,
+            [(key, _canonical_text(val)) for key, val in items],
+        )
+
+    def _upsert_sqlite_meta_key_locked(self, conn: sqlite3.Connection, key: str, val: Any) -> None:
+        conn.execute(
+            """
+            INSERT INTO outbox_meta(key, value_json)
+            VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            """,
+            (key, _canonical_text(val)),
+        )
+
+    def _load_sqlite_caches_and_counters_locked(self, conn: sqlite3.Connection) -> None:
+        bindings: dict[str, dict[str, Any]] = {}
+        for row in conn.execute("SELECT conversation_key, binding_json FROM outbox_bindings").fetchall():
+            parsed_b = json.loads(str(row["binding_json"]))
+            if not isinstance(parsed_b, dict):
+                raise ValueError("invalid Runtime outbox binding")
+            bindings[str(row["conversation_key"])] = parsed_b
+
+        identities: dict[str, dict[str, Any]] = {}
+        for row in conn.execute("SELECT conversation_key, identity_json FROM outbox_identities").fetchall():
+            parsed_i = json.loads(str(row["identity_json"]))
+            if not isinstance(parsed_i, dict):
+                raise ValueError("invalid Runtime outbox identity")
+            identities[str(row["conversation_key"])] = parsed_i
+
+        self._bindings_cache = bindings
+        self._identities_cache = identities
+        self._stream_next_seq = {}
+        for row in conn.execute(
+            "SELECT conversation_key, stream_id, next_seq FROM outbox_streams"
+        ).fetchall():
+            self._stream_next_seq[(str(row["conversation_key"]), str(row["stream_id"]))] = int(
+                row["next_seq"]
+            )
+        for row in conn.execute(
+            """
+            SELECT conversation_key, stream_id, MAX(assigned_seq) AS max_seq
+            FROM outbox_entries
+            WHERE assigned_epoch = ? AND assigned_seq IS NOT NULL
+            GROUP BY conversation_key, stream_id
+            """,
+            (self.producer_epoch,),
+        ).fetchall():
+            pair = (str(row["conversation_key"]), str(row["stream_id"]))
+            candidate_next = int(row["max_seq"]) + 1
+            if candidate_next > self._stream_next_seq.get(pair, 1):
+                self._stream_next_seq[pair] = candidate_next
+        self._recompute_sqlite_counters_locked(conn)
+
+    def _recompute_sqlite_counters_locked(self, conn: sqlite3.Connection) -> None:
+        entry_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(
+                       SUM(
+                           event_bytes
+                           + LENGTH(CAST(conversation_key AS BLOB))
+                           + LENGTH(CAST(stream_id AS BLOB))
+                           + 62
+                       ),
+                       0
+                   )
+            FROM outbox_entries
+            """
+        ).fetchone()
+        binding_bytes = int(
+            conn.execute(
+                """
+                SELECT COALESCE(SUM(byte_size + LENGTH(CAST(conversation_key AS BLOB)) + 4), 0)
+                FROM outbox_bindings
+                """
+            ).fetchone()[0]
+        )
+        identity_bytes = int(
+            conn.execute(
+                """
+                SELECT COALESCE(SUM(byte_size + LENGTH(CAST(conversation_key AS BLOB)) + 4), 0)
+                FROM outbox_identities
+                """
+            ).fetchone()[0]
+        )
+        self._entry_count = int(entry_row[0]) if entry_row is not None else 0
+        entries_bytes = int(entry_row[1]) if entry_row is not None else 0
+        self._logical_bytes = 145 + entries_bytes + binding_bytes + identity_bytes
+
+    @contextmanager
+    def _sqlite_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._conn
+        if conn is None:
+            raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except (OSError, sqlite3.Error) as exc:
+            self._degraded_reason = "persistence_failure"
+            raise RuntimeOutboxError("Runtime outbox could not start transaction") from exc
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except RuntimeOutboxError:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            self._degraded_reason = "persistence_failure"
+            raise RuntimeOutboxError("Runtime outbox could not persist its next state") from exc
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    def _read_full_state_from_sqlite_file(db_path: Path) -> tuple[dict[str, Any], list[str]]:
+        conn = RuntimeEventOutbox._open_sqlite_connection(db_path)
+        try:
+            meta = RuntimeEventOutbox._load_sqlite_meta(conn)
+            streams: dict[str, int] = {}
+            for row in conn.execute("SELECT stream_key, next_seq FROM outbox_streams").fetchall():
+                streams[str(row["stream_key"])] = int(row["next_seq"])
+            bindings: dict[str, dict[str, Any]] = {}
+            for row in conn.execute("SELECT conversation_key, binding_json FROM outbox_bindings").fetchall():
+                bindings[str(row["conversation_key"])] = json.loads(str(row["binding_json"]))
+            identities: dict[str, dict[str, Any]] = {}
+            for row in conn.execute("SELECT conversation_key, identity_json FROM outbox_identities").fetchall():
+                identities[str(row["conversation_key"])] = json.loads(str(row["identity_json"]))
+            entries: list[dict[str, Any]] = []
+            for row in conn.execute(
+                """
+                SELECT conversation_key, stream_id, event_json, assigned_epoch, assigned_seq
+                FROM outbox_entries
+                ORDER BY entry_seq ASC
+                """
+            ).fetchall():
+                assigned_epoch = row["assigned_epoch"]
+                assigned_seq = row["assigned_seq"]
+                assignment = (
+                    {"producer_epoch": str(assigned_epoch), "seq": int(assigned_seq)}
+                    if assigned_epoch is not None and assigned_seq is not None
+                    else None
+                )
+                entries.append(
+                    {
+                        "conversation_key": str(row["conversation_key"]),
+                        "stream_id": str(row["stream_id"]),
+                        "event": json.loads(str(row["event_json"])),
+                        "assignment": assignment,
+                    }
+                )
+            ring_raw = meta.get("archived_quarantine_keys_ring")
+            ring = (
+                [str(k) for k in ring_raw if isinstance(k, str) and k][-QUARANTINE_RING_MAX_KEYS:]
+                if isinstance(ring_raw, list)
+                else []
+            )
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        finally:
+            conn.close()
+
+        state: dict[str, Any] = {
+            "version": STATE_VERSION,
+            "producer_epoch": meta.get("producer_epoch"),
+            "previous_producer_epoch": meta.get("previous_producer_epoch"),
+            "streams": streams,
+            "bindings": bindings,
+            "identities": identities,
+            "entries": entries,
+            "degraded_reason": meta.get("degraded_reason"),
+        }
+        RuntimeEventOutbox._validate_state(state)
+        return state, ring
+
+    def _retire_sqlite_files_unlocked(self) -> None:
+        self._close_sqlite_unlocked()
+        if self.sqlite_path.exists():
+            os.replace(self.sqlite_path, self.retired_sqlite_path)
+        for sidecar in (
+            Path(f"{self.sqlite_path}-wal"),
+            Path(f"{self.sqlite_path}-shm"),
+        ):
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @_synchronized
+    def export_legacy_json(self) -> Path:
+        """Cleanly export SQLite state to `outbox-v1.json`, closing all SQLite/WAL handles first and retiring `.sqlite3`."""
+        self._ensure_writable()
+        if self.backend == "json":
+            self._persist(self._state)
+            self.close()
+            return self.state_path
+
+        conn = self._conn
+        if conn is None:
+            raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+
+        streams: dict[str, int] = {}
+        for row in conn.execute("SELECT stream_key, next_seq FROM outbox_streams").fetchall():
+            streams[str(row["stream_key"])] = int(row["next_seq"])
+        for (ckey, sid), nseq in self._stream_next_seq.items():
+            skey = self._stream_key(ckey, sid)
+            if int(nseq) > streams.get(skey, 0):
+                streams[skey] = int(nseq)
+        entries: list[dict[str, Any]] = []
+        for row in conn.execute(
+            """
+            SELECT conversation_key, stream_id, event_json, assigned_epoch, assigned_seq
+            FROM outbox_entries
+            ORDER BY entry_seq ASC
+            """
+        ).fetchall():
+            assigned_epoch = row["assigned_epoch"]
+            assigned_seq = row["assigned_seq"]
+            assignment = (
+                {"producer_epoch": str(assigned_epoch), "seq": int(assigned_seq)}
+                if assigned_epoch is not None and assigned_seq is not None
+                else None
+            )
+            entries.append(
+                {
+                    "conversation_key": str(row["conversation_key"]),
+                    "stream_id": str(row["stream_id"]),
+                    "event": json.loads(str(row["event_json"])),
+                    "assignment": assignment,
+                }
+            )
+        exported_state: dict[str, Any] = {
+            "version": STATE_VERSION,
+            "producer_epoch": self.producer_epoch,
+            "previous_producer_epoch": self.previous_producer_epoch,
+            "streams": streams,
+            "bindings": deepcopy(self._bindings_cache),
+            "identities": deepcopy(self._identities_cache),
+            "entries": entries,
+            "degraded_reason": self._degraded_reason,
+        }
+        self._validate_state(exported_state)
+        payload = _canonical_bytes(exported_state)
+        if len(payload) > self.bounds.max_disk_bytes:
+            raise RuntimeOutboxFull("Runtime outbox state exceeds its disk bound")
+
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        # Step 1: Explicitly close ALL SQLite/WAL handles before touching files on disk.
+        self._close_sqlite_unlocked()
+        try:
+            # Step 2: Atomically write `outbox-v1.json` (`tmp + fsync + os.replace`).
+            self._persist(exported_state)
+            # Step 3: Retire `outbox-v1.sqlite3` -> `.retired` and cleanup `-wal`/`-shm`.
+            self._retire_sqlite_files_unlocked()
+        finally:
+            self._close_handles_unlocked()
+            self._closed = True
+        return self.state_path
+
+    # ------------------------------------------------------------------
+    # Public Outbox Operations
+    # ------------------------------------------------------------------
 
     @property
     @_synchronized
     def pending_count(self) -> int:
+        if self.backend == "sqlite":
+            return self._entry_count
         return len(self._state["entries"])
+
+    @_synchronized
+    def meta_snapshot(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "producer_epoch": self.producer_epoch,
+            "previous_producer_epoch": self.previous_producer_epoch,
+            "degraded_reason": self._degraded_reason,
+            "last_imported_json_sha256": self._last_imported_json_sha256,
+            "archived_quarantine_keys_ring": list(self._archived_quarantine_keys_ring),
+        }
 
     @_synchronized
     def enqueue(
@@ -186,8 +847,43 @@ class RuntimeEventOutbox:
         required = {"event_id", "event_type", "source", "payload_schema", "payload"}
         if not required.issubset(event_copy) or not str(event_copy.get("event_id") or "").strip():
             raise ValueError("Runtime outbox event envelope is incomplete")
-        if len(_canonical_bytes(event_copy)) > self.bounds.max_event_bytes:
+        event_text = _canonical_text(event_copy)
+        event_bytes = len(event_text.encode("utf-8"))
+        if event_bytes > self.bounds.max_event_bytes:
             self._degrade_and_raise("event_bound")
+
+        if self.backend == "sqlite":
+            if self._entry_count >= self.bounds.max_events:
+                self._degrade_and_raise("event_count_bound")
+            entry_overhead = (
+                event_bytes
+                + len(conversation_key.encode("utf-8"))
+                + len(stream_id.encode("utf-8"))
+                + 62
+            )
+            if self._logical_bytes + entry_overhead > self.bounds.max_disk_bytes:
+                self._degrade_and_raise("disk_bound")
+            with self._sqlite_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO outbox_entries(
+                        conversation_key, stream_id, event_id, event_json, event_bytes,
+                        assigned_epoch, assigned_seq
+                    )
+                    VALUES(?, ?, ?, ?, ?, NULL, NULL)
+                    """,
+                    (
+                        conversation_key,
+                        stream_id,
+                        str(event_copy["event_id"]),
+                        event_text,
+                        event_bytes,
+                    ),
+                )
+            self._entry_count += 1
+            self._logical_bytes += entry_overhead
+            return
+
         if len(self._state["entries"]) >= self.bounds.max_events:
             self._degrade_and_raise("event_count_bound")
         candidate = deepcopy(self._state)
@@ -213,6 +909,94 @@ class RuntimeEventOutbox:
         self._ensure_writable()
         if max_events < 1 or max_bytes < 256:
             raise ValueError("Runtime batch bounds are invalid")
+
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None:
+                raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+            assigned_rows = conn.execute(
+                """
+                SELECT entry_seq, event_json, assigned_seq
+                FROM outbox_entries
+                WHERE conversation_key = ?
+                  AND stream_id = ?
+                  AND assigned_epoch = ?
+                  AND assigned_seq IS NOT NULL
+                ORDER BY assigned_seq ASC, entry_seq ASC
+                """,
+                (conversation_key, stream_id, self.producer_epoch),
+            ).fetchall()
+
+            events: list[dict[str, Any]] = []
+            if assigned_rows:
+                for row in assigned_rows:
+                    ev = json.loads(str(row["event_json"]))
+                    ev["seq"] = int(row["assigned_seq"])
+                    events.append(ev)
+            else:
+                candidate_rows = conn.execute(
+                    """
+                    SELECT entry_seq, event_json, event_bytes
+                    FROM outbox_entries
+                    WHERE conversation_key = ? AND stream_id = ?
+                    ORDER BY entry_seq ASC
+                    LIMIT ?
+                    """,
+                    (conversation_key, stream_id, int(max_events)),
+                ).fetchall()
+                if not candidate_rows:
+                    return None
+                stream_pair = (conversation_key, stream_id)
+                next_seq = self._stream_next_seq.get(stream_pair)
+                if next_seq is None:
+                    stream_key = self._stream_key(conversation_key, stream_id)
+                    stream_row = conn.execute(
+                        "SELECT next_seq FROM outbox_streams WHERE stream_key = ?",
+                        (stream_key,),
+                    ).fetchone()
+                    next_seq = int(stream_row["next_seq"]) if stream_row is not None else 1
+                assignments: list[tuple[str, int, int]] = []
+                selected_bytes = 0
+                for row in candidate_rows:
+                    if len(events) >= max_events:
+                        break
+                    ev_bytes = int(row["event_bytes"])
+                    if events and selected_bytes + ev_bytes > max_bytes:
+                        break
+                    if not events and ev_bytes > max_bytes:
+                        self._degrade_and_raise("server_batch_bound")
+                    ev = json.loads(str(row["event_json"]))
+                    ev["seq"] = next_seq
+                    events.append(ev)
+                    assignments.append((self.producer_epoch, next_seq, int(row["entry_seq"])))
+                    next_seq += 1
+                    selected_bytes += ev_bytes
+
+                with self._sqlite_tx() as tx_conn:
+                    tx_conn.executemany(
+                        """
+                        UPDATE outbox_entries
+                        SET assigned_epoch = ?, assigned_seq = ?
+                        WHERE entry_seq = ?
+                        """,
+                        assignments,
+                    )
+                self._stream_next_seq[stream_pair] = next_seq
+
+            first_seq = int(events[0]["seq"])
+            last_seq = int(events[-1]["seq"])
+            identity = "|".join(
+                [self.producer_epoch, conversation_key, stream_id, *[str(ev["event_id"]) for ev in events]]
+            )
+            return {
+                "batch_id": f"batch-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:48]}",
+                "producer_epoch": self.producer_epoch,
+                "stream_id": stream_id,
+                "first_seq": first_seq,
+                "last_seq": last_seq,
+                "events": events,
+            }
+
         matching = [
             entry
             for entry in self._state["entries"]
@@ -254,9 +1038,10 @@ class RuntimeEventOutbox:
                 selected.append(entry)
             candidate["streams"][stream_key] = next_seq
             self._persist_candidate(candidate)
+            self._json_stream_owners[stream_key] = conversation_key
             assigned = selected
         assigned.sort(key=lambda entry: int(entry["assignment"]["seq"]))
-        events: list[dict[str, Any]] = []
+        events = []
         for entry in assigned:
             event = deepcopy(entry["event"])
             event["seq"] = int(entry["assignment"]["seq"])
@@ -287,6 +1072,49 @@ class RuntimeEventOutbox:
         self._ensure_writable()
         if producer_epoch != self.producer_epoch or acked_through < 0:
             return
+
+        if self.backend == "sqlite":
+            with self._sqlite_tx() as conn:
+                stat_row = conn.execute(
+                    """
+                    SELECT COUNT(*),
+                           COALESCE(
+                               SUM(
+                                   event_bytes
+                                   + LENGTH(CAST(conversation_key AS BLOB))
+                                   + LENGTH(CAST(stream_id AS BLOB))
+                                   + 62
+                               ),
+                               0
+                           )
+                    FROM outbox_entries
+                    WHERE conversation_key = ?
+                      AND stream_id = ?
+                      AND assigned_epoch = ?
+                      AND assigned_seq IS NOT NULL
+                      AND assigned_seq <= ?
+                    """,
+                    (conversation_key, stream_id, producer_epoch, int(acked_through)),
+                ).fetchone()
+                removed_count = int(stat_row[0]) if stat_row is not None else 0
+                removed_bytes = int(stat_row[1]) if stat_row is not None else 0
+                if removed_count > 0:
+                    conn.execute(
+                        """
+                        DELETE FROM outbox_entries
+                        WHERE conversation_key = ?
+                          AND stream_id = ?
+                          AND assigned_epoch = ?
+                          AND assigned_seq IS NOT NULL
+                          AND assigned_seq <= ?
+                        """,
+                        (conversation_key, stream_id, producer_epoch, int(acked_through)),
+                    )
+            if removed_count > 0:
+                self._entry_count = max(0, self._entry_count - removed_count)
+                self._logical_bytes = max(145, self._logical_bytes - removed_bytes)
+            return
+
         candidate = deepcopy(self._state)
         candidate["entries"] = [
             entry
@@ -303,6 +1131,18 @@ class RuntimeEventOutbox:
 
     @_synchronized
     def pending_streams(self) -> list[tuple[str, str]]:
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return []
+            rows = conn.execute(
+                """
+                SELECT DISTINCT conversation_key, stream_id
+                FROM outbox_entries
+                ORDER BY conversation_key ASC, stream_id ASC
+                """
+            ).fetchall()
+            return [(str(row["conversation_key"]), str(row["stream_id"])) for row in rows]
         return sorted(
             {
                 (str(entry["conversation_key"]), str(entry["stream_id"]))
@@ -316,26 +1156,88 @@ class RuntimeEventOutbox:
         required = {"runtime_id", "generation", "lease_token", "provider_runtime_ref"}
         if not required.issubset(binding):
             raise ValueError("Runtime binding is incomplete")
+        binding_copy = deepcopy(binding)
+
+        if self.backend == "sqlite":
+            if self._bindings_cache.get(conversation_key) == binding_copy:
+                return
+            b_text = _canonical_text(binding_copy)
+            b_bytes = len(b_text.encode("utf-8"))
+            key_bytes = len(conversation_key.encode("utf-8")) + 4
+            prev = self._bindings_cache.get(conversation_key)
+            prev_bytes = (len(_canonical_bytes(prev)) + key_bytes) if prev is not None else 0
+            delta = (b_bytes + key_bytes) - prev_bytes
+            if self._logical_bytes + delta > self.bounds.max_disk_bytes:
+                self._degrade_and_raise("disk_bound")
+            with self._sqlite_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO outbox_bindings(conversation_key, binding_json, byte_size)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(conversation_key) DO UPDATE SET
+                        binding_json = excluded.binding_json,
+                        byte_size = excluded.byte_size
+                    """,
+                    (conversation_key, b_text, b_bytes),
+                )
+            self._bindings_cache[conversation_key] = binding_copy
+            self._logical_bytes += delta
+            return
+
         candidate = deepcopy(self._state)
-        candidate["bindings"][conversation_key] = deepcopy(binding)
+        candidate["bindings"][conversation_key] = binding_copy
         self._persist_candidate(candidate)
 
     @_synchronized
     def runtime_binding(self, conversation_key: str) -> dict[str, Any] | None:
+        if self.backend == "sqlite":
+            binding = self._bindings_cache.get(conversation_key)
+            return deepcopy(binding) if isinstance(binding, dict) else None
         binding = self._state["bindings"].get(conversation_key)
         return deepcopy(binding) if isinstance(binding, dict) else None
 
     @_synchronized
     def set_conversation_identity(self, identity: RuntimeConversationIdentity) -> None:
         self._ensure_writable()
+        ident_dict = identity.to_dict()
+
+        if self.backend == "sqlite":
+            if self._identities_cache.get(identity.conversation_key) == ident_dict:
+                return
+            i_text = _canonical_text(ident_dict)
+            i_bytes = len(i_text.encode("utf-8"))
+            key_bytes = len(identity.conversation_key.encode("utf-8")) + 4
+            prev = self._identities_cache.get(identity.conversation_key)
+            prev_bytes = (len(_canonical_bytes(prev)) + key_bytes) if prev is not None else 0
+            delta = (i_bytes + key_bytes) - prev_bytes
+            if self._logical_bytes + delta > self.bounds.max_disk_bytes:
+                self._degrade_and_raise("disk_bound")
+            with self._sqlite_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO outbox_identities(conversation_key, identity_json, byte_size)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(conversation_key) DO UPDATE SET
+                        identity_json = excluded.identity_json,
+                        byte_size = excluded.byte_size
+                    """,
+                    (identity.conversation_key, i_text, i_bytes),
+                )
+            self._identities_cache[identity.conversation_key] = ident_dict
+            self._logical_bytes += delta
+            return
+
+        if self._state["identities"].get(identity.conversation_key) == ident_dict:
+            return
         candidate = deepcopy(self._state)
-        candidate["identities"][identity.conversation_key] = identity.to_dict()
+        candidate["identities"][identity.conversation_key] = ident_dict
         self._persist_candidate(candidate)
 
     @_synchronized
     def ensure_conversation_identity(self, identity: RuntimeConversationIdentity) -> None:
         """Preparation may reuse an identity, never retarget pending events."""
-        previous = self._state["identities"].get(identity.conversation_key)
+        ident_map = self._identities_cache if self.backend == "sqlite" else self._state["identities"]
+        previous = ident_map.get(identity.conversation_key)
         if previous is not None and previous != identity.to_dict():
             raise RuntimeOutboxError("Runtime preparation cannot replace an existing conversation identity")
         if previous is None:
@@ -343,10 +1245,26 @@ class RuntimeEventOutbox:
 
     @_synchronized
     def pending_identities(self) -> list[RuntimeConversationIdentity]:
-        keys = {str(entry["conversation_key"]) for entry in self._state["entries"]}
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return []
+            rows = conn.execute(
+                """
+                SELECT DISTINCT conversation_key
+                FROM outbox_entries
+                ORDER BY conversation_key ASC
+                """
+            ).fetchall()
+            keys = [str(row["conversation_key"]) for row in rows]
+            ident_map = self._identities_cache
+        else:
+            keys = sorted({str(entry["conversation_key"]) for entry in self._state["entries"]})
+            ident_map = self._state["identities"]
+
         identities: list[RuntimeConversationIdentity] = []
-        for key in sorted(keys):
-            value = self._state["identities"].get(key)
+        for key in keys:
+            value = ident_map.get(key)
             if not isinstance(value, dict):
                 self.mark_degraded("missing_conversation_identity")
                 continue
@@ -358,6 +1276,15 @@ class RuntimeEventOutbox:
 
     @_synchronized
     def health(self) -> dict[str, Any]:
+        if self.backend == "sqlite":
+            return {
+                "status": "degraded" if self._degraded_reason is not None else "healthy",
+                "reason": self._degraded_reason,
+                "pending_events": self._entry_count,
+                "persisted_bytes": self._logical_bytes,
+                "max_events": self.bounds.max_events,
+                "max_disk_bytes": self.bounds.max_disk_bytes,
+            }
         serialized_bytes = len(_canonical_bytes(self._state))
         return {
             "status": "degraded" if self._degraded_reason is not None else "healthy",
@@ -372,6 +1299,15 @@ class RuntimeEventOutbox:
     def mark_degraded(self, reason: str) -> None:
         self._degraded_reason = reason[:64]
         if self._read_only:
+            return
+        if self.backend == "sqlite":
+            if self._conn is None:
+                return
+            try:
+                with self._sqlite_tx() as conn:
+                    self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", self._degraded_reason)
+            except (OSError, RuntimeOutboxError):
+                return
             return
         candidate = deepcopy(self._state)
         candidate["degraded_reason"] = self._degraded_reason
@@ -398,10 +1334,10 @@ class RuntimeEventOutbox:
         else:
             effective_now = effective_now.astimezone(timezone.utc)
 
-        bindings = self._state.get("bindings", {})
+        bindings_source = self._bindings_cache if self.backend == "sqlite" else self._state.get("bindings", {})
         expired_keys: list[str] = []
-        for key in sorted(bindings):
-            binding = bindings.get(key)
+        for key in sorted(bindings_source):
+            binding = bindings_source.get(key)
             if not isinstance(binding, dict) or binding.get("quarantined") is not True:
                 continue
             ts = _parse_iso_utc(binding.get("quarantined_at")) or _parse_iso_utc(binding.get("lease_expires_at"))
@@ -410,69 +1346,77 @@ class RuntimeEventOutbox:
             elif ts is not None and (effective_now - ts).total_seconds() >= grace_seconds:
                 expired_keys.append(key)
 
-        candidate = deepcopy(self._state)
-        audit_records: list[dict[str, Any]] = []
-        archived_at_iso = effective_now.isoformat()
-        for key in expired_keys:
-            binding = candidate["bindings"].get(key) or {}
-            matching_entries = [
-                entry for entry in candidate["entries"] if entry.get("conversation_key") == key
-            ]
-            for entry in matching_entries:
-                stream_id = str(entry.get("stream_id") or "")
-                if stream_id:
-                    candidate["streams"].pop(self._stream_key(key, stream_id), None)
-            candidate["entries"] = [
-                entry for entry in candidate["entries"] if entry.get("conversation_key") != key
-            ]
-            candidate["bindings"].pop(key, None)
-            if not any(entry.get("conversation_key") == key for entry in candidate["entries"]):
-                candidate["identities"].pop(key, None)
-            audit_records.append(
-                {
-                    "conversation_key": str(key),
-                    "runtime_id": binding.get("runtime_id"),
-                    "generation": binding.get("generation"),
-                    "quarantine_reason": str(
-                        binding.get("quarantine_reason") or "generation_continuity_unproven"
-                    ),
-                    "dropped_event_count": len(matching_entries),
-                    "archived_at": archived_at_iso,
-                }
+        if not expired_keys:
+            remaining_quarantined = any(
+                isinstance(b, dict) and b.get("quarantined") is True
+                for b in bindings_source.values()
             )
-
-        remaining_quarantined = any(
-            isinstance(binding, dict) and binding.get("quarantined") is True
-            for binding in candidate["bindings"].values()
-        )
-        archived_count = len(expired_keys)
-        should_heal_degraded = not remaining_quarantined and (
-            archived_count > 0 or self._degraded_reason in QUARANTINE_DEGRADED_REASONS
-        )
-        if archived_count == 0 and not should_heal_degraded:
+            if not remaining_quarantined and self._degraded_reason in QUARANTINE_DEGRADED_REASONS:
+                self._heal_quarantine_degraded_locked()
             return 0
 
-        if audit_records:
-            self._append_quarantine_archive(audit_records)
-        if should_heal_degraded:
-            candidate["degraded_reason"] = None
-        self._persist_candidate(candidate)
-        if should_heal_degraded:
-            self._degraded_reason = None
-        return archived_count
+        archived_at_iso = effective_now.isoformat()
+        for key in expired_keys:
+            if self.backend == "sqlite":
+                self._archive_single_quarantined_key_sqlite(key, archived_at_iso)
+            else:
+                self._archive_single_quarantined_key_json(key, archived_at_iso)
+        return len(expired_keys)
 
-    def _append_quarantine_archive(self, records: list[dict[str, Any]]) -> None:
+    @staticmethod
+    def _build_quarantine_archive_record(
+        key: str,
+        binding: dict[str, Any],
+        *,
+        dropped_event_count: int,
+        archived_at_iso: str,
+    ) -> dict[str, Any]:
+        raw_qat = binding.get("quarantined_at")
+        raw_lexp = binding.get("lease_expires_at")
+        quarantined_at: str | None = (
+            raw_qat
+            if isinstance(raw_qat, str) and raw_qat
+            else (raw_lexp if isinstance(raw_lexp, str) and raw_lexp else None)
+        )
+        runtime_id = binding.get("runtime_id")
+        archive_key = f"{key}|{runtime_id}|{quarantined_at}"
+        return {
+            "conversation_key": str(key),
+            "runtime_id": runtime_id,
+            "generation": binding.get("generation"),
+            "quarantine_reason": str(
+                binding.get("quarantine_reason") or "generation_continuity_unproven"
+            ),
+            "quarantined_at": quarantined_at,
+            "dropped_event_count": int(dropped_event_count),
+            "archived_at": archived_at_iso,
+            "archive_key": archive_key,
+        }
+
+    def _append_single_quarantine_archive_if_needed(self, record: dict[str, Any]) -> None:
+        archive_key = str(record["archive_key"])
+        if archive_key in self._archived_quarantine_keys_ring:
+            return
         existing_lines: list[bytes] = []
         if self.quarantine_archive_path.is_file():
             try:
                 raw_existing = self.quarantine_archive_path.read_bytes()
-                existing_lines = [line + b"\n" for line in raw_existing.splitlines() if line.strip()]
+                for raw_line in raw_existing.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        parsed = json.loads(raw_line.decode("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("archive_key") == archive_key:
+                            return
+                    except (UnicodeError, ValueError, TypeError):
+                        pass
+                    existing_lines.append(raw_line + b"\n")
             except OSError:
                 existing_lines = []
-        for record in records:
-            encoded_line = _canonical_bytes(record) + b"\n"
-            if len(encoded_line) <= MAX_QUARANTINE_ARCHIVE_BYTES:
-                existing_lines.append(encoded_line)
+
+        encoded_line = _canonical_bytes(record) + b"\n"
+        if len(encoded_line) <= MAX_QUARANTINE_ARCHIVE_BYTES:
+            existing_lines.append(encoded_line)
         total_bytes = sum(len(line) for line in existing_lines)
         while total_bytes > MAX_QUARANTINE_ARCHIVE_BYTES and existing_lines:
             removed = existing_lines.pop(0)
@@ -508,12 +1452,163 @@ class RuntimeEventOutbox:
                 except OSError:
                     pass
 
+    def _next_quarantine_ring(self, archive_key: str) -> list[str]:
+        ring = [k for k in self._archived_quarantine_keys_ring if k != archive_key]
+        ring.append(archive_key)
+        return ring[-QUARANTINE_RING_MAX_KEYS:]
+
+    def _archive_single_quarantined_key_sqlite(self, key: str, archived_at_iso: str) -> None:
+        conn = self._conn
+        if conn is None:
+            raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+        binding = self._bindings_cache.get(key)
+        if not isinstance(binding, dict):
+            return
+        dropped_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM outbox_entries WHERE conversation_key = ?",
+                (key,),
+            ).fetchone()[0]
+        )
+        record = self._build_quarantine_archive_record(
+            key,
+            binding,
+            dropped_event_count=dropped_count,
+            archived_at_iso=archived_at_iso,
+        )
+        archive_key = str(record["archive_key"])
+        # Step ①: Append single line to `quarantine-archive-v1.jsonl` (with 262,144B wrap-around) if not already archived.
+        self._append_single_quarantine_archive_if_needed(record)
+        # Step ②: Single-key SQLite transaction deleting ONLY this expired key's state + updating 512-key ring.
+        self._commit_single_quarantined_key_sqlite(key, archive_key)
+
+    def _commit_single_quarantined_key_sqlite(self, key: str, archive_key: str) -> None:
+        other_quarantined = any(
+            other_key != key and isinstance(b, dict) and b.get("quarantined") is True
+            for other_key, b in self._bindings_cache.items()
+        )
+        should_heal = not other_quarantined and (
+            True if self._degraded_reason in QUARANTINE_DEGRADED_REASONS or self._degraded_reason is None else False
+        )
+        next_ring = self._next_quarantine_ring(archive_key)
+        next_reason = None if should_heal else self._degraded_reason
+
+        with self._sqlite_tx() as conn:
+            conn.execute("DELETE FROM outbox_streams WHERE conversation_key = ?", (key,))
+            conn.execute("DELETE FROM outbox_entries WHERE conversation_key = ?", (key,))
+            conn.execute("DELETE FROM outbox_bindings WHERE conversation_key = ?", (key,))
+            conn.execute(
+                """
+                DELETE FROM outbox_identities
+                WHERE conversation_key = ?
+                  AND NOT EXISTS (SELECT 1 FROM outbox_entries WHERE conversation_key = ?)
+                """,
+                (key, key),
+            )
+            self._upsert_sqlite_meta_key_locked(conn, "archived_quarantine_keys_ring", next_ring)
+            if should_heal:
+                self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", None)
+
+        for pair in [pair for pair in self._stream_next_seq if pair[0] == key]:
+            del self._stream_next_seq[pair]
+        self._bindings_cache.pop(key, None)
+        self._identities_cache.pop(key, None)
+        self._archived_quarantine_keys_ring = next_ring
+        self._degraded_reason = next_reason
+        if self._conn is not None:
+            self._recompute_sqlite_counters_locked(self._conn)
+
+    def _archive_single_quarantined_key_json(self, key: str, archived_at_iso: str) -> None:
+        binding = self._state["bindings"].get(key)
+        if not isinstance(binding, dict):
+            return
+        matching_entries = [
+            entry for entry in self._state["entries"] if entry.get("conversation_key") == key
+        ]
+        record = self._build_quarantine_archive_record(
+            key,
+            binding,
+            dropped_event_count=len(matching_entries),
+            archived_at_iso=archived_at_iso,
+        )
+        archive_key = str(record["archive_key"])
+        self._append_single_quarantine_archive_if_needed(record)
+
+        candidate = deepcopy(self._state)
+        staged_removed_stream_keys: set[str] = set()
+        for entry in matching_entries:
+            stream_id = str(entry.get("stream_id") or "")
+            if stream_id:
+                skey = self._stream_key(key, stream_id)
+                candidate["streams"].pop(skey, None)
+                staged_removed_stream_keys.add(skey)
+        for skey, owner in self._json_stream_owners.items():
+            if owner == key:
+                candidate["streams"].pop(skey, None)
+                staged_removed_stream_keys.add(skey)
+        candidate["entries"] = [
+            entry for entry in candidate["entries"] if entry.get("conversation_key") != key
+        ]
+        candidate["bindings"].pop(key, None)
+        if not any(entry.get("conversation_key") == key for entry in candidate["entries"]):
+            candidate["identities"].pop(key, None)
+        next_ring = self._next_quarantine_ring(archive_key)
+        candidate["archived_quarantine_keys_ring"] = next_ring
+        other_quarantined = any(
+            isinstance(b, dict) and b.get("quarantined") is True
+            for b in candidate["bindings"].values()
+        )
+        should_heal = not other_quarantined and (
+            self._degraded_reason in QUARANTINE_DEGRADED_REASONS or self._degraded_reason is None
+        )
+        if should_heal:
+            candidate["degraded_reason"] = None
+        self._persist_candidate(candidate)
+        for skey in staged_removed_stream_keys:
+            self._json_stream_owners.pop(skey, None)
+        self._archived_quarantine_keys_ring = next_ring
+        if should_heal:
+            self._degraded_reason = None
+
+    def _heal_quarantine_degraded_locked(self) -> None:
+        if self.backend == "sqlite":
+            if self._conn is None:
+                return
+            with self._sqlite_tx() as conn:
+                self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", None)
+            self._degraded_reason = None
+            return
+        candidate = deepcopy(self._state)
+        candidate["degraded_reason"] = None
+        self._persist_candidate(candidate)
+        self._degraded_reason = None
+
+    def _close_sqlite_unlocked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _close_handles_unlocked(self) -> None:
+        self._close_sqlite_unlocked()
+        if self._lock_acquired:
+            self._release_lock()
+            self._lock_acquired = False
+        if self._lock_handle is not None:
+            try:
+                self._lock_handle.close()
+            except Exception:
+                pass
+            self._lock_handle = None
+
     @_synchronized
     def close(self) -> None:
         if self._closed:
             return
-        self._release_lock()
-        self._lock_handle.close()
+        self._close_handles_unlocked()
         self._closed = True
 
     def _empty_state(self) -> dict[str, Any]:
@@ -620,9 +1715,12 @@ class RuntimeEventOutbox:
                 fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (OSError, ImportError) as exc:
             self._lock_handle.close()
+            self._lock_handle = None
             raise RuntimeOutboxError("Another worker process owns the Runtime outbox") from exc
 
     def _release_lock(self) -> None:
+        if self._lock_handle is None:
+            return
         try:
             if os.name == "nt":
                 import msvcrt
@@ -752,13 +1850,16 @@ class RuntimeEventPublisher:
                 if not isinstance(acked_through, int) or acked_through < batch["first_seq"]:
                     self.outbox.mark_degraded("invalid_ack")
                     raise RuntimeOutboxError("Runtime event acknowledgement is not contiguous")
+                acked_count = sum(
+                    1 for ev in batch["events"] if int(ev.get("seq", 0)) <= acked_through
+                )
                 self.outbox.acknowledge(
                     identity.conversation_key,
                     stream_id,
                     self.outbox.producer_epoch,
                     acked_through=acked_through,
                 )
-                sent += len(batch["events"])
+                sent += acked_count
         return sent
 
     @_synchronized

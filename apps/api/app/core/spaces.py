@@ -129,18 +129,30 @@ def resolve_actor_space(
     actor: "Actor",
     *,
     required: bool,
+    explicit_space_id: str = "",
 ) -> "Actor":
     if actor.actor_type != "user" or actor.user is None:
         return actor
     requested_space_id = request.headers.get(SPACE_HEADER, "").strip()
-    # Media elements and download navigation cannot supply custom headers.
-    # Accept an explicit space only on authenticated transfer GETs; membership
-    # and transfer ownership are still checked on every request.
-    if request.method == "GET" and request.url.path.startswith("/api/workspaces/files/transfers/"):
+    # Media elements, download navigation, and native EventSource cannot supply custom headers.
+    # Accept an explicit space only on authenticated transfer GETs and /api/sync/stream;
+    # membership and role are still checked on every request.
+    if request.method == "GET" and (
+        request.url.path.startswith("/api/workspaces/files/transfers/")
+        or request.url.path == "/api/sync/stream"
+    ):
         media_space_id = request.query_params.get("space_id", "").strip()
         if requested_space_id and media_space_id and requested_space_id != media_space_id:
             raise HTTPException(status_code=403, detail={"message": "Space selection does not match", "code": "SPACE_TOKEN_MISMATCH"})
         requested_space_id = requested_space_id or media_space_id
+    if explicit_space_id:
+        cleaned_explicit = explicit_space_id.strip()
+        if requested_space_id and cleaned_explicit and requested_space_id != cleaned_explicit:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": "Space selection does not match", "code": "SPACE_TOKEN_MISMATCH"},
+            )
+        requested_space_id = requested_space_id or cleaned_explicit
     pinned_space_id = actor.access_token.space_id if actor.access_token is not None else None
     if pinned_space_id and requested_space_id and requested_space_id != pinned_space_id:
         raise HTTPException(
@@ -152,34 +164,36 @@ def resolve_actor_space(
         or requested_space_id
         or preferred_space_id(db, actor.user.id)
     )
-    memberships = (
-        db.query(SpaceMembership)
+    membership_pairs = (
+        db.query(SpaceMembership, Space)
         .join(Space, Space.space_id == SpaceMembership.space_id)
         .filter(SpaceMembership.user_id == actor.user.id, Space.archived_at.is_(None))
         .order_by(SpaceMembership.created_at.asc(), SpaceMembership.id.asc())
         .all()
     )
-    membership = None
+    selected_pair = None
     if target_space_id:
-        membership = next((row for row in memberships if row.space_id == target_space_id), None)
-        if membership is None:
+        selected_pair = next((pair for pair in membership_pairs if pair[0].space_id == target_space_id), None)
+        if selected_pair is None:
             if requested_space_id or pinned_space_id:
                 raise HTTPException(
                     status_code=403,
                     detail={"message": "User is not a member of this space", "code": "SPACE_FORBIDDEN"},
                 )
-            membership = memberships[0] if memberships else None
-    elif memberships:
-        membership = memberships[0]
+            selected_pair = membership_pairs[0] if membership_pairs else None
+    elif membership_pairs:
+        selected_pair = membership_pairs[0]
     elif required:
         raise HTTPException(
             status_code=409,
             detail={"message": "User does not belong to any space", "code": "SPACE_REQUIRED"},
         )
+    membership = selected_pair[0] if selected_pair is not None else None
+    space_obj = selected_pair[1] if selected_pair is not None else None
     actor.space_membership = membership
     actor.space_id = membership.space_id if membership is not None else None
     actor.space_role = membership.role if membership is not None else None
-    actor.space = db.query(Space).filter(Space.space_id == actor.space_id).one_or_none() if actor.space_id else None
+    actor.space = space_obj
     return actor
 
 

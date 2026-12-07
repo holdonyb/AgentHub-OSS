@@ -6,9 +6,10 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends
 from fastapi import Query
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, undefer
 
 from app.core.deps import Actor, DbSession, require_min_role
+from app.core.job_blobs import has_job_blobs_schema
 from app.models import Event, Job, utcnow
 from app.services import event_out, job_summary_out
 
@@ -50,15 +51,17 @@ def reliability_slo_source(
         .limit(limit)
         .all()
     )
-    jobs = (
+    jobs_query = (
         filter_jobs_query(db, actor, db.query(Job))
         .options(defer(Job.result_text, raiseload=True))
         .filter(Job.space_id == actor.space_id)
         .filter(Job.created_at >= cutoff)
         .order_by(Job.created_at.asc(), Job.id.asc())
         .limit(limit)
-        .all()
     )
+    if has_job_blobs_schema(db):
+        jobs_query = jobs_query.options(undefer(Job.cold_mask), undefer(Job.body_pruned_at))
+    jobs = jobs_query.all()
     return {
         "window_days": days,
         "window_start": cutoff,

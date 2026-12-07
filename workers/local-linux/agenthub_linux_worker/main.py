@@ -257,11 +257,33 @@ def main() -> None:
         f"{args.connection_mode}|{args.api_url.rstrip('/')}|{args.worker_id}"
     )
     client = AgentHubClient(args.api_url, args.worker_id, worker_token, mode=args.connection_mode)
-    def discover_worker_sessions(search_roots: list[Path]) -> list[dict]:
+    def discover_worker_sessions(
+        search_roots: list[Path],
+        *,
+        only_providers: set[str] | frozenset[str] | None = None,
+    ) -> list[dict]:
         try:
-            return discover_sessions(search_roots, workspace_roots=workspace_roots, opencode_roots=workspace_roots)
+            if only_providers is not None:
+                return discover_sessions(
+                    search_roots,
+                    workspace_roots=workspace_roots,
+                    opencode_roots=workspace_roots,
+                    only_providers=only_providers,
+                )
+            return discover_sessions(
+                search_roots,
+                workspace_roots=workspace_roots,
+                opencode_roots=workspace_roots,
+            )
         except TypeError:
-            return discover_sessions(search_roots)
+            try:
+                return discover_sessions(
+                    search_roots,
+                    workspace_roots=workspace_roots,
+                    opencode_roots=workspace_roots,
+                )
+            except TypeError:
+                return discover_sessions(search_roots)
 
     runtime = WorkerRuntime(
         client=client,

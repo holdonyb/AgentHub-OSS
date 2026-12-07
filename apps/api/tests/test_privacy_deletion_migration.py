@@ -27,7 +27,7 @@ def test_privacy_migration_runs_upgrade_after_real_old_schema_and_adopts_bootstr
         command.stamp(config, "0021_external_mcp")
         command.upgrade(config, "head")
         with engine.connect() as db:
-            assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0030_open_adapters_and_subagents"
+            assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0031_phase2_changelog_and_job_blobs"
     finally:
         engine.dispose()
 

@@ -52,8 +52,19 @@ type SessionsApi = Pick<
   getSyncScopeKey?: () => string;
 };
 
+export interface MobileInboxSyncStateSnapshot {
+  aclToken: string;
+  provenAuthorizedIds: string[] | null;
+  streamCursor: string;
+  cursor: string;
+}
+
 interface MobileScopeInboxState {
   cursor: string;
+  aclToken: string;
+  provenAuthorizedIds: Set<string> | null;
+  streamCursor: string;
+  forceFullAclSync: boolean;
   sessions: NativeSessionSummary[];
   bootstrapped: boolean;
   unsupported: boolean;
@@ -711,6 +722,7 @@ export function SessionsScreen({
   onRequestedPermissionHandled,
   onOpenFile,
   onOpenTask,
+  onInboxSyncStateChange,
 }: {
   api: SessionsApi;
   onRequestError?(error: unknown): void;
@@ -726,6 +738,7 @@ export function SessionsScreen({
   onRequestedPermissionHandled?(permissionId: string): void;
   onOpenFile?(target: RequestedFileTarget): void;
   onOpenTask?(taskId: string): void;
+  onInboxSyncStateChange?(snapshot: MobileInboxSyncStateSnapshot): void;
 }) {
   const styles = useStyles();
   const colors = useThemeColors();
@@ -759,6 +772,23 @@ export function SessionsScreen({
   const identityScopeKey = `${getApiInstanceId(api as unknown as object)}|${apiScopeSignature}|${serverUrl ?? ''}|${userId ?? ''}|${spaceId ?? ''}`;
   const syncScopeKey = `${identityScopeKey}|${archiveView}`;
   const activeIdentityScopeKeyRef = useRef(identityScopeKey);
+  const onInboxSyncStateChangeRef = useRef(onInboxSyncStateChange);
+  onInboxSyncStateChangeRef.current = onInboxSyncStateChange;
+  // Rule 4: Synchronously reset (aclToken, provenAuthorizedIds, streamCursor) whenever spaceId, userId, or auth session changes!
+  if (!Object.is(activeIdentityScopeKeyRef.current, identityScopeKey)) {
+    const validPrefix = `${identityScopeKey}|`;
+    for (const [key, staleState] of Array.from(inboxStatesByScopeRef.current.entries())) {
+      if (!key.startsWith(validPrefix)) {
+        staleState.syncGeneration += 1;
+        staleState.aclToken = '';
+        staleState.provenAuthorizedIds = null;
+        staleState.streamCursor = '';
+        staleState.forceFullAclSync = false;
+        staleState.inFlight = null;
+        inboxStatesByScopeRef.current.delete(key);
+      }
+    }
+  }
   activeIdentityScopeKeyRef.current = identityScopeKey;
   const activeSyncScopeKeyRef = useRef(syncScopeKey);
   activeSyncScopeKeyRef.current = syncScopeKey;
@@ -773,6 +803,10 @@ export function SessionsScreen({
     if (!state) {
       state = {
         cursor: '',
+        aclToken: '',
+        provenAuthorizedIds: null,
+        streamCursor: '',
+        forceFullAclSync: false,
         sessions: [],
         bootstrapped: false,
         unsupported: false,
@@ -965,12 +999,28 @@ export function SessionsScreen({
       });
     };
 
-    const drainPages = async (initialCursor: string, expectedGeneration: number) => {
+    const drainPages = async (
+      initialCursor: string,
+      expectedGeneration: number,
+      drainOptions: { forceFullAclSync?: boolean } = {},
+    ) => {
       let cursor = initialCursor;
       const seenCursors = new Set<string>();
       if (initialCursor) {
         seenCursors.add(initialCursor);
       }
+      const isColdOrResync =
+        initialCursor === '' ||
+        !scopeState.bootstrapped ||
+        scopeState.forceFullAclSync ||
+        Boolean(drainOptions.forceFullAclSync);
+      const callerProvenAclToken =
+        !isColdOrResync && scopeState.aclToken && scopeState.provenAuthorizedIds !== null
+          ? scopeState.aclToken
+          : '';
+      const callerProvenAuthorizedIds =
+        scopeState.provenAuthorizedIds !== null ? new Set(scopeState.provenAuthorizedIds) : null;
+
       let items: NativeSessionSummary[] = [];
       const rawReturnedIds = new Set<string>();
       const removed = new Set<string>();
@@ -978,12 +1028,24 @@ export function SessionsScreen({
       let consistentAuthSet: Set<string> | null | undefined = undefined;
       let terminatedByCycle = false;
       let receivedValidPayload = false;
+      let page1StreamCursor: string | null = null;
+      let candidateAclToken = '';
+      let omittedPage1RequiresContinuationAuth = false;
 
-      while (true) {
+      for (let page = 0; ; page += 1) {
         const prevCursor = cursor;
+        // Rule 1 & Rule 2: Cold fetch, recovery/catch-up resync, and ANY continuation page (page > 0) MUST send known_acl_token = "".
+        const pageKnownAclToken = page === 0 ? callerProvenAclToken : '';
+        const sep = prevCursor ? prevCursor.indexOf('|') : -1;
+        const updatedAfter = prevCursor ? (sep >= 0 ? prevCursor.slice(0, sep) : prevCursor) : '';
+        const sessionAfter = prevCursor && sep >= 0 && updatedAfter ? prevCursor.slice(sep + 1) : '';
+
         const pagePayload = await inboxFn.call(api, {
           archived: isArchived,
           ...(prevCursor ? { cursor: prevCursor } : {}),
+          ...(updatedAfter ? { updated_after: updatedAfter } : {}),
+          ...(sessionAfter ? { session_after: sessionAfter } : {}),
+          ...(pageKnownAclToken ? { known_acl_token: pageKnownAclToken } : {}),
           limit: 200,
         });
 
@@ -991,8 +1053,16 @@ export function SessionsScreen({
           break;
         }
 
+        const rawPageItems = pagePayload
+          ? Array.isArray(pagePayload.items)
+            ? pagePayload.items
+            : Array.isArray(pagePayload.sessions)
+              ? pagePayload.sessions
+              : null
+          : null;
+
         // Handle unconfigured spy mocks (e.g. bare jest.fn() returning undefined):
-        if (!pagePayload || !Array.isArray(pagePayload.items)) {
+        if (!pagePayload || rawPageItems === null) {
           return {
             unconfiguredMock: true as const,
             cursor: prevCursor,
@@ -1001,17 +1071,54 @@ export function SessionsScreen({
             authorizedIds: undefined,
             consistentAuthorizedIds: null as Set<string> | null,
             fullScanConsistentAuthorizedIds: null as Set<string> | null,
+            page1StreamCursor: null as string | null,
+            candidateAclToken: '',
+            omittedPage1RequiresContinuationAuth: false,
+            terminatedByCycle: false,
           };
         }
 
         receivedValidPayload = true;
+        // Pin Page 1's pre-query stream_cursor as the round's sync anchor so mid-pagination mutations are never skipped.
+        if (page === 0 && typeof pagePayload.stream_cursor === 'string') {
+          page1StreamCursor = pagePayload.stream_cursor;
+        }
+
         const knownIdsBeforePage = new Set<string>(scopeState.knownSeenIds);
         for (const existingSession of scopeState.sessions) {
           knownIdsBeforePage.add(existingSession.session_id);
         }
         let pageAuthSet: Set<string> | null = null;
-        if (Array.isArray(pagePayload.authorized_session_ids)) {
+        if (pagePayload.authorized_session_ids_omitted === true) {
+          // Rule 2 & Rule 3: authorized_session_ids_omitted === true preserves proven set; never treat omitted as [] revocation!
+          if (callerProvenAuthorizedIds !== null) {
+            authorizedIds = Array.from(callerProvenAuthorizedIds);
+            pageAuthSet = new Set(callerProvenAuthorizedIds);
+            candidateAclToken =
+              typeof pagePayload.acl_token === 'string' && pagePayload.acl_token.length > 0
+                ? pagePayload.acl_token
+                : callerProvenAclToken;
+            if (page === 0 && pagePayload.has_more === true) {
+              omittedPage1RequiresContinuationAuth = true;
+            }
+            if (consistentAuthSet === undefined) {
+              consistentAuthSet = new Set(callerProvenAuthorizedIds);
+            } else if (consistentAuthSet !== null) {
+              for (const id of Array.from(consistentAuthSet)) {
+                if (!pageAuthSet.has(id)) {
+                  consistentAuthSet.delete(id);
+                }
+              }
+            }
+          } else {
+            consistentAuthSet = null;
+            candidateAclToken = '';
+            omittedPage1RequiresContinuationAuth = true;
+          }
+        } else if (Array.isArray(pagePayload.authorized_session_ids)) {
+          omittedPage1RequiresContinuationAuth = false;
           authorizedIds = pagePayload.authorized_session_ids;
+          candidateAclToken = typeof pagePayload.acl_token === 'string' ? pagePayload.acl_token : '';
           pageAuthSet = new Set(pagePayload.authorized_session_ids);
           if (scopeState.syncGeneration === expectedGeneration) {
             scopeState.latestAuthorizedIds = pageAuthSet;
@@ -1063,6 +1170,7 @@ export function SessionsScreen({
           }
         } else {
           consistentAuthSet = null;
+          candidateAclToken = '';
           if (pagePayload.authorized_session_ids === null) {
             authorizedIds = null;
             if (scopeState.syncGeneration === expectedGeneration) {
@@ -1083,8 +1191,8 @@ export function SessionsScreen({
             }
           }
         }
-        if (pagePayload.items.length > 0) {
-          for (const item of pagePayload.items) {
+        if (rawPageItems.length > 0) {
+          for (const item of rawPageItems) {
             rawReturnedIds.add(item.session_id);
             if (pageAuthSet && !pageAuthSet.has(item.session_id)) {
               removed.add(item.session_id);
@@ -1125,11 +1233,20 @@ export function SessionsScreen({
             items.push(item);
           }
         }
-        if (pageAuthSet !== null || removed.size > 0) {
+        if (pagePayload.authorized_session_ids_omitted !== true && (pageAuthSet !== null || removed.size > 0)) {
           publishScopeRemovals(pageAuthSet, removed, knownIdsBeforePage, expectedGeneration);
+        } else if (removed.size > 0) {
+          publishScopeRemovals(null, removed, knownIdsBeforePage, expectedGeneration);
         }
 
-        const nextCursor = typeof pagePayload.cursor === 'string' ? pagePayload.cursor : prevCursor;
+        const nextCursor =
+          typeof pagePayload.cursor === 'string' && pagePayload.cursor.length > 0
+            ? pagePayload.cursor
+            : typeof pagePayload.next_updated_after === 'string' && pagePayload.next_updated_after.length > 0
+              ? `${pagePayload.next_updated_after}|${pagePayload.next_session_after ?? ''}`
+              : typeof pagePayload.cursor === 'string'
+                ? pagePayload.cursor
+                : prevCursor;
         cursor = nextCursor;
 
         if (typeof pagePayload.has_more === 'boolean') {
@@ -1187,6 +1304,10 @@ export function SessionsScreen({
         authorizedIds,
         consistentAuthorizedIds,
         fullScanConsistentAuthorizedIds,
+        page1StreamCursor,
+        candidateAclToken,
+        omittedPage1RequiresContinuationAuth,
+        terminatedByCycle,
       };
     };
 
@@ -1210,6 +1331,9 @@ export function SessionsScreen({
           return scopeState.sessions;
         }
 
+        let roundPage1StreamCursor = drained.page1StreamCursor;
+        let latestCandidateAclToken = drained.candidateAclToken;
+        let roundTerminatedByCycle = drained.terminatedByCycle;
         let finalCursor = drained.cursor;
         let merged = startCursor ? scopeState.sessions : [];
         const effectiveRemovedSet = new Set<string>();
@@ -1220,6 +1344,13 @@ export function SessionsScreen({
           stepStartCursor: string,
           step: Awaited<ReturnType<typeof drainPages>>,
         ) => {
+          latestCandidateAclToken = step.candidateAclToken;
+          if (step.terminatedByCycle) {
+            roundTerminatedByCycle = true;
+          }
+          if (roundPage1StreamCursor === null && step.page1StreamCursor !== null) {
+            roundPage1StreamCursor = step.page1StreamCursor;
+          }
           const stepReturnedIds = new Set(step.items.map((item) => item.session_id));
           for (const removedId of step.removedIds) {
             effectiveRemovedSet.add(removedId);
@@ -1301,15 +1432,20 @@ export function SessionsScreen({
 
         applyDrainStep(startCursor, drained);
 
+        let needsAuthoritativeCatchUp = drained.omittedPage1RequiresContinuationAuth;
+
         // Whenever ANY authorized ID is not yet proven accounted-for in this archive view
         // (including mid-bootstrap grants arriving on Page 2..N or incremental re-grants),
-        // run bounded catch-up scans from cursor=""!
+        // or if Page 1 omitted authorized_session_ids on a multi-page response without authoritative continuation,
+        // run bounded catch-up scans from cursor="" with known_acl_token = ""!
         const maxCatchUpPasses = 2;
         for (let pass = 0; pass < maxCatchUpPasses; pass += 1) {
-          if (!Array.isArray(effectiveAuthorizedIds)) break;
-          const unaccountedGrants = effectiveAuthorizedIds.filter((id) => !accountedSet.has(id));
-          if (unaccountedGrants.length === 0) break;
-          const catchUp = await drainPages('', myGeneration);
+          const unaccountedGrants = Array.isArray(effectiveAuthorizedIds)
+            ? effectiveAuthorizedIds.filter((id) => !accountedSet.has(id))
+            : [];
+          if (!needsAuthoritativeCatchUp && unaccountedGrants.length === 0) break;
+          needsAuthoritativeCatchUp = false;
+          const catchUp = await drainPages('', myGeneration, { forceFullAclSync: true });
           if (scopeState.syncGeneration !== myGeneration) {
             return scopeState.sessions;
           }
@@ -1324,18 +1460,38 @@ export function SessionsScreen({
           merged = merged.filter((session) => latestAuthSet.has(session.session_id));
         }
 
-        // Persist accounted set ONLY AFTER drain + catch-up completed without error
+        // Atomically promote (aclToken, provenAuthorizedIds, page1StreamCursor) ONLY AFTER final page + catch-up complete!
         scopeState.checkedAuthorizedIds = accountedSet;
         for (const accountedId of accountedSet) {
           if (!latestAuthSet || latestAuthSet.has(accountedId)) {
             scopeState.evictedSessionIds.delete(accountedId);
           }
         }
+        scopeState.forceFullAclSync = false;
+        if (!roundTerminatedByCycle && Array.isArray(effectiveAuthorizedIds)) {
+          scopeState.aclToken = latestCandidateAclToken;
+          scopeState.provenAuthorizedIds = new Set(effectiveAuthorizedIds);
+          scopeState.latestAuthorizedIds = new Set(effectiveAuthorizedIds);
+        } else {
+          scopeState.aclToken = '';
+          scopeState.provenAuthorizedIds = null;
+        }
+        if (!roundTerminatedByCycle && roundPage1StreamCursor !== null) {
+          scopeState.streamCursor = roundPage1StreamCursor;
+        }
         scopeState.sessions = merged;
         scopeState.cursor = finalCursor;
         scopeState.bootstrapped = true;
 
         if (activeSyncScopeKeyRef.current === requestScopeKey) {
+          onInboxSyncStateChangeRef.current?.({
+            aclToken: scopeState.aclToken,
+            provenAuthorizedIds: scopeState.provenAuthorizedIds
+              ? Array.from(scopeState.provenAuthorizedIds)
+              : null,
+            streamCursor: scopeState.streamCursor,
+            cursor: scopeState.cursor,
+          });
           setSelectedSession((current) => {
             if (!current) return null;
             if (effectiveRemovedSet.has(current.session_id) || scopeState.latestRemovedIds.has(current.session_id)) {
@@ -1359,6 +1515,10 @@ export function SessionsScreen({
           scopeState.syncGeneration += 1;
           scopeState.sessions = [];
           scopeState.cursor = '';
+          scopeState.aclToken = '';
+          scopeState.provenAuthorizedIds = null;
+          scopeState.streamCursor = '';
+          scopeState.forceFullAclSync = false;
           scopeState.bootstrapped = false;
           scopeState.latestAuthorizedIds = null;
           scopeState.latestRemovedIds.clear();
@@ -1372,6 +1532,12 @@ export function SessionsScreen({
             }
           }
           if (activeSyncScopeKeyRef.current === requestScopeKey) {
+            onInboxSyncStateChangeRef.current?.({
+              aclToken: '',
+              provenAuthorizedIds: null,
+              streamCursor: '',
+              cursor: '',
+            });
             setSelectedSession(null);
             setSelectedSessionIds((current) => (current.size === 0 ? current : new Set()));
           }
@@ -1390,6 +1556,9 @@ export function SessionsScreen({
           return applyFallbackList(listed.items, myGeneration);
         }
 
+        // Any mid-drain failure forces full ACL verification (known_acl_token = "") on retry.
+        scopeState.aclToken = '';
+        scopeState.forceFullAclSync = true;
         throw error;
       }
     })();
