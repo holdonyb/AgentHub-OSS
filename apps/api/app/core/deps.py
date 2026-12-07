@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import inspect
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import or_
@@ -109,6 +110,28 @@ def authenticate_actor(
 
 
 _DEFAULT_AUTHENTICATE_ACTOR = authenticate_actor
+_EXPLICIT_AUTH_OVERRIDE: tuple[Callable[..., Actor | None], bool] | None = None
+
+
+def set_authenticate_actor_override(
+    fn: Callable[..., Actor | None],
+    *,
+    accepts_now_kwarg: bool,
+) -> Callable[..., Actor | None]:
+    """Install an authenticate_actor override with an explicit call-form declaration (supports opaque callables)."""
+    global authenticate_actor, _EXPLICIT_AUTH_OVERRIDE
+    if not isinstance(accepts_now_kwarg, bool):
+        raise TypeError("accepts_now_kwarg must be a bool")
+    authenticate_actor = fn
+    _EXPLICIT_AUTH_OVERRIDE = (fn, accepts_now_kwarg)
+    return fn
+
+
+def reset_authenticate_actor() -> None:
+    """Restore the default production authenticate_actor implementation and clear override metadata."""
+    global authenticate_actor, _EXPLICIT_AUTH_OVERRIDE
+    authenticate_actor = _DEFAULT_AUTHENTICATE_ACTOR
+    _EXPLICIT_AUTH_OVERRIDE = None
 
 
 def _call_authenticate_actor(
@@ -117,18 +140,24 @@ def _call_authenticate_actor(
     *,
     now: datetime,
 ) -> Actor | None:
-    if authenticate_actor is _DEFAULT_AUTHENTICATE_ACTOR:
-        return authenticate_actor(request, db, now=now)
+    fn: Any = authenticate_actor
+    if fn is _DEFAULT_AUTHENTICATE_ACTOR:
+        return fn(request, db, now=now)
+    spec = _EXPLICIT_AUTH_OVERRIDE
+    if spec is not None and spec[0] is fn:
+        return fn(request, db, now=now) if spec[1] else fn(request, db)
+    attr_flag = getattr(fn, "accepts_now_kwarg", None)
+    if isinstance(attr_flag, bool):
+        return fn(request, db, now=now) if attr_flag else fn(request, db)
     try:
-        params = inspect.signature(authenticate_actor).parameters.values()
+        sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return authenticate_actor(request, db, now=now)
-    if any(
-        param.name == "now" or param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in params
-    ):
-        return authenticate_actor(request, db, now=now)
-    return authenticate_actor(request, db)
+        return fn(request, db)
+    try:
+        sig.bind(request, db, now=now)
+    except TypeError:
+        return fn(request, db)
+    return fn(request, db, now=now)
 
 
 def _require_csrf(request: Request, actor: Actor) -> None:
