@@ -1899,3 +1899,43 @@ def test_fs_watcher_short_budget_loop_enforces_hard_min_rescan_admission_and_ret
     assert admitted_providers == frozenset({"codex", "claude"})
     assert watcher.dirty_providers_snapshot == frozenset()
     assert watcher.plan_discovery_pass() == (False, frozenset())
+
+
+def test_fs_watcher_periodic_reconcile_near_prior_incremental_scan_respects_hard_min_rescan(
+    tmp_path: Path,
+) -> None:
+    clock_now = [0.0]
+    watcher = ProviderSessionFsWatcher(
+        [tmp_path],
+        full_reconcile_interval_seconds=600.0,
+        min_rescan_interval_seconds=0.20,
+        clock=lambda: clock_now[0],
+    )
+
+    # Initial startup scan at `t = 0.000s` (only `_initial_reconcile_pending` bypasses min_rescan)
+    assert watcher.plan_discovery_pass() == (True, None)
+
+    # Codex incremental pass runs at `t = 599.975s` (`25 ms` before the `600s` periodic deadline)
+    clock_now[0] = 599.975
+    watcher.record_changed_paths([tmp_path / ".codex" / "state_5.sqlite-wal"])
+    assert watcher.plan_discovery_pass() == (True, frozenset({"codex"}))
+    assert watcher.dirty_providers_snapshot == frozenset()
+
+    # Claude becomes dirty immediately afterward at `t = 599.980s`
+    clock_now[0] = 599.980
+    watcher.record_changed_paths([tmp_path / ".claude" / "projects" / "p" / "s.jsonl"])
+    assert watcher.dirty_providers_snapshot == frozenset({"claude"})
+
+    # At `t = 600.000s` (`25 ms` after Codex scan): periodic deadline reached, MUST still defer for remaining 175 ms!
+    for probe_t in (600.000, 600.050, 600.150, 600.174):
+        clock_now[0] = probe_t
+        assert watcher.wait_for_wakeup(0.025) is False
+        assert watcher.plan_discovery_pass() == (False, frozenset())
+        assert watcher.dirty_providers_snapshot == frozenset({"claude"})
+
+    # Once `t >= 600.175s` (`200 ms` after `599.975s`), full reconciliation is admitted and clears dirty set
+    clock_now[0] = 600.175
+    assert watcher.wait_for_wakeup(0.025) is True
+    assert watcher.plan_discovery_pass() == (True, None)
+    assert watcher.dirty_providers_snapshot == frozenset()
+    assert watcher.plan_discovery_pass() == (False, frozenset())

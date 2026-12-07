@@ -6468,6 +6468,760 @@ def test_g21_r2_f4_malformed_deep_and_huge_int_historical_jobs_parity(
     clear_phase2_sync_caches()
 
 
+def test_g21_r3_v220_to_v221_init_database_boot_upgrade_and_idempotency(
+    dual_db,
+) -> None:
+    """Gate G2.1 Round 3 Fix 1 (SQLite + PostgreSQL 15):
+    - Installing genuine base `030b89452f81d57ac00efe1e80e02b2aa5ace465` (`v220`) triggers leaves
+      `has_phase2_changelog_schema(conn) == False` and `agent_sessions.updated_at` edits emit 0 rows.
+    - Running normal `init_database(engine)` once (Boot 1) upgrades all 42 triggers (and 14 PG functions)
+      to `ah_phase2_ddl_v221`, and `agent_sessions.updated_at` edits emit +1 row.
+    - Running normal `init_database(engine)` a second time (Boot 2) and `install_phase2_triggers` again
+      executes 0 DDL statements and 0 SQLite page writes (`total_changes == 0`).
+    """
+    import subprocess
+    import sys
+    import types
+    from app.core.phase2_ddl import PHASE2_DDL_MARKER, has_phase2_changelog_schema
+
+    dialect, _url, engine, SessionLocal = dual_db
+    clear_phase2_sync_caches()
+    now = datetime(2026, 2, 5, 10, 0, 0)
+
+    repo_root = Path(__file__).resolve().parents[3]
+    v220_src = subprocess.check_output(
+        ["git", "show", "030b89452f81d57ac00efe1e80e02b2aa5ace465:apps/api/app/core/phase2_ddl.py"],
+        cwd=str(repo_root),
+        text=True,
+        encoding="utf-8",
+    )
+    v220_mod = types.ModuleType("_test_v220_phase2_ddl")
+    sys.modules["_test_v220_phase2_ddl"] = v220_mod
+    try:
+        exec(compile(v220_src, "v220_phase2_ddl.py", "exec"), v220_mod.__dict__)
+    finally:
+        sys.modules.pop("_test_v220_phase2_ddl", None)
+    v220_ns = v220_mod.__dict__
+    v220_install = v220_ns["install_phase2_triggers"]
+
+    with engine.begin() as conn:
+        uninstall_phase2_triggers(conn)
+        v220_install(conn)
+
+    with engine.connect() as rconn:
+        # Base v220 triggers are installed, so v220 says True while candidate v221 MUST say False!
+        assert v220_ns["has_phase2_changelog_schema"](rconn) is True
+        assert has_phase2_changelog_schema(rconn) is False
+
+    with SessionLocal() as db:
+        sp = Space(space_id="spc_r3_boot", name="R3Boot", slug="r3-boot", created_at=now)
+        w = Worker(
+            id="w_r3_boot",
+            space_id="spc_r3_boot",
+            worker_id="wid_r3_boot",
+            machine_name="MBoot",
+            os="linux",
+            token_hash="h",
+            created_at=now,
+            updated_at=now,
+        )
+        s = AgentSession(
+            id="s_r3_boot",
+            space_id="spc_r3_boot",
+            session_id="sid_r3_boot",
+            worker_id="wid_r3_boot",
+            backend="codex",
+            workspace_root="/repo",
+            project_name="repo",
+            runtime_session_ref="r",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(sp)
+        db.flush()
+        db.add_all([w, s])
+        db.commit()
+
+        # Under genuine v220 triggers, timestamp-only `agent_sessions.updated_at` edit emits 0 rows!
+        h_v220_0 = load_space_acl_state(db, "spc_r3_boot").head_seq
+        db.execute(
+            text("UPDATE agent_sessions SET updated_at = :u WHERE id = 's_r3_boot'"),
+            {"u": now + timedelta(seconds=10)},
+        )
+        db.commit()
+        assert load_space_acl_state(db, "spc_r3_boot").head_seq == h_v220_0
+
+    ddl_stmts: list[str] = []
+
+    def _capture_ddl(_c, _cur, stmt, _p, _ctx, _m):
+        up = stmt.lstrip().upper()
+        if up.startswith(("CREATE ", "DROP ", "ALTER ")):
+            ddl_stmts.append(stmt)
+
+    event.listen(engine, "before_cursor_execute", _capture_ddl)
+    try:
+        # Boot 1: normal `init_database(engine)` MUST upgrade v220 -> v221!
+        ddl_stmts.clear()
+        init_database(engine)
+        assert len(ddl_stmts) >= 42, f"Expected Boot 1 to execute trigger upgrade DDL on {dialect}, got {len(ddl_stmts)}"
+
+        with engine.connect() as rconn:
+            assert has_phase2_changelog_schema(rconn) is True
+            if dialect == "sqlite":
+                v221_cnt = int(
+                    rconn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM sqlite_master "
+                            "WHERE type = 'trigger' AND name LIKE 'trg_ah_p2_%' AND sql LIKE :mk"
+                        ),
+                        {"mk": f"%{PHASE2_DDL_MARKER}%"},
+                    ).scalar()
+                    or 0
+                )
+                assert v221_cnt == 42
+            else:
+                fn_cnt = int(
+                    rconn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM pg_proc p "
+                            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                            "WHERE n.nspname = current_schema() AND p.proname LIKE 'fn_ah_p2_%' "
+                            "AND POSITION(:mk IN p.prosrc) > 0"
+                        ),
+                        {"mk": PHASE2_DDL_MARKER},
+                    ).scalar()
+                    or 0
+                )
+                assert fn_cnt == 14
+
+        with SessionLocal() as db:
+            h_v221_0 = load_space_acl_state(db, "spc_r3_boot").head_seq
+            db.execute(
+                text("UPDATE agent_sessions SET updated_at = :u WHERE id = 's_r3_boot'"),
+                {"u": now + timedelta(seconds=20)},
+            )
+            db.commit()
+            assert load_space_acl_state(db, "spc_r3_boot").head_seq == h_v221_0 + 1
+
+        # Boot 2: normal `init_database(engine)` + direct `install_phase2_triggers` MUST execute 0 DDL & 0 page writes!
+        ddl_stmts.clear()
+        if dialect == "sqlite":
+            with engine.connect() as c_sent:
+                sv_before = int(c_sent.exec_driver_sql("PRAGMA schema_version").scalar() or 0)
+                dv_before = int(c_sent.exec_driver_sql("PRAGMA data_version").scalar() or 0)
+                init_database(engine)
+                sv_after = int(c_sent.exec_driver_sql("PRAGMA schema_version").scalar() or 0)
+                dv_after = int(c_sent.exec_driver_sql("PRAGMA data_version").scalar() or 0)
+                assert sv_after == sv_before and dv_after == dv_before
+            with engine.begin() as wconn:
+                from app.core.phase2_ddl import install_phase2_triggers
+
+                raw_sq2 = wconn.connection.dbapi_connection
+                assert raw_sq2 is not None
+                tc_before = raw_sq2.total_changes
+                install_phase2_triggers(wconn)
+                assert raw_sq2.total_changes == tc_before
+        else:
+            init_database(engine)
+            with engine.begin() as wconn:
+                from app.core.phase2_ddl import install_phase2_triggers
+
+                install_phase2_triggers(wconn)
+        assert ddl_stmts == [], f"Expected 0 DDL statements on Boot 2 ({dialect}), got {ddl_stmts}"
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_ddl)
+        clear_phase2_sync_caches()
 
 
+def test_g21_r3_postgres_mvcc_ordering_a_and_ordering_b_and_unicode_ansi_parity(
+    dual_db,
+) -> None:
+    """Gate G2.1 Round 3 Fixes 2 & 3 (SQLite + PostgreSQL 15):
+    - Fix 3 (Unicode decimal digits in `strip_ansi`): timeline text `before[٣١mafter` (U+0663 U+0661)
+      and `[१२mhello` (U+0967 U+0968) preserve 100% `cached == direct` digest parity on BOTH dialects!
+    - Fix 2 Ordering A (> 5,050 rows):
+      * A1: Warm cursor -> unlogged edit on timeline row 303 -> logged title change on visible session ->
+            emits `changes` with `emitted_digest == direct_digest`, and immediate replay of emitted cursor is `silent`!
+      * A2: Warm cursor -> unlogged edit on timeline row 303 -> logged edit on timeline row 304 (same session) ->
+            emits `changes` with `emitted_digest == direct_digest`, and immediate replay is `silent`!
+      * A3: Viewer cursor -> unlogged edit on visible timeline row 303 -> logged edit on hidden session ->
+            returns `resync_required(reason='head_digest_mismatch')` instead of silently advancing!
+    - Fix 2 Ordering B (PostgreSQL `xip_list` snapshot transition at equal `head_seq`, > 5,050 rows):
+      * Keep older tx open (`xmin` pinned), warm cursor while `session_replication_role = 'replica'` writer
+        is in flight (`xmin:xmax:xid_old,xid_writer`), commit writer (`xmin:xmax:xid_old` — identical `xmin` & `xmax`!),
+        then replay cursor at unchanged `head_seq` -> returns `resync_required(reason='head_digest_mismatch')`!
+    """
+    from app.core.phase2_ddl import _build_sqlite_triggers
+
+    dialect, _url, engine, SessionLocal = dual_db
+    clear_phase2_sync_caches()
+    now = datetime(2026, 2, 6, 10, 0, 0)
+    settings = Settings(organization_enabled=False)
+
+    with SessionLocal() as db:
+        sp = Space(space_id="spc_r3_mvcc", name="R3Mvcc", slug="r3-mvcc", created_at=now)
+        u_own = User(id="u_r3_own", email="r3own@example.com", password_hash="h", role="operator", is_active=True, created_at=now)
+        u_vw = User(id="u_r3_vw", email="r3vw@example.com", password_hash="h", role="operator", is_active=True, created_at=now)
+        db.add_all([sp, u_own, u_vw])
+        db.flush()
+        db.add_all(
+            [
+                SpaceMembership(space_id="spc_r3_mvcc", user_id="u_r3_own", role="owner", created_at=now),
+                SpaceMembership(space_id="spc_r3_mvcc", user_id="u_r3_vw", role="viewer", created_at=now),
+            ]
+        )
+        w_vis = Worker(
+            id="w_r3_vis",
+            space_id="spc_r3_mvcc",
+            worker_id="wid_r3_vis",
+            machine_name="MVis",
+            os="linux",
+            token_hash="h",
+            created_at=now,
+            updated_at=now,
+        )
+        w_hid = Worker(
+            id="w_r3_hid",
+            space_id="spc_r3_mvcc",
+            worker_id="wid_r3_hid",
+            machine_name="MHid",
+            os="linux",
+            token_hash="h",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add_all([w_vis, w_hid])
+        db.flush()
+        grant_worker_creator(db, w_vis, "u_r3_own")
+        grant_worker_creator(db, w_hid, "u_r3_own")
+        db.add(
+            WorkerGrant(
+                worker_grant_id="wg_r3_vw_vis",
+                space_id="spc_r3_mvcc",
+                worker_id="wid_r3_vis",
+                user_id="u_r3_vw",
+                capabilities_json=json.dumps(["worker.read", "session.read"]),
+                state="active",
+                version=1,
+                created_by="u_r3_own",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add_all(
+            [
+                AgentSession(
+                    id="s_r3_vis",
+                    space_id="spc_r3_mvcc",
+                    session_id="sid_r3_vis",
+                    worker_id="wid_r3_vis",
+                    backend="codex",
+                    workspace_root="/repo",
+                    project_name="repo",
+                    runtime_session_ref="rv",
+                    title="Initial Visible",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                AgentSession(
+                    id="s_r3_hid",
+                    space_id="spc_r3_mvcc",
+                    session_id="sid_r3_hid",
+                    worker_id="wid_r3_hid",
+                    backend="codex",
+                    workspace_root="/hid",
+                    project_name="hid",
+                    runtime_session_ref="rh",
+                    title="Initial Hidden",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                AgentPermission(
+                    id="prm_r3_1",
+                    permission_id="perm_r3_1",
+                    space_id="spc_r3_mvcc",
+                    session_id="sid_r3_vis",
+                    worker_id="wid_r3_vis",
+                    backend="codex",
+                    kind="question",
+                    title="Q",
+                    status="pending",
+                    created_at=now,
+                ),
+                Job(
+                    id="jr_r3_1",
+                    space_id="spc_r3_mvcc",
+                    job_id="jid_r3_1",
+                    kind="session_input",
+                    target_session_id="sid_r3_vis",
+                    worker_id="wid_r3_vis",
+                    backend="codex",
+                    workspace_root="/repo",
+                    status="succeeded",
+                    created_by="u_r3_own",
+                    payload_json='{"prompt":"hi"}',
+                    result_text="ok",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                NotificationRecord(
+                    id="nr_r3_1",
+                    notification_id="ntf_r3_1",
+                    space_id="spc_r3_mvcc",
+                    recipient_user_id="u_r3_own",
+                    transition_key="tk_r3_1",
+                    notification_type="completion",
+                    source_type="session",
+                    source_id="sid_r3_vis",
+                    session_id="sid_r3_vis",
+                    title="Done",
+                    body="B",
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ]
+        )
+        db.flush()
+        tl_5050 = [
+            {
+                "id": f"tl_r3_{i:05d}",
+                "space_id": "spc_r3_mvcc",
+                "session_id": "sid_r3_vis",
+                "seq": i,
+                "item_type": "assistant_message",
+                "role": "assistant",
+                "text": f"row {i}",
+                "tool_call_id": None,
+                "tool_name": None,
+                "status": "completed",
+                "payload_json": '{"source":"codex"}',
+                "created_at": now,
+                "updated_at": now,
+            }
+            for i in range(1, 5051)
+        ]
+        db.connection().execute(AgentTimeline.__table__.insert(), tl_5050)
+        db.commit()
+
+    def _run_unlogged(sql_stmt: str, params: dict[str, Any]) -> None:
+        with engine.begin() as c_un:
+            if dialect == "sqlite":
+                for spec in PHASE2_TRIGGER_MANIFEST:
+                    c_un.exec_driver_sql(f"DROP TRIGGER IF EXISTS {spec.trigger_name}")
+                c_un.execute(text(sql_stmt), params)
+                for _tn, csql in _build_sqlite_triggers():
+                    c_un.exec_driver_sql(csql)
+            else:
+                c_un.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                c_un.execute(text(sql_stmt), params)
+
+    with SessionLocal() as db:
+        meta = load_sync_snapshot_meta(db, settings)
+        assert meta.fernet is not None
+
+        # ---- 1. Unicode ANSI SGR digits parity (`before[٣١mafter` & `[१२mhello`) ----
+        cur_u0 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        db.execute(
+            text("UPDATE agent_timeline SET text = :t1 WHERE id = 'tl_r3_00300'"),
+            {"t1": "before[\u0663\u0661mafter"},
+        )
+        db.execute(
+            text("UPDATE agent_timeline SET text = :t2 WHERE id = 'tl_r3_00301'"),
+            {"t2": "[\u0967\u0968mhello"},
+        )
+        db.commit()
+        db.expire_all()
+
+        act_u = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_u = evaluate_stream_cursor_step(
+            db, act_u, cursor_token=cur_u0, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_u.kind == "changes"
+        unp_u = unpack_stream_cursor(st_u.cursor_to_emit, fernet=meta.fernet)
+        assert unp_u is not None
+        direct_u = compute_canonical_visible_digest(
+            db, act_u, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_u.head_logical_digest == direct_u, f"Unicode SGR mismatch on incremental ({dialect})"
+
+        # Also verify fresh full-snapshot build (including SQLite _hash_sqlite_timeline_cursor_single_sid / raw cursor)!
+        clear_phase2_sync_caches()
+        act_u_fresh = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_u_fresh = evaluate_stream_cursor_step(
+            db, act_u_fresh, cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        )
+        unp_u_fresh = unpack_stream_cursor(st_u_fresh.cursor_to_emit, fernet=meta.fernet)
+        assert unp_u_fresh is not None and unp_u_fresh.head_logical_digest == direct_u
+
+        # ---- 2. Ordering A1: Unlogged edit on row 303 + logged title edit on visible session ----
+        cur_a1 = st_u_fresh.cursor_to_emit
+        db.rollback()
+        _run_unlogged(
+            "UPDATE agent_timeline SET text = :txt WHERE id = 'tl_r3_00303'",
+            {"txt": "unlogged-a1-303"},
+        )
+        with engine.begin() as c_log1:
+            c_log1.execute(
+                text("UPDATE agent_sessions SET title = 'Logged Title A1', updated_at = :u WHERE id = 's_r3_vis'"),
+                {"u": now + timedelta(seconds=5)},
+            )
+        db.expire_all()
+        act_a1 = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_a1 = evaluate_stream_cursor_step(
+            db, act_a1, cursor_token=cur_a1, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a1.kind == "changes"
+        unp_a1 = unpack_stream_cursor(st_a1.cursor_to_emit, fernet=meta.fernet)
+        assert unp_a1 is not None
+        direct_a1 = compute_canonical_visible_digest(
+            db, act_a1, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_a1.head_logical_digest == direct_a1, f"Ordering A1 stale digest on {dialect}!"
+        # Immediate replay of the emitted cursor MUST return `silent` with matching digest!
+        st_a1_replay = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=st_a1.cursor_to_emit, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a1_replay.kind == "silent"
+
+        # ---- 3. Ordering A2: Unlogged edit on row 303 + logged edit on row 304 (same table & session!) ----
+        cur_a2 = st_a1.cursor_to_emit
+        db.rollback()
+        _run_unlogged(
+            "UPDATE agent_timeline SET text = :txt WHERE id = 'tl_r3_00303'",
+            {"txt": "unlogged-a2-303"},
+        )
+        with engine.begin() as c_log2:
+            c_log2.execute(
+                text("UPDATE agent_timeline SET text = 'logged-a2-304', updated_at = :u WHERE id = 'tl_r3_00304'"),
+                {"u": now + timedelta(seconds=6)},
+            )
+        db.expire_all()
+        act_a2 = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_a2 = evaluate_stream_cursor_step(
+            db, act_a2, cursor_token=cur_a2, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a2.kind == "changes"
+        unp_a2 = unpack_stream_cursor(st_a2.cursor_to_emit, fernet=meta.fernet)
+        assert unp_a2 is not None
+        direct_a2 = compute_canonical_visible_digest(
+            db, act_a2, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_a2.head_logical_digest == direct_a2, f"Ordering A2 stale digest on {dialect}!"
+        assert (
+            evaluate_stream_cursor_step(
+                db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=st_a2.cursor_to_emit, meta=meta, now_utc=now, org_enabled=False
+            ).kind
+            == "silent"
+        )
+
+        # ---- 4. Ordering A3: Viewer cursor + unlogged visible edit + logged HIDDEN session edit -> resync_required! ----
+        cur_vw = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_vw"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        db.rollback()
+        _run_unlogged(
+            "UPDATE agent_timeline SET text = :txt WHERE id = 'tl_r3_00303'",
+            {"txt": "unlogged-a3-visible-to-viewer"},
+        )
+        with engine.begin() as c_log3:
+            c_log3.execute(
+                text("UPDATE agent_sessions SET title = 'Hidden Edit A3', updated_at = :u WHERE id = 's_r3_hid'"),
+                {"u": now + timedelta(seconds=7)},
+            )
+        db.expire_all()
+        st_a3_vw = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_vw"), cursor_token=cur_vw, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a3_vw.kind == "resync_required" and st_a3_vw.reason == "head_digest_mismatch"
+
+        # ---- 5. Ordering B (PostgreSQL): Pinned `xmin` & `xmax`, in-flight replica tx leaves `xip_list` ----
+        if dialect == "postgresql":
+            db.rollback()
+            c_anchor = engine.connect()
+            tx_anchor = c_anchor.begin()
+            c_unlogged = engine.connect()
+            tx_unlogged = c_unlogged.begin()
+            try:
+                # Allocate real XID on c_anchor so snapshot `xmin` stays pinned!
+                xid_anchor = int(c_anchor.execute(text("SELECT pg_current_xact_id()::text")).scalar() or 0)
+                assert xid_anchor > 0
+
+                # Start in-flight unlogged edit on c_unlogged (allocating xid_unlogged > xid_anchor, uncommitted!)
+                c_unlogged.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                c_unlogged.execute(
+                    text("UPDATE agent_timeline SET text = 'ordering-b-inflight-303' WHERE id = 'tl_r3_00303'")
+                )
+                xid_unlogged = int(c_unlogged.execute(text("SELECT pg_current_xact_id()::text")).scalar() or 0)
+                assert xid_unlogged > xid_anchor
+
+                # Allocate and commit one higher XID on c_bumper so `xmax` is already > xid_unlogged
+                # BEFORE cur_b is warmed (producing exact `xid_anchor:xmax:xid_anchor,xid_unlogged` -> `xid_anchor:xmax:xid_anchor`!)
+                with engine.begin() as c_bumper:
+                    xid_bumper = int(c_bumper.execute(text("SELECT pg_current_xact_id()::text")).scalar() or 0)
+                    assert xid_bumper > xid_unlogged
+
+                # Warm cursor on `db` while c_unlogged is still in flight!
+                db.rollback()
+                snap_before = str(db.execute(text("SELECT pg_current_snapshot()::text")).scalar())
+                head_b = load_space_acl_state(db, "spc_r3_mvcc").head_seq
+                cur_b = evaluate_stream_cursor_step(
+                    db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+                ).cursor_to_emit
+                db.rollback()
+
+                # Commit c_unlogged while c_anchor remains open -> xmin & xmax stay IDENTICAL, only xip_list shrinks!
+                tx_unlogged.commit()
+
+                snap_after = str(db.execute(text("SELECT pg_current_snapshot()::text")).scalar())
+                assert snap_before.split(":")[:2] == snap_after.split(":")[:2], (
+                    f"Expected identical xmin:xmax, got {snap_before} vs {snap_after}"
+                )
+                assert snap_before != snap_after
+                assert load_space_acl_state(db, "spc_r3_mvcc").head_seq == head_b
+
+                st_b = evaluate_stream_cursor_step(
+                    db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=cur_b, meta=meta, now_utc=now, org_enabled=False
+                )
+                assert st_b.kind == "resync_required" and st_b.reason == "head_digest_mismatch", (
+                    f"Ordering B failed: snap {snap_before} -> {snap_after}, got {st_b}"
+                )
+            finally:
+                if tx_unlogged.is_active:
+                    tx_unlogged.rollback()
+                c_unlogged.close()
+                if tx_anchor.is_active:
+                    tx_anchor.rollback()
+                c_anchor.close()
+    clear_phase2_sync_caches()
+
+
+def test_g21_r3_small_space_100_msgs_10_cold_jobs_zero_cold_sql(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate G2.1 Round 3 Fix 4:
+    Small space (`1` session, `100` timeline messages, `10` cold `job_blobs`) uses `_SPACE_DIGEST_CACHE`
+    so incremental `GET /api/sync/inbox` requests execute **0 `job_blobs` SQL** (verified via both
+    SQLAlchemy `before_cursor_execute` AND raw `sqlite3` `set_trace_callback`!) with exact digest parity.
+    """
+    monkeypatch.setenv("AGENTHUB_JOB_BLOBS_SPLIT_ENABLED", "1")
+    get_settings.cache_clear()
+    db_file = tmp_path / "g21_r3_small_100tl_10cold.sqlite3"
+    app = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_file.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "g21-r3-small@example.com")
+            hdrs = auth_headers(owner)
+            sp_id = owner["space"]["space_id"]
+            uid = owner["user"]["id"]
+            eng: Engine = app.state.db_engine
+            now = datetime(2026, 2, 7, 10, 0, 0)
+
+            with app.state.SessionLocal() as db:
+                w = Worker(
+                    id="w_r3_sm",
+                    space_id=sp_id,
+                    worker_id="wid_r3_sm",
+                    machine_name="MSmall",
+                    os="linux",
+                    token_hash="h",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, uid)
+                db.add(
+                    AgentSession(
+                        id="s_r3_sm",
+                        space_id=sp_id,
+                        session_id="sid_r3_sm",
+                        worker_id="wid_r3_sm",
+                        backend="codex",
+                        workspace_root="/repo",
+                        project_name="repo",
+                        runtime_session_ref="r",
+                        title="Small Thread",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.flush()
+                tl_100 = [
+                    {
+                        "id": f"tl_r3_sm_{i:04d}",
+                        "space_id": sp_id,
+                        "session_id": "sid_r3_sm",
+                        "seq": i,
+                        "item_type": "assistant_message",
+                        "role": "assistant",
+                        "text": f"short thread turn {i}",
+                        "tool_call_id": None,
+                        "tool_name": None,
+                        "status": "completed",
+                        "payload_json": '{"source":"codex_app_server"}',
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    for i in range(1, 101)
+                ]
+                db.connection().execute(AgentTimeline.__table__.insert(), tl_100)
+                big_blob = "S" * (64 * 1024)
+                for j_i in range(10):
+                    db.add(
+                        Job(
+                            id=f"jr_r3_sm_{j_i}",
+                            space_id=sp_id,
+                            job_id=f"jid_r3_sm_{j_i:03d}",
+                            kind="session_input",
+                            target_session_id="sid_r3_sm",
+                            worker_id="wid_r3_sm",
+                            backend="codex",
+                            workspace_root="/repo",
+                            status="succeeded",
+                            created_by=uid,
+                            payload_json=dumps_json({"prompt": "go", "pad": big_blob}),
+                            result_text="done-" + big_blob,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                db.commit()
+
+            set_cold_job_split_mode(eng, "enabled")
+            with app.state.SessionLocal() as db:
+                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 10
+
+            # Initial warm + 2 warmup increments
+            r0 = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
+            assert r0.status_code == 200
+            cur_sm = r0.json()["cursor"]
+            acl_sm = r0.json()["acl_token"]
+            for warm_i in range(1, 3):
+                ts_w = now + timedelta(seconds=warm_i)
+                with app.state.SessionLocal() as db:
+                    db.execute(
+                        text("UPDATE agent_sessions SET title = :t, updated_at = :u WHERE id = 's_r3_sm'"),
+                        {"t": f"Warm {warm_i}", "u": ts_w},
+                    )
+                    db.add(
+                        AgentTimeline(
+                            id=f"tl_r3_sm_w{warm_i}",
+                            space_id=sp_id,
+                            session_id="sid_r3_sm",
+                            seq=100 + warm_i,
+                            item_type="assistant_message",
+                            role="assistant",
+                            text=f"warm {warm_i}",
+                            payload_json="{}",
+                            created_at=ts_w,
+                            updated_at=ts_w,
+                        )
+                    )
+                    db.commit()
+                p_w: dict[str, Any] = {"cursor": cur_sm}
+                if warm_i % 2 == 0:
+                    p_w["known_acl_token"] = acl_sm
+                rw = tc.get("/api/sync/inbox", params=p_w, headers=hdrs)
+                assert rw.status_code == 200
+                cur_sm = rw.json()["cursor"]
+
+            sa_blob_sql: list[str] = []
+            raw_blob_sql: list[str] = []
+            in_get = False
+
+            def _on_sa_sql(_c, _cur, stmt, _p, _ctx, _m):
+                if in_get and "job_blobs" in stmt.lower():
+                    sa_blob_sql.append(stmt)
+
+            def _on_raw_trace(stmt: str) -> None:
+                if in_get and "job_blobs" in stmt.lower():
+                    raw_blob_sql.append(stmt)
+
+            with eng.connect() as c_hook:
+                raw_sqlite_conn = c_hook.connection.dbapi_connection
+                assert raw_sqlite_conn is not None
+                raw_sqlite_conn.set_trace_callback(_on_raw_trace)
+
+            event.listen(eng, "before_cursor_execute", _on_sa_sql)
+            try:
+                samples_ms: list[float] = []
+                last_body: dict[str, Any] = {}
+                for step_i in range(1, 21):
+                    ts_s = now + timedelta(seconds=10 + step_i)
+                    with app.state.SessionLocal() as db:
+                        db.execute(
+                            text("UPDATE agent_sessions SET title = :t, updated_at = :u WHERE id = 's_r3_sm'"),
+                            {"t": f"Turn {step_i}", "u": ts_s},
+                        )
+                        db.add(
+                            AgentTimeline(
+                                id=f"tl_r3_sm_s{step_i:03d}",
+                                space_id=sp_id,
+                                session_id="sid_r3_sm",
+                                seq=102 + step_i,
+                                item_type="assistant_message",
+                                role="assistant",
+                                text=f"turn {step_i}",
+                                payload_json="{}",
+                                created_at=ts_s,
+                                updated_at=ts_s,
+                            )
+                        )
+                        db.commit()
+
+                    params_s: dict[str, Any] = {"cursor": cur_sm}
+                    if step_i % 2 == 0:
+                        params_s["known_acl_token"] = acl_sm
+                    in_get = True
+                    t0 = time.perf_counter()
+                    rs = tc.get("/api/sync/inbox", params=params_s, headers=hdrs)
+                    samples_ms.append((time.perf_counter() - t0) * 1000.0)
+                    in_get = False
+                    assert rs.status_code == 200
+                    last_body = rs.json()
+                    assert len(last_body["items"]) == 1
+                    cur_sm = last_body["cursor"]
+            finally:
+                in_get = False
+                event.remove(eng, "before_cursor_execute", _on_sa_sql)
+                with eng.connect() as c_unhook:
+                    if c_unhook.connection.dbapi_connection is not None:
+                        c_unhook.connection.dbapi_connection.set_trace_callback(None)
+
+            assert sa_blob_sql == [], f"Expected 0 SQLAlchemy job_blobs SQL, got {sa_blob_sql}"
+            assert raw_blob_sql == [], f"Expected 0 raw sqlite3 job_blobs SQL, got {raw_blob_sql}"
+            sorted_ms = sorted(samples_ms)
+            p50 = statistics.median(sorted_ms)
+            p95 = sorted_ms[min(len(sorted_ms) - 1, int(len(sorted_ms) * 0.95))]
+            assert p50 < 40.0 and p95 < 50.0, f"Small space samples={samples_ms} p50={p50:.2f} p95={p95:.2f}"
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                assert meta.fernet is not None
+                unp = unpack_stream_cursor(last_body["stream_cursor"], fernet=meta.fernet)
+                assert unp is not None
+                direct = compute_canonical_visible_digest(
+                    db,
+                    _make_actor(db, sp_id, uid),
+                    policy_fp=meta.policy_fp,
+                    org_enabled=False,
+                    now_utc=now + timedelta(seconds=40),
+                    use_incremental_cache=False,
+                )
+                assert unp.head_logical_digest == direct
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
 

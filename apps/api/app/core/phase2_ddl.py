@@ -127,19 +127,19 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
         if dialect == "sqlite":
             meta_rows = conn.execute(
                 text(
-                    "SELECT type, name, tbl_name FROM sqlite_master "
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master "
                     "WHERE (type = 'table' AND name IN ('space_acl_state', 'space_changelog', 'space_pruned_scope_watermarks')) "
                     "OR type = 'trigger'"
                 )
             ).all()
             live_tables: set[str] = set()
-            live_trigs: dict[str, str] = {}
+            live_trigs: dict[str, tuple[str, str]] = {}
             for r in meta_rows:
                 kind = str(r[0])
                 if kind == "table":
                     live_tables.add(str(r[1]))
                 elif kind == "trigger":
-                    live_trigs[str(r[1])] = str(r[2])
+                    live_trigs[str(r[1])] = (str(r[2]), str(r[3] or ""))
             if live_tables != {
                 "space_acl_state",
                 "space_changelog",
@@ -147,7 +147,10 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
             }:
                 return False
             for spec in PHASE2_TRIGGER_MANIFEST:
-                if live_trigs.get(spec.trigger_name) != spec.table_name:
+                trig_info = live_trigs.get(spec.trigger_name)
+                if trig_info is None or trig_info[0] != spec.table_name:
+                    return False
+                if PHASE2_DDL_MARKER not in trig_info[1]:
                     return False
             return True
 
@@ -194,7 +197,8 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
                       tg.tginitdeferred AS tginitdeferred,
                       fn_ns.nspname AS fn_schema,
                       proc.proname AS fn_name,
-                      (tg.tgfoid = to_regproc(format('%I.%I', current_schema(), proc.proname))) AS exact_oid_match
+                      (tg.tgfoid = to_regproc(format('%I.%I', current_schema(), proc.proname))) AS exact_oid_match,
+                      (POSITION(:marker IN proc.prosrc) > 0) AS has_marker
                     FROM pg_trigger tg
                     JOIN pg_class cls ON cls.oid = tg.tgrelid
                     JOIN pg_namespace tbl_ns ON tbl_ns.oid = cls.relnamespace
@@ -202,7 +206,8 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
                     JOIN pg_namespace fn_ns ON fn_ns.oid = proc.pronamespace
                     WHERE tbl_ns.nspname = current_schema()
                     """
-                )
+                ),
+                {"marker": PHASE2_DDL_MARKER},
             ).mappings().all()
 
             by_name: dict[tuple[str, str], dict[str, Any]] = {}
@@ -225,6 +230,8 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
                 if str(meta["fn_name"]) != spec.pg_fn_name:
                     return False
                 if not bool(meta["exact_oid_match"]):
+                    return False
+                if not bool(meta["has_marker"]):
                     return False
 
             flush_meta = by_name.get((PG_STAGE_TABLE_NAME, PG_STAGE_FLUSH_TRIGGER_NAME))
@@ -2904,8 +2911,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.2 agent_timeline
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_agent_timeline() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(FALSE, NEW.space_id, 'timeline', NEW.id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -2935,8 +2943,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.3 agent_permissions
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_agent_permissions() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(FALSE, NEW.space_id, 'permission', NEW.permission_id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -2968,8 +2977,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.4 workers
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_workers() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(TRUE, NEW.space_id, 'worker', NEW.worker_id, NULL, NULL, NEW.worker_id, NULL, 'worker', '["worker_col"]', 'upsert');
@@ -3005,8 +3015,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.5 jobs
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_jobs() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           oj RECORD;
           nj RECORD;
@@ -3071,8 +3082,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.6 notification_records
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_notification_records() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           onf RECORD;
           nn RECORD;
@@ -3123,8 +3135,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.7 session_privacy_tombstones
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_session_privacy_tombstones() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(TRUE, NEW.space_id, 'tombstone', NEW.session_id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -3163,6 +3176,7 @@ def _build_postgres_ddl_statements() -> list[str]:
         stmts.append(
             f"""
             CREATE OR REPLACE FUNCTION fn_ah_p2_{tbl}() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            -- {PHASE2_DDL_MARKER}
             BEGIN
               IF TG_OP = 'INSERT' THEN
                 PERFORM fn_ah_p2_stage_emit(TRUE, NEW.space_id, 'acl', NEW.{pk_col}, NULL, NULL, NULL, NULL, 'acl', '["acl"]', 'upsert');
@@ -3186,8 +3200,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.14 users fan-out
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_users() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           sp TEXT;
         BEGIN
@@ -3281,16 +3296,7 @@ def install_phase2_triggers(connection: Connection) -> None:
 
     if dialect == "postgresql":
         if has_phase2_changelog_schema(connection):
-            fn_src = connection.execute(
-                text(
-                    "SELECT p.prosrc FROM pg_proc p "
-                    "JOIN pg_namespace n ON n.oid = p.pronamespace "
-                    "WHERE n.nspname = current_schema() AND p.proname = 'fn_ah_p2_agent_sessions' "
-                    "LIMIT 1"
-                )
-            ).scalar()
-            if isinstance(fn_src, str) and PHASE2_DDL_MARKER in fn_src:
-                return
+            return
         for stmt in _build_postgres_ddl_statements():
             connection.exec_driver_sql(stmt)
         _invalidate_sync_caches_lazy()

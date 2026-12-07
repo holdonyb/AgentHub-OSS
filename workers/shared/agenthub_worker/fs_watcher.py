@@ -567,12 +567,13 @@ class ProviderSessionFsWatcher:
                 or self._last_full_reconcile_at is None
                 or (now - self._last_full_reconcile_at) >= self.full_reconcile_interval_seconds
             )
+            has_pending_work = bool(periodic_reconcile_due or self._force_full_scan or self._dirty_providers)
             if (
-                not periodic_reconcile_due
-                and (self._force_full_scan or self._dirty_providers)
+                not self._initial_reconcile_pending
+                and has_pending_work
                 and self.min_rescan_interval_seconds > 0.0
                 and self._last_scan_at is not None
-                and max(0.0, now - self._last_scan_at) < self.min_rescan_interval_seconds
+                and (self.min_rescan_interval_seconds - max(0.0, now - self._last_scan_at)) > 1e-9
             ):
                 return False, frozenset()
 
@@ -603,39 +604,56 @@ class ProviderSessionFsWatcher:
         with self._lock:
             if self._initial_reconcile_pending or self.stop_event.is_set():
                 return True
-            already_dirty = bool(self._dirty_providers or self._force_full_scan)
             last_reconcile = self._last_full_reconcile_at
+            last_scan = self._last_scan_at
+            periodic_due_now = (
+                last_reconcile is None
+                or (start - last_reconcile) >= self.full_reconcile_interval_seconds
+            )
+            already_pending = bool(self._dirty_providers or self._force_full_scan or periodic_due_now)
 
-        if not already_dirty:
+        if not already_pending:
             if last_reconcile is not None:
-                until_reconcile = max(
-                    0.0,
-                    (last_reconcile + self.full_reconcile_interval_seconds) - start,
-                )
+                reconcile_target = last_reconcile + self.full_reconcile_interval_seconds
+                if last_scan is not None and self.min_rescan_interval_seconds > 0.0:
+                    reconcile_target = max(reconcile_target, last_scan + self.min_rescan_interval_seconds)
+                until_reconcile = max(0.0, reconcile_target - start)
                 effective_timeout = min(budget, until_reconcile)
             else:
                 effective_timeout = budget
             woke = self.wake_event.wait(timeout=effective_timeout)
-            if not woke:
-                return False
             if self.stop_event.is_set():
                 return True
+            if not woke:
+                now_after_wait = self.clock()
+                with self._lock:
+                    periodic_due_after = (
+                        self._last_full_reconcile_at is None
+                        or (now_after_wait - self._last_full_reconcile_at) >= self.full_reconcile_interval_seconds
+                    )
+                    has_pending_after = bool(
+                        self._dirty_providers or self._force_full_scan or periodic_due_after
+                    )
+                if not has_pending_after:
+                    return False
 
         if self.min_rescan_interval_seconds > 0.0:
+            tolerance = 0.0 if self.clock is time.monotonic else 1e-9
             while not self.stop_event.is_set():
                 now = self.clock()
                 with self._lock:
-                    periodic_reconcile_due = (
-                        self._initial_reconcile_pending
-                        or self._last_full_reconcile_at is None
+                    if self._initial_reconcile_pending:
+                        return True
+                    periodic_due = (
+                        self._last_full_reconcile_at is None
                         or (now - self._last_full_reconcile_at) >= self.full_reconcile_interval_seconds
                     )
-                    has_dirty = bool(self._dirty_providers or self._force_full_scan)
+                    has_pending = bool(self._dirty_providers or self._force_full_scan or periodic_due)
                     last_scan = self._last_scan_at
-                if periodic_reconcile_due or not has_dirty or last_scan is None:
+                if not has_pending or last_scan is None:
                     break
                 elapsed = max(0.0, now - last_scan)
-                if elapsed >= self.min_rescan_interval_seconds:
+                if (self.min_rescan_interval_seconds - elapsed) <= tolerance:
                     break
                 remaining_coalesce = self.min_rescan_interval_seconds - elapsed
                 remaining_budget = wall_deadline - time.monotonic()
@@ -644,7 +662,7 @@ class ProviderSessionFsWatcher:
                 self.stop_event.wait(timeout=min(remaining_coalesce, remaining_budget))
                 if self.clock is not time.monotonic:
                     now_after = self.clock()
-                    if max(0.0, now_after - last_scan) < self.min_rescan_interval_seconds:
+                    if (self.min_rescan_interval_seconds - max(0.0, now_after - last_scan)) > tolerance:
                         return self.stop_event.is_set()
                     break
         return True
