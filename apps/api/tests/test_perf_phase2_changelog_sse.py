@@ -6958,6 +6958,56 @@ def test_g21_r3_postgres_mvcc_ordering_a_and_ordering_b_and_unicode_ansi_parity(
         )
         assert st_a3_vw.kind == "resync_required" and st_a3_vw.reason == "head_digest_mismatch"
 
+        # ---- 4b. Worker `NULL <-> ''` & delimiter-boundary unlogged edits (both equal-head AND advancing-head!) ----
+        db.rollback()
+        with engine.begin() as c_wprep:
+            c_wprep.execute(text("UPDATE workers SET worker_version = NULL WHERE id = 'w_r3_vis'"))
+        db.expire_all()
+        cur_w0 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        head_w0 = load_space_acl_state(db, "spc_r3_mvcc").head_seq
+        db.rollback()
+
+        # (i) Equal-head unlogged edit changing `worker_version` from SQL `NULL` to `''` MUST return `resync_required`!
+        _run_unlogged("UPDATE workers SET worker_version = '' WHERE id = 'w_r3_vis'", {})
+        db.expire_all()
+        assert load_space_acl_state(db, "spc_r3_mvcc").head_seq == head_w0
+        st_w_eq = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=cur_w0, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_w_eq.kind == "resync_required" and st_w_eq.reason == "head_digest_mismatch"
+
+        # (ii) Advancing-head: warm fresh cursor at `''`, unlogged change back to `NULL`, then logged session title edit!
+        cur_w1 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        db.rollback()
+        _run_unlogged("UPDATE workers SET worker_version = NULL WHERE id = 'w_r3_vis'", {})
+        with engine.begin() as c_wlog:
+            c_wlog.execute(
+                text("UPDATE agent_sessions SET title = 'After Worker NULL', updated_at = :u WHERE id = 's_r3_vis'"),
+                {"u": now + timedelta(seconds=8)},
+            )
+        db.expire_all()
+        act_w2 = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_w_adv = evaluate_stream_cursor_step(
+            db, act_w2, cursor_token=cur_w1, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_w_adv.kind == "changes"
+        unp_w_adv = unpack_stream_cursor(st_w_adv.cursor_to_emit, fernet=meta.fernet)
+        assert unp_w_adv is not None
+        direct_w_adv = compute_canonical_visible_digest(
+            db, act_w2, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_w_adv.head_logical_digest == direct_w_adv
+        assert (
+            evaluate_stream_cursor_step(
+                db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=st_w_adv.cursor_to_emit, meta=meta, now_utc=now, org_enabled=False
+            ).kind
+            == "silent"
+        )
+
         # ---- 5. Ordering B (PostgreSQL): Pinned `xmin` & `xmax`, in-flight replica tx leaves `xip_list` ----
         if dialect == "postgresql":
             db.rollback()

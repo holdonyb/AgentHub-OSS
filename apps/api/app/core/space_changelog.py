@@ -2012,33 +2012,37 @@ def _probe_db_freshness_state(db: Session) -> tuple[bool, tuple[Any, ...], str |
     return False, (dialect,), None
 
 
+_PG_SESSION_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, session_id, xmin::text, ctid::text)::text, 101)::bigint"
+_PG_TIMELINE_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, session_id, seq, xmin::text, ctid::text)::text, 102)::bigint"
+_PG_PERM_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, permission_id, xmin::text, ctid::text)::text, 103)::bigint"
 _PG_WORKER_MVCC_H64_EXPR = (
     "hashtextextended("
-    "worker_id || ':' || COALESCE(machine_name,'') || ':' || COALESCE(os,'') || ':' || "
-    "COALESCE(connection_mode,'') || ':' || COALESCE(transport_state,'') || ':' || "
-    "COALESCE(worker_version,'') || ':' || COALESCE(reachable_backends_json,'') || ':' || "
-    "COALESCE(workspace_roots_json,'') || ':' || COALESCE(capabilities_json,'') || ':' || "
-    "COALESCE(status,'') || ':' || COALESCE(max_concurrent_jobs::text,'') || ':' || "
-    "COALESCE(job_poll_interval_seconds::text,'') || ':' || COALESCE(heartbeat_interval_seconds::text,''), "
+    "json_build_array("
+    "id, space_id, worker_id, machine_name, os, connection_mode, transport_state, "
+    "worker_version, reachable_backends_json, workspace_roots_json, capabilities_json, "
+    "status, max_concurrent_jobs, job_poll_interval_seconds, heartbeat_interval_seconds"
+    ")::text, "
     "104)::bigint"
 )
+_PG_JOB_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, job_id, xmin::text, ctid::text)::text, 105)::bigint"
+_PG_NOTIF_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, notification_id, xmin::text, ctid::text)::text, 106)::bigint"
 
 
 def _pg_query_space_mvcc_agg6(conn: Any, space_id: str) -> tuple[tuple[int, int], ...]:
     row = conn.execute(
         text(
             "SELECT "
-            "  (SELECT COALESCE(BIT_XOR(hashtextextended(session_id || ':' || xmin::text || ':' || ctid::text, 101)::bigint), 0)::bigint FROM agent_sessions WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_SESSION_MVCC_H64_EXPR}), 0)::bigint FROM agent_sessions WHERE space_id = :sp), "
             "  (SELECT COUNT(*) FROM agent_sessions WHERE space_id = :sp), "
-            "  (SELECT COALESCE(BIT_XOR(hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 102)::bigint), 0)::bigint FROM agent_timeline WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_TIMELINE_MVCC_H64_EXPR}), 0)::bigint FROM agent_timeline WHERE space_id = :sp), "
             "  (SELECT COUNT(*) FROM agent_timeline WHERE space_id = :sp), "
-            "  (SELECT COALESCE(BIT_XOR(hashtextextended(permission_id || ':' || xmin::text || ':' || ctid::text, 103)::bigint), 0)::bigint FROM agent_permissions WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_PERM_MVCC_H64_EXPR}), 0)::bigint FROM agent_permissions WHERE space_id = :sp), "
             "  (SELECT COUNT(*) FROM agent_permissions WHERE space_id = :sp), "
             f"  (SELECT COALESCE(BIT_XOR({_PG_WORKER_MVCC_H64_EXPR}), 0)::bigint FROM workers WHERE space_id = :sp), "
             "  (SELECT COUNT(*) FROM workers WHERE space_id = :sp), "
-            "  (SELECT COALESCE(BIT_XOR(hashtextextended(job_id || ':' || xmin::text || ':' || ctid::text, 105)::bigint), 0)::bigint FROM jobs WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_JOB_MVCC_H64_EXPR}), 0)::bigint FROM jobs WHERE space_id = :sp), "
             "  (SELECT COUNT(*) FROM jobs WHERE space_id = :sp), "
-            "  (SELECT COALESCE(BIT_XOR(hashtextextended(notification_id || ':' || xmin::text || ':' || ctid::text, 106)::bigint), 0)::bigint FROM notification_records WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_NOTIF_MVCC_H64_EXPR}), 0)::bigint FROM notification_records WHERE space_id = :sp), "
             "  (SELECT COUNT(*) FROM notification_records WHERE space_id = :sp)"
         ),
         {"sp": space_id},
@@ -2060,7 +2064,7 @@ def _pg_build_full_mvcc_state(conn: Any, space_id: str) -> _PgSpaceMvccState:
     sess_xor = 0
     for r in conn.execute(
         text(
-            "SELECT session_id, hashtextextended(session_id || ':' || xmin::text || ':' || ctid::text, 101)::bigint "
+            f"SELECT session_id, {_PG_SESSION_MVCC_H64_EXPR} "
             "FROM agent_sessions WHERE space_id = :sp"
         ),
         {"sp": space_id},
@@ -2075,7 +2079,7 @@ def _pg_build_full_mvcc_state(conn: Any, space_id: str) -> _PgSpaceMvccState:
     tl_cnt = 0
     for r in conn.execute(
         text(
-            "SELECT session_id, id, hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 102)::bigint "
+            f"SELECT session_id, id, {_PG_TIMELINE_MVCC_H64_EXPR} "
             "FROM agent_timeline WHERE space_id = :sp"
         ),
         {"sp": space_id},
@@ -2096,7 +2100,7 @@ def _pg_build_full_mvcc_state(conn: Any, space_id: str) -> _PgSpaceMvccState:
     perm_xor = 0
     for r in conn.execute(
         text(
-            "SELECT permission_id, hashtextextended(permission_id || ':' || xmin::text || ':' || ctid::text, 103)::bigint "
+            f"SELECT permission_id, {_PG_PERM_MVCC_H64_EXPR} "
             "FROM agent_permissions WHERE space_id = :sp"
         ),
         {"sp": space_id},
@@ -2119,7 +2123,7 @@ def _pg_build_full_mvcc_state(conn: Any, space_id: str) -> _PgSpaceMvccState:
     job_xor = 0
     for r in conn.execute(
         text(
-            "SELECT job_id, hashtextextended(job_id || ':' || xmin::text || ':' || ctid::text, 105)::bigint "
+            f"SELECT job_id, {_PG_JOB_MVCC_H64_EXPR} "
             "FROM jobs WHERE space_id = :sp"
         ),
         {"sp": space_id},
@@ -2132,7 +2136,7 @@ def _pg_build_full_mvcc_state(conn: Any, space_id: str) -> _PgSpaceMvccState:
     notif_xor = 0
     for r in conn.execute(
         text(
-            "SELECT notification_id, hashtextextended(notification_id || ':' || xmin::text || ':' || ctid::text, 106)::bigint "
+            f"SELECT notification_id, {_PG_NOTIF_MVCC_H64_EXPR} "
             "FROM notification_records WHERE space_id = :sp"
         ),
         {"sp": space_id},
@@ -2200,7 +2204,7 @@ def _pg_advance_mvcc_state(
             chunk = s_list[idx : idx + 500]
             for r in conn.execute(
                 text(
-                    "SELECT session_id, hashtextextended(session_id || ':' || xmin::text || ':' || ctid::text, 101)::bigint "
+                    f"SELECT session_id, {_PG_SESSION_MVCC_H64_EXPR} "
                     "FROM agent_sessions WHERE space_id = :sp AND session_id IN :ids"
                 ).bindparams(bindparam("ids", expanding=True)),
                 {"sp": space_id, "ids": chunk},
@@ -2235,7 +2239,7 @@ def _pg_advance_mvcc_state(
                     chunk = small_tl_ids_dedup[idx : idx + 500]
                     for r in conn.execute(
                         text(
-                            "SELECT session_id, id, hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 102)::bigint "
+                            f"SELECT session_id, id, {_PG_TIMELINE_MVCC_H64_EXPR} "
                             "FROM agent_timeline WHERE space_id = :sp AND id IN :ids"
                         ).bindparams(bindparam("ids", expanding=True)),
                         {"sp": space_id, "ids": chunk},
@@ -2268,7 +2272,7 @@ def _pg_advance_mvcc_state(
                 chunk = b_sorted[idx : idx + 500]
                 for r in conn.execute(
                     text(
-                        "SELECT session_id, id, hashtextextended(id || ':' || xmin::text || ':' || ctid::text, 102)::bigint "
+                        f"SELECT session_id, id, {_PG_TIMELINE_MVCC_H64_EXPR} "
                         "FROM agent_timeline WHERE space_id = :sp AND session_id IN :sids"
                     ).bindparams(bindparam("sids", expanding=True)),
                     {"sp": space_id, "sids": chunk},
@@ -2302,7 +2306,7 @@ def _pg_advance_mvcc_state(
                 chunk = ps_list[idx : idx + 500]
                 for r in conn.execute(
                     text(
-                        "SELECT permission_id, hashtextextended(permission_id || ':' || xmin::text || ':' || ctid::text, 103)::bigint "
+                        f"SELECT permission_id, {_PG_PERM_MVCC_H64_EXPR} "
                         "FROM agent_permissions WHERE space_id = :sp AND session_id IN :sids"
                     ).bindparams(bindparam("sids", expanding=True)),
                     {"sp": space_id, "sids": chunk},
@@ -2350,7 +2354,7 @@ def _pg_advance_mvcc_state(
             chunk = j_list[idx : idx + 500]
             for r in conn.execute(
                 text(
-                    "SELECT job_id, hashtextextended(job_id || ':' || xmin::text || ':' || ctid::text, 105)::bigint "
+                    f"SELECT job_id, {_PG_JOB_MVCC_H64_EXPR} "
                     "FROM jobs WHERE space_id = :sp AND job_id IN :jids"
                 ).bindparams(bindparam("jids", expanding=True)),
                 {"sp": space_id, "jids": chunk},
@@ -2373,7 +2377,7 @@ def _pg_advance_mvcc_state(
             chunk = n_list[idx : idx + 500]
             for r in conn.execute(
                 text(
-                    "SELECT notification_id, hashtextextended(notification_id || ':' || xmin::text || ':' || ctid::text, 106)::bigint "
+                    f"SELECT notification_id, {_PG_NOTIF_MVCC_H64_EXPR} "
                     "FROM notification_records WHERE space_id = :sp AND notification_id IN :nids"
                 ).bindparams(bindparam("nids", expanding=True)),
                 {"sp": space_id, "nids": chunk},
