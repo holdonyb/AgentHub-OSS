@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 
-PHASE2_DDL_MARKER = "ah_phase2_ddl_v220"
+PHASE2_DDL_MARKER = "ah_phase2_ddl_v221"
 
 SYNC_SIGNING_KEY_SETTING = "sync.signing_key.v1"
 SYNC_DB_INCARNATION_SETTING = "sync.db_incarnation.v1"
@@ -127,19 +127,19 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
         if dialect == "sqlite":
             meta_rows = conn.execute(
                 text(
-                    "SELECT type, name, tbl_name FROM sqlite_master "
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master "
                     "WHERE (type = 'table' AND name IN ('space_acl_state', 'space_changelog', 'space_pruned_scope_watermarks')) "
                     "OR type = 'trigger'"
                 )
             ).all()
             live_tables: set[str] = set()
-            live_trigs: dict[str, str] = {}
+            live_trigs: dict[str, tuple[str, str]] = {}
             for r in meta_rows:
                 kind = str(r[0])
                 if kind == "table":
                     live_tables.add(str(r[1]))
                 elif kind == "trigger":
-                    live_trigs[str(r[1])] = str(r[2])
+                    live_trigs[str(r[1])] = (str(r[2]), str(r[3] or ""))
             if live_tables != {
                 "space_acl_state",
                 "space_changelog",
@@ -147,7 +147,10 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
             }:
                 return False
             for spec in PHASE2_TRIGGER_MANIFEST:
-                if live_trigs.get(spec.trigger_name) != spec.table_name:
+                trig_info = live_trigs.get(spec.trigger_name)
+                if trig_info is None or trig_info[0] != spec.table_name:
+                    return False
+                if PHASE2_DDL_MARKER not in trig_info[1]:
                     return False
             return True
 
@@ -194,7 +197,8 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
                       tg.tginitdeferred AS tginitdeferred,
                       fn_ns.nspname AS fn_schema,
                       proc.proname AS fn_name,
-                      (tg.tgfoid = to_regproc(format('%I.%I', current_schema(), proc.proname))) AS exact_oid_match
+                      (tg.tgfoid = to_regproc(format('%I.%I', current_schema(), proc.proname))) AS exact_oid_match,
+                      (POSITION(:marker IN proc.prosrc) > 0) AS has_marker
                     FROM pg_trigger tg
                     JOIN pg_class cls ON cls.oid = tg.tgrelid
                     JOIN pg_namespace tbl_ns ON tbl_ns.oid = cls.relnamespace
@@ -202,7 +206,8 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
                     JOIN pg_namespace fn_ns ON fn_ns.oid = proc.pronamespace
                     WHERE tbl_ns.nspname = current_schema()
                     """
-                )
+                ),
+                {"marker": PHASE2_DDL_MARKER},
             ).mappings().all()
 
             by_name: dict[tuple[str, str], dict[str, Any]] = {}
@@ -225,6 +230,8 @@ def has_phase2_changelog_schema(db_or_conn: Session | Connection) -> bool:
                 if str(meta["fn_name"]) != spec.pg_fn_name:
                     return False
                 if not bool(meta["exact_oid_match"]):
+                    return False
+                if not bool(meta["has_marker"]):
                     return False
 
             flush_meta = by_name.get((PG_STAGE_TABLE_NAME, PG_STAGE_FLUSH_TRIGGER_NAME))
@@ -1289,7 +1296,7 @@ def _build_sqlite_triggers() -> list[tuple[str, str]]:
         "attention_revision", "attention_changed_at", "title", "display_title",
         "custom_title", "heuristic_title", "llm_title", "activity_summary",
         "last_message", "last_activity_at", "last_role", "controls_json",
-        "runtime_metadata_json", "metadata_json", "archived_at",
+        "runtime_metadata_json", "metadata_json", "archived_at", "updated_at",
     )
     add(
         "agent_sessions",
@@ -1368,9 +1375,12 @@ def _build_sqlite_triggers() -> list[tuple[str, str]]:
     )
 
     # 2. agent_timeline
-    t_cols = ("space_id", "session_id", "seq", "item_type", "role", "text", "tool_call_id", "tool_name", "status", "payload_json")
+    t_cols = (
+        "id", "space_id", "session_id", "seq", "item_type", "role", "text",
+        "tool_call_id", "tool_name", "status", "payload_json", "created_at", "updated_at",
+    )
     t_diff = f"({_sq_distinct(t_cols)})"
-    t_id_diff = "((OLD.space_id IS NOT NEW.space_id) OR (OLD.session_id IS NOT NEW.session_id))"
+    t_id_diff = "((OLD.id IS NOT NEW.id) OR (OLD.space_id IS NOT NEW.space_id) OR (OLD.session_id IS NOT NEW.session_id))"
     add(
         "agent_timeline",
         "insert",
@@ -1431,7 +1441,8 @@ def _build_sqlite_triggers() -> list[tuple[str, str]]:
     # 3. agent_permissions
     p_cols = (
         "space_id", "permission_id", "session_id", "worker_id", "backend", "kind",
-        "title", "description", "detail_json", "actions_json", "status", "response_json", "resolved_at",
+        "title", "description", "detail_json", "actions_json", "status", "response_json",
+        "created_at", "resolved_at",
     )
     p_diff = f"({_sq_distinct(p_cols)})"
     p_id_diff = "((OLD.space_id IS NOT NEW.space_id) OR (OLD.session_id IS NOT NEW.session_id) OR (OLD.permission_id IS NOT NEW.permission_id))"
@@ -1610,7 +1621,7 @@ def _build_sqlite_triggers() -> list[tuple[str, str]]:
     j_scalar_cols = (
         "space_id", "job_id", "kind", "target_session_id", "worker_id", "backend",
         "workspace_root", "namespace", "priority", "status", "created_by",
-        "claimed_at", "completed_at", "body_pruned_at",
+        "claimed_at", "completed_at", "body_pruned_at", "created_at", "updated_at",
     )
     j_scalar_diff = _sq_distinct(j_scalar_cols)
     j_id_diff_expr = """(
@@ -1727,7 +1738,7 @@ def _build_sqlite_triggers() -> list[tuple[str, str]]:
     n_outer_15 = (
         "space_id", "notification_id", "recipient_user_id", "session_id", "notification_type",
         "source_type", "source_id", "title", "body", "severity", "status",
-        "delivered_at", "read_at", "acknowledged_at", "dismissed_at",
+        "created_at", "updated_at", "delivered_at", "read_at", "acknowledged_at", "dismissed_at",
     )
     n_outer_diff = _sq_distinct(n_outer_15)
     n_auth_id_diff = """(
@@ -2847,8 +2858,9 @@ def _build_postgres_ddl_statements() -> list[str]:
     # 4. 14 per-table PG trigger functions
     # 4.1 agent_sessions
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_agent_sessions() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           v_op VARCHAR(24);
         BEGIN
@@ -2873,7 +2885,7 @@ def _build_postgres_ddl_statements() -> list[str]:
               OLD.attention_revision, OLD.attention_changed_at, OLD.title, OLD.display_title,
               OLD.custom_title, OLD.heuristic_title, OLD.llm_title, OLD.activity_summary,
               OLD.last_message, OLD.last_activity_at, OLD.last_role, OLD.controls_json,
-              OLD.runtime_metadata_json, OLD.metadata_json, OLD.archived_at
+              OLD.runtime_metadata_json, OLD.metadata_json, OLD.archived_at, OLD.updated_at
             ) IS DISTINCT FROM (
               NEW.backend, NEW.project_name, NEW.namespace, NEW.runtime_session_ref, NEW.subagent_role,
               NEW.status, NEW.execution_status, NEW.execution_status_source, NEW.execution_status_seq,
@@ -2881,7 +2893,7 @@ def _build_postgres_ddl_statements() -> list[str]:
               NEW.attention_revision, NEW.attention_changed_at, NEW.title, NEW.display_title,
               NEW.custom_title, NEW.heuristic_title, NEW.llm_title, NEW.activity_summary,
               NEW.last_message, NEW.last_activity_at, NEW.last_role, NEW.controls_json,
-              NEW.runtime_metadata_json, NEW.metadata_json, NEW.archived_at
+              NEW.runtime_metadata_json, NEW.metadata_json, NEW.archived_at, NEW.updated_at
             ) THEN
               v_op := CASE
                 WHEN OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL THEN 'archive'
@@ -2899,8 +2911,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.2 agent_timeline
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_agent_timeline() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(FALSE, NEW.space_id, 'timeline', NEW.id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -2909,10 +2922,14 @@ def _build_postgres_ddl_statements() -> list[str]:
             PERFORM fn_ah_p2_stage_emit(FALSE, OLD.space_id, 'timeline', OLD.id, OLD.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'delete');
             RETURN OLD;
           ELSE
-            IF (OLD.space_id, OLD.session_id, OLD.seq, OLD.item_type, OLD.role, OLD.text, OLD.tool_call_id, OLD.tool_name, OLD.status, OLD.payload_json)
-               IS DISTINCT FROM
-               (NEW.space_id, NEW.session_id, NEW.seq, NEW.item_type, NEW.role, NEW.text, NEW.tool_call_id, NEW.tool_name, NEW.status, NEW.payload_json) THEN
-              IF (OLD.space_id, OLD.session_id) IS DISTINCT FROM (NEW.space_id, NEW.session_id) THEN
+            IF (
+              OLD.id, OLD.space_id, OLD.session_id, OLD.seq, OLD.item_type, OLD.role, OLD.text,
+              OLD.tool_call_id, OLD.tool_name, OLD.status, OLD.payload_json, OLD.created_at, OLD.updated_at
+            ) IS DISTINCT FROM (
+              NEW.id, NEW.space_id, NEW.session_id, NEW.seq, NEW.item_type, NEW.role, NEW.text,
+              NEW.tool_call_id, NEW.tool_name, NEW.status, NEW.payload_json, NEW.created_at, NEW.updated_at
+            ) THEN
+              IF (OLD.id, OLD.space_id, OLD.session_id) IS DISTINCT FROM (NEW.id, NEW.space_id, NEW.session_id) THEN
                 PERFORM fn_ah_p2_stage_emit(FALSE, OLD.space_id, 'timeline', OLD.id, OLD.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'delete');
               END IF;
               PERFORM fn_ah_p2_stage_emit(FALSE, NEW.space_id, 'timeline', NEW.id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -2926,8 +2943,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.3 agent_permissions
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_agent_permissions() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(FALSE, NEW.space_id, 'permission', NEW.permission_id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -2938,10 +2956,12 @@ def _build_postgres_ddl_statements() -> list[str]:
           ELSE
             IF (
               OLD.space_id, OLD.permission_id, OLD.session_id, OLD.worker_id, OLD.backend, OLD.kind,
-              OLD.title, OLD.description, OLD.detail_json, OLD.actions_json, OLD.status, OLD.response_json, OLD.resolved_at
+              OLD.title, OLD.description, OLD.detail_json, OLD.actions_json, OLD.status, OLD.response_json,
+              OLD.created_at, OLD.resolved_at
             ) IS DISTINCT FROM (
               NEW.space_id, NEW.permission_id, NEW.session_id, NEW.worker_id, NEW.backend, NEW.kind,
-              NEW.title, NEW.description, NEW.detail_json, NEW.actions_json, NEW.status, NEW.response_json, NEW.resolved_at
+              NEW.title, NEW.description, NEW.detail_json, NEW.actions_json, NEW.status, NEW.response_json,
+              NEW.created_at, NEW.resolved_at
             ) THEN
               IF (OLD.space_id, OLD.session_id, OLD.permission_id) IS DISTINCT FROM (NEW.space_id, NEW.session_id, NEW.permission_id) THEN
                 PERFORM fn_ah_p2_stage_emit(FALSE, OLD.space_id, 'permission', OLD.permission_id, OLD.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'delete');
@@ -2957,8 +2977,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.4 workers
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_workers() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(TRUE, NEW.space_id, 'worker', NEW.worker_id, NULL, NULL, NEW.worker_id, NULL, 'worker', '["worker_col"]', 'upsert');
@@ -2994,8 +3015,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.5 jobs
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_jobs() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           oj RECORD;
           nj RECORD;
@@ -3030,11 +3052,11 @@ def _build_postgres_ddl_statements() -> list[str]:
             scalar_diff := (
               OLD.space_id, OLD.job_id, OLD.kind, OLD.target_session_id, OLD.worker_id, OLD.backend,
               OLD.workspace_root, OLD.namespace, OLD.priority, OLD.status, OLD.created_by,
-              OLD.claimed_at, OLD.completed_at, OLD.body_pruned_at
+              OLD.claimed_at, OLD.completed_at, OLD.body_pruned_at, OLD.created_at, OLD.updated_at
             ) IS DISTINCT FROM (
               NEW.space_id, NEW.job_id, NEW.kind, NEW.target_session_id, NEW.worker_id, NEW.backend,
               NEW.workspace_root, NEW.namespace, NEW.priority, NEW.status, NEW.created_by,
-              NEW.claimed_at, NEW.completed_at, NEW.body_pruned_at
+              NEW.claimed_at, NEW.completed_at, NEW.body_pruned_at, NEW.created_at, NEW.updated_at
             );
             inline_body_diff := (
               OLD.cold_mask = NEW.cold_mask
@@ -3060,8 +3082,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.6 notification_records
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_notification_records() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           onf RECORD;
           nn RECORD;
@@ -3090,11 +3113,11 @@ def _build_postgres_ddl_statements() -> list[str]:
             outer_diff := (
               OLD.space_id, OLD.notification_id, OLD.recipient_user_id, OLD.session_id, OLD.notification_type,
               OLD.source_type, OLD.source_id, OLD.title, OLD.body, OLD.severity, OLD.status,
-              OLD.delivered_at, OLD.read_at, OLD.acknowledged_at, OLD.dismissed_at
+              OLD.created_at, OLD.updated_at, OLD.delivered_at, OLD.read_at, OLD.acknowledged_at, OLD.dismissed_at
             ) IS DISTINCT FROM (
               NEW.space_id, NEW.notification_id, NEW.recipient_user_id, NEW.session_id, NEW.notification_type,
               NEW.source_type, NEW.source_id, NEW.title, NEW.body, NEW.severity, NEW.status,
-              NEW.delivered_at, NEW.read_at, NEW.acknowledged_at, NEW.dismissed_at
+              NEW.created_at, NEW.updated_at, NEW.delivered_at, NEW.read_at, NEW.acknowledged_at, NEW.dismissed_at
             );
             id_diff := (onf.auth_sig IS DISTINCT FROM nn.auth_sig);
             IF outer_diff OR id_diff THEN
@@ -3112,8 +3135,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.7 session_privacy_tombstones
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_session_privacy_tombstones() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         BEGIN
           IF TG_OP = 'INSERT' THEN
             PERFORM fn_ah_p2_stage_emit(TRUE, NEW.space_id, 'tombstone', NEW.session_id, NEW.session_id, NULL, NULL, NULL, 'session', '["session_col"]', 'upsert');
@@ -3152,6 +3176,7 @@ def _build_postgres_ddl_statements() -> list[str]:
         stmts.append(
             f"""
             CREATE OR REPLACE FUNCTION fn_ah_p2_{tbl}() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            -- {PHASE2_DDL_MARKER}
             BEGIN
               IF TG_OP = 'INSERT' THEN
                 PERFORM fn_ah_p2_stage_emit(TRUE, NEW.space_id, 'acl', NEW.{pk_col}, NULL, NULL, NULL, NULL, 'acl', '["acl"]', 'upsert');
@@ -3175,8 +3200,9 @@ def _build_postgres_ddl_statements() -> list[str]:
 
     # 4.14 users fan-out
     stmts.append(
-        """
+        f"""
         CREATE OR REPLACE FUNCTION fn_ah_p2_users() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+        -- {PHASE2_DDL_MARKER}
         DECLARE
           sp TEXT;
         BEGIN
@@ -3235,6 +3261,16 @@ def _build_postgres_ddl_statements() -> list[str]:
     return stmts
 
 
+def _invalidate_sync_caches_lazy() -> None:
+    notify_local_sync_cache_invalidation()
+    try:
+        from app.core.space_changelog import clear_phase2_sync_caches
+
+        clear_phase2_sync_caches()
+    except Exception:
+        pass
+
+
 def install_phase2_triggers(connection: Connection) -> None:
     """Idempotently install all 42 Phase 2 source triggers (and PG deferred flush stage) on `connection`."""
     dialect = connection.dialect.name
@@ -3255,6 +3291,7 @@ def install_phase2_triggers(connection: Connection) -> None:
                 continue
             connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {tname}")
             connection.exec_driver_sql(create_sql)
+        _invalidate_sync_caches_lazy()
         return
 
     if dialect == "postgresql":
@@ -3262,6 +3299,7 @@ def install_phase2_triggers(connection: Connection) -> None:
             return
         for stmt in _build_postgres_ddl_statements():
             connection.exec_driver_sql(stmt)
+        _invalidate_sync_caches_lazy()
         return
 
 
@@ -3271,6 +3309,7 @@ def uninstall_phase2_triggers(connection: Connection) -> None:
     if dialect == "sqlite":
         for spec in PHASE2_TRIGGER_MANIFEST:
             connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {spec.trigger_name}")
+        _invalidate_sync_caches_lazy()
         return
 
     if dialect == "postgresql":
@@ -3295,3 +3334,4 @@ def uninstall_phase2_triggers(connection: Connection) -> None:
             "fn_ah_p2_py_strip",
         ):
             connection.exec_driver_sql(f"DROP FUNCTION IF EXISTS {helper_fn} CASCADE")
+        _invalidate_sync_caches_lazy()

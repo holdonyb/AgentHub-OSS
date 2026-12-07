@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+from json.encoder import encode_basestring as _json_encode_basestring
 import struct
 import threading
 import time
@@ -34,6 +35,7 @@ from app.core.json import dumps_json, loads_json
 from app.core.notifications import notification_out
 from app.core.phase2_ddl import (
     PG_CHANGELOG_ADVISORY_LOCK,
+    PHASE2_DDL_MARKER,
     SYNC_DB_INCARNATION_SETTING,
     SYNC_RESTORE_ID_SETTING,
     SYNC_SIGNING_KEY_SETTING,
@@ -46,6 +48,7 @@ from app.core.resource_access import (
     _JobListingAccess,
     _ListingAccessSnapshot,
     _authorized_session_scope,
+    _load_job_payload_object_or_deny,
     inference_only_worker,
     notification_access_allowed,
     require_job_access,
@@ -89,6 +92,11 @@ DEFAULT_SSE_POLL_INTERVAL_SECONDS = 0.5
 DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS = 14.0
 DEFAULT_SSE_SEND_TIMEOUT_SECONDS = 5.0
 MAX_SCOPE_CACHE_ENTRIES = 1024
+MAX_SPACE_DIGEST_CACHE_ENTRIES = 64
+MAX_ACTOR_JOBS_CACHE_ENTRIES = 1024
+MAX_INCREMENTAL_CHANGELOG_ROWS = 50000
+_INCREMENTAL_DIGEST_MIN_ROWS = -1
+_ROW_LEVEL_TL_MAX_DIRTY_PER_SID = 64
 
 
 # ============================================================================
@@ -143,6 +151,42 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 def json_compact(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+_PRESORTED_COMPACT_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    sort_keys=False,
+    separators=(",", ":"),
+    default=_format_utc_iso,
+)
+
+
+def _fast_utc_iso(value: Any) -> Any:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return f"{value.isoformat(timespec='microseconds')}+00:00"
+        return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return value
+
+
+def _sort_and_sanitize_json(value: Any) -> Any:
+    if isinstance(value, str):
+        return strip_ansi(value)
+    if isinstance(value, list):
+        return [_sort_and_sanitize_json(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _sort_and_sanitize_json(value[k]) for k in sorted(value.keys())}
+    return value
+
+
+def _safe_loads_json_dict(raw: str | None) -> dict[str, Any]:
+    if raw in (None, "", "{}"):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 # ============================================================================
@@ -226,6 +270,55 @@ class CachedScopeEntry:
     head_logical_digest: bytes | None = None
     cached_head_seq: int | None = None
     cached_org_tag: str | None = None
+    cached_schema_token: tuple[Any, ...] | None = None
+    cached_tx_marker: str | None = None
+    visible_projects_read: tuple[str, ...] = ()
+    visible_objectives: tuple[str, ...] = ()
+    visible_responsibilities: tuple[str, ...] = ()
+    visible_sessions_set: frozenset[str] = frozenset()
+    visible_workers_in_snap: tuple[str, ...] = ()
+    auth_sids_section_bytes: bytes = b""
+    next_grant_expiry_utc: datetime | None = None
+
+
+class _ActorJobsDigestCache:
+    """Bounded LRU cache for per-actor visible job section bytes keyed by `(scope_cache_key, space_digest_key, jobs_gen)`."""
+
+    def __init__(self, max_entries: int = MAX_ACTOR_JOBS_CACHE_ENTRIES) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(64, int(max_entries))
+        self._entries: OrderedDict[tuple[Any, ...], tuple[frozenset[str], bytes]] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get(self, key: tuple[Any, ...]) -> tuple[frozenset[str], bytes] | None:
+        with self._lock:
+            val = self._entries.get(key)
+            if val is not None:
+                self._entries.move_to_end(key)
+            return val
+
+    def put(self, key: tuple[Any, ...], val: tuple[frozenset[str], bytes]) -> None:
+        with self._lock:
+            self._entries[key] = val
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+
+_TRIGGER_MARKER_CACHE_LOCK = threading.Lock()
+_TRIGGER_MARKER_PROBE_CACHE: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
+_JOBS_GEN_LOCK = threading.Lock()
+_NEXT_JOBS_GEN = 0
+
+
+def _alloc_jobs_gen() -> int:
+    global _NEXT_JOBS_GEN
+    with _JOBS_GEN_LOCK:
+        _NEXT_JOBS_GEN += 1
+        return _NEXT_JOBS_GEN
 
 
 class _InternalAuthorizedScopeCache:
@@ -235,31 +328,75 @@ class _InternalAuthorizedScopeCache:
         self._lock = threading.Lock()
         self._max_entries = max(32, int(max_entries))
         self._entries: OrderedDict[tuple[Any, ...], CachedScopeEntry] = OrderedDict()
+        self._by_prefix8: dict[tuple[Any, ...], tuple[Any, ...]] = {}
         self._schema_probe_cache: dict[tuple[int, str, str], bool] = {}
         self._last_identity_by_engine: dict[int, tuple[str, str]] = {}
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._by_prefix8.clear()
             self._schema_probe_cache.clear()
             self._last_identity_by_engine.clear()
+        with _TRIGGER_MARKER_CACHE_LOCK:
+            _TRIGGER_MARKER_PROBE_CACHE.clear()
+        _ACTOR_JOBS_DIGEST_CACHE.clear()
+        _SPACE_DIGEST_CACHE.clear()
 
     def fence_identity(self, engine_id: int, db_incarnation: str, restore_id: str) -> bool:
         """Verify `(db_incarnation, restore_id)`; if changed, wipe scope and schema caches immediately."""
         pair = (db_incarnation, restore_id)
+        wiped = False
         with self._lock:
             prev = self._last_identity_by_engine.get(engine_id)
             if prev is not None and prev != pair:
                 self._entries.clear()
+                self._by_prefix8.clear()
                 self._schema_probe_cache.clear()
                 self._last_identity_by_engine[engine_id] = pair
-                return True
-            self._last_identity_by_engine[engine_id] = pair
-            return False
+                wiped = True
+            else:
+                self._last_identity_by_engine[engine_id] = pair
+        if wiped:
+            with _TRIGGER_MARKER_CACHE_LOCK:
+                _TRIGGER_MARKER_PROBE_CACHE.clear()
+            _ACTOR_JOBS_DIGEST_CACHE.clear()
+            _SPACE_DIGEST_CACHE.clear()
+        else:
+            _SPACE_DIGEST_CACHE.fence_engine(engine_id, db_incarnation, restore_id)
+        return wiped
 
-    def has_prefix(self, prefix7: tuple[Any, ...]) -> bool:
+    def has_prefix(self, prefix: tuple[Any, ...]) -> bool:
+        plen = len(prefix)
         with self._lock:
-            return any(k[:7] == prefix7 for k in self._entries.keys())
+            if plen == 8 and prefix in self._by_prefix8:
+                return True
+            return any(k[:plen] == prefix for k in self._entries.keys())
+
+    def get_fast_by_prefix8(
+        self,
+        prefix8: tuple[Any, ...],
+        *,
+        eff_now: datetime,
+        schema_token: tuple[Any, ...],
+        tx_marker: str | None,
+    ) -> tuple[tuple[Any, ...], CachedScopeEntry] | None:
+        with self._lock:
+            fkey = self._by_prefix8.get(prefix8)
+            if fkey is None:
+                return None
+            entry = self._entries.get(fkey)
+            if entry is None:
+                self._by_prefix8.pop(prefix8, None)
+                return None
+            if entry.cached_schema_token != schema_token:
+                return None
+            if tx_marker is not None and entry.cached_tx_marker != tx_marker:
+                return None
+            if entry.next_grant_expiry_utc is not None and eff_now >= entry.next_grant_expiry_utc:
+                return None
+            self._entries.move_to_end(fkey)
+            return fkey, entry
 
     def get(self, key: tuple[Any, ...]) -> CachedScopeEntry | None:
         with self._lock:
@@ -272,16 +409,215 @@ class _InternalAuthorizedScopeCache:
         with self._lock:
             self._entries[key] = entry
             self._entries.move_to_end(key)
+            if len(key) >= 8:
+                self._by_prefix8[key[:8]] = key
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                ev_k, _ = self._entries.popitem(last=False)
+                if len(ev_k) >= 8 and self._by_prefix8.get(ev_k[:8]) == ev_k:
+                    self._by_prefix8.pop(ev_k[:8], None)
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionStub:
+    space_id: str | None
+    session_id: str
+    backend: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PermDigestRecord:
+    permission_id: str
+    session_id: str
+    d32: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _JobDigestRecord:
+    space_id: str | None
+    job_id: str
+    worker_id: str | None
+    kind: str
+    target_session_id: str | None
+    workspace_root: str | None
+    created_by: str | None
+    payload_json: str
+    cold_mask: int
+    d32_creator: bytes
+    d32_other: bytes
+    row_version_sig: tuple[Any, ...] = ()
+    needs_live_auth_recheck: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _NotifDigestRecord:
+    notification_id: str
+    recipient_user_id: str
+    session_id: str | None
+    source_type: str
+    source_id: str
+    d32: bytes
+
+
+@dataclass(frozen=True)
+class _PgSpaceMvccState:
+    agg6: tuple[tuple[int, int], ...]
+    sess_h64: dict[str, int]
+    tl_h64_by_sid: dict[str, dict[str, int]]
+    tl_xor_by_sid: dict[str, int]
+    perm_h64: dict[str, int]
+    wrk_h64: dict[str, int]
+    job_h64: dict[str, int]
+    notif_h64: dict[str, int]
+
+
+@dataclass(frozen=True)
+class SpaceDigestSnapshot:
+    head_seq: int
+    schema_token: tuple[Any, ...]
+    tx_marker: str | None
+    sid_str_d32: dict[str, bytes]
+    sessions_d32: dict[str, bytes]
+    session_stubs: dict[str, _SessionStub]
+    timeline_rows_by_sid: dict[str, dict[str, tuple[int, bytes]]]
+    timeline_max_seq_by_sid: dict[str, int]
+    timeline_d32_by_sid: dict[str, tuple[int, bytes]]
+    total_tl_count: int
+    pending_plan_exit_sids: frozenset[str]
+    perms_by_id: dict[str, _PermDigestRecord]
+    perm_ids_by_sid: dict[str, tuple[str, ...]]
+    sorted_perms: tuple[_PermDigestRecord, ...]
+    workers_d32: dict[str, bytes]
+    jobs_gen: int
+    has_dynamic_auth_jobs: bool
+    jobs_by_id: dict[str, _JobDigestRecord]
+    sorted_jobs: tuple[_JobDigestRecord, ...]
+    notifs_by_id: dict[str, _NotifDigestRecord]
+    notif_ids_by_uid: dict[str, tuple[str, ...]]
+    notifs_by_uid: dict[str, tuple[_NotifDigestRecord, ...]]
+    pg_mvcc: _PgSpaceMvccState | None = None
+
+    @property
+    def total_entities(self) -> int:
+        return len(self.sessions_d32) + self.total_tl_count + len(self.jobs_by_id)
+
+
+class _SpaceDigestCache:
+    """Bounded process-local incremental Merkle digest cache keyed by `(engine_id, url, db_incarnation, restore_id, space_id)`."""
+
+    def __init__(self, max_entries: int = MAX_SPACE_DIGEST_CACHE_ENTRIES) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(4, int(max_entries))
+        self._entries: OrderedDict[
+            tuple[int, str, str, str, str],
+            tuple[SpaceDigestSnapshot | None, SpaceDigestSnapshot],
+        ] = OrderedDict()
+        self._key_locks: dict[tuple[int, str, str, str, str], threading.Lock] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._key_locks.clear()
+
+    def fence_engine(self, engine_id: int, db_incarnation: str, restore_id: str) -> None:
+        with self._lock:
+            stale_keys = [
+                k
+                for k in self._entries.keys()
+                if k[0] == engine_id and (k[2] != db_incarnation or k[3] != restore_id)
+            ]
+            for k in stale_keys:
+                self._entries.pop(k, None)
+                self._key_locks.pop(k, None)
+
+    def key_lock(self, key: tuple[int, str, str, str, str]) -> threading.Lock:
+        with self._lock:
+            lk = self._key_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._key_locks[key] = lk
+            return lk
+
+    def has_space(self, key: tuple[int, str, str, str, str]) -> bool:
+        with self._lock:
+            return key in self._entries
+
+    def get_exact(
+        self, key: tuple[int, str, str, str, str], head_seq: int
+    ) -> SpaceDigestSnapshot | None:
+        with self._lock:
+            pair = self._entries.get(key)
+            if pair is None:
+                return None
+            prev_s, latest_s = pair
+            if latest_s.head_seq == head_seq:
+                self._entries.move_to_end(key)
+                return latest_s
+            if prev_s is not None and prev_s.head_seq == head_seq:
+                self._entries.move_to_end(key)
+                return prev_s
+            return None
+
+    def get_latest(self, key: tuple[int, str, str, str, str]) -> SpaceDigestSnapshot | None:
+        with self._lock:
+            pair = self._entries.get(key)
+            if pair is None:
+                return None
+            self._entries.move_to_end(key)
+            return pair[1]
+
+    def put(self, key: tuple[int, str, str, str, str], snap: SpaceDigestSnapshot) -> None:
+        with self._lock:
+            # Evict any older incarnation/restore_id entries for the same (engine_id, url, space_id)
+            stale = [
+                k
+                for k in self._entries.keys()
+                if k[0] == key[0]
+                and k[1] == key[1]
+                and k[4] == key[4]
+                and (k[2] != key[2] or k[3] != key[3])
+            ]
+            for k in stale:
+                self._entries.pop(k, None)
+                self._key_locks.pop(k, None)
+
+            existing = self._entries.get(key)
+            if existing is None:
+                self._entries[key] = (None, snap)
+            elif snap.head_seq > existing[1].head_seq:
+                self._entries[key] = (existing[1], snap)
+            elif snap.head_seq == existing[1].head_seq:
+                self._entries[key] = (existing[0], snap)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                evicted_key, _ = self._entries.popitem(last=False)
+                self._key_locks.pop(evicted_key, None)
+
+    def evict(self, key: tuple[int, str, str, str, str]) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+            self._key_locks.pop(key, None)
+
+
+_SPACE_DIGEST_CACHE = _SpaceDigestCache()
+_ACTOR_JOBS_DIGEST_CACHE = _ActorJobsDigestCache()
 _INTERNAL_SCOPE_CACHE = _InternalAuthorizedScopeCache()
-register_sync_cache_invalidation_callback(_INTERNAL_SCOPE_CACHE.clear)
+
+
+def clear_phase2_sync_caches() -> None:
+    _INTERNAL_SCOPE_CACHE.clear()
+    _ACTOR_JOBS_DIGEST_CACHE.clear()
+    _SPACE_DIGEST_CACHE.clear()
+
+
+register_sync_cache_invalidation_callback(clear_phase2_sync_caches)
 
 
 def get_internal_authorized_scope_cache() -> _InternalAuthorizedScopeCache:
     return _INTERNAL_SCOPE_CACHE
+
+
+def get_space_digest_cache() -> _SpaceDigestCache:
+    return _SPACE_DIGEST_CACHE
 
 
 def compute_policy_fingerprint(settings: Settings) -> str:
@@ -619,7 +955,6 @@ class ActorScopeEvalContext:
     actor_id_sha: str
     actor_uid: str | None
     actor_uid_sha: str | None
-    visible_session_sha256s: set[str]
     visible_worker_sha256s: set[str]
     visible_project_sha256s: set[str]
     snap_worker_sha256s: set[str]
@@ -628,6 +963,17 @@ class ActorScopeEvalContext:
     all_nontombstoned_roots_by_worker: dict[str, list[str]]
     preloaded_space_sessions: list[AgentSession] | None = None
     org_sources_tag: str = "off"
+    _visible_session_sha256s: set[str] | None = None
+    _scope_cache_key: tuple[Any, ...] | None = None
+    _auth_sids_section_bytes: bytes | None = None
+
+    @property
+    def visible_session_sha256s(self) -> set[str]:
+        val = self._visible_session_sha256s
+        if val is None:
+            val = {sha256_utf8_hex(s) for s in self.sorted_visible_sessions}
+            self._visible_session_sha256s = val
+        return val
 
     def worker_sha_allowed(self, wid_sha: str, base_action: str, root: str | None) -> bool:
         candidates = self.workers_by_sha256.get(wid_sha)
@@ -915,7 +1261,6 @@ def build_actor_scope_eval_context(
         actor_id_sha=sha256_utf8_hex(actor.actor_id),
         actor_uid=actor_uid,
         actor_uid_sha=sha256_utf8_hex(actor_uid) if actor_uid is not None else None,
-        visible_session_sha256s={sha256_utf8_hex(s) for s in sorted_vis},
         visible_worker_sha256s={sha256_utf8_hex(w) for w in vis_workers_read},
         visible_project_sha256s={sha256_utf8_hex(p) for p in vis_projects_read},
         snap_worker_sha256s=snap_worker_shas,
@@ -1089,9 +1434,7 @@ def _canonical_job_logical_dict(
     reader_id: str | None,
 ) -> dict[str, Any]:
     """Zero-utcnow() logical `job_out` projection using persisted `body_pruned_at is not None` (`v2.20` line 221)."""
-    raw_payload = loads_json(payload_json, {})
-    if not isinstance(raw_payload, dict):
-        raw_payload = {}
+    raw_payload = _safe_loads_json_dict(payload_json)
     job_dict = getattr(job, "__dict__", None)
     is_pruned_at = (
         job_dict.get("body_pruned_at") is not None
@@ -1109,12 +1452,17 @@ def _canonical_job_logical_dict(
         if raw_payload.get("subagent_role")
         else None
     )
-    if expired_file_body:
-        raw_payload, _ = _strip_body(raw_payload)
-    payload = redact_payload(raw_payload)
     hide_file_body = job.kind.startswith("file_") and (not reader_id or reader_id != job.created_by)
-    if hide_file_body:
-        payload = _file_job_payload_metadata(payload)
+    try:
+        if expired_file_body:
+            raw_payload, _ = _strip_body(raw_payload)
+        payload = redact_payload(raw_payload)
+        if hide_file_body:
+            payload = _file_job_payload_metadata(payload)
+        # Ensure payload can be canonically serialized without hitting Python recursion limits
+        canonical_json_str(payload)
+    except (ValueError, TypeError, RecursionError):
+        payload = {}
     queue_reason, queue_reason_text = _job_queue_reason(job, payload)
     if hide_file_body:
         out_result: str | None = None
@@ -1157,6 +1505,2269 @@ def _canonical_job_logical_dict(
     }
 
 
+def _item_d32(value: Any) -> bytes:
+    return hashlib.sha256(canonical_json_bytes(value)).digest()
+
+
+def _cached_str_or_null_json(val: str | None, str_cache: dict[str, str]) -> str:
+    if val is None:
+        return "null"
+    hit = str_cache.get(val)
+    if hit is not None:
+        return hit
+    enc = _json_encode_basestring(val)
+    if len(str_cache) < 4096:
+        str_cache[val] = enc
+    return enc
+
+
+def _cached_ts_json_token(val: Any, ts_cache: dict[Any, str]) -> str:
+    if val is None:
+        return "null"
+    hit = ts_cache.get(val)
+    if hit is not None:
+        return hit
+    if isinstance(val, datetime):
+        iso_s = _fast_utc_iso(val)
+    elif isinstance(val, str):
+        dt = datetime.fromisoformat(val)
+        iso_s = _fast_utc_iso(dt)
+    else:
+        iso_s = _format_utc_iso(val)
+    tok = f'"{iso_s}"'
+    if len(ts_cache) < 4096:
+        ts_cache[val] = tok
+    return tok
+
+
+def _cached_tl_payload_json_token(raw_payload: str | None, payload_cache: dict[str, str]) -> str:
+    if not raw_payload or raw_payload == "{}":
+        return "{}"
+    hit = payload_cache.get(raw_payload)
+    if hit is not None:
+        return hit
+    try:
+        parsed_p = json.loads(raw_payload)
+        tok = canonical_json_str(sanitize_text(parsed_p))
+    except (ValueError, TypeError, RecursionError):
+        tok = "{}"
+    if len(payload_cache) < 4096:
+        payload_cache[raw_payload] = tok
+    return tok
+
+
+def _timeline_tuple_d32(
+    sp_id: str | None,
+    sid: str,
+    seq: int,
+    item_type: str | None,
+    role: str | None,
+    raw_text: str | None,
+    tool_call_id: str | None,
+    tool_name: str | None,
+    status: str | None,
+    raw_payload: str | None,
+    created_at: Any,
+    updated_at: Any,
+    *,
+    payload_cache: dict[str, str],
+    str_cache: dict[str, str],
+    ts_cache: dict[Any, str],
+) -> bytes:
+    """Zero-dict-allocation, zero-datetime-reparse 32-byte digest 100% byte-identical to `_item_d32(timeline_item_out(row))`."""
+    c_tok = _cached_ts_json_token(created_at, ts_cache)
+    it_tok = _cached_str_or_null_json(item_type, str_cache)
+    p_tok = _cached_tl_payload_json_token(raw_payload, payload_cache)
+    r_tok = _cached_str_or_null_json(role, str_cache)
+    sid_tok = _cached_str_or_null_json(sid, str_cache)
+    sp_tok = _cached_str_or_null_json(sp_id, str_cache)
+    st_tok = _cached_str_or_null_json(status, str_cache)
+    txt_tok = _json_encode_basestring(strip_ansi(raw_text or ""))
+    tcid_tok = _cached_str_or_null_json(tool_call_id, str_cache)
+    tn_tok = _cached_str_or_null_json(tool_name, str_cache)
+    u_tok = _cached_ts_json_token(updated_at, ts_cache)
+    json_s = (
+        f'{{"created_at":{c_tok},"item_type":{it_tok},"payload":{p_tok},'
+        f'"role":{r_tok},"seq":{seq},"session_id":{sid_tok},"space_id":{sp_tok},'
+        f'"status":{st_tok},"text":{txt_tok},"tool_call_id":{tcid_tok},'
+        f'"tool_name":{tn_tok},"updated_at":{u_tok}}}'
+    )
+    return hashlib.sha256(json_s.encode("utf-8", "surrogatepass")).digest()
+
+
+def _timeline_row_d32(
+    row: Any,
+    payload_cache: dict[str, str] | None = None,
+    str_cache: dict[str, str] | None = None,
+    ts_cache: dict[Any, str] | None = None,
+) -> bytes:
+    """Fast 32-byte digest 100% byte-identical to `_item_d32(timeline_item_out(row))`."""
+    return _timeline_tuple_d32(
+        row.space_id,
+        row.session_id,
+        row.seq,
+        row.item_type,
+        row.role,
+        row.text,
+        row.tool_call_id,
+        row.tool_name,
+        row.status,
+        row.payload_json,
+        row.created_at,
+        row.updated_at,
+        payload_cache=payload_cache if payload_cache is not None else {},
+        str_cache=str_cache if str_cache is not None else {},
+        ts_cache=ts_cache if ts_cache is not None else {},
+    )
+
+
+def _hash_sqlite_timeline_cursor_single_sid(
+    raw_cur: Iterable[tuple[Any, ...]],
+    *,
+    space_id: str,
+    sid: str,
+    payload_cache: dict[str, str],
+    str_cache: dict[str, str],
+    ts_cache: dict[Any, str],
+) -> tuple[int, int, bytes] | None:
+    """Single-pass zero-dict-allocation tight loop for bulk SQLite timeline hashing on a single session."""
+    sp_tok = _cached_str_or_null_json(space_id, str_cache)
+    sid_tok = _cached_str_or_null_json(sid, str_cache)
+    s_get = str_cache.get
+    t_get = ts_cache.get
+    p_get = payload_cache.get
+    enc_str = _json_encode_basestring
+    sha256_fn = hashlib.sha256
+    tmpl_cache: dict[tuple[Any, ...], tuple[str, str, str]] = {}
+    tmpl_get = tmpl_cache.get
+    d32_list: list[bytes] = []
+    seq_list: list[int] = []
+    last_seq = -9223372036854775808
+    in_order = True
+
+    for r in raw_cur:
+        # r: (seq, item_type, role, text, tool_call_id, tool_name, status, payload_json, created_at, updated_at)
+        sq = r[0]
+        if sq < last_seq:
+            in_order = False
+        last_seq = sq
+        seq_list.append(sq)
+
+        t_key = (r[8], r[9], r[1], r[2], r[6], r[4], r[5], r[7])
+        tmpl = tmpl_get(t_key)
+        if tmpl is None:
+            raw_c, raw_u, raw_it, raw_ro, raw_st, raw_tc, raw_tn, raw_p = t_key
+            c_tok = "null" if raw_c is None else (t_get(raw_c) or _cached_ts_json_token(raw_c, ts_cache))
+            if raw_u is None:
+                u_tok = "null"
+            elif raw_u == raw_c:
+                u_tok = c_tok
+            else:
+                u_tok = t_get(raw_u) or _cached_ts_json_token(raw_u, ts_cache)
+            it_tok = "null" if raw_it is None else (s_get(raw_it) or _cached_str_or_null_json(raw_it, str_cache))
+            r_tok = "null" if raw_ro is None else (s_get(raw_ro) or _cached_str_or_null_json(raw_ro, str_cache))
+            st_tok = "null" if raw_st is None else (s_get(raw_st) or _cached_str_or_null_json(raw_st, str_cache))
+            tcid_tok = "null" if raw_tc is None else (s_get(raw_tc) or _cached_str_or_null_json(raw_tc, str_cache))
+            tn_tok = "null" if raw_tn is None else (s_get(raw_tn) or _cached_str_or_null_json(raw_tn, str_cache))
+            p_tok = "{}" if (not raw_p or raw_p == "{}") else (p_get(raw_p) or _cached_tl_payload_json_token(raw_p, payload_cache))
+
+            p_str = f'{{"created_at":{c_tok},"item_type":{it_tok},"payload":{p_tok},"role":{r_tok},"seq":'
+            m_str = f',"session_id":{sid_tok},"space_id":{sp_tok},"status":{st_tok},"text":'
+            s_str = f',"tool_call_id":{tcid_tok},"tool_name":{tn_tok},"updated_at":{u_tok}}}'
+            tmpl = (p_str, m_str, s_str)
+            if len(tmpl_cache) < 2048:
+                tmpl_cache[t_key] = tmpl
+
+        p_str, m_str, s_str = tmpl
+        raw_txt = strip_ansi(r[3] or "")
+        d32 = sha256_fn(
+            f"{p_str}{sq}{m_str}{enc_str(raw_txt)}{s_str}".encode("utf-8", "surrogatepass")
+        ).digest()
+        d32_list.append(d32)
+
+    if not d32_list:
+        return None
+    if in_order:
+        return len(d32_list), last_seq, b"".join(d32_list)
+    pairs = sorted(zip(seq_list, d32_list), key=lambda x: x[0])
+    return len(pairs), pairs[-1][0], b"".join(d for _s, d in pairs)
+
+
+def _section_bytes_d32(tag: str, count: int, d32_chunks: Iterable[bytes]) -> bytes:
+    return f"#{tag}:{count}\n".encode("ascii") + b"".join(d32_chunks)
+
+
+def _feed_section_d32(
+    hasher: Any,
+    tag: str,
+    count: int,
+    d32_chunks: Iterable[bytes],
+) -> None:
+    hasher.update(f"#{tag}:{count}\n".encode("ascii"))
+    joined = b"".join(d32_chunks)
+    if joined:
+        hasher.update(joined)
+
+
+def _worker_d32(worker: Worker) -> bytes:
+    return _item_d32({k: v for k, v in worker_out(worker).items() if k != "last_heartbeat_at"})
+
+
+def _build_job_auth_payload_excerpt(p_txt: str | None) -> tuple[str, bool]:
+    try:
+        parsed = _load_job_payload_object_or_deny(p_txt)
+    except HTTPException:
+        return "\x00", False
+    if not parsed:
+        return "{}", False
+    excerpt: dict[str, Any] = {}
+    for top_k in (
+        "target_session_id",
+        "session_id",
+        "source_session_id",
+        "workspace_root",
+        "handoff_authorization",
+    ):
+        if top_k in parsed:
+            excerpt[top_k] = parsed[top_k]
+    controls = parsed.get("controls")
+    if isinstance(controls, Mapping) and "extra_workspace_dirs" in controls:
+        excerpt["controls"] = {"extra_workspace_dirs": controls["extra_workspace_dirs"]}
+    wexec = parsed.get("work_execution")
+    has_wexec = isinstance(wexec, dict)
+    if has_wexec:
+        excerpt["work_execution"] = {"run_id": wexec.get("run_id")} if "run_id" in wexec else {}
+    has_hauth = bool(parsed.get("handoff_authorization"))
+    if not excerpt:
+        return "{}", False
+    try:
+        return json_compact(excerpt), (has_hauth or has_wexec)
+    except (ValueError, TypeError, RecursionError):
+        return "\x00", False
+
+
+def _job_row_version_sig(job: Job, has_blobs_cols: bool) -> tuple[Any, ...]:
+    j_dict = getattr(job, "__dict__", None) or {}
+    cm = int(j_dict.get("cold_mask") or 0) if has_blobs_cols else 0
+    return (
+        job.space_id,
+        job.job_id,
+        job.kind,
+        job.target_session_id,
+        job.worker_id,
+        job.backend,
+        job.workspace_root,
+        job.namespace,
+        job.priority,
+        job.status,
+        job.created_by,
+        job.claimed_at,
+        job.completed_at,
+        j_dict.get("body_pruned_at") if has_blobs_cols else None,
+        job.created_at,
+        job.updated_at,
+        cm,
+        int(j_dict.get("body_version") or 1) if has_blobs_cols else 1,
+        int(j_dict.get("logical_revision") or 1) if has_blobs_cols else 1,
+        None if (cm & 1) else job.payload_json,
+        None if (cm & 2) else job.result_text,
+        None if (cm & 4) else job.error_text,
+    )
+
+
+def _build_job_digest_record(
+    job: Job,
+    *,
+    p_txt: str,
+    r_txt: str | None,
+    e_txt: str | None,
+    has_blobs_cols: bool = True,
+) -> _JobDigestRecord:
+    auth_excerpt, has_dyn = _build_job_auth_payload_excerpt(p_txt)
+    needs_live = bool(
+        has_dyn and (job.kind == "session_fork" or "work_execution" in auth_excerpt)
+    )
+    if job.kind.startswith("file_") and job.created_by:
+        d32_creator = _item_d32(
+            _canonical_job_logical_dict(
+                job,
+                payload_json=p_txt,
+                result_text=r_txt,
+                error_text=e_txt,
+                reader_id=job.created_by,
+            )
+        )
+        d32_other = _item_d32(
+            _canonical_job_logical_dict(
+                job,
+                payload_json=p_txt,
+                result_text=r_txt,
+                error_text=e_txt,
+                reader_id="",
+            )
+        )
+    else:
+        d32_creator = _item_d32(
+            _canonical_job_logical_dict(
+                job,
+                payload_json=p_txt,
+                result_text=r_txt,
+                error_text=e_txt,
+                reader_id=None,
+            )
+        )
+        d32_other = d32_creator
+    return _JobDigestRecord(
+        space_id=job.space_id,
+        job_id=job.job_id,
+        worker_id=job.worker_id,
+        kind=job.kind,
+        target_session_id=job.target_session_id,
+        workspace_root=job.workspace_root,
+        created_by=job.created_by,
+        payload_json=auth_excerpt,
+        cold_mask=0,
+        d32_creator=d32_creator,
+        d32_other=d32_other,
+        row_version_sig=_job_row_version_sig(job, has_blobs_cols),
+        needs_live_auth_recheck=needs_live,
+    )
+
+
+_SESSION_SELECT_COLS = (
+    AgentSession.space_id,
+    AgentSession.session_id,
+    AgentSession.backend,
+    AgentSession.worker_id,
+    AgentSession.workspace_root,
+    AgentSession.project_name,
+    AgentSession.namespace,
+    AgentSession.mode,
+    AgentSession.runtime_session_ref,
+    AgentSession.status,
+    AgentSession.session_role,
+    AgentSession.parent_session_id,
+    AgentSession.subagent_role,
+    AgentSession.execution_status,
+    AgentSession.execution_status_source,
+    AgentSession.execution_status_seq,
+    AgentSession.execution_status_observed_at,
+    AgentSession.attention_status,
+    AgentSession.attention_reason,
+    AgentSession.attention_revision,
+    AgentSession.attention_changed_at,
+    AgentSession.title,
+    AgentSession.display_title,
+    AgentSession.custom_title,
+    AgentSession.heuristic_title,
+    AgentSession.llm_title,
+    AgentSession.activity_summary,
+    AgentSession.last_message,
+    AgentSession.last_activity_at,
+    AgentSession.last_role,
+    AgentSession.controls_json,
+    AgentSession.runtime_metadata_json,
+    AgentSession.metadata_json,
+    AgentSession.archived_at,
+    AgentSession.updated_at,
+)
+
+_TIMELINE_SELECT_COLS = (
+    AgentTimeline.id,
+    AgentTimeline.space_id,
+    AgentTimeline.session_id,
+    AgentTimeline.seq,
+    AgentTimeline.item_type,
+    AgentTimeline.role,
+    AgentTimeline.text,
+    AgentTimeline.tool_call_id,
+    AgentTimeline.tool_name,
+    AgentTimeline.status,
+    AgentTimeline.payload_json,
+    AgentTimeline.created_at,
+    AgentTimeline.updated_at,
+)
+
+_NOTIF_SELECT_COLS = (
+    NotificationRecord.notification_id,
+    NotificationRecord.recipient_user_id,
+    NotificationRecord.notification_type,
+    NotificationRecord.source_type,
+    NotificationRecord.source_id,
+    NotificationRecord.session_id,
+    NotificationRecord.title,
+    NotificationRecord.body,
+    NotificationRecord.severity,
+    NotificationRecord.status,
+    NotificationRecord.created_at,
+    NotificationRecord.updated_at,
+    NotificationRecord.delivered_at,
+    NotificationRecord.read_at,
+    NotificationRecord.acknowledged_at,
+    NotificationRecord.dismissed_at,
+)
+
+
+def _detach_tl_for_plan_exit(row: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        item_type=row.item_type,
+        role=row.role,
+        text=row.text,
+        payload_json=row.payload_json,
+        created_at=row.created_at,
+        seq=row.seq,
+    )
+
+
+def _space_digest_cache_key(
+    db: Session,
+    meta: SyncSnapshotMeta,
+    space_id: str,
+) -> tuple[int, str, str, str, str]:
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    return (id(engine), str(engine.url), meta.db_incarnation, meta.restore_id, space_id)
+
+
+def _probe_db_freshness_state(db: Session) -> tuple[bool, tuple[Any, ...], str | None]:
+    """Return `(v221_triggers_active, schema_token, tx_marker)` using pure read-only catalog/header checks."""
+    conn = db.connection()
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    eng_id = id(engine)
+    url_str = str(engine.url)
+    dialect = conn.dialect.name
+
+    if dialect == "sqlite":
+        schema_ver = int(conn.exec_driver_sql("PRAGMA schema_version").scalar() or 0)
+        probe_key = ("sqlite", eng_id, url_str, schema_ver)
+        with _TRIGGER_MARKER_CACHE_LOCK:
+            cached_ok = _TRIGGER_MARKER_PROBE_CACHE.get(probe_key)
+            if cached_ok is not None:
+                _TRIGGER_MARKER_PROBE_CACHE.move_to_end(probe_key)
+        if cached_ok is None:
+            cnt = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM sqlite_master "
+                        "WHERE type = 'trigger' AND name LIKE 'trg_ah_p2_%' AND sql LIKE :mk"
+                    ),
+                    {"mk": f"%{PHASE2_DDL_MARKER}%"},
+                ).scalar()
+                or 0
+            )
+            cached_ok = cnt == 42
+            with _TRIGGER_MARKER_CACHE_LOCK:
+                _TRIGGER_MARKER_PROBE_CACHE[probe_key] = cached_ok
+                _TRIGGER_MARKER_PROBE_CACHE.move_to_end(probe_key)
+                while len(_TRIGGER_MARKER_PROBE_CACHE) > 256:
+                    _TRIGGER_MARKER_PROBE_CACHE.popitem(last=False)
+        return cached_ok, ("sqlite", schema_ver, PHASE2_DDL_MARKER), None
+
+    if dialect == "postgresql":
+        row = conn.execute(
+            text(
+                "SELECT "
+                "  current_setting('session_replication_role'), "
+                "  (SELECT COUNT(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                "   WHERE c.relnamespace = current_schema()::regnamespace "
+                "   AND t.tgname LIKE 'trg_ah_p2_%' AND t.tgenabled IN ('O', 'A')), "
+                "  (SELECT COALESCE(MAX(t.oid::bigint), 0) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                "   WHERE c.relnamespace = current_schema()::regnamespace "
+                "   AND t.tgname LIKE 'trg_ah_p2_%'), "
+                "  pg_current_snapshot()::text"
+            )
+        ).first()
+        rep_role = str(row[0] or "") if row is not None else ""
+        enabled_cnt = int(row[1] or 0) if row is not None else 0
+        max_tg_oid = int(row[2] or 0) if row is not None else 0
+        pg_snap_txt = str(row[3] or "") if row is not None else ""
+        probe_key = ("pg", eng_id, url_str, max_tg_oid)
+        with _TRIGGER_MARKER_CACHE_LOCK:
+            fn_ok = _TRIGGER_MARKER_PROBE_CACHE.get(probe_key)
+            if fn_ok is not None:
+                _TRIGGER_MARKER_PROBE_CACHE.move_to_end(probe_key)
+        if fn_ok is None:
+            fn_cnt = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = current_schema() AND p.proname LIKE 'fn_ah_p2_%' "
+                        "AND POSITION(:mk IN p.prosrc) > 0"
+                    ),
+                    {"mk": PHASE2_DDL_MARKER},
+                ).scalar()
+                or 0
+            )
+            fn_ok = fn_cnt == 14
+            with _TRIGGER_MARKER_CACHE_LOCK:
+                _TRIGGER_MARKER_PROBE_CACHE[probe_key] = fn_ok
+                _TRIGGER_MARKER_PROBE_CACHE.move_to_end(probe_key)
+                while len(_TRIGGER_MARKER_PROBE_CACHE) > 256:
+                    _TRIGGER_MARKER_PROBE_CACHE.popitem(last=False)
+        ok = rep_role == "origin" and enabled_cnt == 42 and fn_ok
+        return ok, ("pg", max_tg_oid, enabled_cnt, PHASE2_DDL_MARKER), pg_snap_txt
+
+    return False, (dialect,), None
+
+
+_PG_SESSION_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, session_id, xmin::text, ctid::text)::text, 101)::bigint"
+_PG_TIMELINE_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, session_id, seq, xmin::text, ctid::text)::text, 102)::bigint"
+_PG_PERM_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, permission_id, xmin::text, ctid::text)::text, 103)::bigint"
+_PG_WORKER_MVCC_H64_EXPR = (
+    "hashtextextended("
+    "json_build_array("
+    "id, space_id, worker_id, machine_name, os, connection_mode, transport_state, "
+    "worker_version, reachable_backends_json, workspace_roots_json, capabilities_json, "
+    "status, max_concurrent_jobs, job_poll_interval_seconds, heartbeat_interval_seconds"
+    ")::text, "
+    "104)::bigint"
+)
+_PG_JOB_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, job_id, xmin::text, ctid::text)::text, 105)::bigint"
+_PG_NOTIF_MVCC_H64_EXPR = "hashtextextended(json_build_array(id, notification_id, xmin::text, ctid::text)::text, 106)::bigint"
+
+
+def _pg_query_space_mvcc_agg6(conn: Any, space_id: str) -> tuple[tuple[int, int], ...]:
+    row = conn.execute(
+        text(
+            "SELECT "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_SESSION_MVCC_H64_EXPR}), 0)::bigint FROM agent_sessions WHERE space_id = :sp), "
+            "  (SELECT COUNT(*) FROM agent_sessions WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_TIMELINE_MVCC_H64_EXPR}), 0)::bigint FROM agent_timeline WHERE space_id = :sp), "
+            "  (SELECT COUNT(*) FROM agent_timeline WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_PERM_MVCC_H64_EXPR}), 0)::bigint FROM agent_permissions WHERE space_id = :sp), "
+            "  (SELECT COUNT(*) FROM agent_permissions WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_WORKER_MVCC_H64_EXPR}), 0)::bigint FROM workers WHERE space_id = :sp), "
+            "  (SELECT COUNT(*) FROM workers WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_JOB_MVCC_H64_EXPR}), 0)::bigint FROM jobs WHERE space_id = :sp), "
+            "  (SELECT COUNT(*) FROM jobs WHERE space_id = :sp), "
+            f"  (SELECT COALESCE(BIT_XOR({_PG_NOTIF_MVCC_H64_EXPR}), 0)::bigint FROM notification_records WHERE space_id = :sp), "
+            "  (SELECT COUNT(*) FROM notification_records WHERE space_id = :sp)"
+        ),
+        {"sp": space_id},
+    ).first()
+    if row is None:
+        return ((0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0))
+    return (
+        (int(row[0] or 0), int(row[1] or 0)),
+        (int(row[2] or 0), int(row[3] or 0)),
+        (int(row[4] or 0), int(row[5] or 0)),
+        (int(row[6] or 0), int(row[7] or 0)),
+        (int(row[8] or 0), int(row[9] or 0)),
+        (int(row[10] or 0), int(row[11] or 0)),
+    )
+
+
+def _pg_build_full_mvcc_state(conn: Any, space_id: str) -> _PgSpaceMvccState:
+    sess_h64: dict[str, int] = {}
+    sess_xor = 0
+    for r in conn.execute(
+        text(
+            f"SELECT session_id, {_PG_SESSION_MVCC_H64_EXPR} "
+            "FROM agent_sessions WHERE space_id = :sp"
+        ),
+        {"sp": space_id},
+    ):
+        h = int(r[1])
+        sess_h64[str(r[0])] = h
+        sess_xor ^= h
+
+    tl_h64_by_sid: dict[str, dict[str, int]] = {}
+    tl_xor_by_sid: dict[str, int] = {}
+    tl_xor = 0
+    tl_cnt = 0
+    for r in conn.execute(
+        text(
+            f"SELECT session_id, id, {_PG_TIMELINE_MVCC_H64_EXPR} "
+            "FROM agent_timeline WHERE space_id = :sp"
+        ),
+        {"sp": space_id},
+    ):
+        sid = str(r[0])
+        tid = str(r[1])
+        h = int(r[2])
+        smap = tl_h64_by_sid.get(sid)
+        if smap is None:
+            smap = {}
+            tl_h64_by_sid[sid] = smap
+        smap[tid] = h
+        tl_xor_by_sid[sid] = tl_xor_by_sid.get(sid, 0) ^ h
+        tl_xor ^= h
+        tl_cnt += 1
+
+    perm_h64: dict[str, int] = {}
+    perm_xor = 0
+    for r in conn.execute(
+        text(
+            f"SELECT permission_id, {_PG_PERM_MVCC_H64_EXPR} "
+            "FROM agent_permissions WHERE space_id = :sp"
+        ),
+        {"sp": space_id},
+    ):
+        h = int(r[1])
+        perm_h64[str(r[0])] = h
+        perm_xor ^= h
+
+    wrk_h64: dict[str, int] = {}
+    wrk_xor = 0
+    for r in conn.execute(
+        text(f"SELECT worker_id, {_PG_WORKER_MVCC_H64_EXPR} FROM workers WHERE space_id = :sp"),
+        {"sp": space_id},
+    ):
+        h = int(r[1])
+        wrk_h64[str(r[0])] = h
+        wrk_xor ^= h
+
+    job_h64: dict[str, int] = {}
+    job_xor = 0
+    for r in conn.execute(
+        text(
+            f"SELECT job_id, {_PG_JOB_MVCC_H64_EXPR} "
+            "FROM jobs WHERE space_id = :sp"
+        ),
+        {"sp": space_id},
+    ):
+        h = int(r[1])
+        job_h64[str(r[0])] = h
+        job_xor ^= h
+
+    notif_h64: dict[str, int] = {}
+    notif_xor = 0
+    for r in conn.execute(
+        text(
+            f"SELECT notification_id, {_PG_NOTIF_MVCC_H64_EXPR} "
+            "FROM notification_records WHERE space_id = :sp"
+        ),
+        {"sp": space_id},
+    ):
+        h = int(r[1])
+        notif_h64[str(r[0])] = h
+        notif_xor ^= h
+
+    agg6 = (
+        (sess_xor, len(sess_h64)),
+        (tl_xor, tl_cnt),
+        (perm_xor, len(perm_h64)),
+        (wrk_xor, len(wrk_h64)),
+        (job_xor, len(job_h64)),
+        (notif_xor, len(notif_h64)),
+    )
+    return _PgSpaceMvccState(
+        agg6=agg6,
+        sess_h64=sess_h64,
+        tl_h64_by_sid=tl_h64_by_sid,
+        tl_xor_by_sid=tl_xor_by_sid,
+        perm_h64=perm_h64,
+        wrk_h64=wrk_h64,
+        job_h64=job_h64,
+        notif_h64=notif_h64,
+    )
+
+
+def _pg_advance_mvcc_state(
+    conn: Any,
+    prev_mvcc: _PgSpaceMvccState,
+    *,
+    space_id: str,
+    prev_perm_ids_by_sid: dict[str, tuple[str, ...]],
+    dirty_session_ids: set[str],
+    small_tl_sids: list[str],
+    small_tl_ids_dedup: list[str],
+    dirty_tl_ids_by_sid: dict[str, set[str]],
+    bulk_tl_sids: list[str],
+    dirty_perm_ids: set[str],
+    dirty_perm_sids: set[str],
+    dirty_worker_ids: set[str],
+    dirty_job_ids: set[str],
+    dirty_notif_ids: set[str],
+) -> _PgSpaceMvccState | None:
+    """Incrementally update 6-table MVCC tuple XORs for published dirty IDs and verify against live `_pg_query_space_mvcc_agg6`."""
+    live_agg6 = _pg_query_space_mvcc_agg6(conn, space_id)
+    (sess_xor, sess_cnt) = prev_mvcc.agg6[0]
+    (tl_xor, tl_cnt) = prev_mvcc.agg6[1]
+    (perm_xor, perm_cnt) = prev_mvcc.agg6[2]
+    (wrk_xor, wrk_cnt) = prev_mvcc.agg6[3]
+    (job_xor, job_cnt) = prev_mvcc.agg6[4]
+    (notif_xor, notif_cnt) = prev_mvcc.agg6[5]
+
+    sess_h64 = prev_mvcc.sess_h64
+    if dirty_session_ids:
+        sess_h64 = prev_mvcc.sess_h64.copy()
+        for sid in dirty_session_ids:
+            old_h = sess_h64.pop(sid, None)
+            if old_h is not None:
+                sess_xor ^= old_h
+                sess_cnt -= 1
+        s_list = sorted(dirty_session_ids)
+        for idx in range(0, len(s_list), 500):
+            chunk = s_list[idx : idx + 500]
+            for r in conn.execute(
+                text(
+                    f"SELECT session_id, {_PG_SESSION_MVCC_H64_EXPR} "
+                    "FROM agent_sessions WHERE space_id = :sp AND session_id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True)),
+                {"sp": space_id, "ids": chunk},
+            ):
+                h = int(r[1])
+                sess_h64[str(r[0])] = h
+                sess_xor ^= h
+                sess_cnt += 1
+
+    tl_h64_by_sid = prev_mvcc.tl_h64_by_sid
+    tl_xor_by_sid = prev_mvcc.tl_xor_by_sid
+    if small_tl_sids or bulk_tl_sids:
+        tl_h64_by_sid = prev_mvcc.tl_h64_by_sid.copy()
+        tl_xor_by_sid = prev_mvcc.tl_xor_by_sid.copy()
+        bulk_set = set(bulk_tl_sids)
+        eff_small = [s for s in small_tl_sids if s not in bulk_set]
+        if eff_small:
+            for sid in eff_small:
+                cur_m = tl_h64_by_sid.get(sid)
+                cur_m_copy = cur_m.copy() if cur_m is not None else {}
+                sx = tl_xor_by_sid.get(sid, 0)
+                for tid in dirty_tl_ids_by_sid.get(sid, ()):
+                    old_h = cur_m_copy.pop(tid, None)
+                    if old_h is not None:
+                        sx ^= old_h
+                        tl_xor ^= old_h
+                        tl_cnt -= 1
+                tl_h64_by_sid[sid] = cur_m_copy
+                tl_xor_by_sid[sid] = sx
+            if small_tl_ids_dedup:
+                for idx in range(0, len(small_tl_ids_dedup), 500):
+                    chunk = small_tl_ids_dedup[idx : idx + 500]
+                    for r in conn.execute(
+                        text(
+                            f"SELECT session_id, id, {_PG_TIMELINE_MVCC_H64_EXPR} "
+                            "FROM agent_timeline WHERE space_id = :sp AND id IN :ids"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"sp": space_id, "ids": chunk},
+                    ):
+                        rsid = str(r[0])
+                        rtid = str(r[1])
+                        if rsid in bulk_set or rsid not in dirty_tl_ids_by_sid:
+                            continue
+                        h = int(r[2])
+                        m = tl_h64_by_sid.setdefault(rsid, {})
+                        if rtid not in m:
+                            m[rtid] = h
+                            tl_xor_by_sid[rsid] = tl_xor_by_sid.get(rsid, 0) ^ h
+                            tl_xor ^= h
+                            tl_cnt += 1
+            for sid in eff_small:
+                if not tl_h64_by_sid.get(sid):
+                    tl_h64_by_sid.pop(sid, None)
+                    tl_xor_by_sid.pop(sid, None)
+
+        if bulk_tl_sids:
+            for sid in bulk_tl_sids:
+                old_m = tl_h64_by_sid.pop(sid, None)
+                old_sx = tl_xor_by_sid.pop(sid, 0)
+                if old_m is not None:
+                    tl_xor ^= old_sx
+                    tl_cnt -= len(old_m)
+            b_sorted = sorted(bulk_set)
+            for idx in range(0, len(b_sorted), 500):
+                chunk = b_sorted[idx : idx + 500]
+                for r in conn.execute(
+                    text(
+                        f"SELECT session_id, id, {_PG_TIMELINE_MVCC_H64_EXPR} "
+                        "FROM agent_timeline WHERE space_id = :sp AND session_id IN :sids"
+                    ).bindparams(bindparam("sids", expanding=True)),
+                    {"sp": space_id, "sids": chunk},
+                ):
+                    rsid = str(r[0])
+                    rtid = str(r[1])
+                    h = int(r[2])
+                    m = tl_h64_by_sid.get(rsid)
+                    if m is None:
+                        m = {}
+                        tl_h64_by_sid[rsid] = m
+                    m[rtid] = h
+                    tl_xor_by_sid[rsid] = tl_xor_by_sid.get(rsid, 0) ^ h
+                    tl_xor ^= h
+                    tl_cnt += 1
+
+    perm_h64 = prev_mvcc.perm_h64
+    if dirty_perm_ids or dirty_perm_sids:
+        perm_h64 = prev_mvcc.perm_h64.copy()
+        pids_to_pop = set(dirty_perm_ids)
+        for sid in dirty_perm_sids:
+            pids_to_pop.update(prev_perm_ids_by_sid.get(sid, ()))
+        for pid in pids_to_pop:
+            old_h = perm_h64.pop(pid, None)
+            if old_h is not None:
+                perm_xor ^= old_h
+                perm_cnt -= 1
+        if dirty_perm_sids:
+            ps_list = sorted(dirty_perm_sids)
+            for idx in range(0, len(ps_list), 500):
+                chunk = ps_list[idx : idx + 500]
+                for r in conn.execute(
+                    text(
+                        f"SELECT permission_id, {_PG_PERM_MVCC_H64_EXPR} "
+                        "FROM agent_permissions WHERE space_id = :sp AND session_id IN :sids"
+                    ).bindparams(bindparam("sids", expanding=True)),
+                    {"sp": space_id, "sids": chunk},
+                ):
+                    rp = str(r[0])
+                    h = int(r[1])
+                    if rp not in perm_h64:
+                        perm_h64[rp] = h
+                        perm_xor ^= h
+                        perm_cnt += 1
+
+    wrk_h64 = prev_mvcc.wrk_h64
+    if dirty_worker_ids:
+        wrk_h64 = prev_mvcc.wrk_h64.copy()
+        for wid in dirty_worker_ids:
+            old_h = wrk_h64.pop(wid, None)
+            if old_h is not None:
+                wrk_xor ^= old_h
+                wrk_cnt -= 1
+        w_list = sorted(dirty_worker_ids)
+        for idx in range(0, len(w_list), 500):
+            chunk = w_list[idx : idx + 500]
+            for r in conn.execute(
+                text(
+                    f"SELECT worker_id, {_PG_WORKER_MVCC_H64_EXPR} "
+                    "FROM workers WHERE space_id = :sp AND worker_id IN :wids"
+                ).bindparams(bindparam("wids", expanding=True)),
+                {"sp": space_id, "wids": chunk},
+            ):
+                h = int(r[1])
+                wrk_h64[str(r[0])] = h
+                wrk_xor ^= h
+                wrk_cnt += 1
+
+    job_h64 = prev_mvcc.job_h64
+    if dirty_job_ids:
+        job_h64 = prev_mvcc.job_h64.copy()
+        for jid in dirty_job_ids:
+            old_h = job_h64.pop(jid, None)
+            if old_h is not None:
+                job_xor ^= old_h
+                job_cnt -= 1
+        j_list = sorted(dirty_job_ids)
+        for idx in range(0, len(j_list), 500):
+            chunk = j_list[idx : idx + 500]
+            for r in conn.execute(
+                text(
+                    f"SELECT job_id, {_PG_JOB_MVCC_H64_EXPR} "
+                    "FROM jobs WHERE space_id = :sp AND job_id IN :jids"
+                ).bindparams(bindparam("jids", expanding=True)),
+                {"sp": space_id, "jids": chunk},
+            ):
+                h = int(r[1])
+                job_h64[str(r[0])] = h
+                job_xor ^= h
+                job_cnt += 1
+
+    notif_h64 = prev_mvcc.notif_h64
+    if dirty_notif_ids:
+        notif_h64 = prev_mvcc.notif_h64.copy()
+        for nid in dirty_notif_ids:
+            old_h = notif_h64.pop(nid, None)
+            if old_h is not None:
+                notif_xor ^= old_h
+                notif_cnt -= 1
+        n_list = sorted(dirty_notif_ids)
+        for idx in range(0, len(n_list), 500):
+            chunk = n_list[idx : idx + 500]
+            for r in conn.execute(
+                text(
+                    f"SELECT notification_id, {_PG_NOTIF_MVCC_H64_EXPR} "
+                    "FROM notification_records WHERE space_id = :sp AND notification_id IN :nids"
+                ).bindparams(bindparam("nids", expanding=True)),
+                {"sp": space_id, "nids": chunk},
+            ):
+                h = int(r[1])
+                notif_h64[str(r[0])] = h
+                notif_xor ^= h
+                notif_cnt += 1
+
+    expected_agg6 = (
+        (sess_xor, sess_cnt),
+        (tl_xor, tl_cnt),
+        (perm_xor, perm_cnt),
+        (wrk_xor, wrk_cnt),
+        (job_xor, job_cnt),
+        (notif_xor, notif_cnt),
+    )
+    if expected_agg6 != live_agg6:
+        return None
+    return _PgSpaceMvccState(
+        agg6=expected_agg6,
+        sess_h64=sess_h64,
+        tl_h64_by_sid=tl_h64_by_sid,
+        tl_xor_by_sid=tl_xor_by_sid,
+        perm_h64=perm_h64,
+        wrk_h64=wrk_h64,
+        job_h64=job_h64,
+        notif_h64=notif_h64,
+    )
+
+
+def _space_exceeds_incremental_min_rows(
+    db: Session,
+    space_id: str,
+    min_rows: int,
+) -> bool:
+    if min_rows < 0:
+        return True
+    lim = int(min_rows) + 1
+    bounded_sum = db.connection().execute(
+        text(
+            "SELECT "
+            "  (SELECT COUNT(*) FROM (SELECT 1 AS x FROM agent_sessions WHERE space_id = :sp LIMIT :lim) s1) "
+            "+ (SELECT COUNT(*) FROM (SELECT 1 AS x FROM agent_timeline WHERE space_id = :sp LIMIT :lim) s2) "
+            "+ (SELECT COUNT(*) FROM (SELECT 1 AS x FROM jobs WHERE space_id = :sp LIMIT :lim) s3)"
+        ),
+        {"sp": space_id, "lim": lim},
+    ).scalar()
+    return int(bounded_sum or 0) > min_rows
+
+
+def _build_full_space_digest_snapshot(
+    db: Session,
+    *,
+    space_id: str,
+    head_seq: int,
+    schema_token: tuple[Any, ...],
+    tx_marker: str | None,
+    has_blobs_cols: bool,
+    preloaded_sessions: list[AgentSession] | None = None,
+    reuse_exact_jobs: tuple[dict[str, _JobDigestRecord], tuple[_JobDigestRecord, ...], int, bool] | None = None,
+    prev_jobs_by_id: dict[str, _JobDigestRecord] | None = None,
+) -> SpaceDigestSnapshot:
+    sid_str_d32: dict[str, bytes] = {}
+    sessions_d32: dict[str, bytes] = {}
+    session_stubs: dict[str, _SessionStub] = {}
+
+    if preloaded_sessions is not None:
+        sess_iter: Iterable[Any] = preloaded_sessions
+    else:
+        sess_iter = db.execute(
+            select(*_SESSION_SELECT_COLS).where(AgentSession.space_id == space_id)
+        )
+    for s in sess_iter:
+        sid = s.session_id
+        sid_str_d32[sid] = _item_d32(sid)
+        sessions_d32[sid] = _item_d32(_canonical_session_logical_dict(s))
+        session_stubs[sid] = _SessionStub(
+            space_id=s.space_id,
+            session_id=sid,
+            backend=s.backend,
+        )
+
+    # Load permissions before timeline so we only retain top-500 plan_exit timeline stubs when needed!
+    all_perms = (
+        db.query(AgentPermission)
+        .filter(AgentPermission.space_id == space_id)
+        .all()
+    )
+    pending_plan_sids = frozenset(
+        p.session_id for p in all_perms if p.status == "pending" and p.kind == "plan_exit"
+    )
+
+    timeline_rows_by_sid: dict[str, dict[str, tuple[int, bytes]]] = {}
+    timeline_max_seq_by_sid: dict[str, int] = {}
+    timeline_d32_by_sid: dict[str, tuple[int, bytes]] = {}
+    total_tl_count = 0
+    plan_tl_raw: dict[str, list[SimpleNamespace]] = {}
+    tl_payload_cache: dict[str, str] = {}
+    tl_str_cache: dict[str, str] = {}
+    tl_ts_cache: dict[Any, str] = {}
+
+    grouped_tl: dict[str, list[tuple[int, str, bytes]]] = {}
+    conn = db.connection()
+    raw_sqlite = conn.connection.dbapi_connection if conn.dialect.name == "sqlite" else None
+    if raw_sqlite is not None and not pending_plan_sids:
+        raw_tl_cur = raw_sqlite.execute(
+            "SELECT id, space_id, session_id, seq, item_type, role, text, "
+            "tool_call_id, tool_name, status, payload_json, created_at, updated_at "
+            "FROM agent_timeline WHERE space_id = ? ORDER BY session_id ASC, seq ASC",
+            (space_id,),
+        )
+        for r in raw_tl_cur:
+            sid = r[2]
+            d32 = _timeline_tuple_d32(
+                r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12],
+                payload_cache=tl_payload_cache,
+                str_cache=tl_str_cache,
+                ts_cache=tl_ts_cache,
+            )
+            grouped_tl.setdefault(sid, []).append((r[3], r[0], d32))
+    else:
+        tl_rows = db.execute(
+            select(*_TIMELINE_SELECT_COLS)
+            .where(AgentTimeline.space_id == space_id)
+            .order_by(AgentTimeline.session_id.asc(), AgentTimeline.seq.asc())
+        )
+        for row in tl_rows:
+            sid = row.session_id
+            d32 = _timeline_row_d32(row, tl_payload_cache, tl_str_cache, tl_ts_cache)
+            grouped_tl.setdefault(sid, []).append((row.seq, row.id, d32))
+            if sid in pending_plan_sids:
+                plan_tl_raw.setdefault(sid, []).append(_detach_tl_for_plan_exit(row))
+
+    for sid, seq_items in grouped_tl.items():
+        seq_items.sort(key=lambda x: x[0])
+        cnt = len(seq_items)
+        total_tl_count += cnt
+        timeline_rows_by_sid[sid] = {tid: (sq, d) for sq, tid, d in seq_items}
+        timeline_max_seq_by_sid[sid] = seq_items[-1][0]
+        timeline_d32_by_sid[sid] = (cnt, b"".join(d for _sq, _tid, d in seq_items))
+
+    plan_cache: dict[tuple[str | None, str], tuple[Any, list[Any]]] = {}
+    for sid in pending_plan_sids:
+        s_stub = session_stubs.get(sid)
+        rows_desc = sorted(
+            plan_tl_raw.get(sid, []),
+            key=lambda item: (item.created_at or datetime.min, item.seq),
+            reverse=True,
+        )[:500]
+        plan_cache[(space_id, sid)] = (s_stub, rows_desc)
+
+    perms_by_id: dict[str, _PermDigestRecord] = {}
+    perm_ids_map: dict[str, list[str]] = {}
+    for p in all_perms:
+        p_out = permission_out(p)
+        if is_pending_plan_exit_superseded_in_memory(db, p, _cache=plan_cache):
+            p_out["status"] = "expired"
+            p_out["response"] = {"action": "expired", "reason": "timeline_no_longer_waiting"}
+        rec = _PermDigestRecord(
+            permission_id=p.permission_id,
+            session_id=p.session_id,
+            d32=_item_d32(p_out),
+        )
+        perms_by_id[p.permission_id] = rec
+        perm_ids_map.setdefault(p.session_id, []).append(p.permission_id)
+
+    perm_ids_by_sid = {sid: tuple(pids) for sid, pids in perm_ids_map.items()}
+    sorted_perms = tuple(perms_by_id[k] for k in sorted(perms_by_id))
+
+    workers_d32: dict[str, bytes] = {
+        w.worker_id: _worker_d32(w)
+        for w in db.query(Worker).filter(Worker.space_id == space_id).all()
+    }
+
+    if reuse_exact_jobs is not None:
+        jobs_by_id, sorted_jobs, jobs_gen, has_dynamic_auth_jobs = reuse_exact_jobs
+    else:
+        job_q = db.query(Job).filter(Job.space_id == space_id)
+        if has_blobs_cols:
+            job_q = job_q.options(
+                undefer(Job.body_pruned_at),
+                undefer(Job.cold_mask),
+                undefer(Job.body_version),
+                undefer(Job.logical_revision),
+            )
+        all_jobs = job_q.order_by(Job.job_id.asc()).all()
+
+        jobs_by_id = {}
+        need_build_jobs: list[Job] = []
+        for j in all_jobs:
+            if prev_jobs_by_id is not None:
+                prev_jrec = prev_jobs_by_id.get(j.job_id)
+                if prev_jrec is not None and prev_jrec.row_version_sig == _job_row_version_sig(
+                    j, has_blobs_cols
+                ):
+                    jobs_by_id[j.job_id] = prev_jrec
+                    continue
+            need_build_jobs.append(j)
+
+        for idx in range(0, len(need_build_jobs), 200):
+            chunk = need_build_jobs[idx : idx + 200]
+            any_cold = bool(
+                has_blobs_cols and any(int(j.__dict__.get("cold_mask") or 0) != 0 for j in chunk)
+            )
+            hydrated = resolve_job_bodies_batch(db, chunk) if any_cold else {}
+            for j in chunk:
+                if any_cold:
+                    p_txt, r_txt, e_txt = hydrated.get(j.job_id) or resolve_job_body(db, j)
+                else:
+                    p_txt = j.payload_json if j.payload_json is not None else "{}"
+                    r_txt = j.result_text
+                    e_txt = j.error_text
+                jobs_by_id[j.job_id] = _build_job_digest_record(
+                    j,
+                    p_txt=p_txt,
+                    r_txt=r_txt,
+                    e_txt=e_txt,
+                    has_blobs_cols=has_blobs_cols,
+                )
+        sorted_jobs = tuple(jobs_by_id[k] for k in sorted(jobs_by_id))
+        jobs_gen = _alloc_jobs_gen()
+        has_dynamic_auth_jobs = any(j.needs_live_auth_recheck for j in sorted_jobs)
+
+    notifs_by_id: dict[str, _NotifDigestRecord] = {}
+    notif_uids_map: dict[str, list[str]] = {}
+    for nrow in db.execute(
+        select(*_NOTIF_SELECT_COLS).where(NotificationRecord.space_id == space_id)
+    ):
+        nrec = _NotifDigestRecord(
+            notification_id=nrow.notification_id,
+            recipient_user_id=nrow.recipient_user_id,
+            session_id=nrow.session_id,
+            source_type=nrow.source_type,
+            source_id=nrow.source_id,
+            d32=_item_d32(notification_out(nrow)),
+        )
+        notifs_by_id[nrec.notification_id] = nrec
+        notif_uids_map.setdefault(nrec.recipient_user_id, []).append(nrec.notification_id)
+
+    notif_ids_by_uid: dict[str, tuple[str, ...]] = {}
+    notifs_by_uid: dict[str, tuple[_NotifDigestRecord, ...]] = {}
+    for uid, nids in notif_uids_map.items():
+        sorted_nids = sorted(nids)
+        notif_ids_by_uid[uid] = tuple(sorted_nids)
+        notifs_by_uid[uid] = tuple(notifs_by_id[nid] for nid in sorted_nids)
+
+    pg_mvcc = (
+        _pg_build_full_mvcc_state(conn, space_id)
+        if conn.dialect.name == "postgresql"
+        else None
+    )
+
+    return SpaceDigestSnapshot(
+        head_seq=head_seq,
+        schema_token=schema_token,
+        tx_marker=tx_marker,
+        sid_str_d32=sid_str_d32,
+        sessions_d32=sessions_d32,
+        session_stubs=session_stubs,
+        timeline_rows_by_sid=timeline_rows_by_sid,
+        timeline_max_seq_by_sid=timeline_max_seq_by_sid,
+        timeline_d32_by_sid=timeline_d32_by_sid,
+        total_tl_count=total_tl_count,
+        pending_plan_exit_sids=pending_plan_sids,
+        perms_by_id=perms_by_id,
+        perm_ids_by_sid=perm_ids_by_sid,
+        sorted_perms=sorted_perms,
+        workers_d32=workers_d32,
+        jobs_gen=jobs_gen,
+        has_dynamic_auth_jobs=has_dynamic_auth_jobs,
+        jobs_by_id=jobs_by_id,
+        sorted_jobs=sorted_jobs,
+        notifs_by_id=notifs_by_id,
+        notif_ids_by_uid=notif_ids_by_uid,
+        notifs_by_uid=notifs_by_uid,
+        pg_mvcc=pg_mvcc,
+    )
+
+
+def _advance_space_digest_snapshot(
+    db: Session,
+    prev: SpaceDigestSnapshot,
+    *,
+    space_id: str,
+    target_head_seq: int,
+    schema_token: tuple[Any, ...],
+    tx_marker: str | None,
+    has_blobs_cols: bool,
+) -> tuple[SpaceDigestSnapshot | None, bool]:
+    conn = db.connection()
+    lim = MAX_INCREMENTAL_CHANGELOG_ROWS + 1
+    dirty_session_ids: set[str] = set()
+    dirty_tl_ids_by_sid: dict[str, set[str]] = {}
+    bulk_tl_sids_direct: set[str] = set()
+    dirty_perm_ids: set[str] = set()
+    dirty_perm_sids: set[str] = set()
+    dirty_worker_ids: set[str] = set()
+    dirty_job_ids: set[str] = set()
+    dirty_notif_ids: set[str] = set()
+    dirty_notif_uids: set[str] = set()
+
+    if target_head_seq - prev.head_seq > 128:
+        if target_head_seq - prev.head_seq <= MAX_INCREMENTAL_CHANGELOG_ROWS:
+            # Since `seq` is strictly increasing by >=1 per row, `target_head_seq - prev.head_seq <= MAX_INCREMENTAL`
+            # guarantees `COUNT(*) <= MAX_INCREMENTAL_CHANGELOG_ROWS` with ZERO extra COUNT(*) scan!
+            over_limit = False
+        else:
+            cnt_cl = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM ("
+                        "  SELECT 1 FROM space_changelog "
+                        "  WHERE space_id = :sp AND seq > :h0 AND seq <= :h1 LIMIT :lim"
+                        ") csub"
+                    ),
+                    {"sp": space_id, "h0": int(prev.head_seq), "h1": int(target_head_seq), "lim": lim},
+                ).scalar()
+                or 0
+            )
+            over_limit = cnt_cl == 0 or cnt_cl > MAX_INCREMENTAL_CHANGELOG_ROWS
+        if over_limit:
+            return None, False
+
+        if conn.dialect.name == "sqlite" and conn.connection.dbapi_connection is not None:
+            raw_db = conn.connection.dbapi_connection
+            # Fast distinct timeline sids + non-timeline rows without 4-column BLOB GROUP BY B-tree overhead!
+            for sr in raw_db.execute(
+                "SELECT DISTINCT CAST(session_id AS BLOB) FROM space_changelog "
+                "WHERE space_id = ? AND seq > ? AND seq <= ? AND entity_type = 'timeline'",
+                (space_id, int(prev.head_seq), int(target_head_seq)),
+            ):
+                s_dec = decode_db_text(sr[0])
+                if s_dec is not None:
+                    bulk_tl_sids_direct.add(s_dec)
+            cl_rows = raw_db.execute(
+                "SELECT CAST(entity_type AS BLOB), CAST(entity_id AS BLOB), "
+                "CAST(session_id AS BLOB), CAST(recipient_user_id AS BLOB) "
+                "FROM space_changelog "
+                "WHERE space_id = ? AND seq > ? AND seq <= ? AND entity_type <> 'timeline' "
+                "ORDER BY seq ASC LIMIT ?",
+                (space_id, int(prev.head_seq), int(target_head_seq), lim),
+            ).fetchall()
+        else:
+            for sr in conn.execute(
+                text(
+                    "SELECT DISTINCT session_id FROM space_changelog "
+                    "WHERE space_id = :sp AND seq > :h0 AND seq <= :h1 AND entity_type = 'timeline'"
+                ),
+                {"sp": space_id, "h0": int(prev.head_seq), "h1": int(target_head_seq)},
+            ):
+                s_dec = decode_db_text(sr[0])
+                if s_dec is not None:
+                    bulk_tl_sids_direct.add(s_dec)
+            cl_rows = conn.execute(
+                text(
+                    "SELECT entity_type, entity_id, session_id, recipient_user_id "
+                    "FROM space_changelog "
+                    "WHERE space_id = :sp AND seq > :h0 AND seq <= :h1 AND entity_type <> 'timeline' "
+                    "ORDER BY seq ASC LIMIT :lim"
+                ),
+                {"sp": space_id, "h0": int(prev.head_seq), "h1": int(target_head_seq), "lim": lim},
+            ).all()
+        if not bulk_tl_sids_direct and not cl_rows:
+            return None, False
+    else:
+        if conn.dialect.name == "sqlite":
+            cl_rows = conn.execute(
+                text(
+                    "SELECT "
+                    "  CAST(entity_type AS BLOB), "
+                    "  CAST(entity_id AS BLOB), "
+                    "  CAST(session_id AS BLOB), "
+                    "  CAST(recipient_user_id AS BLOB) "
+                    "FROM space_changelog "
+                    "WHERE space_id = :sp AND seq > :h0 AND seq <= :h1 "
+                    "ORDER BY seq ASC LIMIT :lim"
+                ),
+                {"sp": space_id, "h0": int(prev.head_seq), "h1": int(target_head_seq), "lim": lim},
+            ).all()
+        else:
+            cl_rows = conn.execute(
+                text(
+                    "SELECT entity_type, entity_id, session_id, recipient_user_id "
+                    "FROM space_changelog "
+                    "WHERE space_id = :sp AND seq > :h0 AND seq <= :h1 "
+                    "ORDER BY seq ASC LIMIT :lim"
+                ),
+                {"sp": space_id, "h0": int(prev.head_seq), "h1": int(target_head_seq), "lim": lim},
+            ).all()
+
+        if not cl_rows or len(cl_rows) > MAX_INCREMENTAL_CHANGELOG_ROWS:
+            return None, False
+
+    for r in cl_rows:
+        etype = decode_db_text(r[0]) or ""
+        eid = decode_db_text(r[1])
+        sid = decode_db_text(r[2])
+        ruid = decode_db_text(r[3])
+        if etype in ("session", "tombstone"):
+            if eid is not None:
+                dirty_session_ids.add(eid)
+            if sid is not None:
+                dirty_session_ids.add(sid)
+        elif etype == "timeline":
+            if sid is not None and eid is not None:
+                dirty_tl_ids_by_sid.setdefault(sid, set()).add(eid)
+            elif sid is not None:
+                dirty_tl_ids_by_sid.setdefault(sid, set())
+        elif etype == "permission":
+            if eid is not None:
+                dirty_perm_ids.add(eid)
+            if sid is not None:
+                dirty_perm_sids.add(sid)
+        elif etype == "worker":
+            if eid is not None:
+                dirty_worker_ids.add(eid)
+        elif etype == "job":
+            if eid is not None:
+                dirty_job_ids.add(eid)
+        elif etype == "notification":
+            if eid is not None:
+                dirty_notif_ids.add(eid)
+            if ruid is not None:
+                dirty_notif_uids.add(ruid)
+
+    for pid in dirty_perm_ids:
+        prev_perm = prev.perms_by_id.get(pid)
+        if prev_perm is not None:
+            dirty_perm_sids.add(prev_perm.session_id)
+
+    if prev.pending_plan_exit_sids:
+        for sid in dirty_session_ids:
+            if sid in prev.pending_plan_exit_sids:
+                dirty_perm_sids.add(sid)
+        for sid in dirty_tl_ids_by_sid:
+            if sid in prev.pending_plan_exit_sids:
+                dirty_perm_sids.add(sid)
+        for sid in bulk_tl_sids_direct:
+            if sid in prev.pending_plan_exit_sids:
+                dirty_perm_sids.add(sid)
+
+    try:
+        for coll in (
+            dirty_session_ids,
+            bulk_tl_sids_direct,
+            dirty_perm_ids,
+            dirty_perm_sids,
+            dirty_worker_ids,
+            dirty_job_ids,
+            dirty_notif_ids,
+        ):
+            for s_val in coll:
+                s_val.encode("utf-8")
+        for sid_k, tids_v in dirty_tl_ids_by_sid.items():
+            sid_k.encode("utf-8")
+            for tid_v in tids_v:
+                tid_v.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, False
+
+    sid_str_d32 = prev.sid_str_d32
+    sessions_d32 = prev.sessions_d32
+    session_stubs = prev.session_stubs
+    if dirty_session_ids:
+        sid_str_d32 = prev.sid_str_d32.copy()
+        sessions_d32 = prev.sessions_d32.copy()
+        session_stubs = prev.session_stubs.copy()
+        for sid in dirty_session_ids:
+            sessions_d32.pop(sid, None)
+            session_stubs.pop(sid, None)
+        sorted_dirty_sids = sorted(dirty_session_ids)
+        for idx in range(0, len(sorted_dirty_sids), 500):
+            s_chunk = sorted_dirty_sids[idx : idx + 500]
+            for s in db.execute(
+                select(*_SESSION_SELECT_COLS).where(
+                    AgentSession.space_id == space_id,
+                    AgentSession.session_id.in_(s_chunk),
+                )
+            ):
+                sid = s.session_id
+                if sid not in sid_str_d32:
+                    sid_str_d32[sid] = _item_d32(sid)
+                sessions_d32[sid] = _item_d32(_canonical_session_logical_dict(s))
+                session_stubs[sid] = _SessionStub(
+                    space_id=s.space_id,
+                    session_id=sid,
+                    backend=s.backend,
+                )
+
+    timeline_rows_by_sid = prev.timeline_rows_by_sid
+    timeline_max_seq_by_sid = prev.timeline_max_seq_by_sid
+    timeline_d32_by_sid = prev.timeline_d32_by_sid
+    total_tl_count = prev.total_tl_count
+    small_sids: list[str] = []
+    dedup_tids: list[str] = []
+    bulk_sids: list[str] = []
+    if dirty_tl_ids_by_sid or bulk_tl_sids_direct:
+        timeline_rows_by_sid = prev.timeline_rows_by_sid.copy()
+        timeline_max_seq_by_sid = prev.timeline_max_seq_by_sid.copy()
+        timeline_d32_by_sid = prev.timeline_d32_by_sid.copy()
+        tl_payload_cache: dict[str, str] = {}
+        tl_str_cache: dict[str, str] = {}
+        tl_ts_cache: dict[Any, str] = {}
+
+        small_tids: list[str] = []
+        bulk_sids_set: set[str] = set(bulk_tl_sids_direct)
+        for sid, tids in dirty_tl_ids_by_sid.items():
+            if sid in bulk_sids_set:
+                continue
+            if tids and len(tids) <= _ROW_LEVEL_TL_MAX_DIRTY_PER_SID:
+                small_sids.append(sid)
+                small_tids.extend(tids)
+            else:
+                bulk_sids_set.add(sid)
+        bulk_sids = list(bulk_sids_set)
+
+        if small_sids:
+            fetched_by_sid: dict[str, list[tuple[str, int, bytes]]] = {}
+            dedup_tids = sorted(set(small_tids))
+            for idx in range(0, len(dedup_tids), 500):
+                t_chunk = dedup_tids[idx : idx + 500]
+                if conn.dialect.name == "sqlite" and len(t_chunk) == 1:
+                    for r in conn.exec_driver_sql(
+                        "SELECT id, space_id, session_id, seq, item_type, role, text, "
+                        "tool_call_id, tool_name, status, payload_json, created_at, updated_at "
+                        "FROM agent_timeline WHERE space_id = ? AND id = ?",
+                        (space_id, t_chunk[0]),
+                    ):
+                        if r[2] in dirty_tl_ids_by_sid:
+                            fetched_by_sid.setdefault(r[2], []).append(
+                                (
+                                    r[0],
+                                    r[3],
+                                    _timeline_tuple_d32(
+                                        r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12],
+                                        payload_cache=tl_payload_cache,
+                                        str_cache=tl_str_cache,
+                                        ts_cache=tl_ts_cache,
+                                    ),
+                                )
+                            )
+                else:
+                    for row in db.execute(
+                        select(*_TIMELINE_SELECT_COLS).where(
+                            AgentTimeline.space_id == space_id,
+                            AgentTimeline.id.in_(t_chunk),
+                        )
+                    ):
+                        if row.session_id in dirty_tl_ids_by_sid:
+                            fetched_by_sid.setdefault(row.session_id, []).append(
+                                (row.id, row.seq, _timeline_row_d32(row, tl_payload_cache, tl_str_cache, tl_ts_cache))
+                            )
+
+            for sid in small_sids:
+                prev_map = prev.timeline_rows_by_sid.get(sid)
+                prev_tl_pair = prev.timeline_d32_by_sid.get(sid)
+                prev_max_seq = prev.timeline_max_seq_by_sid.get(sid, -1)
+                tids = dirty_tl_ids_by_sid[sid]
+                fetched_rows = fetched_by_sid.get(sid, [])
+
+                # Pure O(1) append fast path: all dirty tids are brand-new and strictly > prev_max_seq!
+                if (
+                    prev_tl_pair is not None
+                    and fetched_rows
+                    and len(fetched_rows) == len(tids)
+                ):
+                    fetched_rows.sort(key=lambda x: x[1])
+                    if fetched_rows[0][1] > prev_max_seq and all(
+                        fetched_rows[i][1] < fetched_rows[i + 1][1]
+                        for i in range(len(fetched_rows) - 1)
+                    ):
+                        is_pure_append = False
+                        if prev_map is not None:
+                            is_pure_append = all(tid not in prev_map for tid, _sq, _d in fetched_rows)
+                        else:
+                            live_sid_cnt = int(
+                                conn.execute(
+                                    text(
+                                        "SELECT COUNT(*) FROM agent_timeline "
+                                        "WHERE space_id = :sp AND session_id = :sid"
+                                    ),
+                                    {"sp": space_id, "sid": sid},
+                                ).scalar()
+                                or 0
+                            )
+                            is_pure_append = live_sid_cnt == prev_tl_pair[0] + len(fetched_rows)
+                        if is_pure_append:
+                            if prev_map is not None:
+                                new_map = prev_map.copy()
+                                for tid, sq, d32 in fetched_rows:
+                                    new_map[tid] = (sq, d32)
+                                timeline_rows_by_sid[sid] = new_map
+                            appended_bytes = b"".join(d32 for _tid, _sq, d32 in fetched_rows)
+                            new_cnt = prev_tl_pair[0] + len(fetched_rows)
+                            total_tl_count += len(fetched_rows)
+                            timeline_max_seq_by_sid[sid] = fetched_rows[-1][1]
+                            timeline_d32_by_sid[sid] = (new_cnt, prev_tl_pair[1] + appended_bytes)
+                            continue
+
+                if prev_map is None and prev_tl_pair is not None:
+                    # Non-append edit/delete on a session whose per-row map was omitted after bulk scan -> reload this sid cleanly
+                    bulk_sids.append(sid)
+                    continue
+
+                old_cnt = prev_tl_pair[0] if prev_tl_pair is not None else 0
+                total_tl_count -= old_cnt
+                cur_map = prev_map.copy() if prev_map is not None else {}
+                for tid in tids:
+                    cur_map.pop(tid, None)
+                for tid, sq, d32 in fetched_rows:
+                    cur_map[tid] = (sq, d32)
+                if cur_map:
+                    ordered = sorted(cur_map.values(), key=lambda x: x[0])
+                    cnt = len(ordered)
+                    total_tl_count += cnt
+                    timeline_rows_by_sid[sid] = cur_map
+                    timeline_max_seq_by_sid[sid] = ordered[-1][0]
+                    timeline_d32_by_sid[sid] = (cnt, b"".join(d for _sq, d in ordered))
+                else:
+                    timeline_rows_by_sid.pop(sid, None)
+                    timeline_max_seq_by_sid.pop(sid, None)
+                    timeline_d32_by_sid.pop(sid, None)
+
+        if bulk_sids:
+            for sid in bulk_sids:
+                old_pair = timeline_d32_by_sid.pop(sid, None)
+                if old_pair is not None:
+                    total_tl_count -= old_pair[0]
+                timeline_rows_by_sid.pop(sid, None)
+                timeline_max_seq_by_sid.pop(sid, None)
+
+            sorted_bulk_sids = sorted(bulk_sids)
+            for idx in range(0, len(sorted_bulk_sids), 500):
+                b_chunk = sorted_bulk_sids[idx : idx + 500]
+                grouped_bulk: dict[str, list[tuple[int, str, bytes]]] = {}
+                if conn.dialect.name == "sqlite" and len(b_chunk) == 1 and conn.connection.dbapi_connection is not None:
+                    only_sid = b_chunk[0]
+                    fast_res = _hash_sqlite_timeline_cursor_single_sid(
+                        conn.connection.dbapi_connection.execute(
+                            "SELECT seq, item_type, role, text, "
+                            "tool_call_id, tool_name, status, payload_json, created_at, updated_at "
+                            "FROM agent_timeline WHERE space_id = ? AND session_id = ? ORDER BY seq ASC",
+                            (space_id, only_sid),
+                        ),
+                        space_id=space_id,
+                        sid=only_sid,
+                        payload_cache=tl_payload_cache,
+                        str_cache=tl_str_cache,
+                        ts_cache=tl_ts_cache,
+                    )
+                    if fast_res is not None:
+                        rcnt, mseq, dblob = fast_res
+                        total_tl_count += rcnt
+                        timeline_max_seq_by_sid[only_sid] = mseq
+                        timeline_d32_by_sid[only_sid] = (rcnt, dblob)
+                    continue
+                else:
+                    for row in db.execute(
+                        select(*_TIMELINE_SELECT_COLS)
+                        .where(
+                            AgentTimeline.space_id == space_id,
+                            AgentTimeline.session_id.in_(b_chunk),
+                        )
+                        .order_by(AgentTimeline.session_id.asc(), AgentTimeline.seq.asc())
+                    ):
+                        grouped_bulk.setdefault(row.session_id, []).append(
+                            (row.seq, row.id, _timeline_row_d32(row, tl_payload_cache, tl_str_cache, tl_ts_cache))
+                        )
+                for sid, seq_items in grouped_bulk.items():
+                    seq_items.sort(key=lambda x: x[0])
+                    cnt = len(seq_items)
+                    total_tl_count += cnt
+                    timeline_rows_by_sid[sid] = {tid: (sq, d) for sq, tid, d in seq_items}
+                    timeline_max_seq_by_sid[sid] = seq_items[-1][0]
+                    timeline_d32_by_sid[sid] = (cnt, b"".join(d for _sq, _tid, d in seq_items))
+
+    perms_by_id = prev.perms_by_id
+    perm_ids_by_sid = prev.perm_ids_by_sid
+    sorted_perms = prev.sorted_perms
+    pending_plan_exit_sids = prev.pending_plan_exit_sids
+    if dirty_perm_ids or dirty_perm_sids:
+        perms_by_id = prev.perms_by_id.copy()
+        perm_ids_by_sid = prev.perm_ids_by_sid.copy()
+        pending_plan_set = set(prev.pending_plan_exit_sids)
+
+        for pid in dirty_perm_ids:
+            old_p = perms_by_id.pop(pid, None)
+            if old_p is not None:
+                dirty_perm_sids.add(old_p.session_id)
+
+        for sid in dirty_perm_sids:
+            pending_plan_set.discard(sid)
+            old_pids = perm_ids_by_sid.pop(sid, ())
+            for pid in old_pids:
+                perms_by_id.pop(pid, None)
+
+        sorted_perm_sids = sorted(dirty_perm_sids)
+        for idx in range(0, len(sorted_perm_sids), 500):
+            ps_chunk = sorted_perm_sids[idx : idx + 500]
+            reloaded_perms = (
+                db.query(AgentPermission)
+                .filter(
+                    AgentPermission.space_id == space_id,
+                    AgentPermission.session_id.in_(ps_chunk),
+                )
+                .all()
+            )
+            chunk_plan_sids = {
+                p.session_id
+                for p in reloaded_perms
+                if p.status == "pending" and p.kind == "plan_exit"
+            }
+            pending_plan_set.update(chunk_plan_sids)
+
+            plan_cache: dict[tuple[str | None, str], tuple[Any, list[Any]]] = {}
+            for sid in chunk_plan_sids:
+                top_tl = [
+                    _detach_tl_for_plan_exit(r)
+                    for r in db.execute(
+                        select(*_TIMELINE_SELECT_COLS)
+                        .where(
+                            AgentTimeline.space_id == space_id,
+                            AgentTimeline.session_id == sid,
+                        )
+                        .order_by(AgentTimeline.created_at.desc(), AgentTimeline.seq.desc())
+                        .limit(500)
+                    )
+                ]
+                plan_cache[(space_id, sid)] = (session_stubs.get(sid), top_tl)
+
+            chunk_perm_ids: dict[str, list[str]] = {}
+            for p in reloaded_perms:
+                p_out = permission_out(p)
+                if is_pending_plan_exit_superseded_in_memory(db, p, _cache=plan_cache):
+                    p_out["status"] = "expired"
+                    p_out["response"] = {"action": "expired", "reason": "timeline_no_longer_waiting"}
+                perms_by_id[p.permission_id] = _PermDigestRecord(
+                    permission_id=p.permission_id,
+                    session_id=p.session_id,
+                    d32=_item_d32(p_out),
+                )
+                chunk_perm_ids.setdefault(p.session_id, []).append(p.permission_id)
+            for sid, pids in chunk_perm_ids.items():
+                perm_ids_by_sid[sid] = tuple(pids)
+
+        pending_plan_exit_sids = frozenset(pending_plan_set)
+        sorted_perms = tuple(perms_by_id[k] for k in sorted(perms_by_id))
+
+    workers_d32 = prev.workers_d32
+    if dirty_worker_ids:
+        workers_d32 = prev.workers_d32.copy()
+        for wid in dirty_worker_ids:
+            workers_d32.pop(wid, None)
+        sorted_dirty_wids = sorted(dirty_worker_ids)
+        for idx in range(0, len(sorted_dirty_wids), 500):
+            w_chunk = sorted_dirty_wids[idx : idx + 500]
+            for w in (
+                db.query(Worker)
+                .filter(Worker.space_id == space_id, Worker.worker_id.in_(w_chunk))
+                .all()
+            ):
+                workers_d32[w.worker_id] = _worker_d32(w)
+
+    jobs_by_id = prev.jobs_by_id
+    sorted_jobs = prev.sorted_jobs
+    jobs_gen = prev.jobs_gen
+    has_dynamic_auth_jobs = prev.has_dynamic_auth_jobs
+    if dirty_job_ids:
+        jobs_by_id = prev.jobs_by_id.copy()
+        for jid in dirty_job_ids:
+            jobs_by_id.pop(jid, None)
+        sorted_dirty_jids = sorted(dirty_job_ids)
+        for idx in range(0, len(sorted_dirty_jids), 200):
+            j_chunk_ids = sorted_dirty_jids[idx : idx + 200]
+            jq = db.query(Job).filter(Job.space_id == space_id, Job.job_id.in_(j_chunk_ids))
+            if has_blobs_cols:
+                jq = jq.options(
+                    undefer(Job.body_pruned_at),
+                    undefer(Job.cold_mask),
+                    undefer(Job.body_version),
+                    undefer(Job.logical_revision),
+                )
+            j_rows = jq.all()
+            any_cold = bool(
+                has_blobs_cols and any(int(j.__dict__.get("cold_mask") or 0) != 0 for j in j_rows)
+            )
+            hydrated = resolve_job_bodies_batch(db, j_rows) if any_cold else {}
+            for j in j_rows:
+                if any_cold:
+                    p_txt, r_txt, e_txt = hydrated.get(j.job_id) or resolve_job_body(db, j)
+                else:
+                    p_txt = j.payload_json if j.payload_json is not None else "{}"
+                    r_txt = j.result_text
+                    e_txt = j.error_text
+                jobs_by_id[j.job_id] = _build_job_digest_record(
+                    j,
+                    p_txt=p_txt,
+                    r_txt=r_txt,
+                    e_txt=e_txt,
+                    has_blobs_cols=has_blobs_cols,
+                )
+        sorted_jobs = tuple(jobs_by_id[k] for k in sorted(jobs_by_id))
+        jobs_gen = _alloc_jobs_gen()
+        has_dynamic_auth_jobs = any(j.needs_live_auth_recheck for j in sorted_jobs)
+
+    notifs_by_id = prev.notifs_by_id
+    notif_ids_by_uid = prev.notif_ids_by_uid
+    notifs_by_uid = prev.notifs_by_uid
+    if dirty_notif_ids:
+        notifs_by_id = prev.notifs_by_id.copy()
+        notif_ids_by_uid = prev.notif_ids_by_uid.copy()
+        notifs_by_uid = prev.notifs_by_uid.copy()
+        uid_sets: dict[str, set[str]] = {}
+
+        def _uid_set(u: str) -> set[str]:
+            s = uid_sets.get(u)
+            if s is None:
+                s = set(notif_ids_by_uid.get(u, ()))
+                uid_sets[u] = s
+            return s
+
+        for nid in dirty_notif_ids:
+            old_n = notifs_by_id.pop(nid, None)
+            if old_n is not None:
+                dirty_notif_uids.add(old_n.recipient_user_id)
+                _uid_set(old_n.recipient_user_id).discard(nid)
+
+        sorted_dirty_nids = sorted(dirty_notif_ids)
+        for idx in range(0, len(sorted_dirty_nids), 500):
+            n_chunk = sorted_dirty_nids[idx : idx + 500]
+            for nrow in db.execute(
+                select(*_NOTIF_SELECT_COLS).where(
+                    NotificationRecord.space_id == space_id,
+                    NotificationRecord.notification_id.in_(n_chunk),
+                )
+            ):
+                nrec = _NotifDigestRecord(
+                    notification_id=nrow.notification_id,
+                    recipient_user_id=nrow.recipient_user_id,
+                    session_id=nrow.session_id,
+                    source_type=nrow.source_type,
+                    source_id=nrow.source_id,
+                    d32=_item_d32(notification_out(nrow)),
+                )
+                notifs_by_id[nrec.notification_id] = nrec
+                dirty_notif_uids.add(nrec.recipient_user_id)
+                _uid_set(nrec.recipient_user_id).add(nrec.notification_id)
+
+        for uid in dirty_notif_uids:
+            cur_set = _uid_set(uid)
+            if cur_set:
+                snids = sorted(cur_set)
+                notif_ids_by_uid[uid] = tuple(snids)
+                notifs_by_uid[uid] = tuple(notifs_by_id[i] for i in snids)
+            else:
+                notif_ids_by_uid.pop(uid, None)
+                notifs_by_uid.pop(uid, None)
+
+    next_pg_mvcc: _PgSpaceMvccState | None = None
+    if conn.dialect.name == "postgresql":
+        if prev.pg_mvcc is None:
+            return None, True
+        next_pg_mvcc = _pg_advance_mvcc_state(
+            conn,
+            prev.pg_mvcc,
+            space_id=space_id,
+            prev_perm_ids_by_sid=prev.perm_ids_by_sid,
+            dirty_session_ids=dirty_session_ids,
+            small_tl_sids=small_sids,
+            small_tl_ids_dedup=dedup_tids,
+            dirty_tl_ids_by_sid=dirty_tl_ids_by_sid,
+            bulk_tl_sids=bulk_sids,
+            dirty_perm_ids=dirty_perm_ids,
+            dirty_perm_sids=dirty_perm_sids,
+            dirty_worker_ids=dirty_worker_ids,
+            dirty_job_ids=dirty_job_ids,
+            dirty_notif_ids=dirty_notif_ids,
+        )
+        if next_pg_mvcc is None:
+            return None, True
+
+    return (
+        SpaceDigestSnapshot(
+            head_seq=target_head_seq,
+            schema_token=schema_token,
+            tx_marker=tx_marker,
+            sid_str_d32=sid_str_d32,
+            sessions_d32=sessions_d32,
+            session_stubs=session_stubs,
+            timeline_rows_by_sid=timeline_rows_by_sid,
+            timeline_max_seq_by_sid=timeline_max_seq_by_sid,
+            timeline_d32_by_sid=timeline_d32_by_sid,
+            total_tl_count=total_tl_count,
+            pending_plan_exit_sids=pending_plan_exit_sids,
+            perms_by_id=perms_by_id,
+            perm_ids_by_sid=perm_ids_by_sid,
+            sorted_perms=sorted_perms,
+            workers_d32=workers_d32,
+            jobs_gen=jobs_gen,
+            has_dynamic_auth_jobs=has_dynamic_auth_jobs,
+            jobs_by_id=jobs_by_id,
+            sorted_jobs=sorted_jobs,
+            notifs_by_id=notifs_by_id,
+            notif_ids_by_uid=notif_ids_by_uid,
+            notifs_by_uid=notifs_by_uid,
+            pg_mvcc=next_pg_mvcc,
+        ),
+        False,
+    )
+
+
+def _assemble_digest_from_space_snapshot(
+    db: Session,
+    actor: Any,
+    ctx: ActorScopeEvalContext,
+    snap: SpaceDigestSnapshot,
+    *,
+    space_digest_ckey: tuple[int, str, str, str, str] | None = None,
+) -> bytes:
+    hasher = hashlib.sha256()
+
+    # 1) sorted authorized_session_ids
+    if ctx._auth_sids_section_bytes:
+        hasher.update(ctx._auth_sids_section_bytes)
+    else:
+        _feed_section_d32(
+            hasher,
+            "authorized_session_ids",
+            len(ctx.sorted_visible_sessions),
+            (snap.sid_str_d32.get(sid) or _item_d32(sid) for sid in ctx.sorted_visible_sessions),
+        )
+
+    # 2) visible sessions (session_id ASC)
+    vis_sess_d32s = [
+        snap.sessions_d32[sid]
+        for sid in ctx.sorted_visible_sessions
+        if sid in snap.sessions_d32
+    ]
+    _feed_section_d32(hasher, "sessions", len(vis_sess_d32s), vis_sess_d32s)
+
+    # 3) visible timeline ((session_id ASC, seq ASC))
+    vis_tl_count = 0
+    vis_tl_chunks: list[bytes] = []
+    for sid in ctx.sorted_visible_sessions:
+        tl_entry = snap.timeline_d32_by_sid.get(sid)
+        if tl_entry is not None and tl_entry[0] > 0:
+            vis_tl_count += tl_entry[0]
+            vis_tl_chunks.append(tl_entry[1])
+    _feed_section_d32(hasher, "timeline", vis_tl_count, vis_tl_chunks)
+
+    # 4) visible permissions (permission_id ASC)
+    vis_perm_d32s: list[bytes] = []
+    vis_perm_ids: set[str] = set()
+    if ctx.visible_sessions and snap.sorted_perms:
+        for prec in snap.sorted_perms:
+            if prec.session_id in ctx.visible_sessions:
+                vis_perm_ids.add(prec.permission_id)
+                vis_perm_d32s.append(prec.d32)
+    _feed_section_d32(hasher, "permissions", len(vis_perm_d32s), vis_perm_d32s)
+
+    # 5) visible workers (worker_id ASC, excluding last_heartbeat_at)
+    vis_worker_d32s: list[bytes] = []
+    for wid in sorted(ctx.visible_workers_read):
+        if wid in ctx.snap._workers:
+            wd = snap.workers_d32.get(wid)
+            if wd is None:
+                wd = _worker_d32(ctx.snap._workers[wid][0])
+            vis_worker_d32s.append(wd)
+    _feed_section_d32(hasher, "workers", len(vis_worker_d32s), vis_worker_d32s)
+
+    # 6) visible jobs (job_id ASC) — reuse per-(scope_cache_key, space_digest_ckey, jobs_gen) section cache when static!
+    actor_jobs_key = (
+        (*ctx._scope_cache_key, space_digest_ckey, snap.jobs_gen)
+        if (ctx._scope_cache_key is not None and space_digest_ckey is not None and not snap.has_dynamic_auth_jobs)
+        else None
+    )
+    cached_jobs_pair = (
+        _ACTOR_JOBS_DIGEST_CACHE.get(actor_jobs_key) if actor_jobs_key is not None else None
+    )
+    if cached_jobs_pair is not None:
+        vis_job_ids_fset, jobs_sec_bytes = cached_jobs_pair
+        hasher.update(jobs_sec_bytes)
+        vis_job_ids_check: set[str] | frozenset[str] = vis_job_ids_fset
+    else:
+        is_space_full_reader = bool(
+            (getattr(actor, "user", None) is not None and actor.user.role == "admin")
+            or getattr(actor, "space_role", None) in ("owner", "admin")
+        )
+        if is_space_full_reader:
+            cand_jobs: Iterable[_JobDigestRecord] = snap.sorted_jobs
+        else:
+            candidate_worker_ids = ctx.visible_workers_read | (
+                {"open-connector"} if ctx.visible_sessions else set()
+            )
+            if candidate_worker_ids:
+                cand_jobs = (
+                    jrec for jrec in snap.sorted_jobs if jrec.worker_id in candidate_worker_ids
+                )
+            else:
+                cand_jobs = ()
+
+        actor_id = actor.actor_id
+        vis_job_d32s: list[bytes] = []
+        vis_job_ids_mut: set[str] = set()
+        for jrec in cand_jobs:
+            try:
+                require_job_access(db, actor, jrec, _listing=ctx.listing)
+                vis_job_ids_mut.add(jrec.job_id)
+                vis_job_d32s.append(
+                    jrec.d32_creator
+                    if (actor_id and actor_id == jrec.created_by)
+                    else jrec.d32_other
+                )
+            except HTTPException:
+                pass
+        jobs_sec_bytes = _section_bytes_d32("jobs", len(vis_job_d32s), vis_job_d32s)
+        hasher.update(jobs_sec_bytes)
+        vis_job_ids_check = vis_job_ids_mut
+        if actor_jobs_key is not None:
+            _ACTOR_JOBS_DIGEST_CACHE.put(
+                actor_jobs_key, (frozenset(vis_job_ids_mut), jobs_sec_bytes)
+            )
+
+    # 7) visible notifications (notification_id ASC)
+    vis_notif_d32s: list[bytes] = []
+    if ctx.actor_uid is not None:
+        user_notifs = snap.notifs_by_uid.get(ctx.actor_uid, ())
+        if user_notifs:
+            vis_obj_set = set(ctx.visible_objectives)
+            vis_resp_set = set(ctx.visible_responsibilities)
+            for n in user_notifs:
+                if n.session_id is not None:
+                    if n.session_id not in ctx.visible_sessions:
+                        continue
+                    if n.source_type == "permission":
+                        if n.source_id not in vis_perm_ids:
+                            continue
+                    elif n.source_type == "session" and n.source_id and n.source_id != n.session_id:
+                        if n.source_id not in ctx.visible_sessions:
+                            continue
+                    elif n.source_type == "job" and n.source_id:
+                        if n.source_id in snap.jobs_by_id and n.source_id not in vis_job_ids_check:
+                            continue
+                else:
+                    if not ctx.org_enabled:
+                        continue
+                    if n.source_type == "organization_objective":
+                        if n.source_id not in vis_obj_set:
+                            continue
+                    elif n.source_type == "organization_responsibility":
+                        if n.source_id not in vis_resp_set:
+                            continue
+                    else:
+                        continue
+                vis_notif_d32s.append(n.d32)
+    _feed_section_d32(hasher, "notifications", len(vis_notif_d32s), vis_notif_d32s)
+    return hasher.digest()
+
+
+def _assemble_digest_fast_cached_scope(
+    db: Session,
+    actor: Any,
+    *,
+    space_id: str,
+    org_enabled: bool,
+    eff_now: datetime,
+    actor_uid: str | None,
+    scope_cache_key: tuple[Any, ...],
+    sc_entry: CachedScopeEntry,
+    snap: SpaceDigestSnapshot,
+    space_digest_ckey: tuple[int, str, str, str, str],
+) -> bytes:
+    """Zero-SQL fast path when `CachedScopeEntry` AND `_ACTOR_JOBS_DIGEST_CACHE` hit; falls back to `_ListingAccessSnapshot` only when jobs section misses."""
+    actor_jobs_key = (
+        (*scope_cache_key, space_digest_ckey, snap.jobs_gen)
+        if not snap.has_dynamic_auth_jobs
+        else None
+    )
+    cached_jobs_pair = (
+        _ACTOR_JOBS_DIGEST_CACHE.get(actor_jobs_key) if actor_jobs_key is not None else None
+    )
+    if cached_jobs_pair is None or any(
+        wid not in snap.workers_d32 for wid in sc_entry.visible_workers_in_snap
+    ):
+        fast_snap = _ListingAccessSnapshot(
+            db,
+            actor,
+            "worker.read",
+            now=eff_now,
+            _verified_in_snapshot=True,
+        )
+        sorted_ids = list(sc_entry.sorted_authorized_ids)
+        vis_set = set(sc_entry.visible_sessions_set) if sc_entry.visible_sessions_set else set(sorted_ids)
+        vis_workers_read = set(fast_snap.visible_worker_ids("worker.read"))
+        fast_ctx = ActorScopeEvalContext(
+            actor=actor,
+            space_id=space_id,
+            policy_fp="",
+            org_enabled=org_enabled,
+            now_utc=eff_now,
+            snap=fast_snap,
+            listing=_JobListingAccess(db, actor, vis_set, snapshot=fast_snap),
+            sorted_visible_sessions=sorted_ids,
+            all_space_authorized=sc_entry.all_space_authorized,
+            visible_sessions=vis_set,
+            visible_workers_read=vis_workers_read,
+            visible_projects_read=set(sc_entry.visible_projects_read),
+            visible_objectives=list(sc_entry.visible_objectives),
+            visible_responsibilities=list(sc_entry.visible_responsibilities),
+            actor_id_sha="",
+            actor_uid=actor_uid,
+            actor_uid_sha=None,
+            visible_worker_sha256s=set(),
+            visible_project_sha256s=set(),
+            snap_worker_sha256s=set(),
+            inference_worker_sha256s=set(),
+            workers_by_sha256={},
+            all_nontombstoned_roots_by_worker={},
+            preloaded_space_sessions=None,
+            org_sources_tag=sc_entry.cached_org_tag or "off",
+            _scope_cache_key=scope_cache_key,
+            _auth_sids_section_bytes=sc_entry.auth_sids_section_bytes,
+        )
+        return _assemble_digest_from_space_snapshot(
+            db, actor, fast_ctx, snap, space_digest_ckey=space_digest_ckey
+        )
+
+    vis_job_ids_fset, jobs_sec_bytes = cached_jobs_pair
+    hasher = hashlib.sha256()
+
+    # 1) sorted authorized_session_ids
+    if sc_entry.auth_sids_section_bytes:
+        hasher.update(sc_entry.auth_sids_section_bytes)
+    else:
+        _feed_section_d32(
+            hasher,
+            "authorized_session_ids",
+            len(sc_entry.sorted_authorized_ids),
+            (snap.sid_str_d32.get(sid) or _item_d32(sid) for sid in sc_entry.sorted_authorized_ids),
+        )
+
+    # 2) visible sessions
+    vis_sess_d32s = [
+        snap.sessions_d32[sid]
+        for sid in sc_entry.sorted_authorized_ids
+        if sid in snap.sessions_d32
+    ]
+    _feed_section_d32(hasher, "sessions", len(vis_sess_d32s), vis_sess_d32s)
+
+    # 3) visible timeline
+    vis_tl_count = 0
+    vis_tl_chunks: list[bytes] = []
+    for sid in sc_entry.sorted_authorized_ids:
+        tl_entry = snap.timeline_d32_by_sid.get(sid)
+        if tl_entry is not None and tl_entry[0] > 0:
+            vis_tl_count += tl_entry[0]
+            vis_tl_chunks.append(tl_entry[1])
+    _feed_section_d32(hasher, "timeline", vis_tl_count, vis_tl_chunks)
+
+    # 4) visible permissions
+    vis_sessions = sc_entry.visible_sessions_set
+    vis_perm_d32s: list[bytes] = []
+    vis_perm_ids: set[str] = set()
+    if vis_sessions and snap.sorted_perms:
+        for prec in snap.sorted_perms:
+            if prec.session_id in vis_sessions:
+                vis_perm_ids.add(prec.permission_id)
+                vis_perm_d32s.append(prec.d32)
+    _feed_section_d32(hasher, "permissions", len(vis_perm_d32s), vis_perm_d32s)
+
+    # 5) visible workers
+    vis_worker_d32s = [snap.workers_d32[wid] for wid in sc_entry.visible_workers_in_snap]
+    _feed_section_d32(hasher, "workers", len(vis_worker_d32s), vis_worker_d32s)
+
+    # 6) visible jobs (cached section bytes!)
+    hasher.update(jobs_sec_bytes)
+
+    # 7) visible notifications
+    vis_notif_d32s: list[bytes] = []
+    if actor_uid is not None:
+        user_notifs = snap.notifs_by_uid.get(actor_uid, ())
+        if user_notifs:
+            vis_obj_set = set(sc_entry.visible_objectives)
+            vis_resp_set = set(sc_entry.visible_responsibilities)
+            for n in user_notifs:
+                if n.session_id is not None:
+                    if n.session_id not in vis_sessions:
+                        continue
+                    if n.source_type == "permission":
+                        if n.source_id not in vis_perm_ids:
+                            continue
+                    elif n.source_type == "session" and n.source_id and n.source_id != n.session_id:
+                        if n.source_id not in vis_sessions:
+                            continue
+                    elif n.source_type == "job" and n.source_id:
+                        if n.source_id in snap.jobs_by_id and n.source_id not in vis_job_ids_fset:
+                            continue
+                else:
+                    if not org_enabled:
+                        continue
+                    if n.source_type == "organization_objective":
+                        if n.source_id not in vis_obj_set:
+                            continue
+                    elif n.source_type == "organization_responsibility":
+                        if n.source_id not in vis_resp_set:
+                            continue
+                    else:
+                        continue
+                vis_notif_d32s.append(n.d32)
+    _feed_section_d32(hasher, "notifications", len(vis_notif_d32s), vis_notif_d32s)
+    return hasher.digest()
+
+
+def _with_updated_tx_marker(snap: SpaceDigestSnapshot, tx_marker: str | None) -> SpaceDigestSnapshot:
+    return SpaceDigestSnapshot(
+        head_seq=snap.head_seq,
+        schema_token=snap.schema_token,
+        tx_marker=tx_marker,
+        sid_str_d32=snap.sid_str_d32,
+        sessions_d32=snap.sessions_d32,
+        session_stubs=snap.session_stubs,
+        timeline_rows_by_sid=snap.timeline_rows_by_sid,
+        timeline_max_seq_by_sid=snap.timeline_max_seq_by_sid,
+        timeline_d32_by_sid=snap.timeline_d32_by_sid,
+        total_tl_count=snap.total_tl_count,
+        pending_plan_exit_sids=snap.pending_plan_exit_sids,
+        perms_by_id=snap.perms_by_id,
+        perm_ids_by_sid=snap.perm_ids_by_sid,
+        sorted_perms=snap.sorted_perms,
+        workers_d32=snap.workers_d32,
+        jobs_gen=snap.jobs_gen,
+        has_dynamic_auth_jobs=snap.has_dynamic_auth_jobs,
+        jobs_by_id=snap.jobs_by_id,
+        sorted_jobs=snap.sorted_jobs,
+        notifs_by_id=snap.notifs_by_id,
+        notif_ids_by_uid=snap.notif_ids_by_uid,
+        notifs_by_uid=snap.notifs_by_uid,
+        pg_mvcc=snap.pg_mvcc,
+    )
+
+
+def _get_or_advance_space_digest_snapshot(
+    db: Session,
+    *,
+    space_id: str,
+    meta: SyncSnapshotMeta,
+    acl_state: SpaceAclSnapshotState,
+    has_blobs_cols: bool,
+    preloaded_sessions: list[AgentSession] | None = None,
+    freshness: tuple[bool, tuple[Any, ...], str | None] | None = None,
+) -> SpaceDigestSnapshot | None:
+    triggers_ok, schema_token, tx_marker = freshness or _probe_db_freshness_state(db)
+    ckey = _space_digest_cache_key(db, meta, space_id)
+    if not triggers_ok:
+        _SPACE_DIGEST_CACHE.evict(ckey)
+        return None
+
+    min_rows = _INCREMENTAL_DIGEST_MIN_ROWS
+
+    exact = _SPACE_DIGEST_CACHE.get_exact(ckey, acl_state.head_seq)
+    if exact is not None:
+        if exact.schema_token != schema_token:
+            _SPACE_DIGEST_CACHE.evict(ckey)
+        elif exact.tx_marker == tx_marker:
+            if exact.total_entities <= min_rows:
+                _SPACE_DIGEST_CACHE.evict(ckey)
+                return None
+            return exact
+
+    if _SPACE_DIGEST_CACHE.get_latest(ckey) is None:
+        if not _space_exceeds_incremental_min_rows(db, space_id, min_rows):
+            return None
+
+    with _SPACE_DIGEST_CACHE.key_lock(ckey):
+        exact = _SPACE_DIGEST_CACHE.get_exact(ckey, acl_state.head_seq)
+        unlogged_invalidated = False
+        if exact is not None:
+            if exact.schema_token != schema_token:
+                _SPACE_DIGEST_CACHE.evict(ckey)
+                unlogged_invalidated = True
+            elif exact.tx_marker == tx_marker:
+                if exact.total_entities <= min_rows:
+                    _SPACE_DIGEST_CACHE.evict(ckey)
+                    return None
+                return exact
+            else:
+                # PostgreSQL snapshot marker advanced at equal head_seq (worker heartbeat / other space / Ordering B replica commit)
+                conn = db.connection()
+                if (
+                    conn.dialect.name == "postgresql"
+                    and exact.pg_mvcc is not None
+                    and _pg_query_space_mvcc_agg6(conn, space_id) == exact.pg_mvcc.agg6
+                ):
+                    refreshed = _with_updated_tx_marker(exact, tx_marker)
+                    _SPACE_DIGEST_CACHE.put(ckey, refreshed)
+                    return refreshed
+                _SPACE_DIGEST_CACHE.evict(ckey)
+                _INTERNAL_SCOPE_CACHE.clear()
+                unlogged_invalidated = True
+
+        latest = _SPACE_DIGEST_CACHE.get_latest(ckey)
+        reuse_exact_jobs: (
+            tuple[dict[str, _JobDigestRecord], tuple[_JobDigestRecord, ...], int, bool] | None
+        ) = None
+        prev_jobs_by_id: dict[str, _JobDigestRecord] | None = None
+
+        if latest is not None and not unlogged_invalidated:
+            if latest.schema_token != schema_token:
+                _SPACE_DIGEST_CACHE.evict(ckey)
+                _INTERNAL_SCOPE_CACHE.clear()
+                latest = None
+            elif latest.head_seq > acl_state.head_seq:
+                return None
+            elif acl_state.pruned_through_seq <= latest.head_seq < acl_state.head_seq:
+                advanced, adv_unlogged = _advance_space_digest_snapshot(
+                    db,
+                    latest,
+                    space_id=space_id,
+                    target_head_seq=acl_state.head_seq,
+                    schema_token=schema_token,
+                    tx_marker=tx_marker,
+                    has_blobs_cols=has_blobs_cols,
+                )
+                if advanced is not None:
+                    if advanced.total_entities <= min_rows:
+                        _SPACE_DIGEST_CACHE.evict(ckey)
+                        return None
+                    _SPACE_DIGEST_CACHE.put(ckey, advanced)
+                    return advanced
+
+                if adv_unlogged:
+                    _SPACE_DIGEST_CACHE.evict(ckey)
+                    _INTERNAL_SCOPE_CACHE.clear()
+                    unlogged_invalidated = True
+                else:
+                    # Backlog > MAX_INCREMENTAL_CHANGELOG_ROWS while changelog is unpruned & triggers stayed intact:
+                    # if zero 'job' rows exist in the backlog, reuse prev jobs 100% untouched (0 jobs/job_blobs SQL)!
+                    conn = db.connection()
+                    pg_jobs_mvcc_intact = True
+                    if conn.dialect.name == "postgresql":
+                        pg_jobs_mvcc_intact = bool(
+                            latest.pg_mvcc is not None
+                            and _pg_query_space_mvcc_agg6(conn, space_id)[4] == latest.pg_mvcc.agg6[4]
+                        )
+                    has_job_cl = (
+                        conn.execute(
+                            text(
+                                "SELECT 1 FROM space_changelog "
+                                "WHERE space_id = :sp AND seq > :h0 AND seq <= :h1 AND entity_type = 'job' "
+                                "LIMIT 1"
+                            ),
+                            {
+                                "sp": space_id,
+                                "h0": int(latest.head_seq),
+                                "h1": int(acl_state.head_seq),
+                            },
+                        ).first()
+                    )
+                    if has_job_cl is None and pg_jobs_mvcc_intact:
+                        reuse_exact_jobs = (
+                            latest.jobs_by_id,
+                            latest.sorted_jobs,
+                            latest.jobs_gen,
+                            latest.has_dynamic_auth_jobs,
+                        )
+                    elif conn.dialect.name != "postgresql" or latest.pg_mvcc is not None:
+                        prev_jobs_by_id = latest.jobs_by_id
+            elif latest.head_seq < acl_state.head_seq:
+                # Pruned boundary crossed with triggers intact: reuse unchanged cold job records by row_version_sig!
+                prev_jobs_by_id = latest.jobs_by_id
+
+        built = _build_full_space_digest_snapshot(
+            db,
+            space_id=space_id,
+            head_seq=acl_state.head_seq,
+            schema_token=schema_token,
+            tx_marker=tx_marker,
+            has_blobs_cols=has_blobs_cols,
+            preloaded_sessions=preloaded_sessions,
+            reuse_exact_jobs=reuse_exact_jobs,
+            prev_jobs_by_id=prev_jobs_by_id,
+        )
+        if built.total_entities <= min_rows:
+            _SPACE_DIGEST_CACHE.evict(ckey)
+            return None
+        _SPACE_DIGEST_CACHE.put(ckey, built)
+        return built
+
+
 def compute_canonical_visible_digest(
     db: Session,
     actor: Any,
@@ -1166,6 +3777,9 @@ def compute_canonical_visible_digest(
     now_utc: datetime | None = None,
     _ctx: ActorScopeEvalContext | None = None,
     _known_blobs_schema: bool | None = None,
+    use_incremental_cache: bool = False,
+    _meta: SyncSnapshotMeta | None = None,
+    _acl_state: SpaceAclSnapshotState | None = None,
 ) -> bytes:
     """Compute the 32-byte SHA-256 over all 7 ordered logical output streams (`v2.20` lines 214-222)."""
     ctx = _ctx or build_actor_scope_eval_context(
@@ -1176,15 +3790,44 @@ def compute_canonical_visible_digest(
         now_utc=now_utc,
     )
     space_id = ctx.space_id
+    has_blobs_cols = (
+        _known_blobs_schema
+        if _known_blobs_schema is not None
+        else has_job_blobs_schema(db)
+    )
+
+    if (
+        use_incremental_cache
+        and _meta is not None
+        and _acl_state is not None
+        and _meta.has_phase2_schema
+        and _meta.db_incarnation
+        and _meta.restore_id
+        and not db.dirty
+        and not db.new
+        and not db.deleted
+    ):
+        cached_snap = _get_or_advance_space_digest_snapshot(
+            db,
+            space_id=space_id,
+            meta=_meta,
+            acl_state=_acl_state,
+            has_blobs_cols=has_blobs_cols,
+            preloaded_sessions=ctx.preloaded_space_sessions,
+        )
+        if cached_snap is not None:
+            return _assemble_digest_from_space_snapshot(
+                db,
+                actor,
+                ctx,
+                cached_snap,
+                space_digest_ckey=_space_digest_cache_key(db, _meta, space_id),
+            )
+
     hasher = hashlib.sha256()
 
     def _feed_section(tag: str, items: list[Any]) -> None:
-        hasher.update(f"#{tag}:{len(items)}\n".encode("ascii"))
-        for item in items:
-            b = canonical_json_bytes(item)
-            hasher.update(f"{len(b)}:".encode("ascii"))
-            hasher.update(b)
-            hasher.update(b"\n")
+        _feed_section_d32(hasher, tag, len(items), (_item_d32(it) for it in items))
 
     # 1) sorted authorized_session_ids
     _feed_section("authorized_session_ids", ctx.sorted_visible_sessions)
@@ -1211,49 +3854,13 @@ def compute_canonical_visible_digest(
                 .order_by(AgentSession.session_id.asc())
                 .all()
             )
+        vis_sess_objs.sort(key=lambda s: s.session_id)
     else:
         vis_sess_objs = []
     sess_by_id: dict[str, AgentSession] = {s.session_id: s for s in vis_sess_objs}
     _feed_section("sessions", [_canonical_session_logical_dict(s) for s in vis_sess_objs])
 
-    # 3) visible timeline ((session_id ASC, seq ASC))
-    if ctx.sorted_visible_sessions:
-        if ctx.all_space_authorized or len(ctx.sorted_visible_sessions) > 900:
-            all_tl = (
-                db.query(AgentTimeline)
-                .filter(AgentTimeline.space_id == space_id)
-                .order_by(AgentTimeline.session_id.asc(), AgentTimeline.seq.asc())
-                .all()
-            )
-            vis_tl = [t for t in all_tl if t.session_id in ctx.visible_sessions]
-        else:
-            vis_tl = (
-                db.query(AgentTimeline)
-                .filter(
-                    AgentTimeline.space_id == space_id,
-                    AgentTimeline.session_id.in_(ctx.sorted_visible_sessions),
-                )
-                .order_by(AgentTimeline.session_id.asc(), AgentTimeline.seq.asc())
-                .all()
-            )
-    else:
-        vis_tl = []
-    _feed_section("timeline", [timeline_item_out(t) for t in vis_tl])
-
-    # Build in-memory plan_exit cache from already-loaded sessions & timelines (0 extra SQL queries!)
-    plan_cache: dict[tuple[str | None, str], tuple[AgentSession | None, list[AgentTimeline]]] = {}
-    tl_by_sid: dict[str, list[AgentTimeline]] = {}
-    for t in vis_tl:
-        tl_by_sid.setdefault(t.session_id, []).append(t)
-    for sid, s_obj in sess_by_id.items():
-        rows_desc = sorted(
-            tl_by_sid.get(sid, []),
-            key=lambda item: (item.created_at or datetime.min, item.seq),
-            reverse=True,
-        )[:500]
-        plan_cache[(space_id, sid)] = (s_obj, rows_desc)
-
-    # 4) visible permissions (permission_id ASC)
+    # Load visible permissions before scanning timeline so we only retain plan_exit timeline rows when needed
     if ctx.sorted_visible_sessions:
         if ctx.all_space_authorized or len(ctx.sorted_visible_sessions) > 900:
             all_perms = (
@@ -1273,9 +3880,53 @@ def compute_canonical_visible_digest(
                 .order_by(AgentPermission.permission_id.asc())
                 .all()
             )
+        vis_perms.sort(key=lambda p: p.permission_id)
     else:
         vis_perms = []
 
+    pending_plan_sids = {
+        p.session_id for p in vis_perms if p.status == "pending" and p.kind == "plan_exit"
+    }
+
+    # 3) visible timeline ((session_id ASC, seq ASC)) via Core tuples (0 ORM InstanceState overhead!)
+    if ctx.sorted_visible_sessions:
+        if ctx.all_space_authorized or len(ctx.sorted_visible_sessions) > 900:
+            all_tl = db.execute(
+                select(*_TIMELINE_SELECT_COLS)
+                .where(AgentTimeline.space_id == space_id)
+                .order_by(AgentTimeline.session_id.asc(), AgentTimeline.seq.asc())
+            ).all()
+            vis_tl = [t for t in all_tl if t.session_id in ctx.visible_sessions]
+        else:
+            vis_tl = db.execute(
+                select(*_TIMELINE_SELECT_COLS)
+                .where(
+                    AgentTimeline.space_id == space_id,
+                    AgentTimeline.session_id.in_(ctx.sorted_visible_sessions),
+                )
+                .order_by(AgentTimeline.session_id.asc(), AgentTimeline.seq.asc())
+            ).all()
+        vis_tl.sort(key=lambda t: (t.session_id, t.seq))
+    else:
+        vis_tl = []
+    _feed_section("timeline", [timeline_item_out(t) for t in vis_tl])
+
+    # Build in-memory plan_exit cache ONLY for sessions referenced by pending plan_exit permissions
+    plan_cache: dict[tuple[str | None, str], tuple[AgentSession | None, list[Any]]] = {}
+    if pending_plan_sids:
+        tl_by_sid: dict[str, list[Any]] = {}
+        for t in vis_tl:
+            if t.session_id in pending_plan_sids:
+                tl_by_sid.setdefault(t.session_id, []).append(t)
+        for sid in pending_plan_sids:
+            rows_desc = sorted(
+                tl_by_sid.get(sid, []),
+                key=lambda item: (item.created_at or datetime.min, item.seq),
+                reverse=True,
+            )[:500]
+            plan_cache[(space_id, sid)] = (sess_by_id.get(sid), rows_desc)
+
+    # 4) visible permissions (permission_id ASC)
     perm_dicts: list[dict[str, Any]] = []
     vis_perm_ids: set[str] = set()
     for p in vis_perms:
@@ -1306,11 +3957,6 @@ def compute_canonical_visible_digest(
         (getattr(actor, "user", None) is not None and actor.user.role == "admin")
         or getattr(actor, "space_role", None) in ("owner", "admin")
     )
-    has_blobs_cols = (
-        _known_blobs_schema
-        if _known_blobs_schema is not None
-        else has_job_blobs_schema(db)
-    )
     all_space_jobs_scanned = False
     if is_space_full_reader:
         all_space_jobs_scanned = True
@@ -1332,6 +3978,7 @@ def compute_canonical_visible_digest(
             cand_jobs = job_q.order_by(Job.job_id.asc()).all()
         else:
             cand_jobs = []
+    cand_jobs.sort(key=lambda j: j.job_id)
 
     any_cold_jobs = bool(
         has_blobs_cols and any(int(j.__dict__.get("cold_mask") or 0) != 0 for j in cand_jobs)
@@ -1357,6 +4004,7 @@ def compute_canonical_visible_digest(
             workspace_root=j.workspace_root,
             payload_json=p_txt,
             created_by=j.created_by,
+            cold_mask=0,
         )
         try:
             require_job_access(db, actor, auth_view, _listing=ctx.listing)
@@ -1390,6 +4038,7 @@ def compute_canonical_visible_digest(
             .order_by(NotificationRecord.notification_id.asc())
             .all()
         )
+        notif_candidates.sort(key=lambda n: n.notification_id)
     else:
         notif_candidates = []
 
@@ -1541,8 +4190,9 @@ def resolve_inbox_scope_and_cursor(
         if getattr(actor, "space_membership", None) is not None
         else (actor.space_role or "")
     )
+    user_global_role = actor.user.role if getattr(actor, "user", None) is not None else None
     org_enabled = bool(settings.organization_enabled)
-    prefix7 = (
+    prefix8 = (
         meta.db_incarnation,
         meta.restore_id,
         meta.policy_fp,
@@ -1550,23 +4200,36 @@ def resolve_inbox_scope_and_cursor(
         acl_state.acl_epoch,
         actor.actor_id,
         membership_role,
+        user_global_role,
     )
 
     actor_uid = actor.user.id if getattr(actor, "user", None) is not None else None
     cached_entry: CachedScopeEntry | None = None
     cache_key: tuple[Any, ...] | None = None
+    freshness = _probe_db_freshness_state(db)
+    triggers_ok, cur_schema_token, cur_tx_marker = freshness
+    space_ckey = _space_digest_cache_key(db, meta, space_id)
 
-    if _INTERNAL_SCOPE_CACHE.has_prefix(prefix7):
-        wg_tuple, pg_tuple = _query_actor_grant_tuples_for_cache(
-            db,
-            space_id=space_id,
-            user_id=actor_uid,
-            now_utc=eff_now,
+    if triggers_ok:
+        fast_hit = _INTERNAL_SCOPE_CACHE.get_fast_by_prefix8(
+            prefix8,
+            eff_now=eff_now,
+            schema_token=cur_schema_token,
+            tx_marker=cur_tx_marker,
         )
-        cache_key = (*prefix7, wg_tuple, pg_tuple)
-        cached_entry = _INTERNAL_SCOPE_CACHE.get(cache_key)
+        if fast_hit is not None:
+            cache_key, cached_entry = fast_hit
+        elif _INTERNAL_SCOPE_CACHE.has_prefix(prefix8):
+            wg_tuple, pg_tuple = _query_actor_grant_tuples_for_cache(
+                db,
+                space_id=space_id,
+                user_id=actor_uid,
+                now_utc=eff_now,
+            )
+            cache_key = (*prefix8, wg_tuple, pg_tuple)
+            cached_entry = _INTERNAL_SCOPE_CACHE.get(cache_key)
 
-    if cached_entry is not None:
+    if cached_entry is not None and triggers_ok:
         sorted_ids = list(cached_entry.sorted_authorized_ids)
         all_auth = cached_entry.all_space_authorized
         auth_sha = cached_entry.authorized_ids_sha256
@@ -1582,11 +4245,12 @@ def resolve_inbox_scope_and_cursor(
         )
         cur_org_tag = _query_org_sources_tag(db, space_id, org_enabled)
         if (
-            known_acl_token
-            and cached_entry.scope_set_tag is not None
+            cached_entry.scope_set_tag is not None
             and cached_entry.head_logical_digest is not None
             and cached_entry.cached_head_seq == acl_state.head_seq
             and cached_entry.cached_org_tag == cur_org_tag
+            and cached_entry.cached_schema_token == cur_schema_token
+            and cached_entry.cached_tx_marker == cur_tx_marker
         ):
             s_cursor = pack_stream_cursor(
                 fernet=meta.fernet,
@@ -1601,15 +4265,93 @@ def resolve_inbox_scope_and_cursor(
             )
             return sorted_ids, all_auth, acl_tok, s_cursor, None
 
+        # Fast incremental path when ACL epoch, grants, triggers, and org sources are unchanged!
+        if (
+            cached_entry.scope_set_tag is not None
+            and cached_entry.cached_org_tag == cur_org_tag
+            and cached_entry.cached_schema_token == cur_schema_token
+            and not db.dirty
+            and not db.new
+            and not db.deleted
+        ):
+            cached_snap = _get_or_advance_space_digest_snapshot(
+                db,
+                space_id=space_id,
+                meta=meta,
+                acl_state=acl_state,
+                has_blobs_cols=True,
+                preloaded_sessions=None,
+                freshness=freshness,
+            )
+            if (
+                cached_snap is not None
+                and cache_key is not None
+                and _INTERNAL_SCOPE_CACHE.get(cache_key) is not None
+            ):
+                head_digest = _assemble_digest_fast_cached_scope(
+                    db,
+                    actor,
+                    space_id=space_id,
+                    org_enabled=org_enabled,
+                    eff_now=eff_now,
+                    actor_uid=actor_uid,
+                    scope_cache_key=cache_key,
+                    sc_entry=cached_entry,
+                    snap=cached_snap,
+                    space_digest_ckey=space_ckey,
+                )
+                _INTERNAL_SCOPE_CACHE.put(
+                    cache_key,
+                    CachedScopeEntry(
+                        sorted_authorized_ids=cached_entry.sorted_authorized_ids,
+                        all_space_authorized=all_auth,
+                        authorized_ids_sha256=auth_sha,
+                        scope_set_tag=cached_entry.scope_set_tag,
+                        head_logical_digest=head_digest,
+                        cached_head_seq=acl_state.head_seq,
+                        cached_org_tag=cur_org_tag,
+                        cached_schema_token=cur_schema_token,
+                        cached_tx_marker=cur_tx_marker,
+                        visible_projects_read=cached_entry.visible_projects_read,
+                        visible_objectives=cached_entry.visible_objectives,
+                        visible_responsibilities=cached_entry.visible_responsibilities,
+                        visible_sessions_set=cached_entry.visible_sessions_set,
+                        visible_workers_in_snap=cached_entry.visible_workers_in_snap,
+                        auth_sids_section_bytes=cached_entry.auth_sids_section_bytes,
+                        next_grant_expiry_utc=cached_entry.next_grant_expiry_utc,
+                    ),
+                )
+                s_cursor = pack_stream_cursor(
+                    fernet=meta.fernet,
+                    db_incarnation=meta.db_incarnation,
+                    restore_id=meta.restore_id,
+                    actor_id=actor.actor_id,
+                    space_id=space_id,
+                    scanned_seq=acl_state.head_seq,
+                    has_head_digest=True,
+                    scope_set_tag=cached_entry.scope_set_tag,
+                    head_logical_digest=head_digest,
+                )
+                return sorted_ids, all_auth, acl_tok, s_cursor, None
+
+        space_already_cached = triggers_ok and _SPACE_DIGEST_CACHE.has_space(space_ckey)
         ctx = build_actor_scope_eval_context(
             db,
             actor,
             policy_fp=meta.policy_fp,
             org_enabled=org_enabled,
             now_utc=eff_now,
-            load_full_sessions=preload_full_sessions_on_miss,
+            load_full_sessions=(preload_full_sessions_on_miss and not space_already_cached),
             verified_in_snapshot=True,
         )
+        assert cache_key is not None
+        auth_sids_sec = _section_bytes_d32(
+            "authorized_session_ids",
+            len(ctx.sorted_visible_sessions),
+            (_item_d32(s) for s in ctx.sorted_visible_sessions),
+        )
+        ctx._scope_cache_key = cache_key
+        ctx._auth_sids_section_bytes = auth_sids_sec
         scope_tag = compute_scope_set_tag(
             db,
             actor,
@@ -1626,22 +4368,42 @@ def resolve_inbox_scope_and_cursor(
             now_utc=eff_now,
             _ctx=ctx,
             _known_blobs_schema=True,
+            use_incremental_cache=True,
+            _meta=meta,
+            _acl_state=acl_state,
         )
-        assert cache_key is not None
-        _INTERNAL_SCOPE_CACHE.put(
-            cache_key,
-            CachedScopeEntry(
-                sorted_authorized_ids=tuple(ctx.sorted_visible_sessions),
-                all_space_authorized=ctx.all_space_authorized,
-                authorized_ids_sha256=hashlib.sha256(
-                    canonical_json_bytes(ctx.sorted_visible_sessions)
-                ).hexdigest(),
-                scope_set_tag=scope_tag,
-                head_logical_digest=head_digest,
-                cached_head_seq=acl_state.head_seq,
-                cached_org_tag=ctx.org_sources_tag,
-            ),
-        )
+        if triggers_ok:
+            fut_expiries_r = [
+                _naive_utc(g.expires_at)
+                for _w, g in ctx.snap._workers.values()
+                if g.expires_at is not None and _naive_utc(g.expires_at) > eff_now
+            ]
+            next_exp_r = min(fut_expiries_r) if fut_expiries_r else None
+            _INTERNAL_SCOPE_CACHE.put(
+                cache_key,
+                CachedScopeEntry(
+                    sorted_authorized_ids=tuple(ctx.sorted_visible_sessions),
+                    all_space_authorized=ctx.all_space_authorized,
+                    authorized_ids_sha256=hashlib.sha256(
+                        canonical_json_bytes(ctx.sorted_visible_sessions)
+                    ).hexdigest(),
+                    scope_set_tag=scope_tag,
+                    head_logical_digest=head_digest,
+                    cached_head_seq=acl_state.head_seq,
+                    cached_org_tag=ctx.org_sources_tag,
+                    cached_schema_token=cur_schema_token,
+                    cached_tx_marker=cur_tx_marker,
+                    visible_projects_read=tuple(sorted(ctx.visible_projects_read)),
+                    visible_objectives=tuple(ctx.visible_objectives),
+                    visible_responsibilities=tuple(ctx.visible_responsibilities),
+                    visible_sessions_set=frozenset(ctx.visible_sessions),
+                    visible_workers_in_snap=tuple(
+                        wid for wid in sorted(ctx.visible_workers_read) if wid in ctx.snap._workers
+                    ),
+                    auth_sids_section_bytes=auth_sids_sec,
+                    next_grant_expiry_utc=next_exp_r,
+                ),
+            )
         s_cursor = pack_stream_cursor(
             fernet=meta.fernet,
             db_incarnation=meta.db_incarnation,
@@ -1662,44 +4424,16 @@ def resolve_inbox_scope_and_cursor(
         )
 
     # Full miss: build context + scope_set_tag + head_logical_digest in 1 unified pass
+    space_already_cached = triggers_ok and _SPACE_DIGEST_CACHE.has_space(space_ckey)
     ctx = build_actor_scope_eval_context(
         db,
         actor,
         policy_fp=meta.policy_fp,
         org_enabled=org_enabled,
         now_utc=eff_now,
-        load_full_sessions=preload_full_sessions_on_miss,
+        load_full_sessions=(preload_full_sessions_on_miss and not space_already_cached),
         verified_in_snapshot=True,
     )
-    scope_tag = compute_scope_set_tag(
-        db,
-        actor,
-        policy_fp=meta.policy_fp,
-        org_enabled=org_enabled,
-        now_utc=eff_now,
-        _ctx=ctx,
-    )
-    head_digest = compute_canonical_visible_digest(
-        db,
-        actor,
-        policy_fp=meta.policy_fp,
-        org_enabled=org_enabled,
-        now_utc=eff_now,
-        _ctx=ctx,
-        _known_blobs_schema=True,
-    )
-    auth_sha = hashlib.sha256(canonical_json_bytes(ctx.sorted_visible_sessions)).hexdigest()
-    acl_tok = compute_acl_token(
-        primary_signing_key=meta.primary_signing_key,
-        db_incarnation=meta.db_incarnation,
-        restore_id=meta.restore_id,
-        policy_fp=meta.policy_fp,
-        space_id=space_id,
-        actor_id=actor.actor_id,
-        membership_role=membership_role,
-        authorized_ids_sha256=auth_sha,
-    )
-
     snap = ctx.snap
     snap._ensure_projects_loaded()
     wg_rows = sorted(
@@ -1726,19 +4460,77 @@ def resolve_inbox_scope_and_cursor(
         )
         for pid in sorted(snap._project_scalars.keys())
     )
-    full_key = (*prefix7, wg_tuple, pg_tuple)
-    _INTERNAL_SCOPE_CACHE.put(
-        full_key,
-        CachedScopeEntry(
-            sorted_authorized_ids=tuple(ctx.sorted_visible_sessions),
-            all_space_authorized=ctx.all_space_authorized,
-            authorized_ids_sha256=auth_sha,
-            scope_set_tag=scope_tag,
-            head_logical_digest=head_digest,
-            cached_head_seq=acl_state.head_seq,
-            cached_org_tag=ctx.org_sources_tag,
-        ),
+    full_key = (*prefix8, wg_tuple, pg_tuple)
+    auth_sids_sec = _section_bytes_d32(
+        "authorized_session_ids",
+        len(ctx.sorted_visible_sessions),
+        (_item_d32(s) for s in ctx.sorted_visible_sessions),
     )
+    if triggers_ok:
+        ctx._scope_cache_key = full_key
+        ctx._auth_sids_section_bytes = auth_sids_sec
+
+    scope_tag = compute_scope_set_tag(
+        db,
+        actor,
+        policy_fp=meta.policy_fp,
+        org_enabled=org_enabled,
+        now_utc=eff_now,
+        _ctx=ctx,
+    )
+    head_digest = compute_canonical_visible_digest(
+        db,
+        actor,
+        policy_fp=meta.policy_fp,
+        org_enabled=org_enabled,
+        now_utc=eff_now,
+        _ctx=ctx,
+        _known_blobs_schema=True,
+        use_incremental_cache=True,
+        _meta=meta,
+        _acl_state=acl_state,
+    )
+    auth_sha = hashlib.sha256(canonical_json_bytes(ctx.sorted_visible_sessions)).hexdigest()
+    acl_tok = compute_acl_token(
+        primary_signing_key=meta.primary_signing_key,
+        db_incarnation=meta.db_incarnation,
+        restore_id=meta.restore_id,
+        policy_fp=meta.policy_fp,
+        space_id=space_id,
+        actor_id=actor.actor_id,
+        membership_role=membership_role,
+        authorized_ids_sha256=auth_sha,
+    )
+    if triggers_ok:
+        fut_expiries_f = [
+            _naive_utc(wg.expires_at)
+            for wg in wg_rows
+            if wg.expires_at is not None and _naive_utc(wg.expires_at) > eff_now
+        ]
+        next_exp_f = min(fut_expiries_f) if fut_expiries_f else None
+        _INTERNAL_SCOPE_CACHE.put(
+            full_key,
+            CachedScopeEntry(
+                sorted_authorized_ids=tuple(ctx.sorted_visible_sessions),
+                all_space_authorized=ctx.all_space_authorized,
+                authorized_ids_sha256=auth_sha,
+                scope_set_tag=scope_tag,
+                head_logical_digest=head_digest,
+                cached_head_seq=acl_state.head_seq,
+                cached_org_tag=ctx.org_sources_tag,
+                cached_schema_token=cur_schema_token,
+                cached_tx_marker=cur_tx_marker,
+                visible_projects_read=tuple(sorted(ctx.visible_projects_read)),
+                visible_objectives=tuple(ctx.visible_objectives),
+                visible_responsibilities=tuple(ctx.visible_responsibilities),
+                visible_sessions_set=frozenset(ctx.visible_sessions),
+                visible_workers_in_snap=tuple(
+                    wid for wid in sorted(ctx.visible_workers_read) if wid in snap._workers
+                ),
+                auth_sids_section_bytes=auth_sids_sec,
+                next_grant_expiry_utc=next_exp_f,
+            ),
+        )
     s_cursor = pack_stream_cursor(
         fernet=meta.fernet,
         db_incarnation=meta.db_incarnation,
@@ -2954,24 +5746,161 @@ def evaluate_stream_cursor_step(
     """Execute the 4-Step cursor verification and replay algorithm inside a single read-only snapshot."""
     assert meta.fernet is not None
     space_id = str(actor.space_id)
+    eff_now = _naive_utc(now_utc) or datetime.utcnow()
     acl_state = load_space_acl_state(db, space_id)
-    ctx = build_actor_scope_eval_context(
-        db,
-        actor,
-        policy_fp=meta.policy_fp,
-        org_enabled=org_enabled,
-        now_utc=now_utc,
-    )
-    current_scope_tag = compute_scope_set_tag(
-        db,
-        actor,
-        policy_fp=meta.policy_fp,
-        org_enabled=org_enabled,
-        now_utc=now_utc,
-        _ctx=ctx,
-    )
 
-    # ---- Step 1: Envelope, TTL, identity tags, restore fence, future watermark & 8d GC floor ----
+    unpacked: UnpackedStreamCursor | None = None
+    if cursor_token:
+        unpacked = unpack_stream_cursor(cursor_token, fernet=meta.fernet, ttl_seconds=CURSOR_TTL_SECONDS)
+        if unpacked is None:
+            return StreamStepEvaluation(kind="resync_required", reason="cursor_invalid_or_expired")
+        if unpacked.version != CURSOR_VERSION:
+            return StreamStepEvaluation(kind="resync_required", reason="cursor_version_mismatch")
+        if not hmac.compare_digest(unpacked.incarnation_bytes, UUID(hex=meta.db_incarnation).bytes):
+            return StreamStepEvaluation(kind="resync_required", reason="db_incarnation_mismatch")
+        if not hmac.compare_digest(unpacked.restore_id_bytes, UUID(hex=meta.restore_id).bytes):
+            return StreamStepEvaluation(kind="resync_required", reason="restore_id_mismatch")
+        if not hmac.compare_digest(unpacked.actor_id_tag, sha256_utf8_bytes(actor.actor_id)[:16]):
+            return StreamStepEvaluation(kind="resync_required", reason="actor_mismatch")
+        if not hmac.compare_digest(unpacked.space_id_tag, sha256_utf8_bytes(space_id)[:16]):
+            return StreamStepEvaluation(kind="resync_required", reason="space_mismatch")
+        if unpacked.seq < 0 or unpacked.seq > acl_state.head_seq:
+            return StreamStepEvaluation(kind="resync_required", reason="future_cursor")
+        if unpacked.seq < acl_state.watermark_gc_floor_seq:
+            return StreamStepEvaluation(kind="resync_required", reason="below_watermark_gc_floor")
+
+    ctx: ActorScopeEvalContext | None = None
+    current_scope_tag: bytes | None = None
+
+    if (
+        meta.has_phase2_schema
+        and meta.db_incarnation
+        and meta.restore_id
+        and (unpacked is None or unpacked.seq >= acl_state.pruned_through_seq)
+        and not db.dirty
+        and not db.new
+        and not db.deleted
+        and _SPACE_DIGEST_CACHE.has_space(_space_digest_cache_key(db, meta, space_id))
+    ):
+        triggers_ok, cur_schema_tok, _cur_tx_mk = _probe_db_freshness_state(db)
+        membership_role = (
+            actor.space_membership.role
+            if getattr(actor, "space_membership", None) is not None
+            else (actor.space_role or "")
+        )
+        user_global_role = actor.user.role if getattr(actor, "user", None) is not None else None
+        prefix8 = (
+            meta.db_incarnation,
+            meta.restore_id,
+            meta.policy_fp,
+            space_id,
+            acl_state.acl_epoch,
+            actor.actor_id,
+            membership_role,
+            user_global_role,
+        )
+        actor_uid = actor.user.id if getattr(actor, "user", None) is not None else None
+        if triggers_ok:
+            sc_key: tuple[Any, ...] | None = None
+            sc_entry: CachedScopeEntry | None = None
+            fast_hit_s = _INTERNAL_SCOPE_CACHE.get_fast_by_prefix8(
+                prefix8,
+                eff_now=eff_now,
+                schema_token=cur_schema_tok,
+                tx_marker=_cur_tx_mk,
+            )
+            if fast_hit_s is not None:
+                sc_key, sc_entry = fast_hit_s
+            elif _INTERNAL_SCOPE_CACHE.has_prefix(prefix8):
+                wg_tuple, pg_tuple = _query_actor_grant_tuples_for_cache(
+                    db,
+                    space_id=space_id,
+                    user_id=actor_uid,
+                    now_utc=eff_now,
+                )
+                sc_key = (*prefix8, wg_tuple, pg_tuple)
+                sc_entry = _INTERNAL_SCOPE_CACHE.get(sc_key)
+            if (
+                sc_key is not None
+                and sc_entry is not None
+                and sc_entry.scope_set_tag is not None
+                and sc_entry.cached_schema_token == cur_schema_tok
+                and sc_entry.cached_tx_marker == _cur_tx_mk
+            ):
+                cur_org_tag = _query_org_sources_tag(db, space_id, org_enabled)
+                if sc_entry.cached_org_tag == cur_org_tag:
+                    fast_snap = _ListingAccessSnapshot(
+                        db,
+                        actor,
+                        "worker.read",
+                        now=eff_now,
+                        _verified_in_snapshot=False,
+                    )
+                    sorted_ids = list(sc_entry.sorted_authorized_ids)
+                    vis_set = (
+                        set(sc_entry.visible_sessions_set)
+                        if sc_entry.visible_sessions_set
+                        else set(sorted_ids)
+                    )
+                    vis_workers_read = set(fast_snap.visible_worker_ids("worker.read"))
+                    workers_by_sha: dict[str, list[str]] = {}
+                    snap_worker_shas: set[str] = set()
+                    inf_worker_shas: set[str] = set()
+                    for wid in fast_snap._workers.keys():
+                        w_sha = sha256_utf8_hex(wid)
+                        snap_worker_shas.add(w_sha)
+                        workers_by_sha.setdefault(w_sha, []).append(wid)
+                        if fast_snap.worker_inference_allowed(wid):
+                            inf_worker_shas.add(w_sha)
+                    ctx = ActorScopeEvalContext(
+                        actor=actor,
+                        space_id=space_id,
+                        policy_fp=meta.policy_fp,
+                        org_enabled=bool(org_enabled),
+                        now_utc=eff_now,
+                        snap=fast_snap,
+                        listing=_JobListingAccess(db, actor, vis_set, snapshot=fast_snap),
+                        sorted_visible_sessions=sorted_ids,
+                        all_space_authorized=sc_entry.all_space_authorized,
+                        visible_sessions=vis_set,
+                        visible_workers_read=vis_workers_read,
+                        visible_projects_read=set(sc_entry.visible_projects_read),
+                        visible_objectives=list(sc_entry.visible_objectives),
+                        visible_responsibilities=list(sc_entry.visible_responsibilities),
+                        actor_id_sha=sha256_utf8_hex(actor.actor_id),
+                        actor_uid=actor_uid,
+                        actor_uid_sha=sha256_utf8_hex(actor_uid) if actor_uid is not None else None,
+                        visible_worker_sha256s={sha256_utf8_hex(w) for w in vis_workers_read},
+                        visible_project_sha256s={sha256_utf8_hex(p) for p in sc_entry.visible_projects_read},
+                        snap_worker_sha256s=snap_worker_shas,
+                        inference_worker_sha256s=inf_worker_shas,
+                        workers_by_sha256=workers_by_sha,
+                        all_nontombstoned_roots_by_worker={},
+                        preloaded_space_sessions=None,
+                        org_sources_tag=cur_org_tag,
+                        _scope_cache_key=sc_key,
+                        _auth_sids_section_bytes=sc_entry.auth_sids_section_bytes,
+                    )
+                    current_scope_tag = sc_entry.scope_set_tag
+
+    if ctx is None or current_scope_tag is None:
+        ctx = build_actor_scope_eval_context(
+            db,
+            actor,
+            policy_fp=meta.policy_fp,
+            org_enabled=org_enabled,
+            now_utc=now_utc,
+        )
+        current_scope_tag = compute_scope_set_tag(
+            db,
+            actor,
+            policy_fp=meta.policy_fp,
+            org_enabled=org_enabled,
+            now_utc=now_utc,
+            _ctx=ctx,
+        )
+
+    # ---- Step 1: Fresh handshake cursor emission ----
     if not cursor_token:
         head_digest = compute_canonical_visible_digest(
             db,
@@ -2980,6 +5909,9 @@ def evaluate_stream_cursor_step(
             org_enabled=org_enabled,
             now_utc=now_utc,
             _ctx=ctx,
+            use_incremental_cache=True,
+            _meta=meta,
+            _acl_state=acl_state,
         )
         fresh = pack_stream_cursor(
             fernet=meta.fernet,
@@ -2998,23 +5930,7 @@ def evaluate_stream_cursor_step(
             internal_cursor=fresh,
         )
 
-    unpacked = unpack_stream_cursor(cursor_token, fernet=meta.fernet, ttl_seconds=CURSOR_TTL_SECONDS)
-    if unpacked is None:
-        return StreamStepEvaluation(kind="resync_required", reason="cursor_invalid_or_expired")
-    if unpacked.version != CURSOR_VERSION:
-        return StreamStepEvaluation(kind="resync_required", reason="cursor_version_mismatch")
-    if not hmac.compare_digest(unpacked.incarnation_bytes, UUID(hex=meta.db_incarnation).bytes):
-        return StreamStepEvaluation(kind="resync_required", reason="db_incarnation_mismatch")
-    if not hmac.compare_digest(unpacked.restore_id_bytes, UUID(hex=meta.restore_id).bytes):
-        return StreamStepEvaluation(kind="resync_required", reason="restore_id_mismatch")
-    if not hmac.compare_digest(unpacked.actor_id_tag, sha256_utf8_bytes(actor.actor_id)[:16]):
-        return StreamStepEvaluation(kind="resync_required", reason="actor_mismatch")
-    if not hmac.compare_digest(unpacked.space_id_tag, sha256_utf8_bytes(space_id)[:16]):
-        return StreamStepEvaluation(kind="resync_required", reason="space_mismatch")
-    if unpacked.seq < 0 or unpacked.seq > acl_state.head_seq:
-        return StreamStepEvaluation(kind="resync_required", reason="future_cursor")
-    if unpacked.seq < acl_state.watermark_gc_floor_seq:
-        return StreamStepEvaluation(kind="resync_required", reason="below_watermark_gc_floor")
+    assert unpacked is not None
 
     # ---- Step 2: Scope set tag & equal-head logical digest verification ----
     if not hmac.compare_digest(current_scope_tag, unpacked.scope_set_tag):
@@ -3029,6 +5945,9 @@ def evaluate_stream_cursor_step(
                 org_enabled=org_enabled,
                 now_utc=now_utc,
                 _ctx=ctx,
+                use_incremental_cache=True,
+                _meta=meta,
+                _acl_state=acl_state,
             )
             if not hmac.compare_digest(live_digest, unpacked.head_logical_digest):
                 return StreamStepEvaluation(kind="resync_required", reason="head_digest_mismatch")
@@ -3224,6 +6143,9 @@ def evaluate_stream_cursor_step(
                 org_enabled=org_enabled,
                 now_utc=now_utc,
                 _ctx=ctx,
+                use_incremental_cache=True,
+                _meta=meta,
+                _acl_state=acl_state,
             )
             emitted = pack_stream_cursor(
                 fernet=meta.fernet,
@@ -3265,7 +6187,14 @@ def evaluate_stream_cursor_step(
                 org_enabled=org_enabled,
                 now_utc=now_utc,
                 _ctx=ctx,
+                use_incremental_cache=True,
+                _meta=meta,
+                _acl_state=acl_state,
             )
+            if unpacked.has_head_logical_digest and not hmac.compare_digest(
+                head_digest, unpacked.head_logical_digest
+            ):
+                return StreamStepEvaluation(kind="resync_required", reason="head_digest_mismatch")
             next_internal = pack_stream_cursor(
                 fernet=meta.fernet,
                 db_incarnation=meta.db_incarnation,

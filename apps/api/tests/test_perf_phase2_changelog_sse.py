@@ -100,10 +100,12 @@ from app.core.space_changelog import (
     CURSOR_VERSION,
     compute_canonical_visible_digest,
     compute_scope_set_tag,
+    clear_phase2_sync_caches,
     decode_db_text,
     evaluate_stream_cursor_step,
     get_internal_authorized_scope_cache,
     get_space_changelog_hub,
+    get_space_digest_cache,
     load_space_acl_state,
     load_sync_snapshot_meta,
     pack_stream_cursor,
@@ -5022,4 +5024,2276 @@ def test_row2_cancel_during_blocked_send_and_anext_joins_all_child_tasks(
         app.state.db_engine.dispose()
 
 
+def test_p21_incremental_space_digest_cache_zero_cold_blob_queries_and_exact_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_INTERNAL_SCOPE_CACHE` equal-head reuse for `known_acl_token=""` AND `_SPACE_DIGEST_CACHE` `< 25ms` incremental advance with `0` `job_blobs` SQL queries across 3,000 timeline rows + cold `job_blobs`."""
+    monkeypatch.setenv("AGENTHUB_JOB_BLOBS_SPLIT_ENABLED", "1")
+    get_settings.cache_clear()
+    db_file = tmp_path / "p21_inc_digest.sqlite3"
+    app = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_file.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "p21-owner@example.com")
+            own_hdrs = auth_headers(owner)
+            space_id = owner["space"]["space_id"]
+            own_uid = owner["user"]["id"]
+
+            now = datetime(2026, 1, 1, 12, 0, 0)
+            engine: Engine = app.state.db_engine
+
+            # Seed second admin user (non-creator of file_read job -> exercises d32_creator vs d32_other!)
+            raw_adm_pat = "ahp_p21_second_admin_token"
+            with app.state.SessionLocal() as db:
+                u2 = User(
+                    id="u_p21_adm2",
+                    email="adm2@example.com",
+                    password_hash="h",
+                    role="operator",
+                    is_active=True,
+                    created_at=now,
+                )
+                db.add(u2)
+                db.flush()
+                db.add(
+                    SpaceMembership(
+                        id="sm_p21_adm2",
+                        space_id=space_id,
+                        user_id=u2.id,
+                        role="admin",
+                        created_at=now,
+                    )
+                )
+                db.add(
+                    AccessToken(
+                        id="at_p21_adm2",
+                        user_id=u2.id,
+                        space_id=space_id,
+                        name="adm2",
+                        token_hash=hash_token(raw_adm_pat),
+                        scopes_json='["*"]',
+                        created_at=now,
+                    )
+                )
+                w = Worker(
+                    id="w_p21_1",
+                    space_id=space_id,
+                    worker_id="wid_p21_1",
+                    machine_name="M-P21",
+                    os="linux",
+                    token_hash="h",
+                    worker_version="1.0.0",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, own_uid)
+
+                # Seed 30 sessions x 100 timeline rows = 3,000 timeline rows (> _INCREMENTAL_DIGEST_MIN_ROWS=2000)
+                sessions_batch = []
+                tl_batch = []
+                for s_idx in range(30):
+                    sid = f"sid_p21_{s_idx:04d}"
+                    ts_s = now + timedelta(milliseconds=s_idx)
+                    sessions_batch.append(
+                        AgentSession(
+                            id=f"s_p21_{s_idx:04d}",
+                            space_id=space_id,
+                            session_id=sid,
+                            worker_id="wid_p21_1",
+                            backend="codex",
+                            workspace_root="/repo",
+                            project_name="repo",
+                            runtime_session_ref=f"ref_{s_idx}",
+                            created_at=ts_s,
+                            updated_at=ts_s,
+                        )
+                    )
+                    for seq_i in range(1, 101):
+                        tl_batch.append(
+                            AgentTimeline(
+                                id=f"tl_p21_{s_idx:04d}_{seq_i:04d}",
+                                space_id=space_id,
+                                session_id=sid,
+                                seq=seq_i,
+                                item_type="assistant_message",
+                                role="assistant",
+                                text=f"msg {s_idx}:{seq_i} [link](url) items[0]",
+                                payload_json='{"source":"codex_app_server"}',
+                                created_at=ts_s,
+                                updated_at=ts_s,
+                            )
+                        )
+                db.add_all(sessions_batch)
+                db.add_all(tl_batch)
+                db.flush()
+
+                # Seed 10 large jobs (including file_read created by owner) and split them to cold job_blobs!
+                big_chunk = "X" * (128 * 1024)
+                for j_idx in range(10):
+                    j_kind = "file_read" if j_idx == 0 else "session_input"
+                    j_obj = Job(
+                        id=f"jr_p21_{j_idx:03d}",
+                        space_id=space_id,
+                        job_id=f"jid_p21_{j_idx:03d}",
+                        kind=j_kind,
+                        target_session_id="sid_p21_0000",
+                        worker_id="wid_p21_1",
+                        backend="codex",
+                        workspace_root="/repo",
+                        status="succeeded",
+                        created_by=own_uid,
+                        payload_json=dumps_json(
+                            {
+                                "target_session_id": "sid_p21_0000",
+                                "workspace_root": "/repo",
+                                "path": "/repo/secret.txt",
+                                "blob": big_chunk,
+                            }
+                        ),
+                        result_text=f"res-{j_idx}-" + big_chunk,
+                        error_text=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(j_obj)
+                db.commit()
+
+            set_cold_job_split_mode(engine, "enabled")
+            with app.state.SessionLocal() as db:
+                moved = backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0)
+                assert moved == 10
+
+            adm2_hdrs = {"Authorization": f"Bearer {raw_adm_pat}", "X-AgentHub-Space": space_id}
+
+            # Cold warm-up populates _SPACE_DIGEST_CACHE & _INTERNAL_SCOPE_CACHE
+            r_init = tc.get("/api/sync/inbox?limit=100", headers=own_hdrs)
+            assert r_init.status_code == 200
+            init_json = r_init.json()
+            own_acl_tok = init_json["acl_token"]
+            tail_cur = init_json["cursor"]
+            stream_cur = init_json["stream_cursor"]
+            assert len(get_space_digest_cache()._entries) == 1
+
+            @contextmanager
+            def _capture_sql():
+                statements: list[str] = []
+
+                def _on_before(_conn, _cur, stmt, _params, _ctx, _many):
+                    statements.append(stmt)
+
+                event.listen(engine, "before_cursor_execute", _on_before)
+                try:
+                    yield statements
+                finally:
+                    event.remove(engine, "before_cursor_execute", _on_before)
+
+            # Warm SQLAlchemy's one-time _session_delta_query(cursor=...) statement compiler cache
+            r_cur_warm = tc.get("/api/sync/inbox", params={"cursor": tail_cur}, headers=own_hdrs)
+            assert r_cur_warm.status_code == 200
+
+            # 1) Equal-head_seq reuse works for BOTH known_acl_token="" AND known_acl_token="at2_..."!
+            with _capture_sql() as sql_no_tok:
+                t0 = time.perf_counter()
+                r_eq_notok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur},
+                    headers=own_hdrs,
+                )
+                dt_eq_notok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_eq_notok.status_code == 200
+            assert r_eq_notok.json()["authorized_session_ids_omitted"] is False
+            assert not any("job_blobs" in s for s in sql_no_tok)
+            assert not any("agent_timeline" in s for s in sql_no_tok)
+            assert dt_eq_notok_ms < 25.0
+
+            with _capture_sql() as sql_with_tok:
+                t0 = time.perf_counter()
+                r_eq_tok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur, "known_acl_token": own_acl_tok},
+                    headers=own_hdrs,
+                )
+                dt_eq_tok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_eq_tok.status_code == 200
+            assert r_eq_tok.json()["authorized_session_ids_omitted"] is True
+            assert not any("job_blobs" in s for s in sql_with_tok)
+            assert not any("agent_timeline" in s for s in sql_with_tok)
+            assert dt_eq_tok_ms < 25.0
+
+            # 2) Insert 1 timeline row -> warm SQLAlchemy's one-time expanding IN() statement compilation cache,
+            #    then verify 1-row timeline advances execute 0 job_blobs queries in < 25 ms!
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_warmup",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=101,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="incremental warmup",
+                        created_at=now + timedelta(milliseconds=500),
+                        updated_at=now + timedelta(milliseconds=500),
+                    )
+                )
+                db.commit()
+            with _capture_sql() as sql_warmup:
+                r_w = tc.get("/api/sync/inbox", params={"cursor": tail_cur}, headers=own_hdrs)
+            assert r_w.status_code == 200
+            assert not any("job_blobs" in s for s in sql_warmup)
+
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_1",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=102,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="incremental msg 1",
+                        created_at=now + timedelta(seconds=1),
+                        updated_at=now + timedelta(seconds=1),
+                    )
+                )
+                db.commit()
+
+            with _capture_sql() as sql_inc_notok:
+                t0 = time.perf_counter()
+                r_inc_notok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur},
+                    headers=own_hdrs,
+                )
+                dt_inc_notok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_inc_notok.status_code == 200
+            assert not any("job_blobs" in s for s in sql_inc_notok)
+            assert dt_inc_notok_ms < 25.0, f"Incremental inbox (no token) took {dt_inc_notok_ms:.2f}ms"
+
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_2",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=103,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="incremental msg 2",
+                        created_at=now + timedelta(seconds=2),
+                        updated_at=now + timedelta(seconds=2),
+                    )
+                )
+                db.commit()
+
+            with _capture_sql() as sql_inc_tok:
+                t0 = time.perf_counter()
+                r_inc_tok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur, "known_acl_token": own_acl_tok},
+                    headers=own_hdrs,
+                )
+                dt_inc_tok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_inc_tok.status_code == 200
+            assert not any("job_blobs" in s for s in sql_inc_tok)
+            assert dt_inc_tok_ms < 25.0, f"Incremental inbox (with token) took {dt_inc_tok_ms:.2f}ms"
+
+            # 3) evaluate_stream_cursor_step incremental advance: 0 job_blobs queries, < 25 ms, and exact byte parity with cold direct digest!
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_3",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=104,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="<proposed_plan>Step A</proposed_plan>",
+                        payload_json='{"source":"codex_app_server","reply_mode":"plan"}',
+                        created_at=now + timedelta(seconds=3),
+                        updated_at=now + timedelta(seconds=3),
+                    )
+                )
+                db.commit()
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                act_own = _make_actor(db, space_id, own_uid)
+                act_adm2 = _make_actor(db, space_id, "u_p21_adm2")
+                # Warm one-time SQLAlchemy _member() query compilation before timing steady-state step
+                _ = evaluate_stream_cursor_step(
+                    db, act_own, cursor_token="", meta=meta, now_utc=now + timedelta(seconds=3), org_enabled=False
+                )
+                with _capture_sql() as sql_step:
+                    t0 = time.perf_counter()
+                    step = evaluate_stream_cursor_step(
+                        db,
+                        act_own,
+                        cursor_token=stream_cur,
+                        meta=meta,
+                        now_utc=now + timedelta(seconds=3),
+                        org_enabled=False,
+                    )
+                    dt_step_ms = (time.perf_counter() - t0) * 1000.0
+                assert step.kind == "changes"
+                assert not any("job_blobs" in s for s in sql_step)
+                assert dt_step_ms < 25.0, f"evaluate_stream_cursor_step took {dt_step_ms:.2f}ms"
+
+                assert meta.fernet is not None
+                unpacked_own = unpack_stream_cursor(step.cursor_to_emit, fernet=meta.fernet)
+                assert unpacked_own is not None and unpacked_own.has_head_logical_digest
+                direct_own = compute_canonical_visible_digest(
+                    db, act_own, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=3)
+                )
+                assert unpacked_own.head_logical_digest == direct_own
+
+                # Verify non-creator admin actor gets different file_read digest from owner, yet 100% matches its own direct digest!
+                step_adm2 = evaluate_stream_cursor_step(
+                    db,
+                    act_adm2,
+                    cursor_token="",
+                    meta=meta,
+                    now_utc=now + timedelta(seconds=3),
+                    org_enabled=False,
+                )
+                unpacked_adm2 = unpack_stream_cursor(step_adm2.cursor_to_emit, fernet=meta.fernet)
+                assert unpacked_adm2 is not None
+                direct_adm2 = compute_canonical_visible_digest(
+                    db, act_adm2, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=3)
+                )
+                assert unpacked_adm2.head_logical_digest == direct_adm2
+                assert direct_adm2 != direct_own
+
+            # 4) Verify exact parity across permission plan_exit superseding, worker, job, and notification mutations!
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentPermission(
+                        id="prm_p21_plan",
+                        space_id=space_id,
+                        permission_id="perm_p21_plan",
+                        session_id="sid_p21_0005",
+                        worker_id="wid_p21_1",
+                        backend="codex",
+                        kind="plan_exit",
+                        title="Plan",
+                        description="Approve",
+                        detail_json=dumps_json(
+                            {
+                                "source": "codex_plan_exit",
+                                "timeline_seq": 104,
+                                "plan_text": "<proposed_plan>Step A</proposed_plan>",
+                            }
+                        ),
+                        status="pending",
+                        created_at=now + timedelta(seconds=4),
+                    )
+                )
+                db.add(
+                    NotificationRecord(
+                        id="nr_p21_1",
+                        notification_id="ntf_p21_1",
+                        space_id=space_id,
+                        recipient_user_id=own_uid,
+                        transition_key="tk_p21_1",
+                        notification_type="approval",
+                        source_type="permission",
+                        source_id="perm_p21_plan",
+                        session_id="sid_p21_0005",
+                        title="Approve",
+                        body="Body",
+                        created_at=now + timedelta(seconds=4),
+                        updated_at=now + timedelta(seconds=4),
+                    )
+                )
+                db.commit()
+
+            # Supersede pending plan_exit via user_message timeline item + update worker + reassign notification
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_4",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=105,
+                        item_type="user_message",
+                        role="user",
+                        text="Proceed now",
+                        created_at=now + timedelta(seconds=5),
+                        updated_at=now + timedelta(seconds=5),
+                    )
+                )
+                w_live = db.get(Worker, "w_p21_1")
+                assert w_live is not None
+                w_live.worker_version = "2.1.0"
+                n_live = db.get(NotificationRecord, "nr_p21_1")
+                assert n_live is not None
+                n_live.recipient_user_id = "u_p21_adm2"
+                db.commit()
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                assert meta.fernet is not None
+                for uid_chk in (own_uid, "u_p21_adm2"):
+                    act_chk = _make_actor(db, space_id, uid_chk)
+                    st_chk = evaluate_stream_cursor_step(
+                        db,
+                        act_chk,
+                        cursor_token="",
+                        meta=meta,
+                        now_utc=now + timedelta(seconds=5),
+                        org_enabled=False,
+                    )
+                    unp_chk = unpack_stream_cursor(st_chk.cursor_to_emit, fernet=meta.fernet)
+                    assert unp_chk is not None
+                    dir_chk = compute_canonical_visible_digest(
+                        db, act_chk, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=5)
+                    )
+                    assert unp_chk.head_logical_digest == dir_chk
+
+            # 5) Verify clear_phase2_sync_caches() & rotate_sync_restore_generation() clear _SPACE_DIGEST_CACHE
+            assert len(get_space_digest_cache()._entries) == 1
+            clear_phase2_sync_caches()
+            assert len(get_space_digest_cache()._entries) == 0
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_g21_r2_f1_over_5000_rows_triggerless_and_timestamp_only_edits(
+    dual_db,
+) -> None:
+    """Gate G2.1 Finding 1 (SQLite + PostgreSQL 15):
+    - 1A: Persisted timestamp-only edits (`agent_sessions.updated_at`, `agent_timeline.created_at/updated_at`,
+          `agent_permissions.created_at`, `jobs.created_at/updated_at`, `notification_records.created_at/updated_at`)
+          with v221 triggers installed emit changelog rows, advance `head_seq`, wake SSE, and keep `cached == direct`!
+          Meanwhile `SET updated_at = updated_at` lock touches & worker heartbeats still emit 0 rows.
+    - 1B: At `> 5,000` rows (where `_SPACE_DIGEST_CACHE` is active), out-of-band / triggerless mutations
+          (`uninstall_phase2_triggers` AND cross-connection raw SQLite `DROP TRIGGER` without Python cache callback,
+          plus PostgreSQL `SET LOCAL session_replication_role = 'replica'`) NEVER return `silent` — they return
+          `resync_required` with `reason == "head_digest_mismatch"`!
+    """
+    from app.core.phase2_ddl import _build_sqlite_triggers
+
+    dialect, _url, engine, SessionLocal = dual_db
+    clear_phase2_sync_caches()
+    now = datetime(2026, 2, 1, 10, 0, 0)
+    settings = Settings(organization_enabled=False)
+
+    with SessionLocal() as db:
+        sp = Space(space_id="spc_g21_f1", name="G21F1", slug="g21-f1", created_at=now)
+        u = User(
+            id="u_g21_f1",
+            email="g21f1@example.com",
+            password_hash="h",
+            role="operator",
+            is_active=True,
+            created_at=now,
+        )
+        db.add_all([sp, u])
+        db.flush()
+        db.add(SpaceMembership(space_id="spc_g21_f1", user_id="u_g21_f1", role="owner", created_at=now))
+        w = Worker(
+            id="w_g21_f1",
+            space_id="spc_g21_f1",
+            worker_id="wid_g21_f1",
+            machine_name="M-F1",
+            os="linux",
+            token_hash="h",
+            worker_version="1.0.0",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(w)
+        db.flush()
+        grant_worker_creator(db, w, "u_g21_f1")
+        db.add(
+            AgentSession(
+                id="s_g21_f1",
+                space_id="spc_g21_f1",
+                session_id="sid_g21_f1",
+                worker_id="wid_g21_f1",
+                backend="codex",
+                workspace_root="/repo",
+                project_name="repo",
+                runtime_session_ref="ref",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            AgentPermission(
+                id="prm_g21_f1",
+                permission_id="perm_g21_f1",
+                space_id="spc_g21_f1",
+                session_id="sid_g21_f1",
+                worker_id="wid_g21_f1",
+                backend="codex",
+                kind="question",
+                title="Q",
+                status="pending",
+                created_at=now,
+            )
+        )
+        db.add(
+            Job(
+                id="jr_g21_f1",
+                space_id="spc_g21_f1",
+                job_id="jid_g21_f1",
+                kind="session_input",
+                target_session_id="sid_g21_f1",
+                worker_id="wid_g21_f1",
+                backend="codex",
+                workspace_root="/repo",
+                status="succeeded",
+                created_by="u_g21_f1",
+                payload_json='{"prompt":"hi"}',
+                result_text="ok",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            NotificationRecord(
+                id="nr_g21_f1",
+                notification_id="ntf_g21_f1",
+                space_id="spc_g21_f1",
+                recipient_user_id="u_g21_f1",
+                transition_key="tk_g21_f1",
+                notification_type="completion",
+                source_type="session",
+                source_id="sid_g21_f1",
+                session_id="sid_g21_f1",
+                title="Done",
+                body="Body",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.flush()
+
+        # Bulk-insert 5,050 timeline rows so total_entities > 5,000 and _SPACE_DIGEST_CACHE is active!
+        tl_rows = [
+            {
+                "id": f"tl_g21_f1_{i:05d}",
+                "space_id": "spc_g21_f1",
+                "session_id": "sid_g21_f1",
+                "seq": i,
+                "item_type": "assistant_message",
+                "role": "assistant",
+                "text": f"line {i}",
+                "tool_call_id": None,
+                "tool_name": None,
+                "status": "completed",
+                "payload_json": '{"source":"codex"}',
+                "created_at": now,
+                "updated_at": now,
+            }
+            for i in range(1, 5051)
+        ]
+        db.connection().execute(AgentTimeline.__table__.insert(), tl_rows)
+        db.commit()
+
+    with SessionLocal() as db:
+        meta = load_sync_snapshot_meta(db, settings)
+        assert meta.fernet is not None
+
+        # Warm _SPACE_DIGEST_CACHE and confirm > 5,000 entities cached
+        cur0 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_g21_f1", "u_g21_f1"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        assert len(get_space_digest_cache()._entries) == 1
+
+        # Verify silent lock touch (`SET updated_at = updated_at`) and worker heartbeat still emit 0 rows!
+        h_lock = load_space_acl_state(db, "spc_g21_f1").head_seq
+        db.execute(text("UPDATE agent_sessions SET updated_at = updated_at WHERE id = 's_g21_f1'"))
+        db.execute(
+            text("UPDATE workers SET last_heartbeat_at = :hb, updated_at = :hb WHERE id = 'w_g21_f1'"),
+            {"hb": now + timedelta(seconds=10)},
+        )
+        db.commit()
+        assert load_space_acl_state(db, "spc_g21_f1").head_seq == h_lock
+        st_hb = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_g21_f1", "u_g21_f1"), cursor_token=cur0, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_hb.kind == "silent"
+
+        # 1A: Timestamp-only updates across all 5 timestamped projection tables MUST fire triggers & stay cached == direct!
+        ts_mutations = [
+            ("session.updated_at", "UPDATE agent_sessions SET updated_at = :ts WHERE id = 's_g21_f1'", now + timedelta(minutes=1)),
+            ("timeline.updated_at", "UPDATE agent_timeline SET updated_at = :ts WHERE id = 'tl_g21_f1_05050'", now + timedelta(minutes=2)),
+            ("timeline.created_at", "UPDATE agent_timeline SET created_at = :ts WHERE id = 'tl_g21_f1_05050'", now + timedelta(minutes=3)),
+            ("permission.created_at", "UPDATE agent_permissions SET created_at = :ts WHERE id = 'prm_g21_f1'", now + timedelta(minutes=4)),
+            ("job.updated_at", "UPDATE jobs SET updated_at = :ts WHERE id = 'jr_g21_f1'", now + timedelta(minutes=5)),
+            ("job.created_at", "UPDATE jobs SET created_at = :ts WHERE id = 'jr_g21_f1'", now + timedelta(minutes=6)),
+            ("notif.updated_at", "UPDATE notification_records SET updated_at = :ts WHERE id = 'nr_g21_f1'", now + timedelta(minutes=7)),
+            ("notif.created_at", "UPDATE notification_records SET created_at = :ts WHERE id = 'nr_g21_f1'", now + timedelta(minutes=8)),
+        ]
+        cur_prev = cur0
+        for label, sql_stmt, ts_val in ts_mutations:
+            h_before = load_space_acl_state(db, "spc_g21_f1").head_seq
+            db.execute(text(sql_stmt), {"ts": ts_val})
+            db.commit()
+            db.expire_all()
+            h_after = load_space_acl_state(db, "spc_g21_f1").head_seq
+            assert h_after > h_before, f"Trigger did not fire for {label}"
+            act = _make_actor(db, "spc_g21_f1", "u_g21_f1")
+            step_ts = evaluate_stream_cursor_step(
+                db, act, cursor_token=cur_prev, meta=meta, now_utc=now, org_enabled=False
+            )
+            assert step_ts.kind == "changes", f"Expected changes for {label}, got {step_ts.kind}"
+            unp_ts = unpack_stream_cursor(step_ts.cursor_to_emit, fernet=meta.fernet)
+            assert unp_ts is not None and unp_ts.has_head_logical_digest
+            direct_ts = compute_canonical_visible_digest(
+                db, act, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+            )
+            assert unp_ts.head_logical_digest == direct_ts, f"Cached != direct digest after {label}"
+            cur_prev = step_ts.cursor_to_emit
+
+        # 1B: Out-of-band / triggerless equal-head_seq mutations at > 5,000 rows MUST return resync_required(head_digest_mismatch)!
+        oob_mutations = [
+            ("session.backend", "UPDATE agent_sessions SET backend = 'claude' WHERE id = 's_g21_f1'", {}),
+            ("worker.version", "UPDATE workers SET worker_version = '9.9.9' WHERE id = 'w_g21_f1'", {}),
+            ("job.result", "UPDATE jobs SET result_text = 'oob-result' WHERE id = 'jr_g21_f1'", {}),
+            ("notif.title", "UPDATE notification_records SET title = 'OOB' WHERE id = 'nr_g21_f1'", {}),
+            ("timeline.text", "UPDATE agent_timeline SET text = 'oob-tl-5050' WHERE id = 'tl_g21_f1_05050'", {}),
+            ("perm.title", "UPDATE agent_permissions SET title = 'OOB-P' WHERE id = 'prm_g21_f1'", {}),
+        ]
+        for idx_m, (m_label, m_sql, m_params) in enumerate(oob_mutations):
+            act_pre = _make_actor(db, "spc_g21_f1", "u_g21_f1")
+            cur_oob = evaluate_stream_cursor_step(
+                db, act_pre, cursor_token="", meta=meta, now_utc=now, org_enabled=False
+            ).cursor_to_emit
+            assert len(get_space_digest_cache()._entries) == 1
+            head_oob = load_space_acl_state(db, "spc_g21_f1").head_seq
+            db.rollback()  # Release read snapshot before out-of-band write
+
+            with engine.begin() as c_oob:
+                if dialect == "sqlite":
+                    if idx_m % 2 == 0:
+                        # Simulate cross-process SQLite trigger drop/recreate WITHOUT calling Python cache callbacks!
+                        for spec in PHASE2_TRIGGER_MANIFEST:
+                            c_oob.exec_driver_sql(f"DROP TRIGGER IF EXISTS {spec.trigger_name}")
+                        c_oob.execute(text(m_sql), m_params)
+                        for _tname, create_sql in _build_sqlite_triggers():
+                            c_oob.exec_driver_sql(create_sql)
+                    else:
+                        uninstall_phase2_triggers(c_oob)
+                        c_oob.execute(text(m_sql), m_params)
+                else:
+                    c_oob.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                    c_oob.execute(text(m_sql), m_params)
+
+            if dialect == "sqlite" and idx_m % 2 == 1:
+                init_database(engine)
+
+            db.expire_all()
+            assert load_space_acl_state(db, "spc_g21_f1").head_seq == head_oob
+            st_oob = evaluate_stream_cursor_step(
+                db, _make_actor(db, "spc_g21_f1", "u_g21_f1"), cursor_token=cur_oob, meta=meta, now_utc=now, org_enabled=False
+            )
+            assert st_oob.kind == "resync_required" and st_oob.reason == "head_digest_mismatch", (
+                f"Missed >5000-row OOB mutation {m_label} on {dialect}: got {st_oob}"
+            )
+    clear_phase2_sync_caches()
+
+
+def test_g21_r2_f2_5100_msg_thread_and_4442_sessions_2747_jobs_p95_under_50ms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate G2.1 Finding 2A + 2B:
+    - 2A: 5,100-message thread (`title` edit + `+1` timeline append, 8 samples) -> `GET /api/sync/inbox`
+          p50 & p95 `< 50 ms`, `0` `job_blobs` SQL, and exact digest parity!
+    - 2B: 4,442 sessions + 2,747 jobs (incl. 8 cold `job_blobs`), short-thread edit (10 samples) ->
+          `GET /api/sync/inbox` p50 & p95 `< 50 ms`, `0` `job_blobs` SQL, and exact digest parity!
+    """
+    monkeypatch.setenv("AGENTHUB_JOB_BLOBS_SPLIT_ENABLED", "1")
+    get_settings.cache_clear()
+
+    # ---- Part 2A: 5,100-message thread (8 samples) ----
+    db_2a = tmp_path / "g21_2a_5100_tl.sqlite3"
+    app_2a = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_2a.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app_2a) as tc:
+            owner = bootstrap_owner(tc, "g21-2a@example.com")
+            hdrs = auth_headers(owner)
+            sp_id = owner["space"]["space_id"]
+            uid = owner["user"]["id"]
+            eng_2a: Engine = app_2a.state.db_engine
+            now = datetime(2026, 2, 2, 12, 0, 0)
+
+            with app_2a.state.SessionLocal() as db:
+                w = Worker(
+                    id="w_2a",
+                    space_id=sp_id,
+                    worker_id="wid_2a",
+                    machine_name="M2A",
+                    os="linux",
+                    token_hash="h",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, uid)
+                db.add(
+                    AgentSession(
+                        id="s_2a_big",
+                        space_id=sp_id,
+                        session_id="sid_2a_big",
+                        worker_id="wid_2a",
+                        backend="codex",
+                        workspace_root="/repo",
+                        project_name="repo",
+                        runtime_session_ref="ref",
+                        title="Initial Long Thread",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.flush()
+                tl_5100 = [
+                    {
+                        "id": f"tl_2a_{i:05d}",
+                        "space_id": sp_id,
+                        "session_id": "sid_2a_big",
+                        "seq": i,
+                        "item_type": "assistant_message",
+                        "role": "assistant",
+                        "text": f"long thread turn {i} [ok](u)",
+                        "tool_call_id": None,
+                        "tool_name": None,
+                        "status": "completed",
+                        "payload_json": '{"source":"codex_app_server"}',
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    for i in range(1, 5101)
+                ]
+                db.connection().execute(AgentTimeline.__table__.insert(), tl_5100)
+                big_blob = "B" * (64 * 1024)
+                for j_i in range(8):
+                    db.add(
+                        Job(
+                            id=f"jr_2a_{j_i}",
+                            space_id=sp_id,
+                            job_id=f"jid_2a_{j_i:03d}",
+                            kind="session_input",
+                            target_session_id="sid_2a_big",
+                            worker_id="wid_2a",
+                            backend="codex",
+                            workspace_root="/repo",
+                            status="succeeded",
+                            created_by=uid,
+                            payload_json=dumps_json({"prompt": "go", "pad": big_blob}),
+                            result_text="done-" + big_blob,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                db.commit()
+
+            set_cold_job_split_mode(eng_2a, "enabled")
+            with app_2a.state.SessionLocal() as db:
+                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 8
+
+            r_warm = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
+            assert r_warm.status_code == 200
+            cur_2a = r_warm.json()["cursor"]
+            acl_2a = r_warm.json()["acl_token"]
+            # Warm delta query statement compiler once
+            assert tc.get("/api/sync/inbox", params={"cursor": cur_2a, "known_acl_token": acl_2a}, headers=hdrs).status_code == 200
+
+            blob_sql_2a: list[str] = []
+
+            def _on_sql_2a(_c, _cur, stmt, _p, _ctx, _m):
+                if "job_blobs" in stmt.lower():
+                    blob_sql_2a.append(stmt)
+
+            event.listen(eng_2a, "before_cursor_execute", _on_sql_2a)
+            try:
+                samples_2a_ms: list[float] = []
+                for step_i in range(1, 9):
+                    ts_step = now + timedelta(seconds=step_i)
+                    with app_2a.state.SessionLocal() as db:
+                        db.execute(
+                            text(
+                                "UPDATE agent_sessions SET title = :t, last_message = :m, updated_at = :u "
+                                "WHERE id = 's_2a_big'"
+                            ),
+                            {"t": f"Thread Turn {5100 + step_i}", "m": f"msg {step_i}", "u": ts_step},
+                        )
+                        db.add(
+                            AgentTimeline(
+                                id=f"tl_2a_app_{step_i:03d}",
+                                space_id=sp_id,
+                                session_id="sid_2a_big",
+                                seq=5100 + step_i,
+                                item_type="assistant_message",
+                                role="assistant",
+                                text=f"appended turn {5100 + step_i}",
+                                payload_json='{"source":"codex_app_server"}',
+                                created_at=ts_step,
+                                updated_at=ts_step,
+                            )
+                        )
+                        db.commit()
+
+                    params_2a: dict[str, Any] = {"cursor": cur_2a}
+                    if step_i % 2 == 0:
+                        params_2a["known_acl_token"] = acl_2a
+                    t0 = time.perf_counter()
+                    r_step = tc.get("/api/sync/inbox", params=params_2a, headers=hdrs)
+                    samples_2a_ms.append((time.perf_counter() - t0) * 1000.0)
+                    assert r_step.status_code == 200
+                    body_step = r_step.json()
+                    assert len(body_step["items"]) == 1
+                    cur_2a = body_step["cursor"]
+            finally:
+                event.remove(eng_2a, "before_cursor_execute", _on_sql_2a)
+
+            assert blob_sql_2a == [], f"Unexpected job_blobs SQL: {blob_sql_2a}"
+            sorted_2a = sorted(samples_2a_ms)
+            p50_2a = statistics.median(sorted_2a)
+            p95_2a = sorted_2a[min(len(sorted_2a) - 1, int(len(sorted_2a) * 0.95))]
+            assert p50_2a < 50.0 and p95_2a < 50.0, f"5,100-msg thread samples={samples_2a_ms} p50={p50_2a:.2f} p95={p95_2a:.2f}"
+
+            with app_2a.state.SessionLocal() as db:
+                meta_2a = load_sync_snapshot_meta(db, app_2a.state.settings)
+                assert meta_2a.fernet is not None
+                unp_2a = unpack_stream_cursor(body_step["stream_cursor"], fernet=meta_2a.fernet)
+                assert unp_2a is not None
+                direct_2a = compute_canonical_visible_digest(
+                    db,
+                    _make_actor(db, sp_id, uid),
+                    policy_fp=meta_2a.policy_fp,
+                    org_enabled=False,
+                    now_utc=now + timedelta(seconds=9),
+                    use_incremental_cache=False,
+                )
+                assert unp_2a.head_logical_digest == direct_2a
+    finally:
+        clear_phase2_sync_caches()
+        app_2a.state.db_engine.dispose()
+
+    # ---- Part 2B: 4,442 sessions + 2,747 jobs (8 cold), short-thread edit (10 samples) ----
+    db_2b = tmp_path / "g21_2b_4442s_2747j.sqlite3"
+    app_2b = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_2b.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app_2b) as tc:
+            owner = bootstrap_owner(tc, "g21-2b@example.com")
+            hdrs = auth_headers(owner)
+            sp_id = owner["space"]["space_id"]
+            uid = owner["user"]["id"]
+            eng_2b: Engine = app_2b.state.db_engine
+            now = datetime(2026, 2, 2, 14, 0, 0)
+
+            with app_2b.state.SessionLocal() as db:
+                w = Worker(
+                    id="w_2b",
+                    space_id=sp_id,
+                    worker_id="wid_2b",
+                    machine_name="M2B",
+                    os="linux",
+                    token_hash="h",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, uid)
+
+                sess_4442 = [
+                    {
+                        "id": f"s_2b_{i:04d}",
+                        "space_id": sp_id,
+                        "session_id": f"sid_2b_{i:04d}",
+                        "worker_id": "wid_2b",
+                        "backend": "codex",
+                        "workspace_root": "/repo",
+                        "project_name": "repo",
+                        "namespace": "default",
+                        "mode": "chat",
+                        "runtime_session_ref": f"r_{i}",
+                        "status": "ready",
+                        "session_role": "primary",
+                        "parent_session_id": None,
+                        "subagent_role": None,
+                        "execution_status": "ready",
+                        "execution_status_source": "runtime",
+                        "execution_status_seq": 1,
+                        "execution_status_observed_at": now,
+                        "attention_status": "none",
+                        "attention_reason": "",
+                        "attention_revision": 0,
+                        "attention_changed_at": None,
+                        "title": f"Session {i}",
+                        "display_title": f"Session {i}",
+                        "custom_title": "",
+                        "heuristic_title": "",
+                        "llm_title": "",
+                        "activity_summary": "idle",
+                        "last_message": "ok",
+                        "last_activity_at": now,
+                        "last_role": "assistant",
+                        "controls_json": "{}",
+                        "runtime_metadata_json": "{}",
+                        "metadata_json": "{}",
+                        "archived_at": None,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    for i in range(4442)
+                ]
+                db.connection().execute(AgentSession.__table__.insert(), sess_4442)
+
+                big_cold = "C" * (64 * 1024)
+                jobs_2747 = []
+                for j_i in range(2747):
+                    is_cold_seed = j_i < 8
+                    j_kind = "file_read" if j_i % 50 == 0 else "session_input"
+                    jobs_2747.append(
+                        {
+                            "id": f"jr_2b_{j_i:04d}",
+                            "space_id": sp_id,
+                            "job_id": f"jid_2b_{j_i:04d}",
+                            "kind": j_kind,
+                            "target_session_id": f"sid_2b_{j_i % 4442:04d}",
+                            "worker_id": "wid_2b",
+                            "backend": "codex",
+                            "workspace_root": "/repo",
+                            "namespace": "default",
+                            "priority": 100,
+                            "status": "succeeded",
+                            "payload_json": (
+                                dumps_json({"target_session_id": "sid_2b_0000", "blob": big_cold})
+                                if is_cold_seed
+                                else '{"prompt":"short"}'
+                            ),
+                            "result_text": ("res-" + big_cold) if is_cold_seed else "ok",
+                            "error_text": None,
+                            "created_by": uid,
+                            "claimed_at": now,
+                            "completed_at": now,
+                            "body_pruned_at": None,
+                            "cold_mask": 0,
+                            "body_version": 1,
+                            "logical_revision": 1,
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                    )
+                db.connection().execute(Job.__table__.insert(), jobs_2747)
+                db.commit()
+
+            set_cold_job_split_mode(eng_2b, "enabled")
+            with app_2b.state.SessionLocal() as db:
+                moved_2b = 0
+                for _ in range(60):
+                    b_cnt = backfill_cold_job_blobs(db, batch_size=100, max_duration_seconds=5.0)
+                    moved_2b += b_cnt
+                    if moved_2b >= 8:
+                        break
+                assert moved_2b == 8
+
+            r_w2b = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
+            assert r_w2b.status_code == 200
+            # Advance cursor to tail by passing known_acl_token on latest timestamp
+            acl_2b = r_w2b.json()["acl_token"]
+            cur_2b = f"{now.replace(tzinfo=timezone.utc).isoformat()}|sid_2b_9999"
+            assert tc.get("/api/sync/inbox", params={"cursor": cur_2b, "known_acl_token": acl_2b}, headers=hdrs).status_code == 200
+
+            blob_sql_2b: list[str] = []
+
+            def _on_sql_2b(_c, _cur, stmt, _p, _ctx, _m):
+                if "job_blobs" in stmt.lower():
+                    blob_sql_2b.append(stmt)
+
+            event.listen(eng_2b, "before_cursor_execute", _on_sql_2b)
+            try:
+                samples_2b_ms: list[float] = []
+                for step_i in range(1, 11):
+                    ts_step = now + timedelta(seconds=step_i)
+                    target_sid = f"sid_2b_{step_i:04d}"
+                    with app_2b.state.SessionLocal() as db:
+                        db.execute(
+                            text(
+                                "UPDATE agent_sessions SET title = :t, updated_at = :u "
+                                "WHERE space_id = :sp AND session_id = :sid"
+                            ),
+                            {"t": f"Edited {step_i}", "u": ts_step, "sp": sp_id, "sid": target_sid},
+                        )
+                        db.add(
+                            AgentTimeline(
+                                id=f"tl_2b_short_{step_i:03d}",
+                                space_id=sp_id,
+                                session_id=target_sid,
+                                seq=1,
+                                item_type="assistant_message",
+                                role="assistant",
+                                text=f"short msg {step_i}",
+                                payload_json="{}",
+                                created_at=ts_step,
+                                updated_at=ts_step,
+                            )
+                        )
+                        db.commit()
+
+                    params_2b: dict[str, Any] = {"cursor": cur_2b}
+                    if step_i % 2 == 0:
+                        params_2b["known_acl_token"] = acl_2b
+                    t0 = time.perf_counter()
+                    r_s2b = tc.get("/api/sync/inbox", params=params_2b, headers=hdrs)
+                    samples_2b_ms.append((time.perf_counter() - t0) * 1000.0)
+                    assert r_s2b.status_code == 200
+                    body_2b = r_s2b.json()
+                    assert len(body_2b["items"]) == 1
+                    cur_2b = body_2b["cursor"]
+            finally:
+                event.remove(eng_2b, "before_cursor_execute", _on_sql_2b)
+
+            assert blob_sql_2b == [], f"Unexpected job_blobs SQL in 2B: {blob_sql_2b}"
+            sorted_2b = sorted(samples_2b_ms)
+            p50_2b = statistics.median(sorted_2b)
+            p95_2b = sorted_2b[min(len(sorted_2b) - 1, int(len(sorted_2b) * 0.95))]
+            assert p50_2b < 50.0 and p95_2b < 50.0, f"4442s+2747j samples={samples_2b_ms} p50={p50_2b:.2f} p95={p95_2b:.2f}"
+
+            with app_2b.state.SessionLocal() as db:
+                meta_2b = load_sync_snapshot_meta(db, app_2b.state.settings)
+                assert meta_2b.fernet is not None
+                unp_2b = unpack_stream_cursor(body_2b["stream_cursor"], fernet=meta_2b.fernet)
+                assert unp_2b is not None
+                direct_2b = compute_canonical_visible_digest(
+                    db,
+                    _make_actor(db, sp_id, uid),
+                    policy_fp=meta_2b.policy_fp,
+                    org_enabled=False,
+                    now_utc=now + timedelta(seconds=15),
+                    use_incremental_cache=False,
+                )
+                assert unp_2b.head_logical_digest == direct_2b
+    finally:
+        clear_phase2_sync_caches()
+        app_2b.state.db_engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_g21_r2_f3_bulk_5109_timeline_updates_and_over_limit_fallback_zero_cold_blobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate G2.1 Finding 3:
+    - Bulk 5,109 timeline updates in a single transaction execute `0` `job_blobs` SQL in `< 50 ms`!
+    - Even when `len(cl_rows) > MAX_INCREMENTAL_CHANGELOG_ROWS` OR `pruned_through_seq > prev.head_seq`,
+      cold `job_blobs` are NOT re-hydrated (`0` `job_blobs` SQL) and `cached == direct`!
+    """
+    import app.core.space_changelog as sc_mod
+
+    monkeypatch.setenv("AGENTHUB_JOB_BLOBS_SPLIT_ENABLED", "1")
+    get_settings.cache_clear()
+    db_file = tmp_path / "g21_f3_bulk.sqlite3"
+    app = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_file.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "g21-f3@example.com")
+            hdrs = auth_headers(owner)
+            sp_id = owner["space"]["space_id"]
+            uid = owner["user"]["id"]
+            engine: Engine = app.state.db_engine
+            now = datetime(2026, 2, 3, 10, 0, 0)
+
+            with app.state.SessionLocal() as db:
+                w = Worker(
+                    id="w_f3",
+                    space_id=sp_id,
+                    worker_id="wid_f3",
+                    machine_name="MF3",
+                    os="linux",
+                    token_hash="h",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, uid)
+                db.add(
+                    AgentSession(
+                        id="s_f3",
+                        space_id=sp_id,
+                        session_id="sid_f3",
+                        worker_id="wid_f3",
+                        backend="codex",
+                        workspace_root="/repo",
+                        project_name="repo",
+                        runtime_session_ref="r",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.flush()
+                tl_5109 = [
+                    {
+                        "id": f"tl_f3_{i:05d}",
+                        "space_id": sp_id,
+                        "session_id": "sid_f3",
+                        "seq": i,
+                        "item_type": "assistant_message",
+                        "role": "assistant",
+                        "text": f"msg {i}",
+                        "tool_call_id": None,
+                        "tool_name": None,
+                        "status": "completed",
+                        "payload_json": '{"source":"codex_app_server"}',
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    for i in range(1, 5110)
+                ]
+                db.connection().execute(AgentTimeline.__table__.insert(), tl_5109)
+                big_blob = "Z" * (64 * 1024)
+                for j_i in range(8):
+                    db.add(
+                        Job(
+                            id=f"jr_f3_{j_i}",
+                            space_id=sp_id,
+                            job_id=f"jid_f3_{j_i:03d}",
+                            kind="session_input",
+                            target_session_id="sid_f3",
+                            worker_id="wid_f3",
+                            backend="codex",
+                            workspace_root="/repo",
+                            status="succeeded",
+                            created_by=uid,
+                            payload_json=dumps_json({"prompt": "p", "blob": big_blob}),
+                            result_text="ok-" + big_blob,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                db.commit()
+
+            set_cold_job_split_mode(engine, "enabled")
+            with app.state.SessionLocal() as db:
+                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 8
+
+            r_init = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
+            assert r_init.status_code == 200
+            tail_cur = r_init.json()["cursor"]
+            acl_tok = r_init.json()["acl_token"]
+            assert tc.get("/api/sync/inbox", params={"cursor": tail_cur, "known_acl_token": acl_tok}, headers=hdrs).status_code == 200
+
+            # 3A: Update all 5,109 timeline rows in 1 transaction -> 0 job_blobs SQL & < 50 ms!
+            with app.state.SessionLocal() as db:
+                db.execute(
+                    text("UPDATE agent_timeline SET text = text || ' [v2]', updated_at = :u WHERE space_id = :sp"),
+                    {"u": now + timedelta(seconds=1), "sp": sp_id},
+                )
+                db.commit()
+
+            blob_sql: list[str] = []
+
+            def _on_sql(_c, _cur, stmt, _p, _ctx, _m):
+                if "job_blobs" in stmt.lower():
+                    blob_sql.append(stmt)
+
+            event.listen(engine, "before_cursor_execute", _on_sql)
+            try:
+                t0 = time.perf_counter()
+                r_5109 = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur, "known_acl_token": acl_tok},
+                    headers=hdrs,
+                )
+                dt_5109_ms = (time.perf_counter() - t0) * 1000.0
+                assert r_5109.status_code == 200
+                assert blob_sql == [], f"Expected 0 job_blobs SQL after 5,109 timeline updates, got {blob_sql}"
+                assert dt_5109_ms < 50.0, f"Expected <50ms after 5,109 timeline updates, got {dt_5109_ms:.2f}ms"
+
+                # 3B: Force > MAX_INCREMENTAL_CHANGELOG_ROWS full-rebuild fallback (and pruned-boundary fallback) -> STILL 0 job_blobs SQL!
+                with monkeypatch.context() as mp_sub:
+                    mp_sub.setattr(sc_mod, "MAX_INCREMENTAL_CHANGELOG_ROWS", 100)
+                    with app.state.SessionLocal() as db:
+                        db.execute(
+                            text(
+                                "UPDATE agent_timeline SET text = text || ' [v3]', updated_at = :u "
+                                "WHERE space_id = :sp AND seq <= 250"
+                            ),
+                            {"u": now + timedelta(seconds=2), "sp": sp_id},
+                        )
+                        db.commit()
+                    r_over = tc.get(
+                        "/api/sync/inbox",
+                        params={"cursor": tail_cur, "known_acl_token": acl_tok},
+                        headers=hdrs,
+                    )
+                    assert r_over.status_code == 200
+                    assert blob_sql == [], f"Expected 0 job_blobs SQL on >MAX_INCREMENTAL fallback, got {blob_sql}"
+
+                # Pruned boundary fallback with 1 job + timeline pruned -> row_version_sig STILL reuses unchanged cold jobs (0 job_blobs SQL)!
+                with app.state.SessionLocal() as db:
+                    db.execute(
+                        text(
+                            "UPDATE agent_timeline SET text = 'pruned-v4', updated_at = :u "
+                            "WHERE id = 'tl_f3_00001'"
+                        ),
+                        {"u": now + timedelta(seconds=3)},
+                    )
+                    db.commit()
+                    prune_expired_space_changelog(
+                        db,
+                        prune_through_seq=load_space_acl_state(db, sp_id).head_seq,
+                        now=now + timedelta(seconds=3),
+                    )
+                r_pruned = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur, "known_acl_token": acl_tok},
+                    headers=hdrs,
+                )
+                assert r_pruned.status_code == 200
+                assert blob_sql == [], f"Expected 0 job_blobs SQL across pruned boundary, got {blob_sql}"
+            finally:
+                event.remove(engine, "before_cursor_execute", _on_sql)
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                assert meta.fernet is not None
+                unp = unpack_stream_cursor(r_pruned.json()["stream_cursor"], fernet=meta.fernet)
+                assert unp is not None
+                direct = compute_canonical_visible_digest(
+                    db,
+                    _make_actor(db, sp_id, uid),
+                    policy_fp=meta.policy_fp,
+                    org_enabled=False,
+                    now_utc=now + timedelta(seconds=4),
+                    use_incremental_cache=False,
+                )
+                assert unp.head_logical_digest == direct
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_g21_r2_f4_malformed_deep_and_huge_int_historical_jobs_parity(
+    dual_db,
+) -> None:
+    """Gate G2.1 Finding 4 (SQLite + PostgreSQL 15):
+    Historical jobs with `depth > 64` (`65`, `450`, `1500`), `> 4300`-digit ints, and `\\x00` / `\\u0000`
+    payloads across normal, `file_read`, `open-connector`, and `assistant_inference` jobs NEVER raise
+    `ValueError` / `RecursionError` and preserve 100% `cached == direct` digest parity for both creator & non-creator!
+    """
+    dialect, _url, _engine, SessionLocal = dual_db
+    clear_phase2_sync_caches()
+    now = datetime(2026, 2, 4, 10, 0, 0)
+    settings = Settings(organization_enabled=False)
+
+    deep_65 = ("{\"a\":" * 65) + "1" + ("}" * 65)
+    deep_450 = ("{\"a\":" * 450) + "1" + ("}" * 450)
+    deep_1500 = ("{\"a\":" * 1500) + "1" + ("}" * 1500)
+    huge_int_5000 = "{\"big\":" + ("9" * 5000) + "}"
+    nul_payload = "{\"k\":\"a\x00b\"}" if dialect == "sqlite" else "{\"k\":\"a\\u0000b\"}"
+
+    with SessionLocal() as db:
+        sp = Space(space_id="spc_g21_f4", name="G21F4", slug="g21-f4", created_at=now)
+        u1 = User(id="u_f4_own", email="f4own@example.com", password_hash="h", role="operator", is_active=True, created_at=now)
+        u2 = User(id="u_f4_adm", email="f4adm@example.com", password_hash="h", role="operator", is_active=True, created_at=now)
+        db.add_all([sp, u1, u2])
+        db.flush()
+        db.add_all(
+            [
+                SpaceMembership(space_id="spc_g21_f4", user_id="u_f4_own", role="owner", created_at=now),
+                SpaceMembership(space_id="spc_g21_f4", user_id="u_f4_adm", role="admin", created_at=now),
+            ]
+        )
+        w = Worker(
+            id="w_g21_f4",
+            space_id="spc_g21_f4",
+            worker_id="wid_g21_f4",
+            machine_name="MF4",
+            os="linux",
+            token_hash="h",
+            capabilities_json='{"assistant_inference_v1": true}',
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(w)
+        db.flush()
+        grant_worker_creator(db, w, "u_f4_own")
+        grant_worker_creator(db, w, "u_f4_adm")
+
+        db.add(
+            AgentSession(
+                id="s_g21_f4",
+                space_id="spc_g21_f4",
+                session_id="sid_g21_f4",
+                worker_id="wid_g21_f4",
+                backend="codex",
+                workspace_root="/repo",
+                project_name="repo",
+                runtime_session_ref="r",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.flush()
+
+        # > 2,000 timeline rows so _SPACE_DIGEST_CACHE is active!
+        tl_2100 = [
+            {
+                "id": f"tl_f4_{i:04d}",
+                "space_id": "spc_g21_f4",
+                "session_id": "sid_g21_f4",
+                "seq": i,
+                "item_type": "assistant_message",
+                "role": "assistant",
+                "text": f"t {i}",
+                "tool_call_id": None,
+                "tool_name": None,
+                "status": "completed",
+                "payload_json": "{}",
+                "created_at": now,
+                "updated_at": now,
+            }
+            for i in range(1, 2101)
+        ]
+        db.connection().execute(AgentTimeline.__table__.insert(), tl_2100)
+
+        payload_cases = [
+            ("d65", deep_65),
+            ("d450", deep_450),
+            ("d1500", deep_1500),
+            ("int5000", huge_int_5000),
+            ("nul", nul_payload),
+        ]
+        job_archetypes = [
+            ("norm", "session_input", "wid_g21_f4"),
+            ("file", "file_read", "wid_g21_f4"),
+            ("oconn", "session_input", "open-connector"),
+            ("ainf", "assistant_inference", "wid_g21_f4"),
+        ]
+        for p_tag, p_raw in payload_cases:
+            for a_tag, j_kind, j_wid in job_archetypes:
+                jid = f"jid_f4_{p_tag}_{a_tag}"
+                db.add(
+                    Job(
+                        id=f"jr_{p_tag}_{a_tag}",
+                        space_id="spc_g21_f4",
+                        job_id=jid,
+                        kind=j_kind,
+                        target_session_id="sid_g21_f4",
+                        worker_id=j_wid,
+                        backend="codex",
+                        workspace_root="/repo",
+                        status="succeeded",
+                        created_by="u_f4_own",
+                        payload_json=p_raw,
+                        result_text="ok",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+        db.commit()
+
+    with SessionLocal() as db:
+        meta = load_sync_snapshot_meta(db, settings)
+        assert meta.fernet is not None
+        for uid_check in ("u_f4_own", "u_f4_adm"):
+            act = _make_actor(db, "spc_g21_f4", uid_check)
+            step = evaluate_stream_cursor_step(
+                db, act, cursor_token="", meta=meta, now_utc=now, org_enabled=False
+            )
+            assert step.kind == "ready_fresh"
+            assert len(get_space_digest_cache()._entries) == 1
+            unp = unpack_stream_cursor(step.cursor_to_emit, fernet=meta.fernet)
+            assert unp is not None
+            direct = compute_canonical_visible_digest(
+                db, act, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+            )
+            assert unp.head_logical_digest == direct, f"Cached != direct on {dialect} for {uid_check}"
+
+        # Also test incremental update of a job into >4300-digit / deep_1500 payload!
+        db.execute(
+            text("UPDATE jobs SET payload_json = :p, updated_at = :u WHERE id = 'jr_d65_oconn'"),
+            {"p": huge_int_5000, "u": now + timedelta(seconds=1)},
+        )
+        db.commit()
+        db.expire_all()
+        for uid_check in ("u_f4_own", "u_f4_adm"):
+            act = _make_actor(db, "spc_g21_f4", uid_check)
+            step2 = evaluate_stream_cursor_step(
+                db, act, cursor_token="", meta=meta, now_utc=now + timedelta(seconds=1), org_enabled=False
+            )
+            unp2 = unpack_stream_cursor(step2.cursor_to_emit, fernet=meta.fernet)
+            assert unp2 is not None
+            direct2 = compute_canonical_visible_digest(
+                db, act, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=1), use_incremental_cache=False
+            )
+            assert unp2.head_logical_digest == direct2
+    clear_phase2_sync_caches()
+
+
+def test_g21_r3_v220_to_v221_init_database_boot_upgrade_and_idempotency(
+    dual_db,
+) -> None:
+    """Gate G2.1 Round 3 Fix 1 (SQLite + PostgreSQL 15):
+    - Installing genuine base `030b89452f81d57ac00efe1e80e02b2aa5ace465` (`v220`) triggers leaves
+      `has_phase2_changelog_schema(conn) == False` and `agent_sessions.updated_at` edits emit 0 rows.
+    - Running normal `init_database(engine)` once (Boot 1) upgrades all 42 triggers (and 14 PG functions)
+      to `ah_phase2_ddl_v221`, and `agent_sessions.updated_at` edits emit +1 row.
+    - Running normal `init_database(engine)` a second time (Boot 2) and `install_phase2_triggers` again
+      executes 0 DDL statements and 0 SQLite page writes (`total_changes == 0`).
+    """
+    import subprocess
+    import sys
+    import types
+    import app.core.phase2_ddl as live_p2_ddl
+    from app.core.phase2_ddl import PHASE2_DDL_MARKER, has_phase2_changelog_schema
+
+    dialect, _url, engine, SessionLocal = dual_db
+    clear_phase2_sync_caches()
+    now = datetime(2026, 2, 5, 10, 0, 0)
+
+    repo_root = Path(__file__).resolve().parents[3]
+    try:
+        v220_src = subprocess.check_output(
+            ["git", "show", "030b89452f81d57ac00efe1e80e02b2aa5ace465:apps/api/app/core/phase2_ddl.py"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        # Shallow CI checkouts (`fetch-depth: 1`) or gitless tarballs do not have base commit `030b8945`;
+        # reconstruct genuine v220 DDL (marker `ah_phase2_ddl_v220`, name-only readiness check, and pre-v221 s_view).
+        v220_src = Path(live_p2_ddl.__file__).read_text(encoding="utf-8")
+        v220_src = v220_src.replace('PHASE2_DDL_MARKER = "ah_phase2_ddl_v221"', 'PHASE2_DDL_MARKER = "ah_phase2_ddl_v220"')
+        v220_src = v220_src.replace('if PHASE2_DDL_MARKER not in trig_info[1]:\n                    return False', 'pass')
+        v220_src = v220_src.replace('if not bool(meta["has_marker"]):\n                    return False', 'pass')
+        v220_src = v220_src.replace(
+            '"runtime_metadata_json", "metadata_json", "archived_at", "updated_at",',
+            '"runtime_metadata_json", "metadata_json", "archived_at",',
+        )
+        v220_src = v220_src.replace(
+            "OLD.runtime_metadata_json, OLD.metadata_json, OLD.archived_at, OLD.updated_at",
+            "OLD.runtime_metadata_json, OLD.metadata_json, OLD.archived_at",
+        )
+        v220_src = v220_src.replace(
+            "NEW.runtime_metadata_json, NEW.metadata_json, NEW.archived_at, NEW.updated_at",
+            "NEW.runtime_metadata_json, NEW.metadata_json, NEW.archived_at",
+        )
+    v220_mod = types.ModuleType("_test_v220_phase2_ddl")
+    sys.modules["_test_v220_phase2_ddl"] = v220_mod
+    try:
+        exec(compile(v220_src, "v220_phase2_ddl.py", "exec"), v220_mod.__dict__)
+    finally:
+        sys.modules.pop("_test_v220_phase2_ddl", None)
+    v220_ns = v220_mod.__dict__
+    v220_install = v220_ns["install_phase2_triggers"]
+
+    with engine.begin() as conn:
+        uninstall_phase2_triggers(conn)
+        v220_install(conn)
+
+    with engine.connect() as rconn:
+        # Base v220 triggers are installed, so v220 says True while candidate v221 MUST say False!
+        assert v220_ns["has_phase2_changelog_schema"](rconn) is True
+        assert has_phase2_changelog_schema(rconn) is False
+
+    with SessionLocal() as db:
+        sp = Space(space_id="spc_r3_boot", name="R3Boot", slug="r3-boot", created_at=now)
+        w = Worker(
+            id="w_r3_boot",
+            space_id="spc_r3_boot",
+            worker_id="wid_r3_boot",
+            machine_name="MBoot",
+            os="linux",
+            token_hash="h",
+            created_at=now,
+            updated_at=now,
+        )
+        s = AgentSession(
+            id="s_r3_boot",
+            space_id="spc_r3_boot",
+            session_id="sid_r3_boot",
+            worker_id="wid_r3_boot",
+            backend="codex",
+            workspace_root="/repo",
+            project_name="repo",
+            runtime_session_ref="r",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(sp)
+        db.flush()
+        db.add_all([w, s])
+        db.commit()
+
+        # Under genuine v220 triggers, timestamp-only `agent_sessions.updated_at` edit emits 0 rows!
+        h_v220_0 = load_space_acl_state(db, "spc_r3_boot").head_seq
+        db.execute(
+            text("UPDATE agent_sessions SET updated_at = :u WHERE id = 's_r3_boot'"),
+            {"u": now + timedelta(seconds=10)},
+        )
+        db.commit()
+        assert load_space_acl_state(db, "spc_r3_boot").head_seq == h_v220_0
+
+    ddl_stmts: list[str] = []
+
+    def _capture_ddl(_c, _cur, stmt, _p, _ctx, _m):
+        up = stmt.lstrip().upper()
+        if up.startswith(("CREATE ", "DROP ", "ALTER ")):
+            ddl_stmts.append(stmt)
+
+    event.listen(engine, "before_cursor_execute", _capture_ddl)
+    try:
+        # Boot 1: normal `init_database(engine)` MUST upgrade v220 -> v221!
+        ddl_stmts.clear()
+        init_database(engine)
+        assert len(ddl_stmts) >= 42, f"Expected Boot 1 to execute trigger upgrade DDL on {dialect}, got {len(ddl_stmts)}"
+
+        with engine.connect() as rconn:
+            assert has_phase2_changelog_schema(rconn) is True
+            if dialect == "sqlite":
+                v221_cnt = int(
+                    rconn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM sqlite_master "
+                            "WHERE type = 'trigger' AND name LIKE 'trg_ah_p2_%' AND sql LIKE :mk"
+                        ),
+                        {"mk": f"%{PHASE2_DDL_MARKER}%"},
+                    ).scalar()
+                    or 0
+                )
+                assert v221_cnt == 42
+            else:
+                fn_cnt = int(
+                    rconn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM pg_proc p "
+                            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                            "WHERE n.nspname = current_schema() AND p.proname LIKE 'fn_ah_p2_%' "
+                            "AND POSITION(:mk IN p.prosrc) > 0"
+                        ),
+                        {"mk": PHASE2_DDL_MARKER},
+                    ).scalar()
+                    or 0
+                )
+                assert fn_cnt == 14
+
+        with SessionLocal() as db:
+            h_v221_0 = load_space_acl_state(db, "spc_r3_boot").head_seq
+            db.execute(
+                text("UPDATE agent_sessions SET updated_at = :u WHERE id = 's_r3_boot'"),
+                {"u": now + timedelta(seconds=20)},
+            )
+            db.commit()
+            assert load_space_acl_state(db, "spc_r3_boot").head_seq == h_v221_0 + 1
+
+        # Boot 2: normal `init_database(engine)` + direct `install_phase2_triggers` MUST execute 0 DDL & 0 page writes!
+        ddl_stmts.clear()
+        if dialect == "sqlite":
+            with engine.connect() as c_sent:
+                sv_before = int(c_sent.exec_driver_sql("PRAGMA schema_version").scalar() or 0)
+                dv_before = int(c_sent.exec_driver_sql("PRAGMA data_version").scalar() or 0)
+                init_database(engine)
+                sv_after = int(c_sent.exec_driver_sql("PRAGMA schema_version").scalar() or 0)
+                dv_after = int(c_sent.exec_driver_sql("PRAGMA data_version").scalar() or 0)
+                assert sv_after == sv_before and dv_after == dv_before
+            with engine.begin() as wconn:
+                from app.core.phase2_ddl import install_phase2_triggers
+
+                raw_sq2 = wconn.connection.dbapi_connection
+                assert raw_sq2 is not None
+                tc_before = raw_sq2.total_changes
+                install_phase2_triggers(wconn)
+                assert raw_sq2.total_changes == tc_before
+        else:
+            init_database(engine)
+            with engine.begin() as wconn:
+                from app.core.phase2_ddl import install_phase2_triggers
+
+                install_phase2_triggers(wconn)
+        assert ddl_stmts == [], f"Expected 0 DDL statements on Boot 2 ({dialect}), got {ddl_stmts}"
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_ddl)
+        clear_phase2_sync_caches()
+
+
+def test_g21_r3_postgres_mvcc_ordering_a_and_ordering_b_and_unicode_ansi_parity(
+    dual_db,
+) -> None:
+    """Gate G2.1 Round 3 Fixes 2 & 3 (SQLite + PostgreSQL 15):
+    - Fix 3 (Unicode decimal digits in `strip_ansi`): timeline text `before[٣١mafter` (U+0663 U+0661)
+      and `[१२mhello` (U+0967 U+0968) preserve 100% `cached == direct` digest parity on BOTH dialects!
+    - Fix 2 Ordering A (> 5,050 rows):
+      * A1: Warm cursor -> unlogged edit on timeline row 303 -> logged title change on visible session ->
+            emits `changes` with `emitted_digest == direct_digest`, and immediate replay of emitted cursor is `silent`!
+      * A2: Warm cursor -> unlogged edit on timeline row 303 -> logged edit on timeline row 304 (same session) ->
+            emits `changes` with `emitted_digest == direct_digest`, and immediate replay is `silent`!
+      * A3: Viewer cursor -> unlogged edit on visible timeline row 303 -> logged edit on hidden session ->
+            returns `resync_required(reason='head_digest_mismatch')` instead of silently advancing!
+    - Fix 2 Ordering B (PostgreSQL `xip_list` snapshot transition at equal `head_seq`, > 5,050 rows):
+      * Keep older tx open (`xmin` pinned), warm cursor while `session_replication_role = 'replica'` writer
+        is in flight (`xmin:xmax:xid_old,xid_writer`), commit writer (`xmin:xmax:xid_old` — identical `xmin` & `xmax`!),
+        then replay cursor at unchanged `head_seq` -> returns `resync_required(reason='head_digest_mismatch')`!
+    """
+    from app.core.phase2_ddl import _build_sqlite_triggers
+
+    dialect, _url, engine, SessionLocal = dual_db
+    clear_phase2_sync_caches()
+    now = datetime(2026, 2, 6, 10, 0, 0)
+    settings = Settings(organization_enabled=False)
+
+    with SessionLocal() as db:
+        sp = Space(space_id="spc_r3_mvcc", name="R3Mvcc", slug="r3-mvcc", created_at=now)
+        u_own = User(id="u_r3_own", email="r3own@example.com", password_hash="h", role="operator", is_active=True, created_at=now)
+        u_vw = User(id="u_r3_vw", email="r3vw@example.com", password_hash="h", role="operator", is_active=True, created_at=now)
+        db.add_all([sp, u_own, u_vw])
+        db.flush()
+        db.add_all(
+            [
+                SpaceMembership(space_id="spc_r3_mvcc", user_id="u_r3_own", role="owner", created_at=now),
+                SpaceMembership(space_id="spc_r3_mvcc", user_id="u_r3_vw", role="viewer", created_at=now),
+            ]
+        )
+        w_vis = Worker(
+            id="w_r3_vis",
+            space_id="spc_r3_mvcc",
+            worker_id="wid_r3_vis",
+            machine_name="MVis",
+            os="linux",
+            token_hash="h",
+            created_at=now,
+            updated_at=now,
+        )
+        w_hid = Worker(
+            id="w_r3_hid",
+            space_id="spc_r3_mvcc",
+            worker_id="wid_r3_hid",
+            machine_name="MHid",
+            os="linux",
+            token_hash="h",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add_all([w_vis, w_hid])
+        db.flush()
+        grant_worker_creator(db, w_vis, "u_r3_own")
+        grant_worker_creator(db, w_hid, "u_r3_own")
+        db.add(
+            WorkerGrant(
+                worker_grant_id="wg_r3_vw_vis",
+                space_id="spc_r3_mvcc",
+                worker_id="wid_r3_vis",
+                user_id="u_r3_vw",
+                capabilities_json=json.dumps(["worker.read", "session.read"]),
+                state="active",
+                version=1,
+                created_by="u_r3_own",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add_all(
+            [
+                AgentSession(
+                    id="s_r3_vis",
+                    space_id="spc_r3_mvcc",
+                    session_id="sid_r3_vis",
+                    worker_id="wid_r3_vis",
+                    backend="codex",
+                    workspace_root="/repo",
+                    project_name="repo",
+                    runtime_session_ref="rv",
+                    title="Initial Visible",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                AgentSession(
+                    id="s_r3_hid",
+                    space_id="spc_r3_mvcc",
+                    session_id="sid_r3_hid",
+                    worker_id="wid_r3_hid",
+                    backend="codex",
+                    workspace_root="/hid",
+                    project_name="hid",
+                    runtime_session_ref="rh",
+                    title="Initial Hidden",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                AgentPermission(
+                    id="prm_r3_1",
+                    permission_id="perm_r3_1",
+                    space_id="spc_r3_mvcc",
+                    session_id="sid_r3_vis",
+                    worker_id="wid_r3_vis",
+                    backend="codex",
+                    kind="question",
+                    title="Q",
+                    status="pending",
+                    created_at=now,
+                ),
+                Job(
+                    id="jr_r3_1",
+                    space_id="spc_r3_mvcc",
+                    job_id="jid_r3_1",
+                    kind="session_input",
+                    target_session_id="sid_r3_vis",
+                    worker_id="wid_r3_vis",
+                    backend="codex",
+                    workspace_root="/repo",
+                    status="succeeded",
+                    created_by="u_r3_own",
+                    payload_json='{"prompt":"hi"}',
+                    result_text="ok",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                NotificationRecord(
+                    id="nr_r3_1",
+                    notification_id="ntf_r3_1",
+                    space_id="spc_r3_mvcc",
+                    recipient_user_id="u_r3_own",
+                    transition_key="tk_r3_1",
+                    notification_type="completion",
+                    source_type="session",
+                    source_id="sid_r3_vis",
+                    session_id="sid_r3_vis",
+                    title="Done",
+                    body="B",
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ]
+        )
+        db.flush()
+        tl_5050 = [
+            {
+                "id": f"tl_r3_{i:05d}",
+                "space_id": "spc_r3_mvcc",
+                "session_id": "sid_r3_vis",
+                "seq": i,
+                "item_type": "assistant_message",
+                "role": "assistant",
+                "text": f"row {i}",
+                "tool_call_id": None,
+                "tool_name": None,
+                "status": "completed",
+                "payload_json": '{"source":"codex"}',
+                "created_at": now,
+                "updated_at": now,
+            }
+            for i in range(1, 5051)
+        ]
+        db.connection().execute(AgentTimeline.__table__.insert(), tl_5050)
+        db.commit()
+
+    def _run_unlogged(sql_stmt: str, params: dict[str, Any]) -> None:
+        with engine.begin() as c_un:
+            if dialect == "sqlite":
+                for spec in PHASE2_TRIGGER_MANIFEST:
+                    c_un.exec_driver_sql(f"DROP TRIGGER IF EXISTS {spec.trigger_name}")
+                c_un.execute(text(sql_stmt), params)
+                for _tn, csql in _build_sqlite_triggers():
+                    c_un.exec_driver_sql(csql)
+            else:
+                c_un.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                c_un.execute(text(sql_stmt), params)
+
+    with SessionLocal() as db:
+        meta = load_sync_snapshot_meta(db, settings)
+        assert meta.fernet is not None
+
+        # ---- 1. Unicode ANSI SGR digits parity (`before[٣١mafter` & `[१२mhello`) ----
+        cur_u0 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        db.execute(
+            text("UPDATE agent_timeline SET text = :t1 WHERE id = 'tl_r3_00300'"),
+            {"t1": "before[\u0663\u0661mafter"},
+        )
+        db.execute(
+            text("UPDATE agent_timeline SET text = :t2 WHERE id = 'tl_r3_00301'"),
+            {"t2": "[\u0967\u0968mhello"},
+        )
+        db.commit()
+        db.expire_all()
+
+        act_u = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_u = evaluate_stream_cursor_step(
+            db, act_u, cursor_token=cur_u0, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_u.kind == "changes"
+        unp_u = unpack_stream_cursor(st_u.cursor_to_emit, fernet=meta.fernet)
+        assert unp_u is not None
+        direct_u = compute_canonical_visible_digest(
+            db, act_u, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_u.head_logical_digest == direct_u, f"Unicode SGR mismatch on incremental ({dialect})"
+
+        # Also verify fresh full-snapshot build (including SQLite _hash_sqlite_timeline_cursor_single_sid / raw cursor)!
+        clear_phase2_sync_caches()
+        act_u_fresh = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_u_fresh = evaluate_stream_cursor_step(
+            db, act_u_fresh, cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        )
+        unp_u_fresh = unpack_stream_cursor(st_u_fresh.cursor_to_emit, fernet=meta.fernet)
+        assert unp_u_fresh is not None and unp_u_fresh.head_logical_digest == direct_u
+
+        # ---- 2. Ordering A1: Unlogged edit on row 303 + logged title edit on visible session ----
+        cur_a1 = st_u_fresh.cursor_to_emit
+        db.rollback()
+        _run_unlogged(
+            "UPDATE agent_timeline SET text = :txt WHERE id = 'tl_r3_00303'",
+            {"txt": "unlogged-a1-303"},
+        )
+        with engine.begin() as c_log1:
+            c_log1.execute(
+                text("UPDATE agent_sessions SET title = 'Logged Title A1', updated_at = :u WHERE id = 's_r3_vis'"),
+                {"u": now + timedelta(seconds=5)},
+            )
+        db.expire_all()
+        act_a1 = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_a1 = evaluate_stream_cursor_step(
+            db, act_a1, cursor_token=cur_a1, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a1.kind == "changes"
+        unp_a1 = unpack_stream_cursor(st_a1.cursor_to_emit, fernet=meta.fernet)
+        assert unp_a1 is not None
+        direct_a1 = compute_canonical_visible_digest(
+            db, act_a1, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_a1.head_logical_digest == direct_a1, f"Ordering A1 stale digest on {dialect}!"
+        # Immediate replay of the emitted cursor MUST return `silent` with matching digest!
+        st_a1_replay = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=st_a1.cursor_to_emit, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a1_replay.kind == "silent"
+
+        # ---- 3. Ordering A2: Unlogged edit on row 303 + logged edit on row 304 (same table & session!) ----
+        cur_a2 = st_a1.cursor_to_emit
+        db.rollback()
+        _run_unlogged(
+            "UPDATE agent_timeline SET text = :txt WHERE id = 'tl_r3_00303'",
+            {"txt": "unlogged-a2-303"},
+        )
+        with engine.begin() as c_log2:
+            c_log2.execute(
+                text("UPDATE agent_timeline SET text = 'logged-a2-304', updated_at = :u WHERE id = 'tl_r3_00304'"),
+                {"u": now + timedelta(seconds=6)},
+            )
+        db.expire_all()
+        act_a2 = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_a2 = evaluate_stream_cursor_step(
+            db, act_a2, cursor_token=cur_a2, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a2.kind == "changes"
+        unp_a2 = unpack_stream_cursor(st_a2.cursor_to_emit, fernet=meta.fernet)
+        assert unp_a2 is not None
+        direct_a2 = compute_canonical_visible_digest(
+            db, act_a2, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_a2.head_logical_digest == direct_a2, f"Ordering A2 stale digest on {dialect}!"
+        assert (
+            evaluate_stream_cursor_step(
+                db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=st_a2.cursor_to_emit, meta=meta, now_utc=now, org_enabled=False
+            ).kind
+            == "silent"
+        )
+
+        # ---- 4. Ordering A3: Viewer cursor + unlogged visible edit + logged HIDDEN session edit -> resync_required! ----
+        cur_vw = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_vw"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        db.rollback()
+        _run_unlogged(
+            "UPDATE agent_timeline SET text = :txt WHERE id = 'tl_r3_00303'",
+            {"txt": "unlogged-a3-visible-to-viewer"},
+        )
+        with engine.begin() as c_log3:
+            c_log3.execute(
+                text("UPDATE agent_sessions SET title = 'Hidden Edit A3', updated_at = :u WHERE id = 's_r3_hid'"),
+                {"u": now + timedelta(seconds=7)},
+            )
+        db.expire_all()
+        st_a3_vw = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_vw"), cursor_token=cur_vw, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_a3_vw.kind == "resync_required" and st_a3_vw.reason == "head_digest_mismatch"
+
+        # ---- 4b. Worker `NULL <-> ''` & delimiter-boundary unlogged edits (both equal-head AND advancing-head!) ----
+        db.rollback()
+        with engine.begin() as c_wprep:
+            c_wprep.execute(text("UPDATE workers SET worker_version = NULL WHERE id = 'w_r3_vis'"))
+        db.expire_all()
+        cur_w0 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        head_w0 = load_space_acl_state(db, "spc_r3_mvcc").head_seq
+        db.rollback()
+
+        # (i) Equal-head unlogged edit changing `worker_version` from SQL `NULL` to `''` MUST return `resync_required`!
+        _run_unlogged("UPDATE workers SET worker_version = '' WHERE id = 'w_r3_vis'", {})
+        db.expire_all()
+        assert load_space_acl_state(db, "spc_r3_mvcc").head_seq == head_w0
+        st_w_eq = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=cur_w0, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_w_eq.kind == "resync_required" and st_w_eq.reason == "head_digest_mismatch"
+
+        # (ii) Advancing-head: warm fresh cursor at `''`, unlogged change back to `NULL`, then logged session title edit!
+        cur_w1 = evaluate_stream_cursor_step(
+            db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+        ).cursor_to_emit
+        db.rollback()
+        _run_unlogged("UPDATE workers SET worker_version = NULL WHERE id = 'w_r3_vis'", {})
+        with engine.begin() as c_wlog:
+            c_wlog.execute(
+                text("UPDATE agent_sessions SET title = 'After Worker NULL', updated_at = :u WHERE id = 's_r3_vis'"),
+                {"u": now + timedelta(seconds=8)},
+            )
+        db.expire_all()
+        act_w2 = _make_actor(db, "spc_r3_mvcc", "u_r3_own")
+        st_w_adv = evaluate_stream_cursor_step(
+            db, act_w2, cursor_token=cur_w1, meta=meta, now_utc=now, org_enabled=False
+        )
+        assert st_w_adv.kind == "changes"
+        unp_w_adv = unpack_stream_cursor(st_w_adv.cursor_to_emit, fernet=meta.fernet)
+        assert unp_w_adv is not None
+        direct_w_adv = compute_canonical_visible_digest(
+            db, act_w2, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now, use_incremental_cache=False
+        )
+        assert unp_w_adv.head_logical_digest == direct_w_adv
+        assert (
+            evaluate_stream_cursor_step(
+                db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=st_w_adv.cursor_to_emit, meta=meta, now_utc=now, org_enabled=False
+            ).kind
+            == "silent"
+        )
+
+        # ---- 5. Ordering B (PostgreSQL): Pinned `xmin` & `xmax`, in-flight replica tx leaves `xip_list` ----
+        if dialect == "postgresql":
+            db.rollback()
+            c_anchor = engine.connect()
+            tx_anchor = c_anchor.begin()
+            c_unlogged = engine.connect()
+            tx_unlogged = c_unlogged.begin()
+            try:
+                # Allocate real XID on c_anchor so snapshot `xmin` stays pinned!
+                xid_anchor = int(c_anchor.execute(text("SELECT pg_current_xact_id()::text")).scalar() or 0)
+                assert xid_anchor > 0
+
+                # Start in-flight unlogged edit on c_unlogged (allocating xid_unlogged > xid_anchor, uncommitted!)
+                c_unlogged.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                c_unlogged.execute(
+                    text("UPDATE agent_timeline SET text = 'ordering-b-inflight-303' WHERE id = 'tl_r3_00303'")
+                )
+                xid_unlogged = int(c_unlogged.execute(text("SELECT pg_current_xact_id()::text")).scalar() or 0)
+                assert xid_unlogged > xid_anchor
+
+                # Allocate and commit one higher XID on c_bumper so `xmax` is already > xid_unlogged
+                # BEFORE cur_b is warmed (producing exact `xid_anchor:xmax:xid_anchor,xid_unlogged` -> `xid_anchor:xmax:xid_anchor`!)
+                with engine.begin() as c_bumper:
+                    xid_bumper = int(c_bumper.execute(text("SELECT pg_current_xact_id()::text")).scalar() or 0)
+                    assert xid_bumper > xid_unlogged
+
+                # Warm cursor on `db` while c_unlogged is still in flight!
+                db.rollback()
+                snap_before = str(db.execute(text("SELECT pg_current_snapshot()::text")).scalar())
+                head_b = load_space_acl_state(db, "spc_r3_mvcc").head_seq
+                cur_b = evaluate_stream_cursor_step(
+                    db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token="", meta=meta, now_utc=now, org_enabled=False
+                ).cursor_to_emit
+                db.rollback()
+
+                # Commit c_unlogged while c_anchor remains open -> xmin & xmax stay IDENTICAL, only xip_list shrinks!
+                tx_unlogged.commit()
+
+                snap_after = str(db.execute(text("SELECT pg_current_snapshot()::text")).scalar())
+                assert snap_before.split(":")[:2] == snap_after.split(":")[:2], (
+                    f"Expected identical xmin:xmax, got {snap_before} vs {snap_after}"
+                )
+                assert snap_before != snap_after
+                assert load_space_acl_state(db, "spc_r3_mvcc").head_seq == head_b
+
+                st_b = evaluate_stream_cursor_step(
+                    db, _make_actor(db, "spc_r3_mvcc", "u_r3_own"), cursor_token=cur_b, meta=meta, now_utc=now, org_enabled=False
+                )
+                assert st_b.kind == "resync_required" and st_b.reason == "head_digest_mismatch", (
+                    f"Ordering B failed: snap {snap_before} -> {snap_after}, got {st_b}"
+                )
+            finally:
+                if tx_unlogged.is_active:
+                    tx_unlogged.rollback()
+                c_unlogged.close()
+                if tx_anchor.is_active:
+                    tx_anchor.rollback()
+                c_anchor.close()
+    clear_phase2_sync_caches()
+
+
+def test_g21_r3_small_space_100_msgs_10_cold_jobs_zero_cold_sql(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate G2.1 Round 3 Fix 4:
+    Small space (`1` session, `100` timeline messages, `10` cold `job_blobs`) uses `_SPACE_DIGEST_CACHE`
+    so incremental `GET /api/sync/inbox` requests execute **0 `job_blobs` SQL** (verified via both
+    SQLAlchemy `before_cursor_execute` AND raw `sqlite3` `set_trace_callback`!) with exact digest parity.
+    """
+    monkeypatch.setenv("AGENTHUB_JOB_BLOBS_SPLIT_ENABLED", "1")
+    get_settings.cache_clear()
+    db_file = tmp_path / "g21_r3_small_100tl_10cold.sqlite3"
+    app = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_file.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "g21-r3-small@example.com")
+            hdrs = auth_headers(owner)
+            sp_id = owner["space"]["space_id"]
+            uid = owner["user"]["id"]
+            eng: Engine = app.state.db_engine
+            now = datetime(2026, 2, 7, 10, 0, 0)
+
+            with app.state.SessionLocal() as db:
+                w = Worker(
+                    id="w_r3_sm",
+                    space_id=sp_id,
+                    worker_id="wid_r3_sm",
+                    machine_name="MSmall",
+                    os="linux",
+                    token_hash="h",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, uid)
+                db.add(
+                    AgentSession(
+                        id="s_r3_sm",
+                        space_id=sp_id,
+                        session_id="sid_r3_sm",
+                        worker_id="wid_r3_sm",
+                        backend="codex",
+                        workspace_root="/repo",
+                        project_name="repo",
+                        runtime_session_ref="r",
+                        title="Small Thread",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.flush()
+                tl_100 = [
+                    {
+                        "id": f"tl_r3_sm_{i:04d}",
+                        "space_id": sp_id,
+                        "session_id": "sid_r3_sm",
+                        "seq": i,
+                        "item_type": "assistant_message",
+                        "role": "assistant",
+                        "text": f"short thread turn {i}",
+                        "tool_call_id": None,
+                        "tool_name": None,
+                        "status": "completed",
+                        "payload_json": '{"source":"codex_app_server"}',
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    for i in range(1, 101)
+                ]
+                db.connection().execute(AgentTimeline.__table__.insert(), tl_100)
+                big_blob = "S" * (64 * 1024)
+                for j_i in range(10):
+                    db.add(
+                        Job(
+                            id=f"jr_r3_sm_{j_i}",
+                            space_id=sp_id,
+                            job_id=f"jid_r3_sm_{j_i:03d}",
+                            kind="session_input",
+                            target_session_id="sid_r3_sm",
+                            worker_id="wid_r3_sm",
+                            backend="codex",
+                            workspace_root="/repo",
+                            status="succeeded",
+                            created_by=uid,
+                            payload_json=dumps_json({"prompt": "go", "pad": big_blob}),
+                            result_text="done-" + big_blob,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                db.commit()
+
+            set_cold_job_split_mode(eng, "enabled")
+            with app.state.SessionLocal() as db:
+                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 10
+
+            # Initial warm + 2 warmup increments
+            r0 = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
+            assert r0.status_code == 200
+            cur_sm = r0.json()["cursor"]
+            acl_sm = r0.json()["acl_token"]
+            for warm_i in range(1, 3):
+                ts_w = now + timedelta(seconds=warm_i)
+                with app.state.SessionLocal() as db:
+                    db.execute(
+                        text("UPDATE agent_sessions SET title = :t, updated_at = :u WHERE id = 's_r3_sm'"),
+                        {"t": f"Warm {warm_i}", "u": ts_w},
+                    )
+                    db.add(
+                        AgentTimeline(
+                            id=f"tl_r3_sm_w{warm_i}",
+                            space_id=sp_id,
+                            session_id="sid_r3_sm",
+                            seq=100 + warm_i,
+                            item_type="assistant_message",
+                            role="assistant",
+                            text=f"warm {warm_i}",
+                            payload_json="{}",
+                            created_at=ts_w,
+                            updated_at=ts_w,
+                        )
+                    )
+                    db.commit()
+                p_w: dict[str, Any] = {"cursor": cur_sm}
+                if warm_i % 2 == 0:
+                    p_w["known_acl_token"] = acl_sm
+                rw = tc.get("/api/sync/inbox", params=p_w, headers=hdrs)
+                assert rw.status_code == 200
+                cur_sm = rw.json()["cursor"]
+
+            sa_blob_sql: list[str] = []
+            raw_blob_sql: list[str] = []
+            in_get = False
+
+            def _on_sa_sql(_c, _cur, stmt, _p, _ctx, _m):
+                if in_get and "job_blobs" in stmt.lower():
+                    sa_blob_sql.append(stmt)
+
+            def _on_raw_trace(stmt: str) -> None:
+                if in_get and "job_blobs" in stmt.lower():
+                    raw_blob_sql.append(stmt)
+
+            with eng.connect() as c_hook:
+                raw_sqlite_conn = c_hook.connection.dbapi_connection
+                assert raw_sqlite_conn is not None
+                raw_sqlite_conn.set_trace_callback(_on_raw_trace)
+
+            event.listen(eng, "before_cursor_execute", _on_sa_sql)
+            try:
+                samples_ms: list[float] = []
+                last_body: dict[str, Any] = {}
+                for step_i in range(1, 21):
+                    ts_s = now + timedelta(seconds=10 + step_i)
+                    with app.state.SessionLocal() as db:
+                        db.execute(
+                            text("UPDATE agent_sessions SET title = :t, updated_at = :u WHERE id = 's_r3_sm'"),
+                            {"t": f"Turn {step_i}", "u": ts_s},
+                        )
+                        db.add(
+                            AgentTimeline(
+                                id=f"tl_r3_sm_s{step_i:03d}",
+                                space_id=sp_id,
+                                session_id="sid_r3_sm",
+                                seq=102 + step_i,
+                                item_type="assistant_message",
+                                role="assistant",
+                                text=f"turn {step_i}",
+                                payload_json="{}",
+                                created_at=ts_s,
+                                updated_at=ts_s,
+                            )
+                        )
+                        db.commit()
+
+                    params_s: dict[str, Any] = {"cursor": cur_sm}
+                    if step_i % 2 == 0:
+                        params_s["known_acl_token"] = acl_sm
+                    in_get = True
+                    t0 = time.perf_counter()
+                    rs = tc.get("/api/sync/inbox", params=params_s, headers=hdrs)
+                    samples_ms.append((time.perf_counter() - t0) * 1000.0)
+                    in_get = False
+                    assert rs.status_code == 200
+                    last_body = rs.json()
+                    assert len(last_body["items"]) == 1
+                    cur_sm = last_body["cursor"]
+            finally:
+                in_get = False
+                event.remove(eng, "before_cursor_execute", _on_sa_sql)
+                with eng.connect() as c_unhook:
+                    if c_unhook.connection.dbapi_connection is not None:
+                        c_unhook.connection.dbapi_connection.set_trace_callback(None)
+
+            assert sa_blob_sql == [], f"Expected 0 SQLAlchemy job_blobs SQL, got {sa_blob_sql}"
+            assert raw_blob_sql == [], f"Expected 0 raw sqlite3 job_blobs SQL, got {raw_blob_sql}"
+            sorted_ms = sorted(samples_ms)
+            p50 = statistics.median(sorted_ms)
+            p95 = sorted_ms[min(len(sorted_ms) - 1, int(len(sorted_ms) * 0.95))]
+            assert p50 < 40.0 and p95 < 50.0, f"Small space samples={samples_ms} p50={p50:.2f} p95={p95:.2f}"
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                assert meta.fernet is not None
+                unp = unpack_stream_cursor(last_body["stream_cursor"], fernet=meta.fernet)
+                assert unp is not None
+                direct = compute_canonical_visible_digest(
+                    db,
+                    _make_actor(db, sp_id, uid),
+                    policy_fp=meta.policy_fp,
+                    org_enabled=False,
+                    now_utc=now + timedelta(seconds=40),
+                    use_incremental_cache=False,
+                )
+                assert unp.head_logical_digest == direct
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
 
