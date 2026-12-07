@@ -29,6 +29,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.config import get_settings
+from app.core.job_blobs import set_job_bodies, update_job_bodies
 from app.core.json import dumps_json, loads_json
 from app.core.session_state import mark_session_attention_seen, set_session_status
 from app.models import (
@@ -925,9 +926,9 @@ def _create_worker_job(
         backend=backend,
         workspace_root=workspace_root,
         namespace=namespace,
-        payload_json=dumps_json(payload),
         created_by=actor.actor_id,
     )
+    set_job_bodies(db, job, payload_json=dumps_json(payload))
     db.add(job)
     db.flush()
     capture_job_authorization(db, job, actor)
@@ -1537,6 +1538,13 @@ def start_session(
                 workspace_root="",
                 namespace=payload.namespace or "default",
                 status="succeeded",
+                claimed_at=now,
+                completed_at=now,
+                created_by=actor.actor_id,
+            )
+            set_job_bodies(
+                db,
+                job,
                 payload_json=dumps_json(
                     {
                         "prompt": prompt_text,
@@ -1548,9 +1556,6 @@ def start_session(
                     }
                 ),
                 result_text=f"created_session_id={session.session_id}\n{reply_text}",
-                claimed_at=now,
-                completed_at=now,
-                created_by=actor.actor_id,
             )
             db.add(job)
             db.flush()
@@ -2579,6 +2584,13 @@ def send_session_input(
             workspace_root="",
             namespace=session.namespace,
             status="succeeded",
+            claimed_at=now,
+            completed_at=now,
+            created_by=actor.actor_id,
+        )
+        set_job_bodies(
+            db,
+            job,
             payload_json=dumps_json(
                 {
                     "prompt": turn_prompt,
@@ -2590,9 +2602,6 @@ def send_session_input(
                 }
             ),
             result_text=reply_text,
-            claimed_at=now,
-            completed_at=now,
-            created_by=actor.actor_id,
         )
         db.add(job)
         db.flush()
@@ -2710,9 +2719,9 @@ def send_session_input(
         backend=session.backend,
         workspace_root=session.workspace_root,
         namespace=session.namespace,
-        payload_json=dumps_json(job_payload),
         created_by=actor.actor_id,
     )
+    set_job_bodies(db, job, payload_json=dumps_json(job_payload))
     if not session_was_running:
         set_session_status(session, "queued", source="job")
     session.updated_at = utcnow()
@@ -2966,8 +2975,9 @@ def _cancel_active_jobs_for_sessions(
     cancelled_ids: list[str] = []
     settings = request.app.state.settings
     for job in active_jobs:
+        cancel_reason = f"{reason_label} by {actor_id}"
         job.status = "cancelled"
-        job.error_text = f"{reason_label} by {actor_id}"
+        update_job_bodies(db, job, error_text=cancel_reason)
         job.completed_at = now
         job.updated_at = now
         cancelled_ids.append(job.job_id)
@@ -2976,7 +2986,7 @@ def _cancel_active_jobs_for_sessions(
             job,
             state="cancelled",
             at=now,
-            detail_text=job.error_text or "",
+            detail_text=cancel_reason,
             work_graph_enabled=settings.work_graph_canonical_projection_enabled,
             work_graph_shadow_enabled=settings.work_graph_shadow_projection_enabled,
         )

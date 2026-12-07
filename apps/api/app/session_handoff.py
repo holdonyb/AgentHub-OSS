@@ -10,6 +10,7 @@ from app import assistant_service as assistant
 from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_min_role
+from app.core.job_blobs import resolve_job_payload_json
 from app.core.json import dumps_json, loads_json
 from app.core.privacy_controls import model_context_allowed
 from app.core.resource_access import _epoch, require_job_access, require_project_access, require_session_access, require_worker_access
@@ -104,7 +105,7 @@ def build_context(db, actor, session):
 
 
 def revalidate_handoff(db, actor, job):
-    payload = loads_json(job.payload_json, {})
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     expected = payload.get("handoff_authorization")
     if not isinstance(expected, dict):
         return

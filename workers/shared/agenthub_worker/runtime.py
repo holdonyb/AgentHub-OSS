@@ -17,7 +17,9 @@ from uuid import uuid4
 
 import httpx
 
+from agenthub_worker.codex_warm_pool import CodexWarmProcessPool
 from agenthub_worker.executor import execute_job
+from agenthub_worker.fs_watcher import ProviderSessionFsWatcher
 from agenthub_worker.strict_process import WorkExecutionCancelled, strict_process_supported
 from agenthub_worker.linux_cgroup import WorkContainmentUnavailable
 from agenthub_worker.work_lease import WorkLeaseWatchdog
@@ -87,6 +89,18 @@ WORKER_SYSTEM_CAPABILITY_KEYS = frozenset(
         "runtime_events_v1",
     }
 )
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    return default
 
 
 def reachable_backends_from_capabilities(capabilities: dict[str, Any]) -> list[str]:
@@ -223,11 +237,17 @@ class WorkerRuntime:
     runtime_event_state_dir: Path | None = None
     runtime_outbox_bounds: dict[str, int] | None = None
     inference_only_backend: str | None = None
+    fs_watcher: ProviderSessionFsWatcher | None = None
+    codex_warm_pool: CodexWarmProcessPool | None = None
 
     def __post_init__(self) -> None:
         self.max_concurrent_jobs = self._normalize_max_concurrent_jobs(self.max_concurrent_jobs)
         self.job_poll_interval_seconds = self._normalize_interval_seconds(self.job_poll_interval_seconds)
         self.heartbeat_interval_seconds = self._normalize_interval_seconds(self.heartbeat_interval_seconds)
+        if self.codex_warm_pool is None:
+            self.codex_warm_pool = CodexWarmProcessPool(
+                enabled=_env_bool("AGENTHUB_CODEX_WARM_POOL_ENABLED", False)
+            )
         self._executor: ThreadPoolExecutor | None = self._build_executor() if self.background_jobs else None
         self._active_jobs: dict[Future[None], str] = {}
         self._synchronous_job_ids: set[str] = set()
@@ -568,14 +588,18 @@ class WorkerRuntime:
 
         try:
             sig = inspect.signature(execute_job)
-            accepts_progress = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "progress_callback"
-                for p in sig.parameters.values()
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            accepts_progress = has_var_kw or "progress_callback" in sig.parameters
+            accepts_warm_pool = has_var_kw or "warm_pool" in sig.parameters
         except (TypeError, ValueError):
             accepts_progress = False
+            accepts_warm_pool = False
         if accepts_progress:
             kwargs["progress_callback"] = _live_progress_callback
+        if accepts_warm_pool and self.codex_warm_pool is not None:
+            kwargs["warm_pool"] = self.codex_warm_pool
 
         try:
             result = execute_job(
@@ -836,17 +860,63 @@ class WorkerRuntime:
     def start_remote_assist_standby(self) -> None:
         self.remote_assist_supervisor.start()
 
+    def start_fs_watcher(self) -> None:
+        if self.inference_only_backend:
+            return
+        if not _env_bool("AGENTHUB_FS_WATCHER_ENABLED", True):
+            return
+        if self.fs_watcher is None:
+            discovery_roots = self.workspace_roots if self.session_roots is None else self.session_roots
+            if not discovery_roots:
+                return
+            self.fs_watcher = ProviderSessionFsWatcher(discovery_roots)
+        self.fs_watcher.start()
+
+    def stop_fs_watcher(self) -> None:
+        if self.fs_watcher is not None:
+            self.fs_watcher.stop()
+
+    def wait_for_next_tick(self, interval_seconds: float) -> bool:
+        if self.fs_watcher is not None:
+            return self.fs_watcher.wait_for_wakeup(interval_seconds)
+        time.sleep(interval_seconds)
+        return False
+
+    def _invoke_discover_sessions(
+        self,
+        discovery_roots: list[Path],
+        only_providers: frozenset[str] | None,
+    ) -> list[dict[str, Any]]:
+        if only_providers is None:
+            return self.discover_sessions(discovery_roots)
+        accepts_only = False
+        try:
+            sig = inspect.signature(self.discover_sessions)
+            accepts_only = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "only_providers"
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_only = False
+        if accepts_only:
+            return self.discover_sessions(discovery_roots, only_providers=only_providers)  # type: ignore[call-arg]
+        return self.discover_sessions(discovery_roots)
+
     def shutdown(self, *, wait: bool = True) -> None:
         with self._active_jobs_lock:
             for event in self._work_cancellations.values():
                 event.set()
+        if self.codex_warm_pool is not None:
+            self.codex_warm_pool.close()
+        self.stop_fs_watcher()
         self.remote_assist_supervisor.stop()
         self.stop_heartbeat_poller()
         self.stop_job_poller()
         if self._executor is not None:
             self._executor.shutdown(wait=wait)
             if wait:
-                self._collect_finished_jobs()
+                with self._active_jobs_lock:
+                    self._collect_finished_jobs()
         if self.runtime_event_outbox is not None:
             self.runtime_event_outbox.close()
         close_client = getattr(self.client, "close", None)
@@ -871,52 +941,63 @@ class WorkerRuntime:
                 print(f"AgentHub worker provider snapshot publish failed: {exc}", file=sys.stderr)
 
         discovery_roots = self.workspace_roots if self.session_roots is None else self.session_roots
-        sessions = self.discover_sessions(discovery_roots)
-        if (
-            self.workspace_roots
-            and os.environ.get("AGENTHUB_DISCOVER_ALL_LOCAL_SESSIONS", "").strip().lower() not in {"1", "true", "yes"}
-        ):
-            sessions = [
-                session
-                for session in sessions
-                if not isinstance(session, dict)
-                or not str(session.get("workspace_root") or "").strip()
-                or is_workspace_within_roots(str(session.get("workspace_root")), self.workspace_roots)
-            ]
-        for batch in session_batches(sessions, self.worker_id):
-            self.client.publish_sessions(batch)
-        timeline_failed_sessions: set[str] = set()
-        if hasattr(self.client, "publish_timeline"):
-            batches_by_session: dict[str, list[TimelineBatch]] = {}
-            for batch in timeline_batches(sessions, self.worker_id):
-                batches_by_session.setdefault(batch.session_id, []).append(batch)
-            for session_id, batches in batches_by_session.items():
-                digest = timeline_batches_digest(batches)
-                if self._published_timeline_digests.get(session_id) == digest:
-                    continue
-                published_all = True
-                for batch in batches:
-                    try:
-                        self.client.publish_timeline(batch.session_id, batch.items, replace=batch.replace)
-                    except Exception as exc:  # noqa: BLE001 - keep core session discovery alive
-                        print(f"AgentHub worker timeline publish failed for {batch.session_id}: {exc}", file=sys.stderr)
-                        published_all = False
-                        timeline_failed_sessions.add(session_id)
-                        break
-                if published_all:
-                    self._published_timeline_digests[session_id] = digest
+        should_scan = True
+        only_providers: frozenset[str] | None = None
+        if self.fs_watcher is not None:
+            should_scan, only_providers = self.fs_watcher.plan_discovery_pass()
 
-        if self.mark_sessions_published is not None:
-            published_sessions = [
-                session
-                for session in sessions
-                if str(session.get("session_id") or "") not in timeline_failed_sessions
-            ]
-            if published_sessions:
-                try:
-                    self.mark_sessions_published(published_sessions)
-                except Exception as exc:  # noqa: BLE001 - a missed checkpoint only causes a safe retry
-                    print(f"AgentHub worker publication checkpoint failed: {exc}", file=sys.stderr)
+        if should_scan:
+            try:
+                sessions = self._invoke_discover_sessions(discovery_roots, only_providers)
+                if (
+                    self.workspace_roots
+                    and os.environ.get("AGENTHUB_DISCOVER_ALL_LOCAL_SESSIONS", "").strip().lower() not in {"1", "true", "yes"}
+                ):
+                    sessions = [
+                        session
+                        for session in sessions
+                        if not isinstance(session, dict)
+                        or not str(session.get("workspace_root") or "").strip()
+                        or is_workspace_within_roots(str(session.get("workspace_root")), self.workspace_roots)
+                    ]
+                for batch in session_batches(sessions, self.worker_id):
+                    self.client.publish_sessions(batch)
+                timeline_failed_sessions: set[str] = set()
+                if hasattr(self.client, "publish_timeline"):
+                    batches_by_session: dict[str, list[TimelineBatch]] = {}
+                    for batch in timeline_batches(sessions, self.worker_id):
+                        batches_by_session.setdefault(batch.session_id, []).append(batch)
+                    for session_id, batches in batches_by_session.items():
+                        digest = timeline_batches_digest(batches)
+                        if self._published_timeline_digests.get(session_id) == digest:
+                            continue
+                        published_all = True
+                        for batch in batches:
+                            try:
+                                self.client.publish_timeline(batch.session_id, batch.items, replace=batch.replace)
+                            except Exception as exc:  # noqa: BLE001 - keep core session discovery alive
+                                print(f"AgentHub worker timeline publish failed for {batch.session_id}: {exc}", file=sys.stderr)
+                                published_all = False
+                                timeline_failed_sessions.add(session_id)
+                                break
+                        if published_all:
+                            self._published_timeline_digests[session_id] = digest
+
+                if self.mark_sessions_published is not None:
+                    published_sessions = [
+                        session
+                        for session in sessions
+                        if str(session.get("session_id") or "") not in timeline_failed_sessions
+                    ]
+                    if published_sessions:
+                        try:
+                            self.mark_sessions_published(published_sessions)
+                        except Exception as exc:  # noqa: BLE001 - a missed checkpoint only causes a safe retry
+                            print(f"AgentHub worker publication checkpoint failed: {exc}", file=sys.stderr)
+            except Exception:
+                if self.fs_watcher is not None:
+                    self.fs_watcher.mark_dirty_providers(only_providers)
+                raise
 
         self._drain_jobs()
 
@@ -931,13 +1012,20 @@ def run_forever(runtime: WorkerRuntime, interval_seconds: int) -> None:
     start_remote_assist = getattr(runtime, "start_remote_assist_standby", None)
     if callable(start_remote_assist):
         start_remote_assist()
+    start_fs_watcher = getattr(runtime, "start_fs_watcher", None)
+    if callable(start_fs_watcher):
+        start_fs_watcher()
     try:
         while True:
             try:
                 runtime.run_once()
             except Exception as exc:  # noqa: BLE001 - workers should survive transient API/network failures
                 print(f"AgentHub worker tick failed: {exc}", file=sys.stderr)
-            time.sleep(interval_seconds)
+            wait_for_next_tick = getattr(runtime, "wait_for_next_tick", None)
+            if callable(wait_for_next_tick):
+                wait_for_next_tick(interval_seconds)
+            else:
+                time.sleep(interval_seconds)
     finally:
         shutdown = getattr(runtime, "shutdown", None)
         if callable(shutdown):

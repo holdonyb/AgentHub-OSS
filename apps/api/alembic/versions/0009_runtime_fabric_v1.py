@@ -264,7 +264,10 @@ SUCCESSOR_SHAPE_DIGESTS: dict[str, dict[str, frozenset[str]]] = {
     },
     "postgresql": {
         "runtime_conversations": frozenset(
-            {"8ea8d18ca181bfc8c5b2ac114bcbd8851b5d9766b897f55f4685ce4874ffef3c"}
+            {
+                "8ea8d18ca181bfc8c5b2ac114bcbd8851b5d9766b897f55f4685ce4874ffef3c",
+                "4f2231b241ea03af64f397dc9fb8fd578a25b15fb16b137be817929137dfc81d",
+            }
         ),
     },
 }

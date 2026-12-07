@@ -11,6 +11,11 @@ from sqlalchemy import select, update
 from app import assistant_provider, assistant_service as service
 from app.assistant_execution_models import AssistantExecution
 from app.assistant_models import AssistantThread, AssistantTurn
+from app.core.job_blobs import (
+    resolve_job_error_text,
+    resolve_job_result_text,
+    set_job_bodies,
+)
 from app.core.json import dumps_json, loads_json
 from app.core.resource_access import (
     capture_job_authorization,
@@ -90,11 +95,12 @@ def queue_round(db, actor, turn, run):
     route = loads_json(run.route_json, {})
     validate_route(db, actor, route)
     job = Job(space_id=actor.space_id, kind="assistant_inference", worker_id=route["worker_id"],
-        backend=route["backend"], created_by=actor.actor_id, namespace=turn.turn_id, payload_json=dumps_json({
-            "schema": "assistant-inference.v1", "turn_id": turn.turn_id, "round": run.round_number,
-            "messages": loads_json(run.messages_json, []), "model": route.get("model", ""),
-            "tools": _round_tools(route, run.round_number, run.tool_count),
-            "timeout_seconds": 180, "billing_source": "existing_subscription"}))
+        backend=route["backend"], created_by=actor.actor_id, namespace=turn.turn_id)
+    set_job_bodies(db, job, payload_json=dumps_json({
+        "schema": "assistant-inference.v1", "turn_id": turn.turn_id, "round": run.round_number,
+        "messages": loads_json(run.messages_json, []), "model": route.get("model", ""),
+        "tools": _round_tools(route, run.round_number, run.tool_count),
+        "timeout_seconds": 180, "billing_source": "existing_subscription"}))
     db.add(job)
     db.flush()
     run.job_id = job.job_id
@@ -146,7 +152,7 @@ def advance(db, turn_id):
     run.updated_at = utcnow()
     db.flush()
     job = db.scalar(select(Job).where(Job.job_id == run.job_id))
-    message = loads_json(job.result_text, {}).get("message", {}) if job and job.status == "succeeded" else {}
+    message = loads_json(resolve_job_result_text(db, job), {}).get("message", {}) if job and job.status == "succeeded" else {}
     remote_calls = isinstance(message, dict) and any(
         isinstance(call, dict) and (call.get("function") or {}).get("name") in {"read_remote_file", "apply_remote_patch"}
         for call in (message.get("tool_calls") or []))
@@ -201,16 +207,17 @@ def consume_result(db, turn, run):
     if job.status in {"queued", "running"}:
         return
     if job.status != "succeeded":
-        if (job.error_text or "").startswith("ASSISTANT_AUTH_CONTEXT_MISMATCH"):
+        full_err = resolve_job_error_text(db, job) or ""
+        if full_err.startswith("ASSISTANT_AUTH_CONTEXT_MISMATCH"):
             service.fail("ASSISTANT_AUTH_CONTEXT_MISMATCH", "这台电脑的 AgentHub 使用了单独的登录目录。请让它使用已登录的 CLI 配置后重试。")
-        if (job.error_text or "").startswith("ASSISTANT_AUTH_EXPIRED"):
+        if full_err.startswith("ASSISTANT_AUTH_EXPIRED"):
             service.fail("ASSISTANT_AUTH_EXPIRED", "这台电脑的订阅登录已过期，请重新登录后重试。")
-        if (job.error_text or "").startswith("ASSISTANT_QUOTA_EXHAUSTED"):
+        if full_err.startswith("ASSISTANT_QUOTA_EXHAUSTED"):
             service.fail("ASSISTANT_QUOTA_EXHAUSTED", "所选订阅暂时限流或额度不足，请等待恢复或主动选择其他来源。")
-        if (job.error_text or "").startswith("ASSISTANT_SUBSCRIPTION_LOGIN_REQUIRED"):
+        if full_err.startswith("ASSISTANT_SUBSCRIPTION_LOGIN_REQUIRED"):
             service.fail("ASSISTANT_SUBSCRIPTION_LOGIN_REQUIRED", "请先在所选电脑登录 Claude 或 Codex 订阅。")
         service.fail("ASSISTANT_RUNTIME_FAILED", "所选执行端未能完成推理。请检查电脑连接、登录状态和订阅额度。")
-    result = loads_json(job.result_text, {})
+    result = loads_json(resolve_job_result_text(db, job), {})
     message = assistant_provider.normalize_message(result.get("message", {}))
     calls = message.get("tool_calls", [])
     if not calls:

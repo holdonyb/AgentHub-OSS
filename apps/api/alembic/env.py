@@ -60,6 +60,24 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _ensure_postgres_alembic_version_width(connection) -> None:
+    if connection.dialect.name != "postgresql":
+        return
+    has_ver = connection.exec_driver_sql(
+        "SELECT 1 FROM pg_class cls JOIN pg_namespace ns ON ns.oid = cls.relnamespace "
+        "WHERE ns.nspname = current_schema() AND cls.relname = 'alembic_version' AND cls.relkind = 'r'"
+    ).first()
+    if has_ver is None:
+        connection.exec_driver_sql(
+            "CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL, "
+            "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+        )
+    else:
+        connection.exec_driver_sql(
+            "ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(64)"
+        )
+
+
 def run_migrations_online() -> None:
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
@@ -75,9 +93,14 @@ def run_migrations_online() -> None:
             for table in target_metadata.tables.values():
                 table.to_metadata(bootstrap_metadata)
             bootstrap_metadata.create_all(bind=connection)
+            from app.core.phase2_ddl import ensure_sync_system_settings, install_phase2_triggers
+            install_phase2_triggers(connection)
+            ensure_sync_system_settings(connection)
+            _ensure_postgres_alembic_version_width(connection)
             MigrationContext.configure(connection).stamp(ScriptDirectory.from_config(config), "head")
             connection.commit()
             return
+        _ensure_postgres_alembic_version_width(connection)
         context.configure(
             connection=connection, target_metadata=target_metadata,
             on_version_apply=[_commit_sqlite_after_version_apply],

@@ -34,7 +34,7 @@ def test_assistant_real_migration_and_bootstrap_adoption(migration):
     keys = inspect(engine).get_unique_constraints("assistant_turns")
     assert any(k["column_names"] == ["thread_id", "request_key"] for k in keys)
     with engine.connect() as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0030_open_adapters_and_subagents"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0031_phase2_changelog_and_job_blobs"
 
 
 def test_assistant_migration_refuses_partial_bootstrap(migration):

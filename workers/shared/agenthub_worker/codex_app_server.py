@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,19 @@ from agenthub_worker.cli_resolver import (
     build_sanitized_child_env,
     resolve_windows_shim_command,
 )
+from agenthub_worker.codex_warm_pool import (
+    CodexDispatchTracker,
+    CodexTurnLeaseContext,
+    CodexWarmPoolIsolationError,
+    CodexWarmProcessPool,
+    ContainedProcessHandle,
+    evaluate_warm_pool_candidate,
+    spawn_contained_app_server_process,
+)
 from agenthub_worker.runtime_events import RuntimeConversationIdentity
+from agenthub_worker.strict_process import WorkExecutionCancelled
+
+_REAL_TIME_SLEEP = time.sleep
 
 
 ALLOWED_SANDBOX = {"read-only", "workspace-write", "danger-full-access"}
@@ -570,6 +583,9 @@ def _approval_policy(controls: dict[str, Any]) -> str | None:
         return "never"
     approval = str(controls.get("approval_mode") or "").strip()
     if not approval:
+        policy_fallback = str(controls.get("approval_policy") or "").strip()
+        if policy_fallback in ALLOWED_APPROVAL:
+            return policy_fallback
         return None
     if approval not in ALLOWED_APPROVAL:
         raise ValueError("Unsupported codex approval_mode")
@@ -662,6 +678,42 @@ def _extract_thread_id(result: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_turn_id(result: dict[str, Any]) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    candidates: list[Any] = [result.get("turnId")]
+    turn = result.get("turn")
+    if isinstance(turn, dict):
+        candidates.extend([turn.get("id"), turn.get("turnId")])
+    candidates.append(result.get("id"))
+    for candidate in candidates:
+        value = str(candidate or "").strip()
+        if value:
+            return value
+    return None
+
+
+def _extract_message_thread_and_turn_id(message: dict[str, Any]) -> tuple[str | None, str | None]:
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    raw_thread = params.get("threadId") or params.get("conversationId")
+    msg_thread_id = str(raw_thread).strip() if raw_thread is not None and str(raw_thread).strip() else None
+    turn_obj = params.get("turn") if isinstance(params.get("turn"), dict) else None
+    raw_turn = params.get("turnId") or (turn_obj.get("id") if turn_obj is not None else None)
+    if not raw_turn and turn_obj is not None:
+        raw_turn = turn_obj.get("turnId")
+    msg_turn_id = str(raw_turn).strip() if raw_turn is not None and str(raw_turn).strip() else None
+    return msg_thread_id, msg_turn_id
+
+
+def _expected_provider_thread_id(job: dict[str, Any]) -> str:
+    payload = _payload(job)
+    if "provider_thread_id" in payload:
+        explicit = str(payload.get("provider_thread_id") or "").strip()
+        if explicit:
+            return explicit
+    return _session_id(job)
+
+
 def _normalize_fast_state(result: dict[str, Any]) -> dict[str, Any]:
     settings = _extract_thread_settings(result)
     service_tier_raw = settings.get("serviceTier")
@@ -683,10 +735,15 @@ def _normalize_fast_state(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_turn_start_params(job: dict[str, Any], *, collaboration_mode: str = "plan") -> dict[str, Any]:
+def build_turn_start_params(
+    job: dict[str, Any],
+    *,
+    collaboration_mode: str = "plan",
+    thread_id: str | None = None,
+) -> dict[str, Any]:
     controls = _controls(job)
     params: dict[str, Any] = {
-        "threadId": _session_id(job),
+        "threadId": thread_id or _session_id(job),
         "input": [{"type": "text", "text": _prompt(job), "text_elements": []}],
         "cwd": _workspace_root(job),
         "collaborationMode": build_collaboration_mode(job, collaboration_mode=collaboration_mode),
@@ -894,13 +951,38 @@ class CodexTurnResult:
 
 
 class CodexAppServerClient:
-    def __init__(self, executable: str | None = None) -> None:
+    def __init__(
+        self,
+        executable: str | None = None,
+        *,
+        launched_argv: Sequence[str] | None = None,
+        use_contained_process: bool = False,
+        child_env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        early_correlation_window_seconds: float = 5.0,
+    ) -> None:
         self.executable = executable or resolve_codex_executable()
-        self._process: subprocess.Popen[str] | None = None
+        self._launched_argv = tuple(str(x) for x in launched_argv) if launched_argv is not None else None
+        self._use_contained_process = bool(use_contained_process)
+        self._child_env = dict(child_env) if child_env is not None else None
+        self._cwd = cwd
+        self._early_correlation_window_seconds = max(0.05, float(early_correlation_window_seconds))
+        self._process: subprocess.Popen[str] | ContainedProcessHandle | None = None
         self._stdout: queue.Queue[str] = queue.Queue()
         self._stderr: list[str] = []
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
         self._backlog: list[dict[str, Any]] = []
         self._next_id = 1
+        self._active_lease: CodexTurnLeaseContext | None = None
+        self._known_past_turn_ids: set[str] = set()
+        self._pending_turn_lease: CodexTurnLeaseContext | None = None
+        self._pending_dispatch_tracker: CodexDispatchTracker | None = None
+        self._pending_require_turn_id: bool = False
+        self._last_confirmed_turn_id: str | None = None
+        self._pending_server_requests: int = 0
+        self._poisoned: bool = False
+        self._cancel_events: tuple[threading.Event, ...] = ()
 
     def __enter__(self) -> "CodexAppServerClient":
         self.start()
@@ -909,41 +991,204 @@ class CodexAppServerClient:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
+    def set_cancel_events(self, events: Sequence[threading.Event]) -> None:
+        self._cancel_events = tuple(ev for ev in events if ev is not None)
+
+    def clear_cancel_events(self) -> None:
+        self._cancel_events = ()
+
+    def register_turn_lease(
+        self,
+        lease: CodexTurnLeaseContext,
+        *,
+        dispatch_tracker: CodexDispatchTracker | None = None,
+    ) -> None:
+        self._active_lease = lease
+        self._known_past_turn_ids.update(lease.known_past_turn_ids)
+        if dispatch_tracker is not None:
+            dispatch_tracker.may_have_dispatched = True
+
+    def clear_active_lease(self) -> None:
+        self._active_lease = None
+        self._pending_turn_lease = None
+        self._pending_dispatch_tracker = None
+        self._pending_require_turn_id = False
+        self._last_confirmed_turn_id = None
+
+    def is_alive(self) -> bool:
+        return self._process is not None and not self._poisoned and self._process.poll() is None
+
+    def is_clean_for_pool_return(self) -> bool:
+        return (
+            self.is_alive()
+            and self._pending_server_requests == 0
+            and len(self._backlog) == 0
+            and self._stdout.empty()
+        )
+
+    def _is_cancelled(self) -> bool:
+        return any(ev.is_set() for ev in self._cancel_events)
+
+    def _check_cancelled(self) -> None:
+        if self._is_cancelled():
+            self.force_kill()
+            raise WorkExecutionCancelled("Codex app-server execution was cancelled")
+
+    def _wait_with_cancellation(self, seconds: float, deadline: float) -> None:
+        self._check_cancelled()
+        wait_total = max(0.0, min(float(seconds), deadline - time.monotonic()))
+        if wait_total <= 0:
+            return
+        if not self._cancel_events or time.sleep is not _REAL_TIME_SLEEP:
+            time.sleep(wait_total)
+            self._check_cancelled()
+            return
+        if len(self._cancel_events) == 1:
+            if self._cancel_events[0].wait(timeout=wait_total):
+                self._check_cancelled()
+            return
+        slice_end = time.monotonic() + wait_total
+        while True:
+            self._check_cancelled()
+            rem = slice_end - time.monotonic()
+            if rem <= 0:
+                break
+            if self._cancel_events[0].wait(timeout=min(0.05, rem)):
+                self._check_cancelled()
+        self._check_cancelled()
+
     def start(self) -> None:
         if self._process is not None:
             return
-        cmd_prefix = resolve_windows_shim_command(self.executable)
-        self._process = subprocess.Popen(
-            [*cmd_prefix, "app-server", "--listen", "stdio://", "--enable", "goals"],
-            env=build_sanitized_child_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        self._check_cancelled()
+        argv = (
+            list(self._launched_argv)
+            if self._launched_argv is not None
+            else [*resolve_windows_shim_command(self.executable), "app-server", "--listen", "stdio://", "--enable", "goals"]
         )
+        env = dict(self._child_env) if self._child_env is not None else build_sanitized_child_env()
+        if self._use_contained_process:
+            self._process = spawn_contained_app_server_process(argv, env=env, cwd=self._cwd)
+        else:
+            self._process = subprocess.Popen(
+                argv,
+                cwd=self._cwd if (self._cwd and os.path.isdir(self._cwd)) else None,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         assert self._process.stdout is not None
         assert self._process.stderr is not None
-        threading.Thread(target=self._read_stdout, args=(self._process.stdout,), daemon=True).start()
-        threading.Thread(target=self._read_stderr, args=(self._process.stderr,), daemon=True).start()
+        stdout_thread = threading.Thread(
+            target=self._read_stdout,
+            args=(self._process.stdout,),
+            name="codex-app-server-stdout",
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=self._read_stderr,
+            args=(self._process.stderr,),
+            name="codex-app-server-stderr",
+            daemon=True,
+        )
+        self._stdout_thread = stdout_thread
+        self._stderr_thread = stderr_thread
+        stdout_thread.start()
+        stderr_thread.start()
+
+    def force_kill(self) -> None:
+        self._poisoned = True
+        process = self._process
+        self._process = None
+        readers = [t for t in (self._stdout_thread, self._stderr_thread) if t is not None]
+        self._stdout_thread = None
+        self._stderr_thread = None
+        if process is None:
+            return
+        if isinstance(process, ContainedProcessHandle):
+            process.destroy(reader_threads=readers, join_timeout=2.0)
+            return
+        try:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except Exception:
+                    pass
+            if process.poll() is None:
+                if os.name == "nt" and isinstance(process, subprocess.Popen):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                        capture_output=True,
+                        check=False,
+                        timeout=5,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                if process.poll() is None:
+                    process.kill()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        finally:
+            current = threading.current_thread()
+            for reader in readers:
+                if reader is not current and reader.is_alive():
+                    reader.join(timeout=2.0)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def close(self) -> None:
         process = self._process
         if process is None:
             return
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                else:
-                    process.kill()
+        if isinstance(process, ContainedProcessHandle) or self._poisoned:
+            self.force_kill()
+            return
         self._process = None
+        readers = [t for t in (self._stdout_thread, self._stderr_thread) if t is not None]
+        self._stdout_thread = None
+        self._stderr_thread = None
+        try:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except Exception:
+                    pass
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                            capture_output=True,
+                            check=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    else:
+                        process.kill()
+        finally:
+            current = threading.current_thread()
+            for reader in readers:
+                if reader is not current and reader.is_alive():
+                    reader.join(timeout=2.0)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def initialize(self) -> dict[str, Any]:
         return self.request(
@@ -955,12 +1200,133 @@ class CodexAppServerClient:
             timeout_seconds=30,
         )
 
+    def _request_turn_start(
+        self,
+        params: dict[str, Any] | None,
+        *,
+        lease: CodexTurnLeaseContext,
+        dispatch_tracker: CodexDispatchTracker | None,
+        timeout_seconds: int,
+        require_turn_id: bool,
+    ) -> tuple[dict[str, Any], str | None]:
+        self._check_cancelled()
+        request_id = self._next_id
+        self._next_id += 1
+        self._last_confirmed_turn_id = None
+        # Contract C5: Pre-write lease registration + zero-replay dispatch flag BEFORE stdin write!
+        self.register_turn_lease(lease, dispatch_tracker=dispatch_tracker)
+        self._write({"jsonrpc": "2.0", "id": request_id, "method": "turn/start", "params": params or {}})
+
+        overall_deadline = time.monotonic() + timeout_seconds
+        early_request_deadline: float | None = None
+        while True:
+            self._check_cancelled()
+            effective_deadline = (
+                overall_deadline
+                if early_request_deadline is None
+                else min(overall_deadline, early_request_deadline)
+            )
+            if time.monotonic() >= effective_deadline:
+                self.force_kill()
+                if early_request_deadline is not None and early_request_deadline <= overall_deadline:
+                    raise CodexWarmPoolIsolationError(
+                        "codex app-server turn/start did not confirm actual_turn_id within bounded correlation window after early server request"
+                    )
+                raise TimeoutError("codex app-server turn/start timed out")
+
+            message = self._read_message(effective_deadline, use_backlog=False)
+            if message is None:
+                continue
+
+            if message.get("id") == request_id and "method" not in message:
+                if "error" in message:
+                    self.force_kill()
+                    raise RuntimeError(f"codex app-server turn/start failed: {message['error']}")
+                result = message.get("result")
+                result_dict = result if isinstance(result, dict) else {}
+                res_thread_id = _extract_thread_id(result_dict)
+                if res_thread_id and res_thread_id != lease.expected_provider_thread_id:
+                    self.force_kill()
+                    raise CodexWarmPoolIsolationError(
+                        f"codex app-server turn/start thread_id mismatch: expected {lease.expected_provider_thread_id!r}, got {res_thread_id!r}"
+                    )
+                actual_turn_id = _extract_turn_id(result_dict)
+                if actual_turn_id and actual_turn_id in lease.known_past_turn_ids:
+                    self.force_kill()
+                    raise CodexWarmPoolIsolationError(
+                        f"codex app-server turn/start returned past turn_id {actual_turn_id!r}"
+                    )
+                has_buffered_early_request = any("id" in item for item in self._backlog)
+                has_buffered_turn_tag = any(
+                    _extract_message_thread_and_turn_id(item)[1] is not None for item in self._backlog
+                )
+                if not actual_turn_id and (require_turn_id or has_buffered_early_request or has_buffered_turn_tag):
+                    self.force_kill()
+                    raise CodexWarmPoolIsolationError(
+                        "codex app-server turn/start returned empty actual_turn_id"
+                    )
+                self._last_confirmed_turn_id = actual_turn_id
+                return result_dict, actual_turn_id
+
+            if "method" not in message:
+                self.force_kill()
+                raise CodexWarmPoolIsolationError(
+                    f"codex app-server emitted unexpected JSON-RPC response id={message.get('id')!r} during turn/start"
+                )
+
+            msg_thread_id, msg_turn_id = _extract_message_thread_and_turn_id(message)
+            is_server_request = "id" in message
+            if is_server_request and (not msg_thread_id or not msg_turn_id):
+                self.force_kill()
+                raise CodexWarmPoolIsolationError(
+                    "codex app-server sent untagged early server request missing threadId or turnId before turn/start confirmation"
+                )
+            if (msg_thread_id and msg_thread_id != lease.expected_provider_thread_id) or (
+                msg_turn_id and msg_turn_id in lease.known_past_turn_ids
+            ):
+                self.force_kill()
+                raise CodexWarmPoolIsolationError(
+                    f"codex app-server sent cross-thread or past-turn early message (thread={msg_thread_id!r}, turn={msg_turn_id!r})"
+                )
+
+            self._backlog.append(message)
+            if is_server_request and early_request_deadline is None:
+                early_request_deadline = min(
+                    overall_deadline,
+                    time.monotonic() + self._early_correlation_window_seconds,
+                )
+
     def request(self, method: str, params: dict[str, Any] | None, *, timeout_seconds: int) -> dict[str, Any]:
+        if method == "turn/start":
+            pending_lease = self._pending_turn_lease
+            pending_tracker = self._pending_dispatch_tracker
+            require_tid = self._pending_require_turn_id
+            self._pending_turn_lease = None
+            self._pending_dispatch_tracker = None
+            self._pending_require_turn_id = False
+            if pending_lease is None:
+                req_tid = str((params or {}).get("threadId") or "").strip()
+                pending_lease = CodexTurnLeaseContext(
+                    lease_epoch=uuid4().hex,
+                    expected_provider_thread_id=req_tid,
+                    known_past_turn_ids=frozenset(self._known_past_turn_ids),
+                )
+            result_dict, _ = self._request_turn_start(
+                params,
+                lease=pending_lease,
+                dispatch_tracker=pending_tracker,
+                timeout_seconds=timeout_seconds,
+                require_turn_id=require_tid,
+            )
+            return result_dict
+
+        self._check_cancelled()
         request_id = self._next_id
         self._next_id += 1
         self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
+            self._check_cancelled()
             message = self._read_message(deadline, use_backlog=False)
             if message is None:
                 continue
@@ -969,7 +1335,85 @@ class CodexAppServerClient:
                     raise RuntimeError(f"codex app-server {method} failed: {message['error']}")
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
+            if "id" in message and "method" in message:
+                self.force_kill()
+                raise CodexWarmPoolIsolationError(
+                    f"codex app-server emitted unexpected server request {message.get('method')!r} during {method}"
+                )
+            if "method" in message and self._known_past_turn_ids:
+                _, msg_turn_id = _extract_message_thread_and_turn_id(message)
+                if msg_turn_id and msg_turn_id in self._known_past_turn_ids:
+                    self.force_kill()
+                    raise CodexWarmPoolIsolationError(
+                        f"codex app-server emitted stale past-turn notification {msg_turn_id!r} during {method}"
+                    )
+        self.force_kill()
         raise TimeoutError(f"codex app-server {method} timed out")
+
+    def run_warm_leased_turn(
+        self,
+        job: dict[str, Any],
+        *,
+        collaboration_mode: str,
+        client: PermissionClient | None,
+        worker_id: str,
+        timeout_seconds: int,
+        expected_provider_thread_id: str,
+        lease_epoch: str,
+        known_past_turn_ids: frozenset[str],
+        dispatch_tracker: CodexDispatchTracker | None = None,
+    ) -> tuple[CodexTurnResult, str]:
+        self._check_cancelled()
+        # 1. Verify resumed thread identity BEFORE registering turn lease or sending turn/start!
+        resume_result = self.request(
+            "thread/resume",
+            build_thread_resume_params(job, thread_id=expected_provider_thread_id),
+            timeout_seconds=timeout_seconds,
+        )
+        resumed_thread_id = _extract_thread_id(resume_result)
+        if not resumed_thread_id or resumed_thread_id != expected_provider_thread_id:
+            self.force_kill()
+            raise CodexWarmPoolIsolationError(
+                f"codex app-server thread/resume thread_id mismatch: expected {expected_provider_thread_id!r}, got {resumed_thread_id!r}"
+            )
+
+        # 2. Pre-write lease registration + may_have_dispatched=True inside turn/start!
+        self._pending_turn_lease = CodexTurnLeaseContext(
+            lease_epoch=lease_epoch,
+            expected_provider_thread_id=expected_provider_thread_id,
+            known_past_turn_ids=frozenset(known_past_turn_ids),
+        )
+        self._pending_dispatch_tracker = dispatch_tracker
+        self._pending_require_turn_id = True
+        start_result = self.request(
+            "turn/start",
+            build_turn_start_params(
+                job,
+                collaboration_mode=collaboration_mode,
+                thread_id=expected_provider_thread_id,
+            ),
+            timeout_seconds=timeout_seconds,
+        )
+        actual_turn_id = self._last_confirmed_turn_id or _extract_turn_id(start_result)
+        if not actual_turn_id or actual_turn_id in known_past_turn_ids:
+            self.force_kill()
+            raise CodexWarmPoolIsolationError(
+                f"codex app-server turn/start failed to confirm fresh actual_turn_id: {actual_turn_id!r}"
+            )
+
+        turn_result = self._wait_for_turn(
+            job,
+            collaboration_mode=collaboration_mode,
+            client=client,
+            worker_id=worker_id,
+            timeout_seconds=timeout_seconds,
+            expected_provider_thread_id=expected_provider_thread_id,
+            actual_turn_id=actual_turn_id,
+            known_past_turn_ids=frozenset(known_past_turn_ids),
+            strict_turn_isolation=True,
+        )
+        self._known_past_turn_ids.add(actual_turn_id)
+        return turn_result, actual_turn_id
 
     def run_turn(
         self,
@@ -979,11 +1423,52 @@ class CodexAppServerClient:
         client: PermissionClient | None,
         worker_id: str,
         timeout_seconds: int,
+        dispatch_tracker: CodexDispatchTracker | None = None,
     ) -> CodexTurnResult:
         self.initialize()
-        self.request("thread/resume", build_thread_resume_params(job), timeout_seconds=timeout_seconds)
-        self.request("turn/start", build_turn_start_params(job, collaboration_mode=collaboration_mode), timeout_seconds=timeout_seconds)
-        return self._wait_for_turn(job, collaboration_mode=collaboration_mode, client=client, worker_id=worker_id, timeout_seconds=timeout_seconds)
+        expected_tid = _expected_provider_thread_id(job)
+        resume_result = self.request(
+            "thread/resume",
+            build_thread_resume_params(job, thread_id=expected_tid),
+            timeout_seconds=timeout_seconds,
+        )
+        resumed_tid = _extract_thread_id(resume_result)
+        if resumed_tid and resumed_tid != expected_tid:
+            self.force_kill()
+            raise CodexWarmPoolIsolationError(
+                f"codex app-server thread/resume thread_id mismatch: expected {expected_tid!r}, got {resumed_tid!r}"
+            )
+        self._pending_turn_lease = CodexTurnLeaseContext(
+            lease_epoch=uuid4().hex,
+            expected_provider_thread_id=expected_tid,
+            known_past_turn_ids=frozenset(self._known_past_turn_ids),
+        )
+        self._pending_dispatch_tracker = dispatch_tracker
+        self._pending_require_turn_id = False
+        start_result = self.request(
+            "turn/start",
+            build_turn_start_params(job, collaboration_mode=collaboration_mode, thread_id=expected_tid),
+            timeout_seconds=timeout_seconds,
+        )
+        # If a test monkeypatched self.request directly, ensure pending state is cleared.
+        if self._pending_dispatch_tracker is not None:
+            dispatch_tracker_ref = self._pending_dispatch_tracker
+            self._pending_turn_lease = None
+            self._pending_dispatch_tracker = None
+            self._pending_require_turn_id = False
+            dispatch_tracker_ref.may_have_dispatched = True
+        actual_turn_id = self._last_confirmed_turn_id or _extract_turn_id(start_result)
+        return self._wait_for_turn(
+            job,
+            collaboration_mode=collaboration_mode,
+            client=client,
+            worker_id=worker_id,
+            timeout_seconds=timeout_seconds,
+            expected_provider_thread_id=expected_tid,
+            actual_turn_id=actual_turn_id,
+            known_past_turn_ids=frozenset(self._known_past_turn_ids),
+            strict_turn_isolation=bool(actual_turn_id),
+        )
 
     def read_fast_mode(self, job: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
         self.initialize()
@@ -1016,8 +1501,76 @@ class CodexAppServerClient:
         client: PermissionClient | None,
         worker_id: str,
         timeout_seconds: int,
+        dispatch_tracker: CodexDispatchTracker | None = None,
     ) -> CodexTurnResult:
-        return self.run_turn(job, collaboration_mode="plan", client=client, worker_id=worker_id, timeout_seconds=timeout_seconds)
+        return self.run_turn(
+            job,
+            collaboration_mode="plan",
+            client=client,
+            worker_id=worker_id,
+            timeout_seconds=timeout_seconds,
+            dispatch_tracker=dispatch_tracker,
+        )
+
+    def _verify_turn_message_isolation(
+        self,
+        message: dict[str, Any],
+        *,
+        expected_provider_thread_id: str | None,
+        actual_turn_id: str | None,
+        known_past_turn_ids: frozenset[str],
+        strict_turn_isolation: bool,
+    ) -> None:
+        if "method" not in message:
+            self.force_kill()
+            raise CodexWarmPoolIsolationError(
+                f"codex app-server emitted unexpected JSON-RPC response id={message.get('id')!r} during active turn"
+            )
+        method = str(message.get("method") or "")
+        is_server_request = "id" in message
+        msg_thread_id, msg_turn_id = _extract_message_thread_and_turn_id(message)
+
+        if msg_turn_id and msg_turn_id in known_past_turn_ids:
+            self.force_kill()
+            raise CodexWarmPoolIsolationError(
+                f"codex app-server emitted past-turn message {msg_turn_id!r} on active turn"
+            )
+        if expected_provider_thread_id and msg_thread_id and msg_thread_id != expected_provider_thread_id:
+            self.force_kill()
+            raise CodexWarmPoolIsolationError(
+                f"codex app-server emitted cross-thread message: expected {expected_provider_thread_id!r}, got {msg_thread_id!r}"
+            )
+
+        if is_server_request:
+            if strict_turn_isolation or actual_turn_id is not None:
+                if (
+                    not msg_thread_id
+                    or (expected_provider_thread_id and msg_thread_id != expected_provider_thread_id)
+                    or not msg_turn_id
+                    or msg_turn_id != actual_turn_id
+                ):
+                    self.force_kill()
+                    raise CodexWarmPoolIsolationError(
+                        f"codex app-server server request {method!r} failed turn correlation: "
+                        f"expected=({expected_provider_thread_id!r}, {actual_turn_id!r}), got=({msg_thread_id!r}, {msg_turn_id!r})"
+                    )
+            return
+
+        if strict_turn_isolation or actual_turn_id is not None:
+            if msg_turn_id is not None:
+                if msg_turn_id != actual_turn_id or (
+                    expected_provider_thread_id and msg_thread_id != expected_provider_thread_id
+                ):
+                    self.force_kill()
+                    raise CodexWarmPoolIsolationError(
+                        f"codex app-server turn notification {method!r} failed correlation: "
+                        f"expected=({expected_provider_thread_id!r}, {actual_turn_id!r}), got=({msg_thread_id!r}, {msg_turn_id!r})"
+                    )
+            elif method == "turn/completed" and strict_turn_isolation:
+                self.force_kill()
+                raise CodexWarmPoolIsolationError(
+                    "codex app-server turn/completed missing matching threadId or turnId"
+                )
 
     def _wait_for_turn(
         self,
@@ -1027,18 +1580,42 @@ class CodexAppServerClient:
         client: PermissionClient | None,
         worker_id: str,
         timeout_seconds: int,
+        expected_provider_thread_id: str | None = None,
+        actual_turn_id: str | None = None,
+        known_past_turn_ids: frozenset[str] = frozenset(),
+        strict_turn_isolation: bool = False,
     ) -> CodexTurnResult:
         deadline = time.monotonic() + timeout_seconds
         plan_chunks: list[str] = []
         assistant_chunks: list[str] = []
         event_items: list[dict[str, Any]] = []
         latest_plan = ""
+
+        # Pre-validate all buffered early messages BEFORE emitting any external runtime_events or permissions!
+        if self._backlog:
+            for buffered_msg in list(self._backlog):
+                self._verify_turn_message_isolation(
+                    buffered_msg,
+                    expected_provider_thread_id=expected_provider_thread_id,
+                    actual_turn_id=actual_turn_id,
+                    known_past_turn_ids=known_past_turn_ids,
+                    strict_turn_isolation=strict_turn_isolation,
+                )
+
         runtime_events = CodexRuntimeEventAdapter(job, client=client)
         runtime_events.started()
         while time.monotonic() < deadline:
+            self._check_cancelled()
             message = self._read_message(deadline)
             if message is None:
                 continue
+            self._verify_turn_message_isolation(
+                message,
+                expected_provider_thread_id=expected_provider_thread_id,
+                actual_turn_id=actual_turn_id,
+                known_past_turn_ids=known_past_turn_ids,
+                strict_turn_isolation=strict_turn_isolation,
+            )
             method = str(message.get("method") or "")
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
             if "id" in message and method == "item/tool/requestUserInput":
@@ -1063,6 +1640,11 @@ class CodexAppServerClient:
                     runtime_events=runtime_events,
                 )
                 continue
+            if "id" in message:
+                self.force_kill()
+                raise CodexWarmPoolIsolationError(
+                    f"codex app-server sent unsupported server request method: {method!r}"
+                )
             runtime_events.observe(message)
             if method == "item/plan/delta":
                 plan_chunks.append(str(params.get("delta") or ""))
@@ -1079,10 +1661,12 @@ class CodexAppServerClient:
             if method == "error":
                 if _is_retryable_app_server_error(params):
                     continue
+                self.force_kill()
                 raise RuntimeError(f"codex app-server error: {params}")
             if method == "turn/completed":
                 break
         else:
+            self.force_kill()
             raise TimeoutError("codex app-server plan turn timed out")
 
         if collaboration_mode == "plan":
@@ -1109,7 +1693,7 @@ class CodexAppServerClient:
                         "reply_mode": reply_mode,
                         "native_turn_mode": collaboration_mode,
                     },
-                }
+                },
             ],
         )
 
@@ -1124,48 +1708,63 @@ class CodexAppServerClient:
         deadline: float,
         runtime_events: CodexRuntimeEventAdapter | None = None,
     ) -> None:
+        self._check_cancelled()
         questions = [item for item in params.get("questions", []) if isinstance(item, dict)]
         request_id = request.get("id")
         if client is None:
             self._write_error(request_id, "AgentHub worker is not connected to the control plane")
             raise RuntimeError("Codex Plan requested user input but no AgentHub client is available")
-        permission_id = _permission_id(job, request_id, params)
-        if runtime_events is not None:
-            runtime_events.permission_requested(
-                permission_id,
-                kind="user_input",
-                provider_event_id=str(params.get("itemId") or request_id),
+        self._pending_server_requests += 1
+        resolved_cleanly = False
+        try:
+            permission_id = _permission_id(job, request_id, params)
+            if runtime_events is not None:
+                runtime_events.permission_requested(
+                    permission_id,
+                    kind="user_input",
+                    provider_event_id=str(params.get("itemId") or request_id),
+                )
+            requested = client.request_permission(
+                {
+                    "permission_id": permission_id,
+                    "session_id": _session_id(job),
+                    "backend": "codex",
+                    "kind": "question",
+                    "title": _request_title(questions),
+                    "description": _request_description(questions),
+                    "detail": {
+                        "source": NATIVE_PERMISSION_SOURCE,
+                        "server_request_id": request_id,
+                        "thread_id": params.get("threadId"),
+                        "turn_id": params.get("turnId"),
+                        "item_id": params.get("itemId"),
+                        "questions": questions,
+                    },
+                    "actions": {"choices": _choice_options(questions)},
+                }
             )
-        requested = client.request_permission(
-            {
-                "permission_id": permission_id,
-                "session_id": _session_id(job),
-                "backend": "codex",
-                "kind": "question",
-                "title": _request_title(questions),
-                "description": _request_description(questions),
-                "detail": {
-                    "source": NATIVE_PERMISSION_SOURCE,
-                    "server_request_id": request_id,
-                    "thread_id": params.get("threadId"),
-                    "turn_id": params.get("turnId"),
-                    "item_id": params.get("itemId"),
-                    "questions": questions,
-                },
-                "actions": {"choices": _choice_options(questions)},
-            }
-        )
-        permission = requested
-        while time.monotonic() < deadline:
-            if permission.get("status") != "pending":
-                self._write({"jsonrpc": "2.0", "id": request_id, "result": _tool_user_input_response(permission, questions)})
-                if runtime_events is not None:
-                    runtime_events.permission_resolved(permission_id)
-                return
-            time.sleep(2)
-            permission = client.get_permission(permission_id)
-        self._write_error(request_id, "Timed out waiting for AgentHub user input")
-        raise TimeoutError("Timed out waiting for AgentHub user input")
+            permission = requested
+            while time.monotonic() < deadline:
+                self._check_cancelled()
+                if permission.get("status") != "pending":
+                    self._write(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": _tool_user_input_response(permission, questions),
+                        }
+                    )
+                    resolved_cleanly = True
+                    if runtime_events is not None:
+                        runtime_events.permission_resolved(permission_id)
+                    return
+                self._wait_with_cancellation(2.0, deadline)
+                permission = client.get_permission(permission_id)
+            self._write_error(request_id, "Timed out waiting for AgentHub user input")
+            raise TimeoutError("Timed out waiting for AgentHub user input")
+        finally:
+            if resolved_cleanly:
+                self._pending_server_requests -= 1
 
     def _handle_approval_request(
         self,
@@ -1178,54 +1777,69 @@ class CodexAppServerClient:
         deadline: float,
         runtime_events: CodexRuntimeEventAdapter | None = None,
     ) -> None:
+        self._check_cancelled()
         request_id = request.get("id")
         method = str(request.get("method") or "")
         if client is None:
             self._write_error(request_id, "AgentHub worker is not connected to the control plane")
             raise RuntimeError("Codex requested approval but no AgentHub client is available")
-        permission_id = _approval_permission_id(job, request_id, params)
-        if runtime_events is not None:
-            runtime_events.permission_requested(
-                permission_id,
-                kind="permission",
-                provider_event_id=str(
-                    params.get("approvalId") or params.get("callId") or params.get("itemId") or request_id
-                ),
+        self._pending_server_requests += 1
+        resolved_cleanly = False
+        try:
+            permission_id = _approval_permission_id(job, request_id, params)
+            if runtime_events is not None:
+                runtime_events.permission_requested(
+                    permission_id,
+                    kind="permission",
+                    provider_event_id=str(
+                        params.get("approvalId") or params.get("callId") or params.get("itemId") or request_id
+                    ),
+                )
+            requested = client.request_permission(
+                {
+                    "permission_id": permission_id,
+                    "session_id": str(params.get("conversationId") or params.get("threadId") or _session_id(job)),
+                    "backend": "codex",
+                    "kind": _approval_kind(method),
+                    "title": _approval_title(method),
+                    "description": _approval_description(params),
+                    "detail": {
+                        "source": CODEX_APPROVAL_SOURCES.get(method, "codex_approval"),
+                        "method": method,
+                        "server_request_id": request_id,
+                        "approval_id": params.get("approvalId"),
+                        "call_id": params.get("callId"),
+                        "item_id": params.get("itemId"),
+                        "command": params.get("command"),
+                        "cwd": params.get("cwd"),
+                        "reason": params.get("reason"),
+                        "raw_params": params,
+                    },
+                    "actions": {"choices": _approval_choices()},
+                }
             )
-        requested = client.request_permission(
-            {
-                "permission_id": permission_id,
-                "session_id": str(params.get("conversationId") or params.get("threadId") or _session_id(job)),
-                "backend": "codex",
-                "kind": _approval_kind(method),
-                "title": _approval_title(method),
-                "description": _approval_description(params),
-                "detail": {
-                    "source": CODEX_APPROVAL_SOURCES.get(method, "codex_approval"),
-                    "method": method,
-                    "server_request_id": request_id,
-                    "approval_id": params.get("approvalId"),
-                    "call_id": params.get("callId"),
-                    "item_id": params.get("itemId"),
-                    "command": params.get("command"),
-                    "cwd": params.get("cwd"),
-                    "reason": params.get("reason"),
-                    "raw_params": params,
-                },
-                "actions": {"choices": _approval_choices()},
-            }
-        )
-        permission = requested
-        while time.monotonic() < deadline:
-            if permission.get("status") != "pending":
-                self._write({"jsonrpc": "2.0", "id": request_id, "result": {"decision": _approval_decision(permission)}})
-                if runtime_events is not None:
-                    runtime_events.permission_resolved(permission_id)
-                return
-            time.sleep(2)
-            permission = client.get_permission(permission_id)
-        self._write_error(request_id, "Timed out waiting for AgentHub approval")
-        raise TimeoutError("Timed out waiting for AgentHub approval")
+            permission = requested
+            while time.monotonic() < deadline:
+                self._check_cancelled()
+                if permission.get("status") != "pending":
+                    self._write(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {"decision": _approval_decision(permission)},
+                        }
+                    )
+                    resolved_cleanly = True
+                    if runtime_events is not None:
+                        runtime_events.permission_resolved(permission_id)
+                    return
+                self._wait_with_cancellation(2.0, deadline)
+                permission = client.get_permission(permission_id)
+            self._write_error(request_id, "Timed out waiting for AgentHub approval")
+            raise TimeoutError("Timed out waiting for AgentHub approval")
+        finally:
+            if resolved_cleanly:
+                self._pending_server_requests -= 1
 
     def _write_error(self, request_id: Any, message: str) -> None:
         self._write({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": message}})
@@ -1238,16 +1852,22 @@ class CodexAppServerClient:
         process.stdin.flush()
 
     def _read_message(self, deadline: float, *, use_backlog: bool = True) -> dict[str, Any] | None:
+        self._check_cancelled()
         if use_backlog and self._backlog:
             return self._backlog.pop(0)
         process = self._process
         if process is None:
             raise RuntimeError("codex app-server is not running")
-        timeout = max(0.05, min(0.5, deadline - time.monotonic()))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        slice_cap = 0.05 if self._cancel_events else 0.5
+        timeout = max(0.01, min(slice_cap, remaining))
         try:
             line = self._stdout.get(timeout=timeout)
         except queue.Empty:
-            if process.poll() is not None:
+            self._check_cancelled()
+            if process.poll() is not None and self._stdout.empty():
                 raise RuntimeError(f"codex app-server exited {process.returncode}: {self._stderr_text()}")
             return None
         try:
@@ -1260,14 +1880,30 @@ class CodexAppServerClient:
         return "\n".join(self._stderr)[-2000:].strip()
 
     def _read_stdout(self, pipe: Any) -> None:
-        for line in pipe:
-            self._stdout.put(line)
+        try:
+            for line in pipe:
+                self._stdout.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
 
     def _read_stderr(self, pipe: Any) -> None:
-        for line in pipe:
-            self._stderr.append(line.rstrip())
-            if len(self._stderr) > 80:
-                del self._stderr[:20]
+        try:
+            for line in pipe:
+                self._stderr.append(line.rstrip())
+                if len(self._stderr) > 80:
+                    del self._stderr[:20]
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
 
 
 def _format_plan_update(params: dict[str, Any]) -> str:
@@ -1332,17 +1968,149 @@ def _publish_plan_timeline(client: PermissionClient | None, session_id: str, res
         return
 
 
+def _execute_codex_app_server_turn(
+    job: dict[str, Any],
+    *,
+    collaboration_mode: str,
+    client: PermissionClient | None = None,
+    worker_id: str = "",
+    timeout_seconds: int = 3600,
+    warm_pool: CodexWarmProcessPool | None = None,
+    dispatch_tracker: CodexDispatchTracker | None = None,
+    cancellation_event: threading.Event | None = None,
+    secret_env: Mapping[str, str] | None = None,
+) -> str:
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise WorkExecutionCancelled("Codex execution was cancelled before starting")
+
+    pool_cancel_event: threading.Event | None = None
+    if warm_pool is not None:
+        pool_cancel_event = threading.Event()
+        warm_pool.register_cancel_event(pool_cancel_event)
+
+    try:
+        active_events = [ev for ev in (cancellation_event, pool_cancel_event) if ev is not None]
+        if any(ev.is_set() for ev in active_events):
+            raise WorkExecutionCancelled("Codex execution was cancelled before starting")
+
+        executable = resolve_codex_executable()
+        candidate, _reason = evaluate_warm_pool_candidate(
+            job,
+            worker_id=worker_id,
+            warm_pool=warm_pool,
+            secret_env=secret_env,
+            executable=executable,
+        )
+
+        lease_handle = None
+        if candidate is not None and warm_pool is not None:
+            combined_cancel = cancellation_event
+            if pool_cancel_event is not None and pool_cancel_event.is_set():
+                raise WorkExecutionCancelled("Codex warm pool closed before borrowing")
+            lease_handle = warm_pool.borrow(candidate, cancellation_event=combined_cancel)
+
+        if lease_handle is not None and candidate is not None and warm_pool is not None:
+            leased_client = lease_handle.client
+            returned_cleanly = False
+            completed_turn_id: str | None = None
+            set_events_fn = getattr(leased_client, "set_cancel_events", None)
+            clear_events_fn = getattr(leased_client, "clear_cancel_events", None)
+            if callable(set_events_fn):
+                set_events_fn(active_events)
+            try:
+                result, completed_turn_id = leased_client.run_warm_leased_turn(
+                    job,
+                    collaboration_mode=collaboration_mode,
+                    client=client,
+                    worker_id=worker_id,
+                    timeout_seconds=timeout_seconds,
+                    expected_provider_thread_id=candidate.expected_provider_thread_id,
+                    lease_epoch=lease_handle.lease_epoch,
+                    known_past_turn_ids=lease_handle.known_past_turn_ids,
+                    dispatch_tracker=dispatch_tracker,
+                )
+                returned_cleanly = True
+            finally:
+                if callable(clear_events_fn):
+                    clear_events_fn()
+                warm_pool.release(
+                    lease_handle,
+                    clean=returned_cleanly,
+                    completed_turn_id=completed_turn_id if returned_cleanly else None,
+                )
+            _publish_plan_timeline(client, _session_id(job), result)
+            return result.text
+
+        cold_env = build_sanitized_child_env(secret_env) if secret_env else None
+        app_server = CodexAppServerClient(
+            executable=executable,
+            child_env=cold_env,
+        )
+        app_server.set_cancel_events(active_events)
+        with app_server:
+            if collaboration_mode == "plan":
+                try:
+                    result = app_server.run_plan_turn(
+                        job,
+                        client=client,
+                        worker_id=worker_id,
+                        timeout_seconds=timeout_seconds,
+                        dispatch_tracker=dispatch_tracker,
+                    )
+                except TypeError:
+                    result = app_server.run_plan_turn(
+                        job,
+                        client=client,
+                        worker_id=worker_id,
+                        timeout_seconds=timeout_seconds,
+                    )
+            else:
+                try:
+                    result = app_server.run_turn(
+                        job,
+                        collaboration_mode=collaboration_mode,
+                        client=client,
+                        worker_id=worker_id,
+                        timeout_seconds=timeout_seconds,
+                        dispatch_tracker=dispatch_tracker,
+                    )
+                except TypeError:
+                    result = app_server.run_turn(
+                        job,
+                        collaboration_mode=collaboration_mode,
+                        client=client,
+                        worker_id=worker_id,
+                        timeout_seconds=timeout_seconds,
+                    )
+        _publish_plan_timeline(client, _session_id(job), result)
+        return result.text
+    finally:
+        if warm_pool is not None and pool_cancel_event is not None:
+            warm_pool.unregister_cancel_event(pool_cancel_event)
+
+
 def run_codex_plan_turn(
     job: dict[str, Any],
     *,
     client: PermissionClient | None = None,
     worker_id: str = "",
     timeout_seconds: int = 3600,
+    warm_pool: CodexWarmProcessPool | None = None,
+    dispatch_tracker: CodexDispatchTracker | None = None,
+    cancellation_event: threading.Event | None = None,
+    secret_env: Mapping[str, str] | None = None,
 ) -> str:
-    with CodexAppServerClient() as app_server:
-        result = app_server.run_plan_turn(job, client=client, worker_id=worker_id, timeout_seconds=timeout_seconds)
-    _publish_plan_timeline(client, _session_id(job), result)
-    return result.text
+    return _execute_codex_app_server_turn(
+        job,
+        collaboration_mode="plan",
+        client=client,
+        worker_id=worker_id,
+        timeout_seconds=timeout_seconds,
+        warm_pool=warm_pool,
+        dispatch_tracker=dispatch_tracker,
+        cancellation_event=cancellation_event,
+        secret_env=secret_env,
+    )
 
 
 def run_codex_turn(
@@ -1352,17 +2120,22 @@ def run_codex_turn(
     client: PermissionClient | None = None,
     worker_id: str = "",
     timeout_seconds: int = 3600,
+    warm_pool: CodexWarmProcessPool | None = None,
+    dispatch_tracker: CodexDispatchTracker | None = None,
+    cancellation_event: threading.Event | None = None,
+    secret_env: Mapping[str, str] | None = None,
 ) -> str:
-    with CodexAppServerClient() as app_server:
-        result = app_server.run_turn(
-            job,
-            collaboration_mode=collaboration_mode,
-            client=client,
-            worker_id=worker_id,
-            timeout_seconds=timeout_seconds,
-        )
-    _publish_plan_timeline(client, _session_id(job), result)
-    return result.text
+    return _execute_codex_app_server_turn(
+        job,
+        collaboration_mode=collaboration_mode,
+        client=client,
+        worker_id=worker_id,
+        timeout_seconds=timeout_seconds,
+        warm_pool=warm_pool,
+        dispatch_tracker=dispatch_tracker,
+        cancellation_event=cancellation_event,
+        secret_env=secret_env,
+    )
 
 
 def read_codex_fast_mode(job: dict[str, Any], *, timeout_seconds: int = 3600) -> dict[str, Any]:

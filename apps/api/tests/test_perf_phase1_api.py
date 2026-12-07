@@ -2009,6 +2009,9 @@ def test_g1_blocking2_pre_migration_db_without_body_pruned_at_readonly_200(tmp_p
     try:
         raw_conn.executescript(
             """
+            DROP TRIGGER IF EXISTS trg_ah_p2_jobs_insert;
+            DROP TRIGGER IF EXISTS trg_ah_p2_jobs_delete;
+            DROP TRIGGER IF EXISTS trg_ah_p2_jobs_update;
             DROP INDEX IF EXISTS ix_jobs_file_body_retention;
             ALTER TABLE jobs DROP COLUMN body_pruned_at;
             PRAGMA wal_checkpoint(TRUNCATE);

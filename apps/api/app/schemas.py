@@ -1270,6 +1270,10 @@ class InboxSyncOut(BaseModel):
     # Complete current read scope, independent of the delta cursor or archive tab.
     # Older clients ignore this additive field; no session content is included.
     authorized_session_ids: list[str] | None = None
+    acl_token: str = ""
+    authorized_session_ids_omitted: bool = False
+    stream_cursor: str = ""
+    next_session_after: str | None = None
 
 
 class SessionSyncOut(BaseModel):

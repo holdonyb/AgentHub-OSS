@@ -13,3 +13,4 @@ pytest>=9.0.3,<10.0
 cryptography>=48.0.1,<49.0
 mcp==1.30.0
 zstandard>=0.23.0
+watchfiles>=0.24.0

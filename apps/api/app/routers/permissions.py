@@ -7,6 +7,7 @@ from sqlalchemy import and_, or_
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.job_blobs import set_job_bodies
 from app.core.json import dumps_json, loads_json
 from app.core.notifications import acknowledge_source_notifications
 from app.core.session_state import set_session_status
@@ -161,9 +162,9 @@ def _enqueue_permission_answer_job(
         backend=session.backend,
         workspace_root=session.workspace_root,
         namespace=session.namespace,
-        payload_json=dumps_json(payload),
         created_by=actor.actor_id,
     )
+    set_job_bodies(db, job, payload_json=dumps_json(payload))
     db.add(job)
     db.flush()
     capture_job_authorization(db, job, actor)

@@ -8,6 +8,7 @@ from sqlalchemy import delete, select, update
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
+from app.core.job_blobs import erase_direct_session_jobs_bodies
 from app.core.json import dumps_json, loads_json
 from app.models import (
     AgentPermission, AgentSession, AgentTaskExecution, AgentTimeline, Event, Job, Memory,
@@ -166,9 +167,7 @@ def delete_session_content(session_id: str, payload: DeleteSessionContentIn, res
         RuntimeInstance.runtime_id.in_(runtime_ids)).values(lifecycle_state="fenced", fenced_at=now,
             fence_reason="session_content_deleted", terminal_reason=None))
     counts["jobs"] = len(jobs)
-    for job in jobs:
-        job.payload_json, job.result_text, job.error_text = "{}", None, None
-        job.updated_at = now
+    erase_direct_session_jobs_bodies(db, jobs, at=now)
     db.execute(delete(ResourceAccessDelegation).where(ResourceAccessDelegation.space_id == actor.space_id,
         ResourceAccessDelegation.resource_type == "job", ResourceAccessDelegation.resource_id.in_(job_ids)))
     for key in ("title", "display_title", "heuristic_title", "activity_summary", "last_message", "last_role", "attention_reason"):

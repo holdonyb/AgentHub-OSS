@@ -58,7 +58,7 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
         command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0030_open_adapters_and_subagents"
+                "0031_phase2_changelog_and_job_blobs"
             )
     finally:
         metadata.drop_all(engine)

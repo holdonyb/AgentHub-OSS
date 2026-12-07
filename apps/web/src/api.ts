@@ -78,6 +78,46 @@ export function spaceResourceUrl(value: string): string {
   return value;
 }
 
+export interface InboxSyncRequestOptions {
+  archived?: boolean;
+  include_archived?: boolean;
+  cursor?: string;
+  updated_after?: string;
+  session_after?: string;
+  known_acl_token?: string;
+  limit?: number;
+}
+
+export function splitInboxCompositeCursor(cursor: string): { updatedAfter: string; sessionAfter: string } {
+  if (!cursor) return { updatedAfter: '', sessionAfter: '' };
+  const sep = cursor.indexOf('|');
+  if (sep < 0) return { updatedAfter: cursor, sessionAfter: '' };
+  return {
+    updatedAfter: cursor.slice(0, sep),
+    sessionAfter: cursor.slice(sep + 1),
+  };
+}
+
+export function buildInboxSyncUrl(options: InboxSyncRequestOptions = {}): string {
+  const params = new URLSearchParams();
+  if (options.archived) params.set('archived', 'true');
+  if (options.include_archived) params.set('include_archived', 'true');
+  if (options.cursor) params.set('cursor', options.cursor);
+  const split = options.cursor ? splitInboxCompositeCursor(options.cursor) : { updatedAfter: '', sessionAfter: '' };
+  const updatedAfter = options.updated_after ?? split.updatedAfter;
+  const sessionAfter = options.session_after ?? (updatedAfter ? split.sessionAfter : '');
+  if (updatedAfter) params.set('updated_after', updatedAfter);
+  if (sessionAfter) params.set('session_after', sessionAfter);
+  if (options.known_acl_token) params.set('known_acl_token', options.known_acl_token);
+  if (typeof options.limit === 'number') params.set('limit', String(options.limit));
+  const query = params.toString();
+  return query ? `/api/sync/inbox?${query}` : '/api/sync/inbox';
+}
+
+export function buildSpaceStreamUrl(spaceId: string, cursor = ''): string {
+  return `/api/sync/stream?space_id=${encodeURIComponent(spaceId)}&cursor=${encodeURIComponent(cursor)}`;
+}
+
 export function apiGet<T>(url: string, options?: RequestOptions): Promise<T> {
   return guardAccess(url, client.get<T>(url, { ...options, headers: { ...spaceHeaders(), ...options?.headers } }));
 }

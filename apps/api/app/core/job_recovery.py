@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy.orm import Session, object_session
 
 from app.core.audit import write_event
 from app.core.config import get_settings
+from app.core.job_blobs import (
+    has_job_blobs_schema,
+    is_job_privacy_erased,
+    resolve_job_payload_json,
+    update_job_bodies,
+)
 from app.core.json import loads_json
 from app.core.session_state import set_session_status
 from app.core.snapshot_job_retry import (
@@ -51,15 +58,48 @@ def _session_status_after_stale_job(db: Session, session: AgentSession) -> str:
     return "ready"
 
 
-def job_stale_after_seconds(job: Job) -> int:
+def job_stale_after_seconds(job: Job, db: Session | None = None) -> int:
     settings = get_settings()
-    payload = loads_json(job.payload_json, {})
+    sess = db if db is not None else object_session(job)
+    raw_payload = resolve_job_payload_json(sess, job) if sess is not None else job.payload_json
+    payload = loads_json(raw_payload, {})
     timeout_value = payload.get("timeout_seconds") if isinstance(payload, dict) else None
     try:
         payload_timeout = int(timeout_value) if timeout_value is not None else settings.claimed_job_stale_seconds
     except (TypeError, ValueError):
         payload_timeout = settings.claimed_job_stale_seconds
     return max(settings.claimed_job_stale_seconds, payload_timeout + 60)
+
+
+def _cas_guard_running_job_for_recovery(db: Session, job: Job) -> bool:
+    if is_job_privacy_erased(db, job):
+        return False
+    if not has_job_blobs_schema(db) or not sa_inspect(job).persistent or not job.id:
+        return True
+    if "body_version" in job.__dict__:
+        expected_bv = int(job.__dict__["body_version"] or 1)
+    else:
+        row = db.connection().execute(
+            text("SELECT body_version FROM jobs WHERE id = :id"),
+            {"id": job.id},
+        ).first()
+        if row is None:
+            return False
+        expected_bv = int(row[0] or 1)
+        job.__dict__["body_version"] = expected_bv
+    cas = db.connection().execute(
+        text(
+            "UPDATE jobs SET updated_at = updated_at "
+            "WHERE id = :id AND body_version = :bv AND status = 'running'"
+        ),
+        {"id": job.id, "bv": expected_bv},
+    )
+    if cas.rowcount != 1:
+        db.expire(job)
+        return False
+    if is_job_privacy_erased(db, job):
+        return False
+    return True
 
 
 def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str) -> int:
@@ -72,12 +112,14 @@ def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str)
         # still active capture/apply must never run concurrently with a second claim.
         if job.kind in RETRYABLE_SNAPSHOT_JOB_KINDS:
             continue
-        stale_after = job_stale_after_seconds(job)
+        stale_after = job_stale_after_seconds(job, db=db)
         if job.claimed_at + timedelta(seconds=stale_after) > now:
+            continue
+        if not _cas_guard_running_job_for_recovery(db, job):
             continue
         error_text = f"Worker job timed out after {stale_after} seconds and was released to unblock queued input."
         retried, attempt = schedule_snapshot_job_retry(
-            job, error_text=error_text, at=now
+            job, error_text=error_text, at=now, db=db
         )
         if retried:
             recovered += 1
@@ -99,7 +141,7 @@ def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str)
             )
             continue
         job.status = "failed"
-        job.error_text = error_text
+        update_job_bodies(db, job, error_text=error_text)
         job.completed_at = now
         job.updated_at = now
         project_task_job_lifecycle(
@@ -107,7 +149,7 @@ def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str)
             job,
             state="failed",
             at=now,
-            detail_text=job.error_text or "",
+            detail_text=error_text,
             work_graph_enabled=get_settings().work_graph_canonical_projection_enabled,
             work_graph_shadow_enabled=get_settings().work_graph_shadow_projection_enabled,
         )
@@ -170,12 +212,14 @@ def recover_orphaned_running_jobs(
             continue
         if job.claimed_at + timedelta(seconds=settings.orphaned_claimed_job_grace_seconds) > now:
             continue
+        if not _cas_guard_running_job_for_recovery(db, job):
+            continue
         error_text = (
             "Worker job orphaned after worker heartbeat no longer reported it as active; "
             "released to unblock queued input."
         )
         retried, attempt = schedule_snapshot_job_retry(
-            job, error_text=error_text, at=now
+            job, error_text=error_text, at=now, db=db
         )
         if retried:
             recovered += 1
@@ -197,7 +241,7 @@ def recover_orphaned_running_jobs(
             )
             continue
         job.status = "failed"
-        job.error_text = error_text
+        update_job_bodies(db, job, error_text=error_text)
         job.completed_at = now
         job.updated_at = now
         project_task_job_lifecycle(
@@ -205,7 +249,7 @@ def recover_orphaned_running_jobs(
             job,
             state="failed",
             at=now,
-            detail_text=job.error_text or "",
+            detail_text=error_text,
             work_graph_enabled=get_settings().work_graph_canonical_projection_enabled,
             work_graph_shadow_enabled=get_settings().work_graph_shadow_projection_enabled,
         )
@@ -277,12 +321,14 @@ def _recover_disconnected_worker_jobs(db: Session, worker: Worker, now: datetime
         assert job.claimed_at is not None
         if job.claimed_at + timedelta(seconds=settings.orphaned_claimed_job_grace_seconds) > now:
             continue
+        if not _cas_guard_running_job_for_recovery(db, job):
+            continue
         error_text = (
             f"Worker heartbeat expired after {settings.heartbeat_offline_seconds} seconds; "
             "released to unblock queued input."
         )
         retried, attempt = schedule_snapshot_job_retry(
-            job, error_text=error_text, at=now
+            job, error_text=error_text, at=now, db=db
         )
         if retried:
             recovered += 1
@@ -304,7 +350,7 @@ def _recover_disconnected_worker_jobs(db: Session, worker: Worker, now: datetime
             )
             continue
         job.status = "failed"
-        job.error_text = error_text
+        update_job_bodies(db, job, error_text=error_text)
         job.completed_at = now
         job.updated_at = now
         project_task_job_lifecycle(
@@ -312,7 +358,7 @@ def _recover_disconnected_worker_jobs(db: Session, worker: Worker, now: datetime
             job,
             state="failed",
             at=now,
-            detail_text=job.error_text or "",
+            detail_text=error_text,
             work_graph_enabled=get_settings().work_graph_canonical_projection_enabled,
             work_graph_shadow_enabled=get_settings().work_graph_shadow_projection_enabled,
         )

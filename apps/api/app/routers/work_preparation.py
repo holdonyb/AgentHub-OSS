@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 
 from app.core.deps import Actor, DbSession, require_min_role
+from app.core.job_blobs import resolve_job_bodies_batch
 from app.core.json import dumps_json, loads_json
 from app.core.work_capabilities import supports_strict_work
 from app.models import AgentSession, Job, Worker, WorkspaceBinding, WorkMutationReceipt, utcnow
@@ -47,8 +48,13 @@ def environments(project_id: str, request: Request, response: Response, db: DbSe
             "runtime_id": runtime.runtime_id if runtime else None})
     jobs = db.query(Job).filter(Job.space_id == actor.space_id, Job.kind == "workspace_prepare",
         Job.created_by == actor.actor_id).order_by(Job.created_at.desc()).limit(200).all()
+    resolved_bodies = resolve_job_bodies_batch(db, jobs)
     return {"schema": "work-graph.execution-environments.v1", "items": items,
-        "pending_jobs": [job_summary(job) for job in jobs if loads_json(job.payload_json, {}).get("project_id") == project_id]}
+        "pending_jobs": [
+            job_summary(job, db=db)
+            for job in jobs
+            if loads_json(resolved_bodies.get(job.job_id, (job.payload_json or "{}", None, None))[0], {}).get("project_id") == project_id
+        ]}
 
 
 @router.post("/projects/{project_id}/execution-environments/prepare")
@@ -61,7 +67,7 @@ def prepare(project_id: str, payload: PreparationIn, request: Request, db: DbSes
     job = prepare_workspace(db, actor, project_id, payload.mutation_id, payload.session_id,
                             heartbeat_offline_seconds=settings.heartbeat_offline_seconds)
     db.commit()
-    return {"schema": "work-graph.execution-preparation.v1", **job_summary(job)}
+    return {"schema": "work-graph.execution-preparation.v1", **job_summary(job, db=db)}
 
 
 @router.get("/mutations/{mutation_id}/status")

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
+from app.core.job_blobs import resolve_job_payload_json
 from app.core.json import loads_json
 from app.core.resource_access import revalidate_job_authorization
 from app.core.secrets import (
@@ -30,8 +31,8 @@ def _normalize_scope(value: str) -> str:
     return value.strip() or "default"
 
 
-def _job_secret_controls(job: Job) -> tuple[set[str], str, str]:
-    payload = loads_json(job.payload_json, {})
+def _job_secret_controls(db: DbSession, job: Job) -> tuple[set[str], str, str]:
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     if not isinstance(payload, dict):
         payload = {}
     controls = payload.get("controls") if isinstance(payload.get("controls"), dict) else {}
@@ -151,7 +152,7 @@ def resolve_worker_secrets(
         )
     target_session_id = (job.target_session_id or "").strip()
     if not target_session_id:
-        raw_payload = loads_json(job.payload_json, {})
+        raw_payload = loads_json(resolve_job_payload_json(db, job), {})
         if isinstance(raw_payload, dict):
             raw_sid = raw_payload.get("target_session_id") or raw_payload.get("session_id")
             if isinstance(raw_sid, str) and raw_sid.strip():
@@ -176,7 +177,7 @@ def resolve_worker_secrets(
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Secrets can only be resolved for running jobs", "code": "JOB_NOT_RUNNING"})
     revalidate_job_authorization(db, job)
-    allowed_names, allowed_environment, allowed_namespace = _job_secret_controls(job)
+    allowed_names, allowed_environment, allowed_namespace = _job_secret_controls(db, job)
     if not names.issubset(allowed_names):
         raise HTTPException(status_code=403, detail={"message": "Secret name is not referenced by this job", "code": "SECRET_REF_NOT_ALLOWED"})
     if _normalize_scope(payload.environment) != allowed_environment or _normalize_scope(payload.namespace) != allowed_namespace:

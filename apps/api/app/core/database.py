@@ -106,6 +106,24 @@ def init_database(engine: Engine) -> None:
     _bootstrap_pending_notifications(engine)
     from app.core.resource_access import bootstrap_resource_access
     bootstrap_resource_access(engine)
+    _ensure_phase2_ddl_and_settings(engine)
+
+
+def _ensure_phase2_ddl_and_settings(engine: Engine) -> None:
+    if not isinstance(engine, Engine):
+        return
+    from app.core.phase2_ddl import (
+        ensure_sync_system_settings,
+        has_phase2_changelog_schema,
+        install_phase2_triggers,
+    )
+
+    with engine.connect() as read_conn:
+        ready = has_phase2_changelog_schema(read_conn)
+    if not ready:
+        with engine.begin() as write_conn:
+            install_phase2_triggers(write_conn)
+    ensure_sync_system_settings(engine)
 
 
 def _ensure_open_agent_profiles_schema(engine: Engine) -> None:
@@ -500,6 +518,8 @@ def _backfill_subagent_sessions(target: Engine | Connection) -> None:
         with target.connect() as read_conn:
             if _is_subagent_backfill_marked_done(read_conn, marker_info):
                 return
+            if read_conn.execute(text("SELECT 1 FROM agent_sessions LIMIT 1")).first() is None:
+                return
             pending_updates = _collect_subagent_backfill_updates(read_conn, columns)
         if pending_updates or marker_info is not None:
             with target.begin() as write_conn:
@@ -545,7 +565,13 @@ def _ensure_compatible_columns(engine: Engine) -> None:
         },
         "agent_permissions": {"space_id": "VARCHAR(64)"},
         "provider_snapshots": {"space_id": "VARCHAR(64)"},
-        "jobs": {"space_id": "VARCHAR(64)", "body_pruned_at": "DATETIME"},
+        "jobs": {
+            "space_id": "VARCHAR(64)",
+            "body_pruned_at": "DATETIME",
+            "cold_mask": "INTEGER NOT NULL DEFAULT 0",
+            "body_version": "INTEGER NOT NULL DEFAULT 1",
+            "logical_revision": "INTEGER NOT NULL DEFAULT 1",
+        },
         "events": {"space_id": "VARCHAR(64)"},
         "memories": {"space_id": "VARCHAR(64)"},
         "schedules": {"space_id": "VARCHAR(64)"},
@@ -722,6 +748,12 @@ def _ensure_compatible_columns(engine: Engine) -> None:
                 existing_job_cols = {column["name"] for column in inspector.get_columns("jobs")}
                 if "body_pruned_at" not in existing_job_cols:
                     conn.execute(text("ALTER TABLE jobs ADD COLUMN body_pruned_at TIMESTAMP"))
+                if "cold_mask" not in existing_job_cols:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN cold_mask INTEGER NOT NULL DEFAULT 0"))
+                if "body_version" not in existing_job_cols:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN body_version INTEGER NOT NULL DEFAULT 1"))
+                if "logical_revision" not in existing_job_cols:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN logical_revision INTEGER NOT NULL DEFAULT 1"))
     isolated_schema_metadata(engine).create_all(bind=engine)
     _ensure_open_agent_profiles_schema(engine)
     _backfill_subagent_sessions(engine)
@@ -748,6 +780,7 @@ def _ensure_compatible_indexes(engine: Engine) -> None:
         "agent_sessions": [
             ("ix_agent_sessions_space_archived_activity", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_archived_activity ON agent_sessions (space_id, archived_at, last_activity_at DESC)", {"space_id", "archived_at", "last_activity_at"}),
             ("ix_agent_sessions_space_updated_session", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_updated_session ON agent_sessions (space_id, updated_at ASC, session_id ASC)", {"space_id", "updated_at", "session_id"}),
+            ("ix_agent_sessions_space_updated_sid", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_updated_sid ON agent_sessions (space_id, updated_at ASC, session_id ASC)", {"space_id", "updated_at", "session_id"}),
             ("ix_agent_sessions_session_role", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_session_role ON agent_sessions (session_role)", {"session_role"}),
             ("ix_agent_sessions_parent_session_id", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_parent_session_id ON agent_sessions (parent_session_id)", {"parent_session_id"}),
             ("ix_agent_sessions_space_parent", "CREATE INDEX IF NOT EXISTS ix_agent_sessions_space_parent ON agent_sessions (space_id, parent_session_id)", {"space_id", "parent_session_id"}),
@@ -964,11 +997,15 @@ def _bootstrap_pending_notifications(engine: Engine) -> None:
 
 def reset_database(engine: Engine) -> None:
     from app import models  # noqa: F401
+    from app.core.phase2_ddl import uninstall_phase2_triggers
 
+    with engine.begin() as conn:
+        uninstall_phase2_triggers(conn)
     isolated_schema_metadata().drop_all(bind=engine)
     isolated_schema_metadata(engine).create_all(bind=engine)
     _ensure_open_agent_profiles_schema(engine)
     _bootstrap_default_space(engine)
+    _ensure_phase2_ddl_and_settings(engine)
 
 
 def session_scope(SessionLocal: sessionmaker[Session]) -> Iterator[Session]:

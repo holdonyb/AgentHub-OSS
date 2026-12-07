@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -19,6 +20,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship
 
 from app.core.database import Base
+
+SEQ_BIGINT = BigInteger().with_variant(Integer, "sqlite")
 
 
 def utcnow() -> datetime:
@@ -172,6 +175,7 @@ class AgentSession(Base):
     __table_args__ = (
         UniqueConstraint("space_id", "session_id", name="uq_agent_sessions_space_session_id"),
         Index("ix_agent_sessions_space_parent", "space_id", "parent_session_id"),
+        Index("ix_agent_sessions_space_updated_sid", "space_id", "updated_at", "session_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("ses"))
@@ -444,8 +448,76 @@ class Job(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     body_pruned_at: Mapped[datetime | None] = deferred(mapped_column(DateTime, nullable=True))
+    cold_mask: Mapped[int] = deferred(mapped_column(Integer, default=0, server_default="0", nullable=False))
+    body_version: Mapped[int] = deferred(mapped_column(Integer, default=1, server_default="1", nullable=False))
+    logical_revision: Mapped[int] = deferred(mapped_column(Integer, default=1, server_default="1", nullable=False))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class JobBlob(Base):
+    __tablename__ = "job_blobs"
+
+    job_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("jobs.job_id", ondelete="CASCADE", onupdate="CASCADE"),
+        primary_key=True,
+    )
+    space_id: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+    payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    byte_length: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class SpaceAclState(Base):
+    __tablename__ = "space_acl_state"
+
+    space_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    acl_epoch: Mapped[int] = mapped_column(SEQ_BIGINT, default=1, server_default="1", nullable=False)
+    head_seq: Mapped[int] = mapped_column(SEQ_BIGINT, default=0, server_default="0", nullable=False)
+    pruned_through_seq: Mapped[int] = mapped_column(SEQ_BIGINT, default=0, server_default="0", nullable=False)
+    watermark_gc_floor_seq: Mapped[int] = mapped_column(SEQ_BIGINT, default=0, server_default="0", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class SpaceChangelog(Base):
+    __tablename__ = "space_changelog"
+    __table_args__ = (
+        Index("ix_space_changelog_space_seq", "space_id", "seq"),
+        Index("ix_space_changelog_created_at", "created_at"),
+        {"sqlite_autoincrement": True},
+    )
+
+    seq: Mapped[int] = mapped_column(SEQ_BIGINT, primary_key=True, autoincrement=True)
+    space_id: Mapped[str] = mapped_column(Text, nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[str] = mapped_column(Text, nullable=False)
+    session_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recipient_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    aux_scope_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scope_kind: Mapped[str] = mapped_column(String(36), nullable=False)
+    scope_json: Mapped[str] = mapped_column(Text, nullable=False)
+    op: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class SpacePrunedScopeWatermark(Base):
+    __tablename__ = "space_pruned_scope_watermarks"
+    __table_args__ = (
+        Index("ix_space_pruned_wm_space_seq", "space_id", "max_pruned_seq"),
+        Index("ix_space_pruned_wm_pruned_at", "pruned_at"),
+    )
+
+    space_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    scope_kind: Mapped[str] = mapped_column(String(40), primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope_json: Mapped[str] = mapped_column(Text, nullable=False)
+    max_pruned_seq: Mapped[int] = mapped_column(SEQ_BIGINT, nullable=False)
+    pruned_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
 class FileTransfer(Base):

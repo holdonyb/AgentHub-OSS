@@ -5,8 +5,9 @@ from datetime import datetime
 from hashlib import sha256
 from typing import Literal
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
+from app.core.job_blobs import resolve_job_payload_json, resolve_job_result_text
 from app.core.work_graph import (
     canonical_sha256,
     derive_attention,
@@ -54,8 +55,10 @@ def report_artifact_content(detail_text: str) -> str:
     return detail_text[match.end() :].lstrip("\r\n")
 
 
-def _task_id_from_job(job: Job) -> str:
-    payload = loads_json(job.payload_json, {})
+def _task_id_from_job(job: Job, db: Session | None = None) -> str:
+    sess = db if db is not None else object_session(job)
+    raw_p = resolve_job_payload_json(sess, job) if sess is not None else job.payload_json
+    payload = loads_json(raw_p, {})
     return str(payload.get("task_id") or "").strip() if isinstance(payload, dict) else ""
 
 
@@ -135,7 +138,7 @@ def _attach_terminal_work_evidence(
     artifact: AgentArtifact | None, *, state: TaskJobState, detail_text: str,
 ) -> None:
     """Bind real terminal bytes to the fenced attempt without verifying its claims."""
-    payload = loads_json(job.payload_json, {})
+    payload = loads_json(resolve_job_payload_json(db, job), {})
     reported_content = report_artifact_content(detail_text).strip()
     if (
         state != "succeeded" or job.kind != "session_input"
@@ -193,7 +196,7 @@ def project_task_job_lifecycle(
     work_graph_shadow_enabled: bool = False,
 ) -> bool:
     """Project a job transition onto its linked Workbench task, if any."""
-    task_id = _task_id_from_job(job)
+    task_id = _task_id_from_job(job, db=db)
     if not task_id:
         return False
     task = (
@@ -250,11 +253,12 @@ def project_task_job_lifecycle(
         )
         if step is None:
             return True
-        payload = loads_json(job.payload_json, {})
+        payload = loads_json(resolve_job_payload_json(db, job), {})
         if state == "succeeded" and isinstance(payload, dict) and "work_execution" in payload:
+            persisted_result = resolve_job_result_text(db, job) or ""
             if (
                 job.status != "succeeded" or job.completed_at is None
-                or detail_text != (job.result_text or "")
+                or detail_text != persisted_result
             ):
                 return True
             # Lifecycle calls recheck the server-owned claim/complete fence before

@@ -12,6 +12,11 @@ from sqlalchemy.exc import IntegrityError
 
 from app import assistant_provider
 from app.assistant_models import AssistantReference, AssistantThread, AssistantTurn
+from app.core.job_blobs import (
+    erase_derived_inference_jobs_bodies,
+    resolve_job_body,
+    resolve_job_result_text,
+)
 from app.core.json import dumps_json, loads_json
 from app.core.privacy_controls import model_context_allowed, policy
 from app.core.resource_access import (_bound_projects, _contains_root, _epoch, filter_sessions_query,
@@ -69,9 +74,11 @@ def source_authorization(db, actor, kind, resource_id):
             fail("ASSISTANT_SOURCE_UNAVAILABLE", "引用来源已不可用。", 404)
         require_job_access(db, actor, job)
         session = require_session_access(db, actor, job.target_session_id) if job.target_session_id else None
-        if job.kind == "file_read" and not (isinstance(loads_json(job.result_text, {}), dict)
-                and isinstance(loads_json(job.result_text, {}).get("text"), str)
-                and loads_json(job.result_text, {}).get("text")):
+        raw_result_text = resolve_job_result_text(db, job) if job.kind == "file_read" else None
+        parsed_file_result = loads_json(raw_result_text, {}) if job.kind == "file_read" else None
+        if job.kind == "file_read" and not (isinstance(parsed_file_result, dict)
+                and isinstance(parsed_file_result.get("text"), str)
+                and parsed_file_result.get("text")):
             fail("ASSISTANT_SOURCE_UNAVAILABLE", "文件正文已过期，请重新读取。", 410)
         action = "file.read" if job.kind.startswith("file_") else "session.read"
         grant = require_worker_access(db, actor, job.worker_id, action, job.workspace_root)
@@ -154,7 +161,7 @@ def normalize_reading(db, actor, reading):
         linked_session = require_session_access(db, actor, job.target_session_id) if job.target_session_id else None
         if not _content_policy(db, actor, job.worker_id, job.workspace_root, linked_session)[0]:
             fail("ASSISTANT_CONTEXT_NOT_ALLOWED", "请先在隐私设置中允许此账号及项目将内容发送给模型。", 403)
-        result = loads_json(job.result_text, {})
+        result = loads_json(resolve_job_result_text(db, job), {})
         original = result.get("text") if isinstance(result, dict) else None
         if not isinstance(original, str) or not original:
             fail("ASSISTANT_SOURCE_UNAVAILABLE", "文件正文已过期，请重新读取。", 410)
@@ -203,7 +210,8 @@ def _dispatch_out(db, actor, turn, *, for_model=False):
     require_job_access(db, actor, job)
     session = require_session_access(db, actor, job.target_session_id)
     disclose = not for_model or model_context_allowed(db, actor, session)
-    raw_result = (job.result_text or "").strip()
+    _, full_result_text, full_error_text = resolve_job_body(db, job)
+    raw_result = (full_result_text or "").strip()
     receipt_only = job.status == "succeeded" and (not raw_result or raw_result.startswith(
         ("已送达 Claude 交互会话，等待 transcript 同步", "已送达后端 CLI，等待 transcript 同步")))
     # Only the linked job's result is attributed to this dispatch; unrelated newer messages are never claimed.
@@ -211,7 +219,7 @@ def _dispatch_out(db, actor, turn, *, for_model=False):
              "session_title": (session.display_title or session.title) if disclose else "",
              "status": "delivered" if receipt_only else job.status, "job_status": job.status,
              "session_status": session.status, "receipt": receipt(db, job),
-             "result": (job.result_text or job.error_text or "")[:16000] if disclose else None}]
+             "result": (full_result_text or full_error_text or "")[:16000] if disclose else None}]
 
 
 def detail(db, actor, thread_id, settings):
@@ -553,9 +561,10 @@ def erase_session_references(db, space_id, session_id):
     from app.assistant_execution_models import AssistantExecution
     from app.companion_models import AssistantContextSnapshot
     affected = list(db.scalars(ids))
+    if not affected:
+        return
     db.execute(update(AssistantExecution).where(AssistantExecution.turn_id.in_(affected)).values(messages_json="[]"))
     db.execute(update(AssistantContextSnapshot).where(AssistantContextSnapshot.turn_id.in_(affected)).values(context_json="{}"))
-    db.execute(update(Job).where(Job.space_id == space_id, Job.kind == "assistant_inference",
-        Job.namespace.in_(affected)).values(payload_json="{}", result_text=None, error_text="引用来源已删除。"))
+    erase_derived_inference_jobs_bodies(db, space_id=space_id, turn_ids=affected)
     db.execute(update(AssistantTurn).where(AssistantTurn.turn_id.in_(affected)).values(text="", answer="", reading_json="null",
         error="引用来源已删除。", status="failed", lease_token="deleted", lease_until=utcnow()))

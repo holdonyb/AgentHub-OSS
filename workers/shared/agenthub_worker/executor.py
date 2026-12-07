@@ -55,6 +55,11 @@ from agenthub_worker.codex_app_server import (
     toggle_codex_fast_mode,
 )
 from agenthub_worker.codex_owner_bridge import is_codex_active_writer_error, run_codex_owner_turn
+from agenthub_worker.codex_warm_pool import (
+    CodexDispatchTracker,
+    CodexWarmPoolIsolationError,
+    CodexWarmProcessPool,
+)
 from agenthub_worker.discovery import (
     _claude_project_bucket,
     discover_opencode_sessions,
@@ -3732,6 +3737,28 @@ def _execute_session_input_cli(
             Path(output_file).unlink(missing_ok=True)
 
 
+def _invoke_codex_app_server_fn(
+    fn: Any,
+    job: dict[str, Any],
+    *,
+    base_kwargs: dict[str, Any],
+    warm_pool: CodexWarmProcessPool | None,
+    dispatch_tracker: CodexDispatchTracker,
+    cancellation_event: threading.Event | None,
+    secret_env: dict[str, str],
+) -> str:
+    call_kwargs = dict(base_kwargs)
+    for name, value in (
+        ("warm_pool", warm_pool),
+        ("dispatch_tracker", dispatch_tracker),
+        ("cancellation_event", cancellation_event),
+        ("secret_env", secret_env),
+    ):
+        if _callable_accepts_kwarg(fn, name):
+            call_kwargs[name] = value
+    return fn(job, **call_kwargs)
+
+
 def execute_job(
     job: dict[str, Any],
     *,
@@ -3741,6 +3768,7 @@ def execute_job(
     attempt_materialization_root: Path | None = None,
     cancellation_event: threading.Event | None = None,
     progress_callback: Any = None,
+    warm_pool: CodexWarmProcessPool | None = None,
 ) -> str:
     kind = job["kind"]
     payload = _payload(job)
@@ -3875,32 +3903,45 @@ def execute_job(
             timeout_seconds = _job_timeout_seconds(payload)
             if payload.get("dry_run"):
                 return f"dry_run: codex app-server turn/start default {_prompt(job)}"
+            dispatch_tracker = CodexDispatchTracker()
             try:
-                return run_codex_turn(
+                return _invoke_codex_app_server_fn(
+                    run_codex_turn,
                     job,
-                    collaboration_mode="default",
-                    client=client,
-                    worker_id=worker_id,
-                    timeout_seconds=timeout_seconds,
+                    base_kwargs={
+                        "collaboration_mode": "default",
+                        "client": client,
+                        "worker_id": worker_id,
+                        "timeout_seconds": timeout_seconds,
+                    },
+                    warm_pool=warm_pool,
+                    dispatch_tracker=dispatch_tracker,
+                    cancellation_event=cancellation_event,
+                    secret_env=secret_env,
                 )
-            except RuntimeError as exc:
-                if is_codex_active_writer_error(str(exc)):
-                    return run_codex_owner_turn(
-                        job,
-                        collaboration_mode="default",
-                        client=client,
-                        worker_id=worker_id,
-                        timeout_seconds=timeout_seconds,
-                    )
-                if _is_codex_native_default_fallback_error(str(exc)):
-                    return _execute_session_input_cli(
-                        job,
-                        payload,
-                        secret_env,
-                        cancellation_event=cancellation_event,
-                        registered_workspace_roots=registered_workspace_roots,
-                        progress_callback=progress_callback,
-                    )
+            except Exception as exc:
+                if dispatch_tracker.may_have_dispatched or isinstance(
+                    exc, (CodexWarmPoolIsolationError, WorkExecutionCancelled)
+                ):
+                    raise
+                if isinstance(exc, RuntimeError):
+                    if is_codex_active_writer_error(str(exc)):
+                        return run_codex_owner_turn(
+                            job,
+                            collaboration_mode="default",
+                            client=client,
+                            worker_id=worker_id,
+                            timeout_seconds=timeout_seconds,
+                        )
+                    if _is_codex_native_default_fallback_error(str(exc)):
+                        return _execute_session_input_cli(
+                            job,
+                            payload,
+                            secret_env,
+                            cancellation_event=cancellation_event,
+                            registered_workspace_roots=registered_workspace_roots,
+                            progress_callback=progress_callback,
+                        )
                 raise
         if backend == "codex" and payload.get("reply_mode") == "plan" and payload.get("native_plan_mode") is True:
             timeout_seconds = _job_timeout_seconds(payload)
@@ -3912,23 +3953,41 @@ def execute_job(
                 )
             if payload.get("dry_run"):
                 return f"dry_run: codex app-server turn/start plan {_prompt(job)}"
+            dispatch_tracker = CodexDispatchTracker()
             try:
-                return run_codex_plan_turn(job, client=client, worker_id=worker_id, timeout_seconds=timeout_seconds)
-            except RuntimeError as exc:
-                if is_codex_active_writer_error(str(exc)):
-                    return run_codex_owner_turn(
-                        job,
-                        collaboration_mode="plan",
-                        client=client,
-                        worker_id=worker_id,
-                        timeout_seconds=timeout_seconds,
-                    )
-                if _is_codex_native_plan_fallback_error(str(exc)):
-                    return _execute_codex_native_plan_cli_fallback(
-                        job,
-                        payload,
-                        registered_workspace_roots=registered_workspace_roots,
-                    )
+                return _invoke_codex_app_server_fn(
+                    run_codex_plan_turn,
+                    job,
+                    base_kwargs={
+                        "client": client,
+                        "worker_id": worker_id,
+                        "timeout_seconds": timeout_seconds,
+                    },
+                    warm_pool=warm_pool,
+                    dispatch_tracker=dispatch_tracker,
+                    cancellation_event=cancellation_event,
+                    secret_env=secret_env,
+                )
+            except Exception as exc:
+                if dispatch_tracker.may_have_dispatched or isinstance(
+                    exc, (CodexWarmPoolIsolationError, WorkExecutionCancelled)
+                ):
+                    raise
+                if isinstance(exc, RuntimeError):
+                    if is_codex_active_writer_error(str(exc)):
+                        return run_codex_owner_turn(
+                            job,
+                            collaboration_mode="plan",
+                            client=client,
+                            worker_id=worker_id,
+                            timeout_seconds=timeout_seconds,
+                        )
+                    if _is_codex_native_plan_fallback_error(str(exc)):
+                        return _execute_codex_native_plan_cli_fallback(
+                            job,
+                            payload,
+                            registered_workspace_roots=registered_workspace_roots,
+                        )
                 raise
         return _execute_session_input_cli(
             job,

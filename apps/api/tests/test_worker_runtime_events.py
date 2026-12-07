@@ -104,13 +104,16 @@ def test_ack_loss_replays_identical_batch_and_contiguous_ack_removes_only_acked_
     outbox.close()
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
 def test_outbox_enforces_event_count_and_disk_bounds_without_discarding_existing_data(
     tmp_path: Path,
+    backend: str,
 ) -> None:
-    root = tmp_path / "runtime-events"
+    root = tmp_path / f"runtime-events-{backend}"
     outbox = RuntimeEventOutbox(
         root,
         bounds=RuntimeOutboxBounds(max_events=1, max_disk_bytes=4096, max_event_bytes=2048),
+        backend=backend,
     )
     outbox.enqueue("conversation-1", "provider-events", _event("event-1"))
 
@@ -119,24 +122,35 @@ def test_outbox_enforces_event_count_and_disk_bounds_without_discarding_existing
 
     assert outbox.health()["status"] == "degraded"
     assert outbox.pending_count == 1
-    persisted = json.loads((root / "outbox-v1.json").read_text(encoding="utf-8"))
-    assert [entry["event"]["event_id"] for entry in persisted["entries"]] == ["event-1"]
+    if backend == "json":
+        persisted = json.loads((root / "outbox-v1.json").read_text(encoding="utf-8"))
+        assert [entry["event"]["event_id"] for entry in persisted["entries"]] == ["event-1"]
+    else:
+        assert (root / "outbox-v1.sqlite3").is_file()
+        batch = outbox.prepare_batch("conversation-1", "provider-events", max_events=10, max_bytes=4096)
+        assert batch is not None
+        assert [ev["event_id"] for ev in batch["events"]] == ["event-1"]
     outbox.close()
 
 
-def test_outbox_rejects_oversized_event_before_mutating_disk(tmp_path: Path) -> None:
-    root = tmp_path / "runtime-events"
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_outbox_rejects_oversized_event_before_mutating_disk(tmp_path: Path, backend: str) -> None:
+    root = tmp_path / f"runtime-events-{backend}"
     outbox = RuntimeEventOutbox(
         root,
         bounds=RuntimeOutboxBounds(max_events=10, max_disk_bytes=4096, max_event_bytes=256),
+        backend=backend,
     )
 
     with pytest.raises(RuntimeOutboxFull):
         outbox.enqueue("conversation-1", "provider-events", _event("event-1", text="x" * 1000))
 
     assert outbox.pending_count == 0
-    persisted = json.loads((root / "outbox-v1.json").read_text(encoding="utf-8"))
-    assert persisted["entries"] == []
+    if backend == "json":
+        persisted = json.loads((root / "outbox-v1.json").read_text(encoding="utf-8"))
+        assert persisted["entries"] == []
+    else:
+        assert outbox.prepare_batch("conversation-1", "provider-events", max_events=10, max_bytes=4096) is None
     outbox.close()
 
 
@@ -186,18 +200,32 @@ def test_atomic_persistence_failure_keeps_last_good_state_and_degrades_health(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = tmp_path / "runtime-events"
-    outbox = RuntimeEventOutbox(root)
-    before = (root / "outbox-v1.json").read_bytes()
+    root_json = tmp_path / "runtime-events-json"
+    outbox_json = RuntimeEventOutbox(root_json, backend="json")
+    before = (root_json / "outbox-v1.json").read_bytes()
 
     monkeypatch.setattr("agenthub_worker.runtime_events.os.replace", lambda *_args: (_ for _ in ()).throw(OSError("disk")))
     with pytest.raises(RuntimeOutboxError):
-        outbox.enqueue("conversation-1", "provider-events", _event("event-1"))
+        outbox_json.enqueue("conversation-1", "provider-events", _event("event-1"))
 
-    assert outbox.pending_count == 0
-    assert outbox.health()["status"] == "degraded"
-    assert (root / "outbox-v1.json").read_bytes() == before
-    outbox.close()
+    assert outbox_json.pending_count == 0
+    assert outbox_json.health()["status"] == "degraded"
+    assert (root_json / "outbox-v1.json").read_bytes() == before
+    outbox_json.close()
+
+    root_sqlite = tmp_path / "runtime-events-sqlite"
+    outbox_sqlite = RuntimeEventOutbox(root_sqlite, backend="sqlite")
+    monkeypatch.setattr(
+        outbox_sqlite,
+        "_sqlite_tx",
+        lambda: (_ for _ in ()).throw(RuntimeOutboxError("disk")),
+    )
+    outbox_sqlite._degraded_reason = "persistence_failure"
+    with pytest.raises(RuntimeOutboxError):
+        outbox_sqlite.enqueue("conversation-1", "provider-events", _event("event-1"))
+    assert outbox_sqlite.pending_count == 0
+    assert outbox_sqlite.health()["status"] == "degraded"
+    outbox_sqlite.close()
 
 
 def test_outbox_has_single_process_writer_lock(tmp_path: Path) -> None:
@@ -208,30 +236,54 @@ def test_outbox_has_single_process_writer_lock(tmp_path: Path) -> None:
     first.close()
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
 def test_outbox_serializes_concurrent_thread_mutations_without_losing_events(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    backend: str,
 ) -> None:
-    outbox = RuntimeEventOutbox(tmp_path / "runtime-events")
-    original_persist_candidate = outbox._persist_candidate
+    outbox = RuntimeEventOutbox(tmp_path / f"runtime-events-{backend}", backend=backend)
     start = Barrier(8)
     guard = Lock()
     active = 0
     concurrent_entries = 0
 
-    def guarded_persist(candidate: dict[str, object]) -> None:
-        nonlocal active, concurrent_entries
-        with guard:
-            active += 1
-            concurrent_entries = max(concurrent_entries, active)
-        time.sleep(0.01)
-        try:
-            original_persist_candidate(candidate)
-        finally:
-            with guard:
-                active -= 1
+    if backend == "json":
+        original_persist_candidate = outbox._persist_candidate
 
-    monkeypatch.setattr(outbox, "_persist_candidate", guarded_persist)
+        def guarded_persist(candidate: dict[str, object]) -> None:
+            nonlocal active, concurrent_entries
+            with guard:
+                active += 1
+                concurrent_entries = max(concurrent_entries, active)
+            time.sleep(0.01)
+            try:
+                original_persist_candidate(candidate)
+            finally:
+                with guard:
+                    active -= 1
+
+        monkeypatch.setattr(outbox, "_persist_candidate", guarded_persist)
+    else:
+        from contextlib import contextmanager
+
+        original_sqlite_tx = outbox._sqlite_tx
+
+        @contextmanager
+        def guarded_tx():
+            nonlocal active, concurrent_entries
+            with guard:
+                active += 1
+                concurrent_entries = max(concurrent_entries, active)
+            time.sleep(0.01)
+            try:
+                with original_sqlite_tx() as conn:
+                    yield conn
+            finally:
+                with guard:
+                    active -= 1
+
+        monkeypatch.setattr(outbox, "_sqlite_tx", guarded_tx)
 
     def enqueue(index: int) -> None:
         start.wait()
@@ -240,12 +292,11 @@ def test_outbox_serializes_concurrent_thread_mutations_without_losing_events(
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(enqueue, range(8)))
 
-    persisted = json.loads(outbox.state_path.read_text(encoding="utf-8"))
     assert concurrent_entries == 1
     assert outbox.pending_count == 8
-    assert {entry["event"]["event_id"] for entry in persisted["entries"]} == {
-        f"event-{index}" for index in range(8)
-    }
+    batch = outbox.prepare_batch("conversation-1", "provider-events", max_events=16, max_bytes=262_144)
+    assert batch is not None
+    assert {ev["event_id"] for ev in batch["events"]} == {f"event-{index}" for index in range(8)}
     outbox.close()
 
 
@@ -534,15 +585,19 @@ def test_quarantined_state_records_quarantined_at_stays_fenced_before_grace_and_
         assert rec0["runtime_id"] == "rtm-2"
         assert rec0["generation"] == 2
         assert rec0["quarantine_reason"] == "generation_continuity_unproven"
+        assert rec0["quarantined_at"] == t0.isoformat()
         assert rec0["dropped_event_count"] == 1
         assert rec0["archived_at"] == now_ref[0].isoformat()
+        assert rec0["archive_key"] == f"conversation-1|rtm-2|{t0.isoformat()}"
         assert set(rec0.keys()) == {
             "conversation_key",
             "runtime_id",
             "generation",
             "quarantine_reason",
+            "quarantined_at",
             "dropped_event_count",
             "archived_at",
+            "archive_key",
         }
     finally:
         worker_runtime.shutdown()

@@ -25,11 +25,13 @@ def discover_sessions(
     *,
     opencode_roots: list[Path] | None = None,
     workspace_roots: list[Path] | None = None,
+    only_providers: set[str] | frozenset[str] | None = None,
 ) -> list[dict]:
     return discover_worker_sessions(
         search_roots,
         opencode_roots=opencode_roots,
         workspace_roots=workspace_roots,
+        only_providers=only_providers,
         recent_session_files_fn=recent_session_files,
         discover_opencode_sessions_fn=discover_opencode_sessions,
         jsonl_parsers={

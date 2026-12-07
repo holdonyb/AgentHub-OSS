@@ -16,6 +16,7 @@ from sqlalchemy.orm import load_only
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role
+from app.core.job_blobs import has_job_blobs_schema, set_job_bodies, update_job_bodies
 from app.core.json import dumps_json
 from app.core.session_state import set_session_status
 from app.models import AgentPermission, AgentSession, Job, utcnow
@@ -177,9 +178,9 @@ def create_job(payload: JobCreateIn, db: DbSession, actor: Actor = Depends(requi
         workspace_root=workspace_root,
         namespace=payload.namespace,
         priority=payload.priority,
-        payload_json=dumps_json(job_payload),
         created_by=actor.actor_id,
     )
+    set_job_bodies(db, job, payload_json=dumps_json(job_payload))
     db.add(job)
     db.flush()
     capture_job_authorization(db, job, actor)
@@ -206,6 +207,11 @@ def list_jobs(
     session_id: str | None = None,
 ):
     bounded_limit = max(1, min(limit, 500))
+    load_cols = (
+        (*JOB_LIST_LOAD_ONLY, Job.cold_mask, Job.body_pruned_at)
+        if has_job_blobs_schema(db)
+        else JOB_LIST_LOAD_ONLY
+    )
     jobs = (
         filter_jobs_query(
             db,
@@ -215,7 +221,7 @@ def list_jobs(
             limit=bounded_limit,
             order_by=(Job.created_at.desc(),),
         )
-        .options(load_only(*JOB_LIST_LOAD_ONLY))
+        .options(load_only(*load_cols))
         .filter(Job.space_id == actor.space_id)
         .order_by(Job.created_at.desc())
         .limit(bounded_limit)
@@ -242,8 +248,9 @@ def cancel_job(job_id: str, request: Request, db: DbSession, actor: Actor = Depe
     if job.status not in {"queued", "running"}:
         raise HTTPException(status_code=409, detail={"message": "Job cannot be cancelled", "code": "JOB_STATE_INVALID"})
     now = utcnow()
+    cancel_error = f"Cancelled by {actor.actor_id}"
     job.status = "cancelled"
-    job.error_text = f"Cancelled by {actor.actor_id}"
+    update_job_bodies(db, job, error_text=cancel_error)
     job.completed_at = now
     job.updated_at = now
     project_task_job_lifecycle(
@@ -251,7 +258,7 @@ def cancel_job(job_id: str, request: Request, db: DbSession, actor: Actor = Depe
         job,
         state="cancelled",
         at=now,
-        detail_text=job.error_text or "",
+        detail_text=cancel_error,
         work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
         work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
