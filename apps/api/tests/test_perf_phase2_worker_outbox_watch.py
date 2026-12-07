@@ -755,6 +755,7 @@ def test_sqlite_outbox_autoincrement_entry_seq_never_reuses_deleted_id_across_em
 @pytest.mark.parametrize("backend", ["sqlite", "json"])
 def test_quarantine_sweep_purges_all_stream_counters_including_zero_pending_acked_streams(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     backend: str,
 ) -> None:
     t0 = datetime(2026, 12, 7, 0, 0, 0, tzinfo=timezone.utc)
@@ -824,6 +825,193 @@ def test_quarantine_sweep_purges_all_stream_counters_including_zero_pending_acke
         assert [ev["seq"] for ev in b_gen3["events"]] == [1]
     finally:
         outbox.close()
+
+    if backend != "json":
+        return
+
+    def _prime_two_stream_quarantine(target: RuntimeEventOutbox, conv_name: str) -> RuntimeConversationIdentity:
+        conv_ident = _make_identity(conv_name, compat_sid="sid-1")
+        target.set_conversation_identity(conv_ident)
+        target.set_runtime_binding(
+            conv_ident.conversation_key,
+            {
+                "runtime_id": "rtm-gen1",
+                "generation": 1,
+                "lease_token": "lease-gen1",
+                "provider_runtime_ref": conv_ident.provider_runtime_ref,
+                "producer_epoch": target.producer_epoch,
+            },
+        )
+        target.enqueue(conv_ident.conversation_key, "stream-acked", _make_event("ev-acked-1"))
+        batch_a = target.prepare_batch(conv_ident.conversation_key, "stream-acked", max_events=10, max_bytes=65_536)
+        assert batch_a is not None and batch_a["first_seq"] == 1
+        target.acknowledge(
+            conv_ident.conversation_key,
+            "stream-acked",
+            target.producer_epoch,
+            acked_through=batch_a["last_seq"],
+        )
+        target.enqueue(conv_ident.conversation_key, "stream-pending", _make_event("ev-pending-1"))
+        assert target.pending_count == 1
+        target.set_runtime_binding(
+            conv_ident.conversation_key,
+            {
+                "runtime_id": "rtm-gen2",
+                "generation": 2,
+                "lease_token": "lease-gen2",
+                "provider_runtime_ref": conv_ident.provider_runtime_ref,
+                "quarantined": True,
+                "quarantine_reason": "generation_continuity_unproven",
+                "quarantined_at": t0.isoformat(),
+            },
+        )
+        return conv_ident
+
+    # (a) Cross-platform one-shot transient state replacement failure (`outbox-v1.json`) + same-process retry
+    outbox_inject = RuntimeEventOutbox(tmp_path / "purge-acked-stream-json-inject-retry", backend="json")
+    try:
+        ident_inject = _prime_two_stream_quarantine(outbox_inject, "conv-reopen-inject")
+        real_replace = os.replace
+        state_replace_failures_remaining = 1
+        archive_replaced = False
+
+        def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            nonlocal state_replace_failures_remaining, archive_replaced
+            dst_name = Path(dst).name
+            if dst_name == "quarantine-archive-v1.jsonl":
+                real_replace(src, dst)
+                archive_replaced = True
+                return
+            if dst_name == "outbox-v1.json" and state_replace_failures_remaining > 0:
+                state_replace_failures_remaining -= 1
+                raise PermissionError(13, "simulated transient state replace failure", str(src), str(dst))
+            real_replace(src, dst)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("agenthub_worker.runtime_events.os.replace", flaky_replace)
+            with pytest.raises(RuntimeOutboxError):
+                outbox_inject.archive_expired_quarantined(
+                    now=t0 + timedelta(seconds=3601),
+                    grace_seconds=3600,
+                )
+
+        assert archive_replaced is True
+        assert outbox_inject.pending_count == 1
+        assert outbox_inject.runtime_binding(ident_inject.conversation_key) is not None
+        assert (
+            outbox_inject.archive_expired_quarantined(
+                now=t0 + timedelta(seconds=3602),
+                grace_seconds=3600,
+            )
+            == 1
+        )
+        assert outbox_inject.pending_count == 0
+        assert outbox_inject.runtime_binding(ident_inject.conversation_key) is None
+        assert len(outbox_inject.quarantine_archive_path.read_text(encoding="utf-8").splitlines()) == 1
+
+        outbox_inject.set_conversation_identity(ident_inject)
+        outbox_inject.set_runtime_binding(
+            ident_inject.conversation_key,
+            {
+                "runtime_id": "rtm-gen3",
+                "generation": 3,
+                "lease_token": "lease-gen3",
+                "provider_runtime_ref": ident_inject.provider_runtime_ref,
+                "producer_epoch": outbox_inject.producer_epoch,
+            },
+        )
+        outbox_inject.enqueue(ident_inject.conversation_key, "stream-acked", _make_event("ev-gen3-inject"))
+        b_inject = outbox_inject.prepare_batch(
+            ident_inject.conversation_key,
+            "stream-acked",
+            max_events=10,
+            max_bytes=65_536,
+        )
+        assert b_inject is not None
+        assert b_inject["first_seq"] == 1
+        assert [ev["seq"] for ev in b_inject["events"]] == [1]
+    finally:
+        outbox_inject.close()
+
+    # (b) Real Windows file-sharing violation without delete sharing (`WinError 5` on `outbox-v1.json`) + retry
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file_w = kernel32.CreateFileW
+        create_file_w.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create_file_w.restype = wintypes.HANDLE
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        invalid_handle_value = wintypes.HANDLE(-1).value
+
+        outbox_win = RuntimeEventOutbox(tmp_path / "purge-acked-stream-json-winshare-retry", backend="json")
+        try:
+            ident_win = _prime_two_stream_quarantine(outbox_win, "conv-reopen-winshare")
+            # GENERIC_READ=0x80000000, FILE_SHARE_READ|FILE_SHARE_WRITE=0x3 (no FILE_SHARE_DELETE), OPEN_EXISTING=3
+            lock_handle = create_file_w(
+                str(outbox_win.state_path),
+                0x80000000,
+                0x00000001 | 0x00000002,
+                None,
+                3,
+                0x00000080,
+                None,
+            )
+            assert lock_handle != invalid_handle_value, f"CreateFileW failed: {ctypes.get_last_error()}"
+            try:
+                with pytest.raises(RuntimeOutboxError) as exc_info:
+                    outbox_win.archive_expired_quarantined(
+                        now=t0 + timedelta(seconds=3601),
+                        grace_seconds=3600,
+                    )
+                assert isinstance(exc_info.value.__cause__, PermissionError)
+                assert outbox_win.pending_count == 1
+                assert outbox_win.health()["status"] == "degraded"
+            finally:
+                close_handle(lock_handle)
+
+            assert (
+                outbox_win.archive_expired_quarantined(
+                    now=t0 + timedelta(seconds=3602),
+                    grace_seconds=3600,
+                )
+                == 1
+            )
+            assert outbox_win.pending_count == 0
+            assert outbox_win.runtime_binding(ident_win.conversation_key) is None
+            assert len(outbox_win.quarantine_archive_path.read_text(encoding="utf-8").splitlines()) == 1
+
+            outbox_win.set_conversation_identity(ident_win)
+            outbox_win.set_runtime_binding(
+                ident_win.conversation_key,
+                {
+                    "runtime_id": "rtm-gen3",
+                    "generation": 3,
+                    "lease_token": "lease-gen3",
+                    "provider_runtime_ref": ident_win.provider_runtime_ref,
+                    "producer_epoch": outbox_win.producer_epoch,
+                },
+            )
+            outbox_win.enqueue(ident_win.conversation_key, "stream-acked", _make_event("ev-gen3-winshare"))
+            b_win = outbox_win.prepare_batch(
+                ident_win.conversation_key,
+                "stream-acked",
+                max_events=10,
+                max_bytes=65_536,
+            )
+            assert b_win is not None
+            assert b_win["first_seq"] == 1
+            assert [ev["seq"] for ev in b_win["events"]] == [1]
+        finally:
+            outbox_win.close()
 
 
 def test_fs_watcher_needs_polling_watch_only_on_wsl_or_virtualized_mounts(

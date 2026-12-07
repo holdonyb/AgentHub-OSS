@@ -412,6 +412,7 @@ class RuntimeEventOutbox:
         for entry in self._state["entries"]:
             entry["assignment"] = None
         self._persist(self._state)
+        self._json_stream_owners.clear()
 
     @staticmethod
     def _open_sqlite_connection(db_path: Path) -> sqlite3.Connection:
@@ -1534,15 +1535,17 @@ class RuntimeEventOutbox:
         self._append_single_quarantine_archive_if_needed(record)
 
         candidate = deepcopy(self._state)
+        staged_removed_stream_keys: set[str] = set()
         for entry in matching_entries:
             stream_id = str(entry.get("stream_id") or "")
             if stream_id:
                 skey = self._stream_key(key, stream_id)
                 candidate["streams"].pop(skey, None)
-                self._json_stream_owners.pop(skey, None)
-        for skey in [sk for sk, owner in self._json_stream_owners.items() if owner == key]:
-            candidate["streams"].pop(skey, None)
-            self._json_stream_owners.pop(skey, None)
+                staged_removed_stream_keys.add(skey)
+        for skey, owner in self._json_stream_owners.items():
+            if owner == key:
+                candidate["streams"].pop(skey, None)
+                staged_removed_stream_keys.add(skey)
         candidate["entries"] = [
             entry for entry in candidate["entries"] if entry.get("conversation_key") != key
         ]
@@ -1561,6 +1564,8 @@ class RuntimeEventOutbox:
         if should_heal:
             candidate["degraded_reason"] = None
         self._persist_candidate(candidate)
+        for skey in staged_removed_stream_keys:
+            self._json_stream_owners.pop(skey, None)
         self._archived_quarantine_keys_ring = next_ring
         if should_heal:
             self._degraded_reason = None
