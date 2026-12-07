@@ -557,17 +557,26 @@ class ProviderSessionFsWatcher:
         Returns `(should_scan, only_providers)`:
           - `(True, None)`: initial startup pass, unclassified path change, or `>= 600s` full reconciliation;
           - `(True, frozenset({...}))`: incremental wakeup scoped strictly to dirty providers;
-          - `(False, frozenset())`: steady-state wakeup with zero dirty providers (`0` directory walks).
+          - `(False, frozenset())`: steady-state wakeup with zero dirty providers or throttled by
+            `min_rescan_interval_seconds` (`0` directory walks, dirty set retained).
         """
         now = self.clock() if now_monotonic is None else float(now_monotonic)
         with self._lock:
-            reconcile_due = (
+            periodic_reconcile_due = (
                 self._initial_reconcile_pending
-                or self._force_full_scan
                 or self._last_full_reconcile_at is None
                 or (now - self._last_full_reconcile_at) >= self.full_reconcile_interval_seconds
             )
-            if reconcile_due:
+            if (
+                not periodic_reconcile_due
+                and (self._force_full_scan or self._dirty_providers)
+                and self.min_rescan_interval_seconds > 0.0
+                and self._last_scan_at is not None
+                and max(0.0, now - self._last_scan_at) < self.min_rescan_interval_seconds
+            ):
+                return False, frozenset()
+
+            if periodic_reconcile_due or self._force_full_scan:
                 self._initial_reconcile_pending = False
                 self._force_full_scan = False
                 self._dirty_providers.clear()
@@ -589,8 +598,8 @@ class ProviderSessionFsWatcher:
     def wait_for_wakeup(self, timeout_seconds: float) -> bool:
         """Sleep up to `timeout_seconds` (bounded by next full reconciliation deadline), waking early on FS events."""
         budget = max(0.0, float(timeout_seconds))
+        wall_deadline = time.monotonic() + budget
         start = self.clock()
-        deadline = start + budget
         with self._lock:
             if self._initial_reconcile_pending or self.stop_event.is_set():
                 return True
@@ -613,19 +622,31 @@ class ProviderSessionFsWatcher:
                 return True
 
         if self.min_rescan_interval_seconds > 0.0:
-            now = self.clock()
-            with self._lock:
-                has_dirty = bool(self._dirty_providers or self._force_full_scan)
-                initial_pending = self._initial_reconcile_pending
-                last_scan = self._last_scan_at
-            if has_dirty and not initial_pending and last_scan is not None and not self.stop_event.is_set():
+            while not self.stop_event.is_set():
+                now = self.clock()
+                with self._lock:
+                    periodic_reconcile_due = (
+                        self._initial_reconcile_pending
+                        or self._last_full_reconcile_at is None
+                        or (now - self._last_full_reconcile_at) >= self.full_reconcile_interval_seconds
+                    )
+                    has_dirty = bool(self._dirty_providers or self._force_full_scan)
+                    last_scan = self._last_scan_at
+                if periodic_reconcile_due or not has_dirty or last_scan is None:
+                    break
                 elapsed = max(0.0, now - last_scan)
-                if elapsed < self.min_rescan_interval_seconds:
-                    remaining_coalesce = self.min_rescan_interval_seconds - elapsed
-                    remaining_budget = max(0.0, deadline - now)
-                    sleep_seconds = min(remaining_coalesce, remaining_budget)
-                    if sleep_seconds > 0.0:
-                        self.stop_event.wait(timeout=sleep_seconds)
+                if elapsed >= self.min_rescan_interval_seconds:
+                    break
+                remaining_coalesce = self.min_rescan_interval_seconds - elapsed
+                remaining_budget = wall_deadline - time.monotonic()
+                if remaining_budget <= 0.0:
+                    return False
+                self.stop_event.wait(timeout=min(remaining_coalesce, remaining_budget))
+                if self.clock is not time.monotonic:
+                    now_after = self.clock()
+                    if max(0.0, now_after - last_scan) < self.min_rescan_interval_seconds:
+                        return self.stop_event.is_set()
+                    break
         return True
 
     def _watch_loop(self, watch_dirs: tuple[Path, ...]) -> None:

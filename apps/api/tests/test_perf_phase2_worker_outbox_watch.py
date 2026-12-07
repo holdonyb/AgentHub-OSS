@@ -1850,3 +1850,52 @@ def test_fs_watcher_min_rescan_interval_defaults_and_streaming_coalesce(
     assert long_coalesce.wait_for_wakeup(5.0) is True
     assert (time.perf_counter() - t_stop_start) < 0.50
     stopper.cancel()
+
+
+def test_fs_watcher_short_budget_loop_enforces_hard_min_rescan_admission_and_retains_dirty_set(
+    tmp_path: Path,
+) -> None:
+    watcher = ProviderSessionFsWatcher([tmp_path], min_rescan_interval_seconds=0.20)
+
+    # Initial startup reconcile scan sets `_last_scan_at`
+    t0 = time.monotonic()
+    assert watcher.plan_discovery_pass() == (True, None)
+
+    # Immediately dirty `codex` right after initial scan
+    watcher.record_changed_paths([tmp_path / ".codex" / "state_5.sqlite-wal"])
+    assert watcher.dirty_providers_snapshot == frozenset({"codex"})
+
+    premature_admissions: list[tuple[float, frozenset[str] | None]] = []
+    admitted_at_elapsed: float | None = None
+    admitted_providers: frozenset[str] | None = None
+    added_second_provider = False
+
+    # Caller polls with a short 25 ms budget (`< 200 ms` minimum rescan interval)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        woke = watcher.wait_for_wakeup(0.025)
+        now = time.monotonic()
+        elapsed = now - t0
+        should_scan, only_providers = watcher.plan_discovery_pass(now_monotonic=now)
+        if should_scan:
+            if elapsed < 0.20 - 1e-6:
+                premature_admissions.append((elapsed, only_providers))
+            else:
+                assert woke is True
+                admitted_at_elapsed = elapsed
+                admitted_providers = only_providers
+                break
+        else:
+            # Before 200 ms: `wait_for_wakeup(0.025)` must return False AND dirty set must be retained!
+            assert woke is False
+            expected_dirty = {"codex", "claude"} if added_second_provider else {"codex"}
+            assert watcher.dirty_providers_snapshot == frozenset(expected_dirty)
+            if not added_second_provider and elapsed >= 0.05:
+                watcher.record_changed_paths([tmp_path / ".claude" / "projects" / "p" / "s.jsonl"])
+                added_second_provider = True
+
+    assert premature_admissions == [], f"Admitted scan before 200ms hard minimum: {premature_admissions}"
+    assert admitted_at_elapsed is not None and admitted_at_elapsed >= 0.20
+    assert admitted_providers == frozenset({"codex", "claude"})
+    assert watcher.dirty_providers_snapshot == frozenset()
+    assert watcher.plan_discovery_pass() == (False, frozenset())
