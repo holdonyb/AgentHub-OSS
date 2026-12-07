@@ -44,9 +44,11 @@ from agenthub_worker.adapters.scanners import reset_discovery_snapshot_cache
 from agenthub_worker.codex_warm_pool import CodexWarmProcessPool
 from agenthub_worker.fs_watcher import (
     DEFAULT_FULL_RECONCILE_INTERVAL_SECONDS,
+    DEFAULT_MIN_RESCAN_INTERVAL_SECONDS,
     ProviderSessionFsWatcher,
     _needs_polling_watch,
     infer_providers_for_path,
+    is_ignored_watch_path,
 )
 from agenthub_worker.runtime import WorkerRuntime
 from agenthub_worker.runtime_events import (
@@ -1708,3 +1710,143 @@ def test_worker_runtime_warm_pool_isolation_signature_fallback_and_shutdown_orde
 
     rt_a.shutdown(wait=True)
     rt_b.shutdown(wait=True)
+
+
+def test_fs_watcher_ignores_shm_and_cli_logs_while_waking_on_wal_and_jsonl(
+    tmp_path: Path,
+) -> None:
+    codex_home = tmp_path / ".codex"
+    codex_log_dir = codex_home / "log"
+    codex_tmp_dir = codex_home / "tmp"
+    codex_day_dir = codex_home / "sessions" / "2026" / "12" / "07"
+    codex_log_dir.mkdir(parents=True, exist_ok=True)
+    codex_tmp_dir.mkdir(parents=True, exist_ok=True)
+    codex_day_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) Path classification: `-shm`, `.log`, `.tmp`, `.part`, and CLI `log`/`tmp` subdirs MUST be ignored (`frozenset()`)
+    for noisy_path in (
+        codex_home / "state_5.sqlite-shm",
+        codex_log_dir / "codex-tui.log",
+        codex_log_dir / "trace.json",
+        codex_tmp_dir / "staging.json",
+        tmp_path / ".local" / "share" / "opencode" / "opencode.db-shm",
+        tmp_path / ".gemini" / "antigravity-cli" / "conversation_summaries.db-shm",
+        tmp_path / ".claude" / "logs" / "claude.json",
+        tmp_path / ".claude" / "debug" / "session.json",
+        tmp_path / "workspace" / "app.log",
+        tmp_path / "workspace" / "upload.part",
+        tmp_path / "workspace" / "atomic.tmp",
+    ):
+        assert is_ignored_watch_path(noisy_path) is True, f"Expected ignored path: {noisy_path}"
+        assert infer_providers_for_path(noisy_path) == frozenset(), f"Expected frozenset() for {noisy_path}"
+
+    # 2) Valid session & WAL paths (including `.gemini/tmp/.../chats` and user workspace `log/`) MUST wake discovery!
+    assert infer_providers_for_path(codex_home / "state_5.sqlite-wal") == frozenset({"codex"})
+    assert infer_providers_for_path(
+        codex_day_dir / "rollout-2026-12-07T03-00-00-codex-live.jsonl"
+    ) == frozenset({"codex"})
+    assert infer_providers_for_path(
+        tmp_path / ".local" / "share" / "opencode" / "opencode.db-wal"
+    ) == frozenset({"opencode"})
+    assert infer_providers_for_path(
+        tmp_path / ".gemini" / "tmp" / "slug1" / "chats" / "session-1.json"
+    ) == frozenset({"gemini"})
+    assert infer_providers_for_path(
+        tmp_path / "user-project" / "log" / "rollout-2026-12-07T03-00-00-sid.jsonl"
+    ) == frozenset({"codex"})
+
+    # 3) Live `watchfiles.watch` daemon verification: `-shm` & `.log` do NOT wake, `-wal` & `.jsonl` DO wake!
+    watcher = ProviderSessionFsWatcher(
+        [codex_home / "sessions"],
+        min_rescan_interval_seconds=0.0,
+        debounce_ms=50,
+        step_ms=20,
+    )
+    assert watcher.plan_discovery_pass() == (True, None)
+    watcher.start()
+    try:
+        (codex_home / "state_5.sqlite-shm").write_bytes(b"\x00" * 32768)
+        (codex_log_dir / "codex-tui.log").write_text("2026-12-07 INFO streaming token\n", encoding="utf-8")
+        (codex_tmp_dir / "scratch.tmp").write_text("temp", encoding="utf-8")
+        assert watcher.wait_for_wakeup(0.30) is False
+        assert watcher.dirty_providers_snapshot == frozenset()
+        assert watcher.plan_discovery_pass() == (False, frozenset())
+
+        (codex_home / "state_5.sqlite-wal").write_bytes(b"wal-frame-1")
+        assert watcher.wait_for_wakeup(2.0) is True
+        assert watcher.plan_discovery_pass() == (True, frozenset({"codex"}))
+
+        (codex_day_dir / "rollout-2026-12-07T03-05-00-live-sid.jsonl").write_text(
+            '{"type":"session_meta","payload":{"id":"live-sid"}}\n',
+            encoding="utf-8",
+        )
+        assert watcher.wait_for_wakeup(2.0) is True
+        assert watcher.plan_discovery_pass() == (True, frozenset({"codex"}))
+    finally:
+        watcher.stop()
+
+
+def test_fs_watcher_min_rescan_interval_defaults_and_streaming_coalesce(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENTHUB_FS_WATCHER_MIN_RESCAN_SECONDS", raising=False)
+
+    # Real daemon defaults (`watchfiles.watch` + `time.monotonic`) -> 1.5s
+    default_watcher = ProviderSessionFsWatcher([tmp_path])
+    assert default_watcher.min_rescan_interval_seconds == DEFAULT_MIN_RESCAN_INTERVAL_SECONDS == 1.5
+
+    # Env override on real daemon defaults
+    monkeypatch.setenv("AGENTHUB_FS_WATCHER_MIN_RESCAN_SECONDS", "2.25")
+    env_watcher = ProviderSessionFsWatcher([tmp_path])
+    assert env_watcher.min_rescan_interval_seconds == 2.25
+
+    # Custom `clock` or `watch_fn` in unit tests defaults to `0.0` unless explicitly set
+    custom_clock_watcher = ProviderSessionFsWatcher([tmp_path], clock=lambda: 10.0)
+    assert custom_clock_watcher.min_rescan_interval_seconds == 0.0
+    explicit_watcher = ProviderSessionFsWatcher([tmp_path], clock=lambda: 10.0, min_rescan_interval_seconds=0.4)
+    assert explicit_watcher.min_rescan_interval_seconds == 0.4
+    monkeypatch.delenv("AGENTHUB_FS_WATCHER_MIN_RESCAN_SECONDS", raising=False)
+
+    # Coalesce behavior: instant wakeup after quiet >= interval, coalesced sleep during rapid 50 Hz burst
+    coalesce_watcher = ProviderSessionFsWatcher([tmp_path], min_rescan_interval_seconds=0.30)
+    assert coalesce_watcher.plan_discovery_pass() == (True, None)
+
+    # Wait >= 0.30s quiet -> next dirty event wakes immediately (< 50ms)
+    time.sleep(0.33)
+    coalesce_watcher.record_changed_paths([tmp_path / ".codex" / "state_5.sqlite-wal"])
+    t_quiet_start = time.perf_counter()
+    assert coalesce_watcher.wait_for_wakeup(2.0) is True
+    quiet_wakeup_s = time.perf_counter() - t_quiet_start
+    assert quiet_wakeup_s < 0.08, f"Expected immediate wakeup after quiet period, got {quiet_wakeup_s:.3f}s"
+    assert coalesce_watcher.plan_discovery_pass() == (True, frozenset({"codex"}))
+
+    # Immediate rapid burst right after scan -> coalesces until `min_rescan_interval_seconds` (~0.30s)
+    burst_done = threading.Event()
+
+    def writer_burst() -> None:
+        for _ in range(10):
+            coalesce_watcher.record_changed_paths([tmp_path / ".codex" / "sessions" / "rollout-2026-12-07T01-00-00-s.jsonl"])
+            time.sleep(0.015)
+        burst_done.set()
+
+    burst_thread = threading.Thread(target=writer_burst, daemon=True)
+    t_burst_start = time.perf_counter()
+    burst_thread.start()
+    assert coalesce_watcher.wait_for_wakeup(2.0) is True
+    burst_wakeup_s = time.perf_counter() - t_burst_start
+    burst_thread.join(timeout=1.0)
+    assert burst_done.is_set()
+    assert 0.24 <= burst_wakeup_s <= 0.80, f"Expected coalesced wakeup around 0.30s, got {burst_wakeup_s:.3f}s"
+    assert coalesce_watcher.plan_discovery_pass() == (True, frozenset({"codex"}))
+
+    # `stop()` interrupts coalesce sleep immediately without blocking shutdown
+    long_coalesce = ProviderSessionFsWatcher([tmp_path], min_rescan_interval_seconds=5.0)
+    assert long_coalesce.plan_discovery_pass() == (True, None)
+    long_coalesce.record_changed_paths([tmp_path / ".codex" / "state_5.sqlite-wal"])
+    stopper = threading.Timer(0.05, long_coalesce.stop)
+    stopper.start()
+    t_stop_start = time.perf_counter()
+    assert long_coalesce.wait_for_wakeup(5.0) is True
+    assert (time.perf_counter() - t_stop_start) < 0.50
+    stopper.cancel()

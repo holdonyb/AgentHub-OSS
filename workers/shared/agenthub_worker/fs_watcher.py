@@ -16,6 +16,7 @@ import watchfiles
 
 
 DEFAULT_FULL_RECONCILE_INTERVAL_SECONDS = 600.0
+DEFAULT_MIN_RESCAN_INTERVAL_SECONDS = 1.5
 DEFAULT_WATCHER_DEBOUNCE_MS = 150
 DEFAULT_WATCHER_STEP_MS = 50
 DEFAULT_VIRTUALIZED_POLL_DELAY_MS = 40
@@ -85,6 +86,15 @@ IGNORED_WATCH_PREFIXES = (
     "flycheck_",
 )
 
+CLI_IGNORED_SUBDIRS: dict[str, frozenset[str]] = {
+    ".codex": frozenset({"log", "logs", "tmp"}),
+    ".claude": frozenset({"log", "logs", "debug"}),
+    ".kimi": frozenset({"log", "logs"}),
+    ".gemini": frozenset({"log", "logs"}),
+    ".qwen": frozenset({"log", "logs"}),
+    ".grok": frozenset({"log", "logs"}),
+}
+
 IGNORED_WATCH_SUFFIXES = (
     ".pyc",
     ".pyo",
@@ -92,6 +102,10 @@ IGNORED_WATCH_SUFFIXES = (
     ".swp",
     ".swo",
     ".worker-token",
+    "-shm",
+    ".log",
+    ".tmp",
+    ".part",
     "~",
 )
 
@@ -104,7 +118,6 @@ SESSION_RELEVANT_SUFFIXES = (
     ".sqlite3",
     ".vscdb",
     "-wal",
-    "-shm",
 )
 
 KNOWN_STATIC_PROVIDERS = frozenset(
@@ -197,6 +210,10 @@ def is_ignored_watch_path(raw_path: str | Path) -> bool:
     lower_parts = [part.lower() for part in path.parts]
     if any(part in IGNORED_WATCH_DIR_NAMES for part in lower_parts):
         return True
+    for idx in range(len(lower_parts) - 1):
+        ignored_children = CLI_IGNORED_SUBDIRS.get(lower_parts[idx])
+        if ignored_children is not None and lower_parts[idx + 1] in ignored_children:
+            return True
     lower_name = path.name.lower()
     if lower_name in IGNORED_WATCH_FILE_NAMES:
         return True
@@ -409,6 +426,7 @@ class ProviderSessionFsWatcher:
         roots: Sequence[Path],
         *,
         full_reconcile_interval_seconds: float | None = None,
+        min_rescan_interval_seconds: float | None = None,
         debounce_ms: int = DEFAULT_WATCHER_DEBOUNCE_MS,
         step_ms: int = DEFAULT_WATCHER_STEP_MS,
         clock: Callable[[], float] = time.monotonic,
@@ -422,12 +440,26 @@ class ProviderSessionFsWatcher:
                 )
             except ValueError:
                 full_reconcile_interval_seconds = DEFAULT_FULL_RECONCILE_INTERVAL_SECONDS
+        effective_watch_fn = watch_fn or watchfiles.watch
+        if min_rescan_interval_seconds is None:
+            is_real_daemon = (effective_watch_fn is watchfiles.watch) and (clock is time.monotonic)
+            env_min_rescan = os.getenv("AGENTHUB_FS_WATCHER_MIN_RESCAN_SECONDS", "").strip()
+            if env_min_rescan and is_real_daemon:
+                try:
+                    min_rescan_interval_seconds = float(env_min_rescan)
+                except ValueError:
+                    min_rescan_interval_seconds = DEFAULT_MIN_RESCAN_INTERVAL_SECONDS
+            elif is_real_daemon:
+                min_rescan_interval_seconds = DEFAULT_MIN_RESCAN_INTERVAL_SECONDS
+            else:
+                min_rescan_interval_seconds = 0.0
         self.roots = [Path(root) for root in roots]
         self.full_reconcile_interval_seconds = max(1.0, float(full_reconcile_interval_seconds))
+        self.min_rescan_interval_seconds = max(0.0, float(min_rescan_interval_seconds))
         self.debounce_ms = max(10, int(debounce_ms))
         self.step_ms = max(10, int(step_ms))
         self.clock = clock
-        self._watch_fn = watch_fn or watchfiles.watch
+        self._watch_fn = effective_watch_fn
         self.wake_event = threading.Event()
         self.stop_event = threading.Event()
         self._ready_event = threading.Event()
@@ -436,6 +468,7 @@ class ProviderSessionFsWatcher:
         self._force_full_scan = False
         self._initial_reconcile_pending = True
         self._last_full_reconcile_at: float | None = None
+        self._last_scan_at: float | None = None
         self._thread: threading.Thread | None = None
         self._watched_directories: list[Path] = []
 
@@ -539,12 +572,14 @@ class ProviderSessionFsWatcher:
                 self._force_full_scan = False
                 self._dirty_providers.clear()
                 self._last_full_reconcile_at = now
+                self._last_scan_at = now
                 self.wake_event.clear()
                 return True, None
 
             if self._dirty_providers:
                 dirty = frozenset(self._dirty_providers)
                 self._dirty_providers.clear()
+                self._last_scan_at = now
                 self.wake_event.clear()
                 return True, dirty
 
@@ -553,19 +588,45 @@ class ProviderSessionFsWatcher:
 
     def wait_for_wakeup(self, timeout_seconds: float) -> bool:
         """Sleep up to `timeout_seconds` (bounded by next full reconciliation deadline), waking early on FS events."""
-        now = self.clock()
+        budget = max(0.0, float(timeout_seconds))
+        start = self.clock()
+        deadline = start + budget
         with self._lock:
-            if self._dirty_providers or self._force_full_scan or self._initial_reconcile_pending:
+            if self._initial_reconcile_pending or self.stop_event.is_set():
                 return True
-            if self._last_full_reconcile_at is not None:
+            already_dirty = bool(self._dirty_providers or self._force_full_scan)
+            last_reconcile = self._last_full_reconcile_at
+
+        if not already_dirty:
+            if last_reconcile is not None:
                 until_reconcile = max(
                     0.0,
-                    (self._last_full_reconcile_at + self.full_reconcile_interval_seconds) - now,
+                    (last_reconcile + self.full_reconcile_interval_seconds) - start,
                 )
-                effective_timeout = min(max(0.0, float(timeout_seconds)), until_reconcile)
+                effective_timeout = min(budget, until_reconcile)
             else:
-                effective_timeout = max(0.0, float(timeout_seconds))
-        return self.wake_event.wait(timeout=effective_timeout)
+                effective_timeout = budget
+            woke = self.wake_event.wait(timeout=effective_timeout)
+            if not woke:
+                return False
+            if self.stop_event.is_set():
+                return True
+
+        if self.min_rescan_interval_seconds > 0.0:
+            now = self.clock()
+            with self._lock:
+                has_dirty = bool(self._dirty_providers or self._force_full_scan)
+                initial_pending = self._initial_reconcile_pending
+                last_scan = self._last_scan_at
+            if has_dirty and not initial_pending and last_scan is not None and not self.stop_event.is_set():
+                elapsed = max(0.0, now - last_scan)
+                if elapsed < self.min_rescan_interval_seconds:
+                    remaining_coalesce = self.min_rescan_interval_seconds - elapsed
+                    remaining_budget = max(0.0, deadline - now)
+                    sleep_seconds = min(remaining_coalesce, remaining_budget)
+                    if sleep_seconds > 0.0:
+                        self.stop_event.wait(timeout=sleep_seconds)
+        return True
 
     def _watch_loop(self, watch_dirs: tuple[Path, ...]) -> None:
         ready_stop = _ReadyStopEvent(self.stop_event, self._ready_event)

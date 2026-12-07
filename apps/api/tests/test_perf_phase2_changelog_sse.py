@@ -100,10 +100,12 @@ from app.core.space_changelog import (
     CURSOR_VERSION,
     compute_canonical_visible_digest,
     compute_scope_set_tag,
+    clear_phase2_sync_caches,
     decode_db_text,
     evaluate_stream_cursor_step,
     get_internal_authorized_scope_cache,
     get_space_changelog_hub,
+    get_space_digest_cache,
     load_space_acl_state,
     load_sync_snapshot_meta,
     pack_stream_cursor,
@@ -5020,6 +5022,446 @@ def test_row2_cancel_during_blocked_send_and_anext_joins_all_child_tasks(
         asyncio.run(_verify_cancellations())
     finally:
         app.state.db_engine.dispose()
+
+
+def test_p21_incremental_space_digest_cache_zero_cold_blob_queries_and_exact_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_INTERNAL_SCOPE_CACHE` equal-head reuse for `known_acl_token=""` AND `_SPACE_DIGEST_CACHE` `< 25ms` incremental advance with `0` `job_blobs` SQL queries across 3,000 timeline rows + cold `job_blobs`."""
+    monkeypatch.setenv("AGENTHUB_JOB_BLOBS_SPLIT_ENABLED", "1")
+    get_settings.cache_clear()
+    db_file = tmp_path / "p21_inc_digest.sqlite3"
+    app = create_app(
+        Settings(
+            database_url=f"sqlite+pysqlite:///{db_file.as_posix()}",
+            bootstrap_token="bootstrap-test-token",
+            cookie_secure=False,
+            rate_limit_enabled=False,
+        )
+    )
+    clear_phase2_sync_caches()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "p21-owner@example.com")
+            own_hdrs = auth_headers(owner)
+            space_id = owner["space"]["space_id"]
+            own_uid = owner["user"]["id"]
+
+            now = datetime(2026, 1, 1, 12, 0, 0)
+            engine: Engine = app.state.db_engine
+
+            # Seed second admin user (non-creator of file_read job -> exercises d32_creator vs d32_other!)
+            raw_adm_pat = "ahp_p21_second_admin_token"
+            with app.state.SessionLocal() as db:
+                u2 = User(
+                    id="u_p21_adm2",
+                    email="adm2@example.com",
+                    password_hash="h",
+                    role="operator",
+                    is_active=True,
+                    created_at=now,
+                )
+                db.add(u2)
+                db.flush()
+                db.add(
+                    SpaceMembership(
+                        id="sm_p21_adm2",
+                        space_id=space_id,
+                        user_id=u2.id,
+                        role="admin",
+                        created_at=now,
+                    )
+                )
+                db.add(
+                    AccessToken(
+                        id="at_p21_adm2",
+                        user_id=u2.id,
+                        space_id=space_id,
+                        name="adm2",
+                        token_hash=hash_token(raw_adm_pat),
+                        scopes_json='["*"]',
+                        created_at=now,
+                    )
+                )
+                w = Worker(
+                    id="w_p21_1",
+                    space_id=space_id,
+                    worker_id="wid_p21_1",
+                    machine_name="M-P21",
+                    os="linux",
+                    token_hash="h",
+                    worker_version="1.0.0",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(w)
+                db.flush()
+                grant_worker_creator(db, w, own_uid)
+
+                # Seed 30 sessions x 100 timeline rows = 3,000 timeline rows (> _INCREMENTAL_DIGEST_MIN_ROWS=2000)
+                sessions_batch = []
+                tl_batch = []
+                for s_idx in range(30):
+                    sid = f"sid_p21_{s_idx:04d}"
+                    ts_s = now + timedelta(milliseconds=s_idx)
+                    sessions_batch.append(
+                        AgentSession(
+                            id=f"s_p21_{s_idx:04d}",
+                            space_id=space_id,
+                            session_id=sid,
+                            worker_id="wid_p21_1",
+                            backend="codex",
+                            workspace_root="/repo",
+                            project_name="repo",
+                            runtime_session_ref=f"ref_{s_idx}",
+                            created_at=ts_s,
+                            updated_at=ts_s,
+                        )
+                    )
+                    for seq_i in range(1, 101):
+                        tl_batch.append(
+                            AgentTimeline(
+                                id=f"tl_p21_{s_idx:04d}_{seq_i:04d}",
+                                space_id=space_id,
+                                session_id=sid,
+                                seq=seq_i,
+                                item_type="assistant_message",
+                                role="assistant",
+                                text=f"msg {s_idx}:{seq_i} [link](url) items[0]",
+                                payload_json='{"source":"codex_app_server"}',
+                                created_at=ts_s,
+                                updated_at=ts_s,
+                            )
+                        )
+                db.add_all(sessions_batch)
+                db.add_all(tl_batch)
+                db.flush()
+
+                # Seed 10 large jobs (including file_read created by owner) and split them to cold job_blobs!
+                big_chunk = "X" * (128 * 1024)
+                for j_idx in range(10):
+                    j_kind = "file_read" if j_idx == 0 else "session_input"
+                    j_obj = Job(
+                        id=f"jr_p21_{j_idx:03d}",
+                        space_id=space_id,
+                        job_id=f"jid_p21_{j_idx:03d}",
+                        kind=j_kind,
+                        target_session_id="sid_p21_0000",
+                        worker_id="wid_p21_1",
+                        backend="codex",
+                        workspace_root="/repo",
+                        status="succeeded",
+                        created_by=own_uid,
+                        payload_json=dumps_json(
+                            {
+                                "target_session_id": "sid_p21_0000",
+                                "workspace_root": "/repo",
+                                "path": "/repo/secret.txt",
+                                "blob": big_chunk,
+                            }
+                        ),
+                        result_text=f"res-{j_idx}-" + big_chunk,
+                        error_text=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(j_obj)
+                db.commit()
+
+            set_cold_job_split_mode(engine, "enabled")
+            with app.state.SessionLocal() as db:
+                moved = backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0)
+                assert moved == 10
+
+            adm2_hdrs = {"Authorization": f"Bearer {raw_adm_pat}", "X-AgentHub-Space": space_id}
+
+            # Cold warm-up populates _SPACE_DIGEST_CACHE & _INTERNAL_SCOPE_CACHE
+            r_init = tc.get("/api/sync/inbox?limit=100", headers=own_hdrs)
+            assert r_init.status_code == 200
+            init_json = r_init.json()
+            own_acl_tok = init_json["acl_token"]
+            tail_cur = init_json["cursor"]
+            stream_cur = init_json["stream_cursor"]
+            assert len(get_space_digest_cache()._entries) == 1
+
+            @contextmanager
+            def _capture_sql():
+                statements: list[str] = []
+
+                def _on_before(_conn, _cur, stmt, _params, _ctx, _many):
+                    statements.append(stmt)
+
+                event.listen(engine, "before_cursor_execute", _on_before)
+                try:
+                    yield statements
+                finally:
+                    event.remove(engine, "before_cursor_execute", _on_before)
+
+            # 1) Equal-head_seq reuse works for BOTH known_acl_token="" AND known_acl_token="at2_..."!
+            with _capture_sql() as sql_no_tok:
+                t0 = time.perf_counter()
+                r_eq_notok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur},
+                    headers=own_hdrs,
+                )
+                dt_eq_notok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_eq_notok.status_code == 200
+            assert r_eq_notok.json()["authorized_session_ids_omitted"] is False
+            assert not any("job_blobs" in s for s in sql_no_tok)
+            assert not any("agent_timeline" in s for s in sql_no_tok)
+            assert dt_eq_notok_ms < 25.0
+
+            with _capture_sql() as sql_with_tok:
+                t0 = time.perf_counter()
+                r_eq_tok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur, "known_acl_token": own_acl_tok},
+                    headers=own_hdrs,
+                )
+                dt_eq_tok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_eq_tok.status_code == 200
+            assert r_eq_tok.json()["authorized_session_ids_omitted"] is True
+            assert not any("job_blobs" in s for s in sql_with_tok)
+            assert not any("agent_timeline" in s for s in sql_with_tok)
+            assert dt_eq_tok_ms < 25.0
+
+            # 2) Insert 1 timeline row -> warm SQLAlchemy's one-time expanding IN() statement compilation cache,
+            #    then verify 1-row timeline advances execute 0 job_blobs queries in < 25 ms!
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_warmup",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=101,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="incremental warmup",
+                        created_at=now + timedelta(milliseconds=500),
+                        updated_at=now + timedelta(milliseconds=500),
+                    )
+                )
+                db.commit()
+            with _capture_sql() as sql_warmup:
+                r_w = tc.get("/api/sync/inbox", params={"cursor": tail_cur}, headers=own_hdrs)
+            assert r_w.status_code == 200
+            assert not any("job_blobs" in s for s in sql_warmup)
+
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_1",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=102,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="incremental msg 1",
+                        created_at=now + timedelta(seconds=1),
+                        updated_at=now + timedelta(seconds=1),
+                    )
+                )
+                db.commit()
+
+            with _capture_sql() as sql_inc_notok:
+                t0 = time.perf_counter()
+                r_inc_notok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur},
+                    headers=own_hdrs,
+                )
+                dt_inc_notok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_inc_notok.status_code == 200
+            assert not any("job_blobs" in s for s in sql_inc_notok)
+            assert dt_inc_notok_ms < 25.0, f"Incremental inbox (no token) took {dt_inc_notok_ms:.2f}ms"
+
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_2",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=103,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="incremental msg 2",
+                        created_at=now + timedelta(seconds=2),
+                        updated_at=now + timedelta(seconds=2),
+                    )
+                )
+                db.commit()
+
+            with _capture_sql() as sql_inc_tok:
+                t0 = time.perf_counter()
+                r_inc_tok = tc.get(
+                    "/api/sync/inbox",
+                    params={"cursor": tail_cur, "known_acl_token": own_acl_tok},
+                    headers=own_hdrs,
+                )
+                dt_inc_tok_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_inc_tok.status_code == 200
+            assert not any("job_blobs" in s for s in sql_inc_tok)
+            assert dt_inc_tok_ms < 25.0, f"Incremental inbox (with token) took {dt_inc_tok_ms:.2f}ms"
+
+            # 3) evaluate_stream_cursor_step incremental advance: 0 job_blobs queries, < 25 ms, and exact byte parity with cold direct digest!
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_3",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=104,
+                        item_type="assistant_message",
+                        role="assistant",
+                        text="<proposed_plan>Step A</proposed_plan>",
+                        payload_json='{"source":"codex_app_server","reply_mode":"plan"}',
+                        created_at=now + timedelta(seconds=3),
+                        updated_at=now + timedelta(seconds=3),
+                    )
+                )
+                db.commit()
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                act_own = _make_actor(db, space_id, own_uid)
+                act_adm2 = _make_actor(db, space_id, "u_p21_adm2")
+                with _capture_sql() as sql_step:
+                    t0 = time.perf_counter()
+                    step = evaluate_stream_cursor_step(
+                        db,
+                        act_own,
+                        cursor_token=stream_cur,
+                        meta=meta,
+                        now_utc=now + timedelta(seconds=3),
+                        org_enabled=False,
+                    )
+                    dt_step_ms = (time.perf_counter() - t0) * 1000.0
+                assert step.kind == "changes"
+                assert not any("job_blobs" in s for s in sql_step)
+                assert dt_step_ms < 25.0, f"evaluate_stream_cursor_step took {dt_step_ms:.2f}ms"
+
+                assert meta.fernet is not None
+                unpacked_own = unpack_stream_cursor(step.cursor_to_emit, fernet=meta.fernet)
+                assert unpacked_own is not None and unpacked_own.has_head_logical_digest
+                direct_own = compute_canonical_visible_digest(
+                    db, act_own, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=3)
+                )
+                assert unpacked_own.head_logical_digest == direct_own
+
+                # Verify non-creator admin actor gets different file_read digest from owner, yet 100% matches its own direct digest!
+                step_adm2 = evaluate_stream_cursor_step(
+                    db,
+                    act_adm2,
+                    cursor_token="",
+                    meta=meta,
+                    now_utc=now + timedelta(seconds=3),
+                    org_enabled=False,
+                )
+                unpacked_adm2 = unpack_stream_cursor(step_adm2.cursor_to_emit, fernet=meta.fernet)
+                assert unpacked_adm2 is not None
+                direct_adm2 = compute_canonical_visible_digest(
+                    db, act_adm2, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=3)
+                )
+                assert unpacked_adm2.head_logical_digest == direct_adm2
+                assert direct_adm2 != direct_own
+
+            # 4) Verify exact parity across permission plan_exit superseding, worker, job, and notification mutations!
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentPermission(
+                        id="prm_p21_plan",
+                        space_id=space_id,
+                        permission_id="perm_p21_plan",
+                        session_id="sid_p21_0005",
+                        worker_id="wid_p21_1",
+                        backend="codex",
+                        kind="plan_exit",
+                        title="Plan",
+                        description="Approve",
+                        detail_json=dumps_json(
+                            {
+                                "source": "codex_plan_exit",
+                                "timeline_seq": 104,
+                                "plan_text": "<proposed_plan>Step A</proposed_plan>",
+                            }
+                        ),
+                        status="pending",
+                        created_at=now + timedelta(seconds=4),
+                    )
+                )
+                db.add(
+                    NotificationRecord(
+                        id="nr_p21_1",
+                        notification_id="ntf_p21_1",
+                        space_id=space_id,
+                        recipient_user_id=own_uid,
+                        transition_key="tk_p21_1",
+                        notification_type="approval",
+                        source_type="permission",
+                        source_id="perm_p21_plan",
+                        session_id="sid_p21_0005",
+                        title="Approve",
+                        body="Body",
+                        created_at=now + timedelta(seconds=4),
+                        updated_at=now + timedelta(seconds=4),
+                    )
+                )
+                db.commit()
+
+            # Supersede pending plan_exit via user_message timeline item + update worker + reassign notification
+            with app.state.SessionLocal() as db:
+                db.add(
+                    AgentTimeline(
+                        id="tl_p21_inc_4",
+                        space_id=space_id,
+                        session_id="sid_p21_0005",
+                        seq=105,
+                        item_type="user_message",
+                        role="user",
+                        text="Proceed now",
+                        created_at=now + timedelta(seconds=5),
+                        updated_at=now + timedelta(seconds=5),
+                    )
+                )
+                w_live = db.get(Worker, "w_p21_1")
+                assert w_live is not None
+                w_live.worker_version = "2.1.0"
+                n_live = db.get(NotificationRecord, "nr_p21_1")
+                assert n_live is not None
+                n_live.recipient_user_id = "u_p21_adm2"
+                db.commit()
+
+            with app.state.SessionLocal() as db:
+                meta = load_sync_snapshot_meta(db, app.state.settings)
+                assert meta.fernet is not None
+                for uid_chk in (own_uid, "u_p21_adm2"):
+                    act_chk = _make_actor(db, space_id, uid_chk)
+                    st_chk = evaluate_stream_cursor_step(
+                        db,
+                        act_chk,
+                        cursor_token="",
+                        meta=meta,
+                        now_utc=now + timedelta(seconds=5),
+                        org_enabled=False,
+                    )
+                    unp_chk = unpack_stream_cursor(st_chk.cursor_to_emit, fernet=meta.fernet)
+                    assert unp_chk is not None
+                    dir_chk = compute_canonical_visible_digest(
+                        db, act_chk, policy_fp=meta.policy_fp, org_enabled=False, now_utc=now + timedelta(seconds=5)
+                    )
+                    assert unp_chk.head_logical_digest == dir_chk
+
+            # 5) Verify clear_phase2_sync_caches() & rotate_sync_restore_generation() clear _SPACE_DIGEST_CACHE
+            assert len(get_space_digest_cache()._entries) == 1
+            clear_phase2_sync_caches()
+            assert len(get_space_digest_cache()._entries) == 0
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
+
 
 
 

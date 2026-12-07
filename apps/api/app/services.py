@@ -81,7 +81,7 @@ CODEX_PLAN_EXIT_CHOICES = [
 
 
 def strip_ansi(value: str) -> str:
-    if not value or "[" not in value:
+    if not value or "[" not in value or ("\x1b" not in value and "m" not in value):
         return value
     return ANSI_ESCAPE_RE.sub("", value)
 
