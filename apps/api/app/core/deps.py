@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Annotated
+import inspect
+from typing import Annotated, Any
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import or_
@@ -107,6 +109,57 @@ def authenticate_actor(
     return None
 
 
+_DEFAULT_AUTHENTICATE_ACTOR = authenticate_actor
+_EXPLICIT_AUTH_OVERRIDE: tuple[Callable[..., Actor | None], bool] | None = None
+
+
+def set_authenticate_actor_override(
+    fn: Callable[..., Actor | None],
+    *,
+    accepts_now_kwarg: bool,
+) -> Callable[..., Actor | None]:
+    """Install an authenticate_actor override with an explicit call-form declaration (supports opaque callables)."""
+    global authenticate_actor, _EXPLICIT_AUTH_OVERRIDE
+    if not isinstance(accepts_now_kwarg, bool):
+        raise TypeError("accepts_now_kwarg must be a bool")
+    authenticate_actor = fn
+    _EXPLICIT_AUTH_OVERRIDE = (fn, accepts_now_kwarg)
+    return fn
+
+
+def reset_authenticate_actor() -> None:
+    """Restore the default production authenticate_actor implementation and clear override metadata."""
+    global authenticate_actor, _EXPLICIT_AUTH_OVERRIDE
+    authenticate_actor = _DEFAULT_AUTHENTICATE_ACTOR
+    _EXPLICIT_AUTH_OVERRIDE = None
+
+
+def _call_authenticate_actor(
+    request: Request,
+    db: Session,
+    *,
+    now: datetime,
+) -> Actor | None:
+    fn: Any = authenticate_actor
+    if fn is _DEFAULT_AUTHENTICATE_ACTOR:
+        return fn(request, db, now=now)
+    spec = _EXPLICIT_AUTH_OVERRIDE
+    if spec is not None and spec[0] is fn:
+        return fn(request, db, now=now) if spec[1] else fn(request, db)
+    attr_flag = getattr(fn, "accepts_now_kwarg", None)
+    if isinstance(attr_flag, bool):
+        return fn(request, db, now=now) if attr_flag else fn(request, db)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(request, db)
+    try:
+        sig.bind(request, db, now=now)
+    except TypeError:
+        return fn(request, db)
+    return fn(request, db, now=now)
+
+
 def _require_csrf(request: Request, actor: Actor) -> None:
     if actor.auth_mode != "cookie":
         return
@@ -143,7 +196,7 @@ def verify_viewer_in_snapshot(
     """Authenticate and verify viewer role inside an already-opened read-only snapshot (`0` DML)."""
     eff_now = now or utcnow()
     _clear_staged_pat_usage(request)
-    actor = authenticate_actor(request, db, now=eff_now)
+    actor = _call_authenticate_actor(request, db, now=eff_now)
     if actor is None:
         raise HTTPException(
             status_code=401,

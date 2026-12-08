@@ -7297,3 +7297,169 @@ def test_g21_r3_small_space_100_msgs_10_cold_jobs_zero_cold_sql(
         app.state.db_engine.dispose()
         get_settings.cache_clear()
 
+
+def test_g2_live_r2_verify_viewer_in_snapshot_supports_two_arg_authenticate_actor_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure Phase 0 benchmark 2-arg authenticate_actor(request, db) monkeypatch works on /api/sync/inbox while preserving now forwarding."""
+    import app.core.deps as deps_mod
+
+    db_file = tmp_path / "bench_compat.db"
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("AGENTHUB_BOOTSTRAP_TOKEN", "bootstrap-test-token")
+    get_settings.cache_clear()
+    clear_phase2_sync_caches()
+    app = create_app()
+    try:
+        with TestClient(app) as tc:
+            owner = bootstrap_owner(tc, "bench-compat-owner@example.com")
+            owner_uid = owner["user"]["id"]
+            space_id = owner["space"]["space_id"]
+
+            # 1) 2-argument override (exact signature used by bench-perf-baseline.py line 1298)
+            orig_auth = deps_mod.authenticate_actor
+
+            def _two_arg_ro_bench_auth(request, db):
+                bench_uid = request.headers.get("x-bench-ro-user-id")
+                if bench_uid:
+                    user = db.get(User, bench_uid)
+                    if user and user.is_active:
+                        return deps_mod.Actor("user", user.id, "cookie", user=user)
+                    return None
+                return orig_auth(request, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _two_arg_ro_bench_auth)
+            bench_headers = {
+                "X-Bench-RO-User-Id": owner_uid,
+                "X-AgentHub-Space": space_id,
+                "Accept-Encoding": "identity",
+            }
+            r_first = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_first.status_code == 200, r_first.text
+            body_first = r_first.json()
+            assert "items" in body_first and "acl_token" in body_first
+
+            r_known = tc.get(
+                "/api/sync/inbox",
+                params={"limit": 50, "known_acl_token": body_first["acl_token"]},
+                headers=bench_headers,
+            )
+            assert r_known.status_code == 200, r_known.text
+
+            # 2) Keyword-aware override still receives deterministic `now`
+            seen_nows: list[datetime | None] = []
+
+            def _kw_aware_auth(request, db, *, now=None):
+                seen_nows.append(now)
+                return _two_arg_ro_bench_auth(request, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _kw_aware_auth)
+            r_kw = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_kw.status_code == 200, r_kw.text
+            assert len(seen_nows) == 1 and isinstance(seen_nows[0], datetime)
+
+            # 3) Positional-only `now`, `*now` varargs, and `(now, db)` parameter-name collision
+            pos_only_calls = 0
+
+            def _pos_only_now_auth(request, db, now=None, /):
+                nonlocal pos_only_calls
+                pos_only_calls += 1
+                assert now is None
+                return _two_arg_ro_bench_auth(request, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _pos_only_now_auth)
+            r_pos_only = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_pos_only.status_code == 200, r_pos_only.text
+            assert pos_only_calls == 1
+
+            vararg_calls = 0
+
+            def _vararg_now_auth(request, db, *now):
+                nonlocal vararg_calls
+                vararg_calls += 1
+                assert now == ()
+                return _two_arg_ro_bench_auth(request, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _vararg_now_auth)
+            r_vararg = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_vararg.status_code == 200, r_vararg.text
+            assert vararg_calls == 1
+
+            first_arg_now_calls = 0
+
+            def _first_arg_named_now(now, db):
+                nonlocal first_arg_now_calls
+                first_arg_now_calls += 1
+                return _two_arg_ro_bench_auth(now, db)
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _first_arg_named_now)
+            r_first_named = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_first_named.status_code == 200, r_first_named.text
+            assert first_arg_now_calls == 1
+
+            # 4) Opaque slotted two-argument callable whose inspect.signature() raises ValueError
+            class _OpaqueTwoArgCallable:
+                __slots__ = ("calls",)
+
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                @property
+                def __signature__(self):
+                    raise ValueError("no signature available for opaque 2-arg callable")
+
+                def __call__(self, request, db):
+                    self.calls += 1
+                    return _two_arg_ro_bench_auth(request, db)
+
+            opaque_two_arg = _OpaqueTwoArgCallable()
+            monkeypatch.setattr(deps_mod, "authenticate_actor", opaque_two_arg)
+            r_opaque_2 = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert r_opaque_2.status_code == 200, r_opaque_2.text
+            assert opaque_two_arg.calls == 1
+
+            # 5) Opaque slotted keyword-aware callable declared via set_authenticate_actor_override
+            class _OpaqueKwCallable:
+                __slots__ = ("seen_nows",)
+
+                def __init__(self) -> None:
+                    self.seen_nows: list[datetime | None] = []
+
+                @property
+                def __signature__(self):
+                    raise ValueError("no signature available for opaque kw callable")
+
+                def __call__(self, request, db, *, now=None):
+                    self.seen_nows.append(now)
+                    return _two_arg_ro_bench_auth(request, db)
+
+            opaque_kw = _OpaqueKwCallable()
+            try:
+                deps_mod.set_authenticate_actor_override(opaque_kw, accepts_now_kwarg=True)
+                r_opaque_kw = tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+                assert r_opaque_kw.status_code == 200, r_opaque_kw.text
+                assert len(opaque_kw.seen_nows) == 1 and isinstance(opaque_kw.seen_nows[0], datetime)
+            finally:
+                deps_mod.reset_authenticate_actor()
+
+            # 6) Sentinel TypeError raised inside callback body propagates after exactly one call
+            sentinel_err = TypeError("sentinel_body_type_error")
+            body_err_calls = 0
+
+            def _raising_two_arg(request, db):
+                nonlocal body_err_calls
+                body_err_calls += 1
+                raise sentinel_err
+
+            monkeypatch.setattr(deps_mod, "authenticate_actor", _raising_two_arg)
+            with pytest.raises(TypeError) as exc_info:
+                tc.get("/api/sync/inbox", params={"limit": 50}, headers=bench_headers)
+            assert exc_info.value is sentinel_err
+            assert body_err_calls == 1
+    finally:
+        clear_phase2_sync_caches()
+        app.state.db_engine.dispose()
+        get_settings.cache_clear()
+
+
