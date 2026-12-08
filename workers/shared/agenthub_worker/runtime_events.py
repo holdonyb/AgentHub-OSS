@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -2422,6 +2422,31 @@ class RuntimeEventOutbox:
         return binding_copy, has_eligible
 
     @_synchronized
+    def _verify_open_dispatch_coherent(
+        self,
+        conversation_key: str,
+        *,
+        expected_previous: dict[str, Any] | None,
+        max_entry_seq: int | None = None,
+    ) -> bool:
+        raw_binding = (
+            self._bindings_cache.get(conversation_key)
+            if self.backend == "sqlite"
+            else self._state["bindings"].get(conversation_key)
+        )
+        if raw_binding != expected_previous:
+            return False
+        eff_bound = max_entry_seq if max_entry_seq is not None else self._current_entry_bound()
+        if eff_bound is not None:
+            return bool(
+                self._eligible_streams_for_tick_locked(
+                    conversation_key,
+                    max_entry_seq=eff_bound,
+                )
+            )
+        return self._count_entries_for_key_locked(conversation_key) > 0
+
+    @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
         self._ensure_writable()
         required = {"runtime_id", "generation", "lease_token", "provider_runtime_ref"}
@@ -4011,7 +4036,36 @@ class RuntimeEventPublisher:
         self.unsupported_callback = unsupported_callback
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._state_lock = RLock()
+        self._conv_locks_guard = RLock()
+        self._conv_open_ack_locks: dict[str, RLock] = {}
+        self._terminal_sends_in_flight: dict[str, int] = {}
         self._tick_scope_local = threading.local()
+
+    def _conv_open_ack_lock(self, conversation_key: str) -> RLock:
+        with self._conv_locks_guard:
+            lock = self._conv_open_ack_locks.get(conversation_key)
+            if lock is None:
+                lock = RLock()
+                self._conv_open_ack_locks[conversation_key] = lock
+            return lock
+
+    def _enter_terminal_send(self, conversation_key: str) -> None:
+        with self._conv_locks_guard:
+            self._terminal_sends_in_flight[conversation_key] = (
+                self._terminal_sends_in_flight.get(conversation_key, 0) + 1
+            )
+
+    def _exit_terminal_send(self, conversation_key: str) -> None:
+        with self._conv_locks_guard:
+            nxt = self._terminal_sends_in_flight.get(conversation_key, 0) - 1
+            if nxt > 0:
+                self._terminal_sends_in_flight[conversation_key] = nxt
+            else:
+                self._terminal_sends_in_flight.pop(conversation_key, None)
+
+    def _is_terminal_send_in_flight(self, conversation_key: str) -> bool:
+        with self._conv_locks_guard:
+            return self._terminal_sends_in_flight.get(conversation_key, 0) > 0
 
     def _current_tick_scope(self) -> _TickFlushScope | None:
         stack = getattr(self._tick_scope_local, "stack", None)
@@ -4208,10 +4262,15 @@ class RuntimeEventPublisher:
                     if len(_canonical_bytes(request)) > batch_bound:
                         self.outbox.mark_degraded("server_batch_bound")
                         raise RuntimeOutboxError("Runtime batch exceeds the negotiated server bound")
+                    batch_has_terminal = any(
+                        _is_terminal_execution_event(ev) for ev in batch["events"]
+                    )
                     enter_send_fn = getattr(self.outbox, "_enter_stream_send", None)
                     exit_send_fn = getattr(self.outbox, "_exit_stream_send", None)
                     if callable(enter_send_fn):
                         enter_send_fn(identity.conversation_key, stream_id)
+                    if batch_has_terminal:
+                        self._enter_terminal_send(identity.conversation_key)
                     try:
                         try:
                             response = self.client.publish_runtime_events(
@@ -4257,18 +4316,26 @@ class RuntimeEventPublisher:
                             for ev in batch["events"]
                         )
                         deleted_out: list[int] = []
-                        applied = self.outbox.acknowledge(
-                            identity.conversation_key,
-                            stream_id,
-                            self.outbox.producer_epoch,
-                            acked_through=acked_through,
-                            retire_generation=acked_terminal,
-                            expected_runtime_id=submitted_runtime_id,
-                            expected_generation=submitted_generation,
-                            acked_canonical_by_seq=acked_canonical_subset,
-                            _deleted_out=deleted_out,
+                        ack_cm = (
+                            self._conv_open_ack_lock(identity.conversation_key)
+                            if acked_terminal
+                            else nullcontext()
                         )
+                        with ack_cm:
+                            applied = self.outbox.acknowledge(
+                                identity.conversation_key,
+                                stream_id,
+                                self.outbox.producer_epoch,
+                                acked_through=acked_through,
+                                retire_generation=acked_terminal,
+                                expected_runtime_id=submitted_runtime_id,
+                                expected_generation=submitted_generation,
+                                acked_canonical_by_seq=acked_canonical_subset,
+                                _deleted_out=deleted_out,
+                            )
                     finally:
+                        if batch_has_terminal:
+                            self._exit_terminal_send(identity.conversation_key)
                         if callable(exit_send_fn):
                             exit_send_fn(identity.conversation_key, stream_id)
                     if applied:
@@ -4358,15 +4425,32 @@ class RuntimeEventPublisher:
                     "generation": previous.get("generation") if previous else None,
                 },
             }
+            verify_dispatch_fn = getattr(self.outbox, "_verify_open_dispatch_coherent", None)
             try:
-                opened = self.client.open_runtime(
-                    payload,
-                    previous_lease_token=(
-                        str(previous.get("lease_token"))
-                        if previous is not None and previous.get("lease_token")
-                        else None
-                    ),
-                )
+                with self._conv_open_ack_lock(identity.conversation_key):
+                    if (
+                        require_pending
+                        and previous is not None
+                        and self._is_terminal_send_in_flight(identity.conversation_key)
+                    ):
+                        raise _StaleBindingRetry("Terminal event delivery is already in flight")
+                    if require_pending and callable(verify_dispatch_fn):
+                        if not verify_dispatch_fn(
+                            identity.conversation_key,
+                            expected_previous=previous,
+                            max_entry_seq=eff_max_entry_seq,
+                        ):
+                            continue
+                    opened = self.client.open_runtime(
+                        payload,
+                        previous_lease_token=(
+                            str(previous.get("lease_token"))
+                            if previous is not None and previous.get("lease_token")
+                            else None
+                        ),
+                    )
+            except _StaleBindingRetry:
+                raise
             except Exception as exc:
                 self._handle_transport_exception(exc)
                 conflict_code = self._extract_conflict_code(exc)

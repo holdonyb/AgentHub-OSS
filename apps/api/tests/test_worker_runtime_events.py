@@ -6532,3 +6532,410 @@ def test_g23_r12_stale_tick_cannot_reopen_retired_terminal_generation(
                         wr.shutdown()
     finally:
         app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r13_due_renewal_coordinated_with_inflight_terminal_ack_and_lost_terminal_replay(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import (
+        RuntimeConversation,
+        RuntimeEventRecord,
+        RuntimeInstance,
+        RuntimeProjectionRecord,
+        RuntimeWriterLease,
+    )
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r13-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r13-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r13-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R13Bridge:
+                def __init__(self) -> None:
+                    self.http_trace: list[tuple[str, int]] = []
+                    self.hold_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+                    self.timeout_after_commit_ids: set[str] = set()
+
+                def heartbeat(self, _payload: Any) -> dict[str, Any]:
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload: Any, *, previous_lease_token: str | None = None) -> dict[str, Any]:
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    self.http_trace.append(("open", r.status_code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload: Any, *, lease_token: str) -> dict[str, Any]:
+                    ev0 = str(payload["events"][0]["event_id"])
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    self.http_trace.append(("events", r.status_code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    body = r.json()
+                    gate = self.hold_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        gate[0].set()
+                        assert gate[1].wait(timeout=10.0)
+                    if ev0 in self.timeout_after_commit_ids:
+                        self.timeout_after_commit_ids.discard(ev0)
+                        raise httpx.ReadTimeout("simulated lost terminal response")
+                    return body
+
+            bridge = R13Bridge()
+
+            def _gen2_state_and_leases(ref_str: str) -> tuple[int, str, str, list[tuple[int, str | None]]]:
+                with app.state.SessionLocal() as db:
+                    conv = db.scalar(
+                        select(RuntimeConversation).where(
+                            RuntimeConversation.provider_conversation_ref == ref_str
+                        )
+                    )
+                    assert conv is not None
+                    inst2 = db.scalar(
+                        select(RuntimeInstance).where(
+                            RuntimeInstance.conversation_id == conv.conversation_id,
+                            RuntimeInstance.generation == 2,
+                        )
+                    )
+                    cur_inst = db.scalar(
+                        select(RuntimeInstance).where(
+                            RuntimeInstance.conversation_id == conv.conversation_id,
+                            RuntimeInstance.generation == conv.active_generation,
+                        )
+                    )
+                    proj = db.get(RuntimeProjectionRecord, conv.conversation_id)
+                    assert inst2 is not None and cur_inst is not None and proj is not None
+                    leases = db.scalars(
+                        select(RuntimeWriterLease)
+                        .where(RuntimeWriterLease.runtime_id == inst2.runtime_id)
+                        .order_by(RuntimeWriterLease.lease_revision.asc())
+                    ).all()
+                    return (
+                        int(conv.active_generation),
+                        str(cur_inst.lifecycle_state),
+                        str(proj.execution_state),
+                        [(int(ls.lease_revision), ls.revocation_reason) for ls in leases],
+                    )
+
+            # --- Part 1: Due-renewal paused after 3rd `snapshot_open_decision` read (empty & next-turn, x2) ---
+            for queue_mode in ("empty", "with_next_turn"):
+                for rep in range(2):
+                    tag = f"{queue_mode}-{rep}"
+                    sid = f"sid-r13-{tag}"
+                    ref = f"ref-r13-{tag}"
+                    _seed_session(sid)
+                    ident = RuntimeConversationIdentity(
+                        conversation_key=f"codex:r13-{tag}",
+                        provider="codex",
+                        provider_scope_ref="default",
+                        provider_conversation_ref=ref,
+                        provider_runtime_ref=ref,
+                        compat_session_id=sid,
+                        adapter_name="codex-app-server",
+                        adapter_version="1",
+                    )
+                    wr = WorkerRuntime(
+                        client=bridge,
+                        worker_id=worker_id,
+                        workspace_roots=[tmp_path],
+                        discover_capabilities=lambda: {"codex": True},
+                        discover_sessions=lambda _roots: [],
+                        runtime_event_state_dir=tmp_path / f"r13-{tag}-{backend}",
+                    )
+                    assert wr.runtime_event_outbox is not None and wr.runtime_event_publisher is not None
+                    try:
+                        wr.runtime_fabric_enabled = True
+                        wr.runtime_fabric_settings = adv
+                        ob = wr.runtime_event_outbox
+                        pub = wr.runtime_event_publisher
+
+                        # Complete generation 1 so active turn is generation 2
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(f"r13-g1-{tag}"),
+                                "provider_event_id": f"prov-r13-g1-{tag}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        assert wr.flush_runtime_events(ident) == 1
+
+                        # Direct caller submits generation 2 terminal event; hold response in flight!
+                        g2_ev = f"r13-g2-term-{tag}"
+                        h_enter, h_rel = threading.Event(), threading.Event()
+                        bridge.hold_gates[g2_ev] = (h_enter, h_rel)
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(g2_ev),
+                                "provider_event_id": f"prov-{g2_ev}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        d_res: list[int] = []
+                        th_d = threading.Thread(
+                            target=lambda: d_res.append(wr.flush_runtime_events(ident))
+                        )
+                        th_d.start()
+                        assert h_enter.wait(timeout=10.0)
+
+                        # Advance publisher clock to server-issued `lease_renew_by` so renewal is due!
+                        b_gen2 = ob.runtime_binding(ident.conversation_key)
+                        assert b_gen2 is not None and b_gen2["generation"] == 2
+                        renew_dt = datetime.fromisoformat(
+                            str(b_gen2["lease_renew_by"]).replace("Z", "+00:00")
+                        )
+                        pub.clock = lambda dt=renew_dt: dt
+                        assert _gen2_state_and_leases(ref) == (
+                            2,
+                            "terminal",
+                            "succeeded",
+                            [(1, "runtime_terminal")],
+                        )
+
+                        # Also verify an unpaused tick while terminal response is still in flight sends 0 requests!
+                        unpaused_idx = len(bridge.http_trace)
+                        assert wr.flush_pending_runtime_events() == 0
+                        assert bridge.http_trace[unpaused_idx:] == []
+                        assert _gen2_state_and_leases(ref) == (
+                            2,
+                            "terminal",
+                            "succeeded",
+                            [(1, "runtime_terminal")],
+                        )
+
+                        # Now pause tick immediately after its 3rd real `snapshot_open_decision` read!
+                        orig_snap_open = ob.snapshot_open_decision
+                        snap_calls = [0]
+                        t_tid: list[int] = []
+                        t_res: list[int] = []
+                        p3_enter, p3_rel = threading.Event(), threading.Event()
+
+                        def _hooked_snap_open(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, bool]:
+                            res = orig_snap_open(*args, **kwargs)
+                            if t_tid and threading.get_ident() == t_tid[0]:
+                                snap_calls[0] += 1
+                                if snap_calls[0] == 3:
+                                    p3_enter.set()
+                                    assert p3_rel.wait(timeout=10.0)
+                            return res
+
+                        ob.snapshot_open_decision = _hooked_snap_open  # type: ignore[method-assign]
+
+                        def _run_t() -> None:
+                            t_tid.append(threading.get_ident())
+                            t_res.append(wr.flush_pending_runtime_events())
+
+                        th_t = threading.Thread(target=_run_t)
+                        th_t.start()
+                        assert p3_enter.wait(timeout=10.0)
+
+                        # Direct caller applies ACK, empties outbox, and retires generation 2!
+                        h_rel.set()
+                        th_d.join(timeout=10.0)
+                        assert d_res == [1]
+                        assert ob.runtime_binding(ident.conversation_key) is None
+
+                        nt_id = f"r13-nt-{tag}"
+                        if queue_mode == "with_next_turn":
+                            wr.queue_runtime_event(
+                                ident,
+                                "s",
+                                {
+                                    **_event(nt_id),
+                                    "provider_event_id": f"prov-{nt_id}",
+                                    "payload": {"execution": "running"},
+                                },
+                            )
+
+                        trace_before_resume = len(bridge.http_trace)
+                        p3_rel.set()
+                        th_t.join(timeout=10.0)
+                        ob.snapshot_open_decision = orig_snap_open  # type: ignore[method-assign]
+
+                        # Stale tick MUST make ZERO HTTP requests and keep Gen 2 lease history at revision 1!
+                        assert t_res == [0]
+                        assert bridge.http_trace[trace_before_resume:] == []
+                        assert ob.runtime_binding(ident.conversation_key) is None
+                        assert _gen2_state_and_leases(ref) == (
+                            2,
+                            "terminal",
+                            "succeeded",
+                            [(1, "runtime_terminal")],
+                        )
+
+                        if queue_mode == "empty":
+                            assert ob.pending_count == 0
+                        else:
+                            assert ob.pending_count == 1
+                            pub.clock = lambda: datetime.now(timezone.utc)
+                            nxt_idx = len(bridge.http_trace)
+                            assert wr.flush_pending_runtime_events() == 1
+                            assert bridge.http_trace[nxt_idx:] == [("open", 200), ("events", 200)]
+                            assert ob.pending_count == 0
+                            assert _gen2_state_and_leases(ref) == (
+                                3,
+                                "active",
+                                "running",
+                                [(1, "runtime_terminal")],
+                            )
+                            with app.state.SessionLocal() as db:
+                                rec_nt = db.scalar(
+                                    select(RuntimeEventRecord).where(
+                                        RuntimeEventRecord.provider_event_id == f"prov-{nt_id}"
+                                    )
+                                )
+                                assert rec_nt is not None and rec_nt.producer_seq == 1
+                                inst_nt = db.get(RuntimeInstance, rec_nt.runtime_id)
+                                assert inst_nt is not None and inst_nt.generation == 3
+                    finally:
+                        wr.shutdown()
+
+            # --- Part 2: Preserve due-renewal terminal replay when terminal response is genuinely lost! ---
+            _seed_session("sid-r13-lost-term")
+            ident_lost = RuntimeConversationIdentity(
+                conversation_key="codex:r13-lost-term",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r13-lost-term",
+                provider_runtime_ref="ref-r13-lost-term",
+                compat_session_id="sid-r13-lost-term",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            wr_lost = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=tmp_path / f"r13-lost-term-{backend}",
+            )
+            assert wr_lost.runtime_event_outbox is not None and wr_lost.runtime_event_publisher is not None
+            try:
+                wr_lost.runtime_fabric_enabled = True
+                wr_lost.runtime_fabric_settings = adv
+                wr_lost.queue_runtime_event(
+                    ident_lost,
+                    "s",
+                    {
+                        **_event("r13-lost-g1"),
+                        "provider_event_id": "prov-r13-lost-g1",
+                        "payload": {"execution": "succeeded"},
+                    },
+                )
+                assert wr_lost.flush_runtime_events(ident_lost) == 1
+
+                lost_ev = "r13-lost-g2-term"
+                bridge.timeout_after_commit_ids.add(lost_ev)
+                wr_lost.queue_runtime_event(
+                    ident_lost,
+                    "s",
+                    {
+                        **_event(lost_ev),
+                        "provider_event_id": "prov-r13-lost-g2-term",
+                        "payload": {"execution": "succeeded"},
+                    },
+                )
+                with pytest.raises(httpx.ReadTimeout):
+                    wr_lost.flush_runtime_events(ident_lost)
+                assert wr_lost.runtime_event_outbox.pending_count == 1
+
+                b_lost = wr_lost.runtime_event_outbox.runtime_binding(ident_lost.conversation_key)
+                assert b_lost is not None and b_lost["generation"] == 2
+                renew_lost_dt = datetime.fromisoformat(
+                    str(b_lost["lease_renew_by"]).replace("Z", "+00:00")
+                )
+                wr_lost.runtime_event_publisher.clock = lambda dt=renew_lost_dt: dt
+
+                replay_idx = len(bridge.http_trace)
+                assert wr_lost.flush_pending_runtime_events() == 1
+                assert bridge.http_trace[replay_idx:] == [("open", 200), ("events", 200)]
+                assert wr_lost.runtime_event_outbox.pending_count == 0
+                assert wr_lost.runtime_event_outbox.runtime_binding(ident_lost.conversation_key) is None
+                assert _gen2_state_and_leases("ref-r13-lost-term") == (
+                    2,
+                    "terminal",
+                    "succeeded",
+                    [(1, "runtime_terminal"), (2, "terminal_replay")],
+                )
+            finally:
+                wr_lost.shutdown()
+    finally:
+        app.state.db_engine.dispose()
