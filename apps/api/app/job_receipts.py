@@ -1,10 +1,10 @@
 """Observed progress: claiming, execution, delivery and acceptance are distinct."""
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
@@ -95,10 +95,24 @@ def progress(job_id: str, payload: ProgressIn, db: DbSession, actor: Actor = Dep
         raise HTTPException(404, detail={"code": "JOB_NOT_FOUND"})
     if job.status != "running" or timestamp(job.claimed_at) != payload.attempt:
         raise HTTPException(409, detail={"code": "JOB_ATTEMPT_STALE"})
-    changed = db.execute(update(Job).where(Job.id == job.id, Job.status == "running",
-        Job.claimed_at == job.claimed_at).values(updated_at=utcnow()))
+    now = utcnow()
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    changed = db.execute(
+        update(Job)
+        .where(Job.id == job.id, Job.status == "running", Job.claimed_at == job.claimed_at)
+        .values(
+            updated_at=case(
+                (Job.updated_at.is_(None), now),
+                (Job.updated_at < now, now),
+                else_=Job.updated_at,
+            )
+        ),
+        execution_options={"synchronize_session": False},
+    )
     if changed.rowcount != 1:
         raise HTTPException(409, detail={"code": "JOB_ATTEMPT_STALE"})
+    db.expire(job, ["updated_at"])
     revalidate_job_authorization(db, job)
     previous = [loads_json(event.payload_json, {}) for event in _events(db, job)]
     previous = [data["stage"] for data in previous if data.get("attempt") == payload.attempt]

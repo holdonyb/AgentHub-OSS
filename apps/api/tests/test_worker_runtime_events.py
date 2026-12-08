@@ -9387,3 +9387,458 @@ def test_g23_r17_atomic_stale_cutoff_guard_monotonic_concurrent_attestation_and_
                         wro.shutdown()
     finally:
         app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r18_progress_vs_heartbeat_monotonic_timestamp_with_production_relay_client(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+    import os
+    import shutil
+    import subprocess
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.core.json import dumps_json
+    from app.core.resource_access import grant_worker_creator
+    from app.factory import create_app
+    from app.models import (
+        AgentSession,
+        Event,
+        Job,
+        RuntimeConversation,
+        User,
+        Worker,
+        WorkspaceBinding,
+        utcnow,
+    )
+    import app.core.job_recovery as jr_mod
+    import app.job_receipts as receipts_mod
+    from agenthub_worker.client import AgentHubClient
+    from agenthub_worker.codex_app_server import _runtime_identity
+    from agenthub_worker.runtime import WorkerRuntime
+    from agenthub_worker.strict_process import strict_process_supported
+    from conftest import auth_headers, bootstrap_owner
+
+    if not strict_process_supported():
+        pytest.skip("Actual preparation requires Windows Job Objects or a delegated cgroup v2 root")
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r18-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        work_graph_v2_api_enabled=True,
+        work_graph_v2_canonical_writes_enabled=True,
+        orchestration_v1_api_enabled=True,
+        orchestration_v1_writes_enabled=True,
+        file_transfer_dir=str(tmp_path / f"transfers-r18-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            owner_info = bootstrap_owner(api_tc)
+            u_headers = auth_headers(owner_info)
+            enr = api_tc.post(
+                "/api/worker-enrollments",
+                headers=u_headers,
+                json={"label": f"r18-{backend}", "expires_in_hours": 2},
+            )
+            assert enr.status_code == 200
+            worker_id = f"w-g23-r18-{backend}"
+            enrolled = api_tc.post(
+                "/api/worker/enroll",
+                json={
+                    "enrollment_token": enr.json()["enrollment_token"],
+                    "worker_id": worker_id,
+                    "machine_name": "R18Worker",
+                    "os": "windows" if os.name == "nt" else "linux",
+                    "connection_mode": "public_relay",
+                    "transport_state": "polling",
+                    "reachable_backends": ["codex"],
+                    "workspace_roots": [str(tmp_path)],
+                    "capabilities": {
+                        "codex": True,
+                        "runtime_events_v1": True,
+                        "work_execution_preparation_v1": True,
+                        "work_execution_workspace_controls_v1": True,
+                        "work_execution_cancellation_v1": True,
+                        "work_execution_lease_watchdog_v1": True,
+                        "work_execution_process_containment_v1": True,
+                    },
+                },
+            )
+            assert enrolled.status_code == 200, enrolled.text
+            w_token = enrolled.json()["worker_token"]
+            w_headers = {"Authorization": f"Bearer {w_token}"}
+            hb0 = api_tc.post(
+                "/api/worker/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"codex": True, "runtime_events_v1": True}},
+            )
+            assert hb0.status_code == 200
+            adv = hb0.json()["runtime_fabric"]
+
+            with app.state.SessionLocal() as db:
+                owner_row = db.query(User).filter(User.email == "owner@example.com").one()
+                w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                w_row.workspace_roots_json = dumps_json([str(tmp_path)])
+                w_row.capabilities_json = dumps_json(
+                    {
+                        "codex": True,
+                        "runtime_events_v1": True,
+                        "work_execution_preparation_v1": True,
+                        "work_execution_workspace_controls_v1": True,
+                        "work_execution_cancellation_v1": True,
+                        "work_execution_lease_watchdog_v1": True,
+                        "work_execution_process_containment_v1": True,
+                    }
+                )
+                grant_worker_creator(db, w_row, owner_row.id)
+                db.commit()
+
+            repo_tpl = tmp_path / f"repo-r18-tpl-{backend}"
+            repo_tpl.mkdir(parents=True)
+            subprocess.run(["git", "init", str(repo_tpl)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_tpl), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_tpl), "config", "user.name", "T"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_tpl), "remote", "add", "origin", "https://example.com/org/tpl.git"], check=True, capture_output=True)
+            (repo_tpl / "README.md").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_tpl), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_tpl), "commit", "-m", "init"], check=True, capture_output=True)
+
+            def _make_repo(name: str) -> Path:
+                repo = tmp_path / name
+                shutil.copytree(repo_tpl, repo)
+                subprocess.run(
+                    ["git", "-C", str(repo), "remote", "set-url", "origin", f"https://example.com/org/{name}.git"],
+                    check=True,
+                    capture_output=True,
+                )
+                return repo
+
+            orig_jr_utcnow = jr_mod.utcnow
+            default_clock = [orig_jr_utcnow()]
+            progress_clock = [default_clock[0]]
+            monkeypatch.setattr(jr_mod, "utcnow", lambda: default_clock[0])
+            monkeypatch.setattr(receipts_mod, "utcnow", lambda: progress_clock[0])
+
+            def _wait_bg18(wr_inst: WorkerRuntime) -> None:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    with wr_inst._active_jobs_lock:
+                        wr_inst._collect_finished_jobs()
+                        if not wr_inst._active_jobs:
+                            return
+                    time.sleep(0.02)
+                raise AssertionError("bg executor did not settle")
+
+            for bg_mode in (False, True):
+                for commit_order in ("delayed_progress_after_heartbeat", "progress_before_heartbeat"):
+                    tag = f"{'bg' if bg_mode else 'sync'}-{commit_order}"
+                    repo = _make_repo(f"repo-r18-{tag}-{backend}")
+                    sid = f"sid-r18-{tag}"
+                    rref = str(tmp_path / f"prov-r18-{tag}-{backend}.jsonl")
+                    with app.state.SessionLocal() as db:
+                        w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                        db.add(
+                            AgentSession(
+                                space_id=w_row.space_id,
+                                session_id=sid,
+                                worker_id=worker_id,
+                                backend="codex",
+                                workspace_root=str(repo),
+                                project_name=tag,
+                                status="ready",
+                                runtime_session_ref=rref,
+                            )
+                        )
+                        db.commit()
+                    pr = api_tc.post(
+                        "/api/work-graph/v2/projects",
+                        headers=u_headers,
+                        json={"mutation_id": f"proj-r18-{tag}-{backend}", "name": f"P {tag}"},
+                    )
+                    assert pr.status_code == 200
+                    pid = pr.json()["project_id"]
+
+                    # Production AgentHubClient in public_relay mode backed by in-process TestClient(app)
+                    prod_client = AgentHubClient("http://testserver", worker_id, w_token, mode="public_relay")
+                    prod_client._client.close()
+                    prod_client._client = TestClient(app)
+
+                    hold_ev_ent, hold_ev_rel = threading.Event(), threading.Event()
+                    hold_open_ent, hold_open_rel = threading.Event(), threading.Event()
+                    arm_hold_open = [False]
+                    g2_ev = f"r18-g2-{tag}"
+                    orig_post = prod_client._post
+
+                    def _wrapped_post(
+                        path: str,
+                        *,
+                        json: dict[str, Any],
+                        headers: dict[str, str] | None = None,
+                        _orig: Any = orig_post,
+                        _ev: str = g2_ev,
+                        _he: threading.Event = hold_ev_ent,
+                        _hr: threading.Event = hold_ev_rel,
+                        _oe: threading.Event = hold_open_ent,
+                        _or: threading.Event = hold_open_rel,
+                        _arm: list[bool] = arm_hold_open,
+                    ) -> httpx.Response:
+                        if path.endswith("/runtime/v1/open") and _arm[0]:
+                            _arm[0] = False
+                            _oe.set()
+                            assert _or.wait(timeout=10.0)
+                        resp = _orig(path, json=json, headers=headers)
+                        if path.endswith("/runtime/v1/events") and json.get("events", [{}])[0].get("event_id") == _ev:
+                            _he.set()
+                            assert _hr.wait(timeout=10.0)
+                        return resp
+
+                    prod_client._post = _wrapped_post  # type: ignore[method-assign]
+
+                    sdir = tmp_path / f"sdir-r18-{tag}-{backend}"
+                    wr = WorkerRuntime(
+                        client=prod_client,
+                        worker_id=worker_id,
+                        workspace_roots=[tmp_path],
+                        discover_capabilities=lambda: {"codex": True},
+                        discover_sessions=lambda _roots: [],
+                        background_jobs=bg_mode,
+                        runtime_event_state_dir=sdir,
+                    )
+                    prog_ent, prog_rel = threading.Event(), threading.Event()
+                    try:
+                        wr.runtime_fabric_enabled = True
+                        wr.runtime_fabric_settings = adv
+                        ident = _runtime_identity(
+                            {"target_session_id": sid, "backend": "codex", "payload": {"runtime_session_ref": rref}},
+                            state_root=sdir,
+                        )
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(f"r18-g1-{tag}"),
+                                "provider_event_id": f"prov-r18-g1-{tag}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        assert wr.flush_runtime_events(ident) == 1
+
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(g2_ev),
+                                "provider_event_id": f"prov-{g2_ev}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        d_res: list[int] = []
+                        th_d = threading.Thread(target=lambda: d_res.append(wr.flush_runtime_events(ident)))
+                        th_d.start()
+                        assert hold_ev_ent.wait(timeout=10.0)
+
+                        t0 = orig_jr_utcnow()
+                        default_clock[0] = t0
+                        progress_clock[0] = t0
+
+                        req = api_tc.post(
+                            f"/api/work-graph/v2/projects/{pid}/execution-environments/prepare",
+                            headers=u_headers,
+                            json={"mutation_id": f"prep-r18-{tag}-{backend}", "session_id": sid},
+                        )
+                        assert req.status_code == 200
+                        jid = req.json()["job_id"]
+
+                        # First drain claims job, emits initial progress at t0, and defers while Gen 2 settles
+                        wr._drain_jobs()
+                        if bg_mode:
+                            _wait_bg18(wr)
+                        assert wr._deferred_job_ids_snapshot() == [jid]
+
+                        # Release Gen 2 terminal reply -> retires Gen 2!
+                        hold_ev_rel.set()
+                        th_d.join(timeout=10.0)
+                        assert d_res == [1]
+
+                        t_121 = t0 + timedelta(seconds=121)
+                        t_122 = t0 + timedelta(seconds=122)
+                        progress_clock[0] = t_121
+                        arm_hold_open[0] = True
+
+                        if commit_order == "delayed_progress_after_heartbeat":
+                            # Pause inside receipts_mod.progress right after `utcnow()` sampled +121s, BEFORE SQL UPDATE!
+                            arm_prog_pause = [True]
+
+                            def _paused_prog_utcnow(
+                                _arm: list[bool] = arm_prog_pause,
+                                _pe: threading.Event = prog_ent,
+                                _pr: threading.Event = prog_rel,
+                                _t121: Any = t_121,
+                            ) -> Any:
+                                if _arm[0]:
+                                    _arm[0] = False
+                                    _pe.set()
+                                    assert _pr.wait(timeout=10.0)
+                                return _t121
+
+                            monkeypatch.setattr(receipts_mod, "utcnow", _paused_prog_utcnow)
+                            th_retry = threading.Thread(target=wr._drain_jobs)
+                            th_retry.start()
+                            assert prog_ent.wait(timeout=10.0)
+
+                            # Heartbeat commits +122s first!
+                            default_clock[0] = t_122
+                            hb_client = AgentHubClient("http://testserver", worker_id, w_token, mode="public_relay")
+                            hb_client._client.close()
+                            hb_client._client = TestClient(app)
+                            hb_client.heartbeat({"status": "online", "active_job_ids": [jid], "deferred_job_ids": [jid]})
+                            with app.state.SessionLocal() as db_c1:
+                                jc1 = db_c1.query(Job).filter_by(job_id=jid).one()
+                                assert jc1.status == "running" and jc1.updated_at == t_122
+
+                            # Resume older +121s progress update -> returns 200 AND preserves +122s!
+                            prog_rel.set()
+                            assert hold_open_ent.wait(timeout=10.0)
+                            monkeypatch.setattr(receipts_mod, "utcnow", lambda: progress_clock[0])
+                        else:
+                            # Progress commits +121s first, then heartbeat commits +122s!
+                            th_retry = threading.Thread(target=wr._drain_jobs)
+                            th_retry.start()
+                            assert hold_open_ent.wait(timeout=10.0)
+                            with app.state.SessionLocal() as db_c0:
+                                assert db_c0.query(Job).filter_by(job_id=jid).one().updated_at == t_121
+                            default_clock[0] = t_122
+                            hb_client2 = AgentHubClient("http://testserver", worker_id, w_token, mode="public_relay")
+                            hb_client2._client.close()
+                            hb_client2._client = TestClient(app)
+                            hb_client2.heartbeat({"status": "online", "active_job_ids": [jid], "deferred_job_ids": [jid]})
+
+                        with app.state.SessionLocal() as db_c2:
+                            jc2 = db_c2.query(Job).filter_by(job_id=jid).one()
+                            assert jc2.status == "running" and jc2.updated_at == t_122
+
+                        # Ordinary claim sweep at +1021.5s (0.5s before +122s's 900s deadline) MUST keep job running!
+                        default_clock[0] = t0 + timedelta(seconds=1021, milliseconds=500)
+                        assert api_tc.post("/api/worker/jobs/claim", headers=w_headers, json={}).status_code == 204
+                        with app.state.SessionLocal() as db_c3:
+                            assert db_c3.query(Job).filter_by(job_id=jid).one().status == "running"
+
+                        # Let retry continue -> opens Gen 3, completes with HTTP 200 and 1 WorkspaceBinding!
+                        progress_clock[0] = t0 + timedelta(seconds=1021, milliseconds=600)
+                        hold_open_rel.set()
+                        th_retry.join(timeout=10.0)
+                        if bg_mode:
+                            _wait_bg18(wr)
+
+                        assert wr._active_job_ids_snapshot() == []
+                        with app.state.SessionLocal() as db_done:
+                            j_ok = db_done.query(Job).filter_by(job_id=jid).one()
+                            assert j_ok.status == "succeeded"
+                            assert db_done.query(WorkspaceBinding).filter_by(project_id=pid).count() == 1
+                            ev_types = [e.event_type for e in db_done.query(Event).filter_by(source_id=jid).all()]
+                            assert "job.progress" in ev_types and ev_types[-1] == "job.complete"
+                            conv = db_done.scalar(
+                                select(RuntimeConversation).where(
+                                    RuntimeConversation.provider_conversation_ref
+                                    == ident.provider_conversation_ref
+                                )
+                            )
+                            assert conv is not None and conv.active_generation == 3
+                    finally:
+                        hold_ev_rel.set()
+                        hold_open_rel.set()
+                        prog_rel.set()
+                        if "th_d" in locals():
+                            th_d.join(timeout=5.0)
+                        if "th_retry" in locals():
+                            th_retry.join(timeout=5.0)
+                        wr.shutdown()
+
+            # Post-expiry stale-failure control & stale-attempt 409 check after progress/heartbeat overlap!
+            repo_exp = _make_repo(f"repo-r18-exp-{backend}")
+            sid_exp = f"sid-r18-exp-{backend}"
+            with app.state.SessionLocal() as db:
+                w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                db.add(
+                    AgentSession(
+                        space_id=w_row.space_id,
+                        session_id=sid_exp,
+                        worker_id=worker_id,
+                        backend="codex",
+                        workspace_root=str(repo_exp),
+                        project_name="exp",
+                        status="ready",
+                        runtime_session_ref=str(tmp_path / f"exp-{backend}.jsonl"),
+                    )
+                )
+                db.commit()
+            pr_exp = api_tc.post(
+                "/api/work-graph/v2/projects",
+                headers=u_headers,
+                json={"mutation_id": f"proj-r18-exp-{backend}", "name": "P exp"},
+            )
+            pid_exp = pr_exp.json()["project_id"]
+            t_e0 = orig_jr_utcnow()
+            default_clock[0] = t_e0
+            progress_clock[0] = t_e0 + timedelta(seconds=121)
+            rq_exp = api_tc.post(
+                f"/api/work-graph/v2/projects/{pid_exp}/execution-environments/prepare",
+                headers=u_headers,
+                json={"mutation_id": f"prep-r18-exp-{backend}", "session_id": sid_exp},
+            )
+            cl_exp = api_tc.post("/api/worker/jobs/claim", headers=w_headers, json={})
+            assert cl_exp.status_code == 200
+            j_exp = cl_exp.json()["job"]
+            jid_exp = j_exp["job_id"]
+            assert jid_exp == rq_exp.json()["job_id"]
+            default_clock[0] = t_e0 + timedelta(seconds=122)
+            api_tc.post(
+                "/api/worker/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "active_job_ids": [jid_exp], "deferred_job_ids": [jid_exp]},
+            )
+            # Older progress (+121s) returns 200, records job.progress, and keeps +122s; wrong attempt returns 409!
+            with app.state.SessionLocal() as db_att:
+                attempt_iso = receipts_mod.timestamp(
+                    db_att.query(Job).filter_by(job_id=jid_exp).one().claimed_at
+                )
+            assert (
+                api_tc.post(
+                    f"/api/worker/jobs/{jid_exp}/progress",
+                    headers=w_headers,
+                    json={"worker_id": worker_id, "attempt": "1999-01-01T00:00:00.000000Z", "stage": "executing"},
+                ).status_code
+                == 409
+            )
+            assert (
+                api_tc.post(
+                    f"/api/worker/jobs/{jid_exp}/progress",
+                    headers=w_headers,
+                    json={"worker_id": worker_id, "attempt": attempt_iso, "stage": "executing"},
+                ).status_code
+                == 200
+            )
+            with app.state.SessionLocal() as db_ec:
+                assert db_ec.query(Job).filter_by(job_id=jid_exp).one().updated_at == t_e0 + timedelta(seconds=122)
+            default_clock[0] = t_e0 + timedelta(seconds=1022, milliseconds=500)
+            assert api_tc.post("/api/worker/jobs/claim", headers=w_headers, json={}).status_code == 204
+            with app.state.SessionLocal() as db_ef:
+                assert db_ef.query(Job).filter_by(job_id=jid_exp).one().status == "failed"
+    finally:
+        app.state.db_engine.dispose()
