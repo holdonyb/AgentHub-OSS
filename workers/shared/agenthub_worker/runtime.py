@@ -418,14 +418,32 @@ class WorkerRuntime:
         newly_quarantined = False
         deferred_identities: list[RuntimeConversationIdentity] = []
         later_flushed_after_defer = False
+        initial_identities = self.runtime_event_outbox.pending_identities()
+        tick_budgets: dict[str, int] = {
+            ident.conversation_key: max(
+                1,
+                self.runtime_event_outbox.pending_count_for_conversation(ident.conversation_key),
+            )
+            for ident in initial_identities
+        }
 
-        def _flush_one_identity(identity: RuntimeConversationIdentity, *, collect_defer: bool) -> int:
+        def _flush_one_identity(
+            identity: RuntimeConversationIdentity,
+            *,
+            collect_defer: bool,
+            budget: int,
+        ) -> int:
             nonlocal newly_quarantined
             existing_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)  # type: ignore[union-attr]
             if isinstance(existing_binding, dict) and existing_binding.get("quarantined") is True:
                 return 0
+            prev_budget = getattr(self.runtime_event_publisher, "_active_tick_budget", None)
+            self.runtime_event_publisher._active_tick_budget = budget  # type: ignore[union-attr]
             try:
-                return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)  # type: ignore[union-attr]
+                return self.runtime_event_publisher.flush(  # type: ignore[union-attr]
+                    identity,
+                    self.runtime_fabric_settings,
+                )
             except RuntimeConflictQuarantined:
                 newly_quarantined = True
                 return 0
@@ -447,16 +465,22 @@ class WorkerRuntime:
                     file=sys.stderr,
                 )
                 return 0
+            finally:
+                self.runtime_event_publisher._active_tick_budget = prev_budget  # type: ignore[union-attr]
 
-        for identity in self.runtime_event_outbox.pending_identities():
-            sent_one = _flush_one_identity(identity, collect_defer=True)
+        for identity in initial_identities:
+            budget_1 = tick_budgets.get(identity.conversation_key, 1)
+            sent_one = _flush_one_identity(identity, collect_defer=True, budget=budget_1)
+            tick_budgets[identity.conversation_key] = max(0, budget_1 - sent_one)
             if sent_one > 0 and deferred_identities:
                 later_flushed_after_defer = True
             flushed += sent_one
 
         if deferred_identities and later_flushed_after_defer:
             for identity in deferred_identities:
-                flushed += _flush_one_identity(identity, collect_defer=False)
+                rem_b = tick_budgets.get(identity.conversation_key, 0)
+                if rem_b > 0:
+                    flushed += _flush_one_identity(identity, collect_defer=False, budget=rem_b)
 
         if newly_quarantined:
             self._sweep_expired_quarantined_outbox()

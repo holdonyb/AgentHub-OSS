@@ -225,6 +225,7 @@ class RuntimeEventOutbox:
         self.retired_sqlite_path = self.root / "outbox-v1.sqlite3.retired"
         self.lock_path = self.root / "outbox-v1.lock"
         self.quarantine_archive_path = self.root / "quarantine-archive-v1.jsonl"
+        self.sticky_degraded_path = self.root / "outbox-v1.degraded"
         self.producer_epoch = str(uuid4())
         self.previous_producer_epoch: str | None = None
         self._last_imported_json_sha256: str | None = None
@@ -272,6 +273,49 @@ class RuntimeEventOutbox:
     # ------------------------------------------------------------------
     # Backend initialization & dual migration
     # ------------------------------------------------------------------
+
+    def _read_sticky_degraded_file_unlocked(self) -> str | None:
+        try:
+            raw = self.sticky_degraded_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return raw[:64] if raw else None
+
+    def _write_sticky_degraded_file_locked(self, reason: str | None) -> None:
+        if not reason:
+            try:
+                self.sticky_degraded_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        payload = (reason[:64] + "\n").encode("utf-8")
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.root,
+                prefix=".outbox-degraded-",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                temp_path = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                temp_path.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(temp_path, self.sticky_degraded_path)
+            temp_path = None
+        except OSError:
+            return
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _init_sqlite_backend(self) -> None:
         json_exists = self.state_path.exists()
@@ -473,6 +517,17 @@ class RuntimeEventOutbox:
 
         try:
             self._load_sqlite_caches_and_counters_locked(conn)
+            if self._sticky_degraded_reason is None:
+                file_sticky = self._read_sticky_degraded_file_unlocked()
+                if file_sticky:
+                    self._sticky_degraded_reason = file_sticky
+                    if self._degraded_reason is None:
+                        self._degraded_reason = file_sticky
+                    with self._sqlite_tx() as s_conn:
+                        self._upsert_sqlite_meta_key_locked(s_conn, "degraded_reason", self._degraded_reason)
+                        self._upsert_sqlite_meta_key_locked(s_conn, "sticky_degraded_reason", file_sticky)
+            else:
+                self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
         except (sqlite3.Error, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
             self._close_sqlite_unlocked()
             self._read_only = True
@@ -517,6 +572,10 @@ class RuntimeEventOutbox:
                     and self._degraded_reason not in QUARANTINE_DEGRADED_REASONS
                 ):
                     self._sticky_degraded_reason = self._degraded_reason
+                if self._sticky_degraded_reason is None:
+                    file_sticky_j = self._read_sticky_degraded_file_unlocked()
+                    if file_sticky_j:
+                        self._sticky_degraded_reason = file_sticky_j
                 if self._degraded_reason is None and self._sticky_degraded_reason is not None:
                     self._degraded_reason = self._sticky_degraded_reason
                     self._state["degraded_reason"] = self._degraded_reason
@@ -550,7 +609,16 @@ class RuntimeEventOutbox:
         if len(_canonical_bytes(self._state)) > self.bounds.max_disk_bytes:
             self._state["previous_producer_epoch"] = None
             self.previous_producer_epoch = None
+        if (
+            len(_canonical_bytes(self._state)) > self.bounds.max_disk_bytes
+            and self._sticky_degraded_reason is not None
+        ):
+            self._state.pop("sticky_degraded_reason", None)
+            if len(_canonical_bytes(self._state)) > self.bounds.max_disk_bytes:
+                self._state["degraded_reason"] = None
         self._persist(self._state)
+        if self._sticky_degraded_reason is not None:
+            self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
         self._json_stream_owners.clear()
 
     @staticmethod
@@ -1223,7 +1291,6 @@ class RuntimeEventOutbox:
                             sk_o != stream_id
                             and int(sv_raw) > 0
                             and sk_o in min_seq_by_stream
-                            and self._active_http_streams.get((conversation_key, sk_o), 0) <= 0
                             and (not stream_has_terminal.get(sk_o, False) or min_seq_by_stream[sk_o] < my_min)
                         ):
                             return True
@@ -1231,8 +1298,6 @@ class RuntimeEventOutbox:
                 inflight_prev = live_binding.get("inflight_stream_counts") or {}
                 for sk_o, sk_min in min_seq_by_stream.items():
                     if sk_o == stream_id:
-                        continue
-                    if self._active_http_streams.get((conversation_key, sk_o), 0) > 0:
                         continue
                     older_or_prepared = (
                         (first_term_seq is not None and sk_min < first_term_seq)
@@ -1443,7 +1508,6 @@ class RuntimeEventOutbox:
                         sk_o != stream_id
                         and int(sv_raw) > 0
                         and sk_o in min_idx_by_stream_j
-                        and self._active_http_streams.get((conversation_key, sk_o), 0) <= 0
                         and (not stream_has_term_j.get(sk_o, False) or min_idx_by_stream_j[sk_o] < my_min_j)
                     ):
                         return True
@@ -1451,8 +1515,6 @@ class RuntimeEventOutbox:
             inflight_prev_j = live_binding.get("inflight_stream_counts") or {}
             for sk_o, sk_min in min_idx_by_stream_j.items():
                 if sk_o == stream_id:
-                    continue
-                if self._active_http_streams.get((conversation_key, sk_o), 0) > 0:
                     continue
                 older_or_prep_j = (
                     (first_term_idx_j is not None and sk_min < first_term_idx_j)
@@ -3133,6 +3195,8 @@ class RuntimeEventOutbox:
             self._degraded_reason = self._sticky_degraded_reason or safe_reason
         if self._read_only:
             return
+        if self._sticky_degraded_reason is not None:
+            self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
         if self.backend == "sqlite":
             if self._conn is None:
                 return
@@ -3622,6 +3686,7 @@ class RuntimeEventPublisher:
         self.unsupported_callback = unsupported_callback
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._state_lock = RLock()
+        self._active_tick_budget: int | None = None
 
     def prepare(self, identity: RuntimeConversationIdentity) -> str:
         """Open through the existing durable producer without emitting events."""
@@ -3647,6 +3712,8 @@ class RuntimeEventPublisher:
         self,
         identity: RuntimeConversationIdentity,
         advertisement: dict[str, Any],
+        *,
+        max_events_to_send: int | None = None,
     ) -> int:
         if advertisement.get("enabled") is not True or advertisement.get("protocol_version") != "1":
             return 0
@@ -3676,6 +3743,9 @@ class RuntimeEventPublisher:
             return 0
         binding: dict[str, Any] | None = None
         sent = 0
+        eff_max_send = (
+            max_events_to_send if max_events_to_send is not None else self._active_tick_budget
+        )
         batch_bound = min(int(limits["max_batch_bytes"]), 262_144)
         event_budget = batch_bound - 4096
         if event_budget < 256:
@@ -3721,11 +3791,17 @@ class RuntimeEventPublisher:
                         binding = current_binding
                     submitted_runtime_id = str(binding["runtime_id"])
                     submitted_generation = int(binding["generation"])
+                    batch_max_ev = min(int(limits["max_events_per_batch"]), 100)
+                    if eff_max_send is not None:
+                        rem_budget = eff_max_send - sent
+                        if rem_budget <= 0:
+                            return sent
+                        batch_max_ev = min(batch_max_ev, rem_budget)
                     try:
                         batch = self.outbox.prepare_batch(
                             identity.conversation_key,
                             stream_id,
-                            max_events=min(int(limits["max_events_per_batch"]), 100),
+                            max_events=batch_max_ev,
                             max_bytes=event_budget,
                             expected_runtime_id=submitted_runtime_id,
                             expected_generation=submitted_generation,
@@ -3824,6 +3900,8 @@ class RuntimeEventPublisher:
                     if applied:
                         made_progress = True
                         sent += deleted_out[0] if deleted_out else len(acked_canonical_subset)
+                        if eff_max_send is not None and sent >= eff_max_send:
+                            return sent
                     else:
                         break
             if not (skipped_for_retiring and made_progress):
