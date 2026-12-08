@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 from threading import RLock
+import time
 from typing import Any, Iterator
 from uuid import uuid4
 
@@ -77,6 +79,12 @@ class _StaleBindingRetry(RuntimeOutboxError):
 
 class _StaleConflictSuperseded(RuntimeOutboxError):
     pass
+
+
+@dataclass
+class _TickFlushScope:
+    remaining_by_stream: dict[tuple[str, str], int]
+    acked_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -281,41 +289,53 @@ class RuntimeEventOutbox:
             return None
         return raw[:64] if raw else None
 
-    def _write_sticky_degraded_file_locked(self, reason: str | None) -> None:
+    def _write_sticky_degraded_file_locked(self, reason: str | None) -> bool:
         if not reason:
-            try:
-                self.sticky_degraded_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return
-        payload = (reason[:64] + "\n").encode("utf-8")
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=self.root,
-                prefix=".outbox-degraded-",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temp_path = Path(stream.name)
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                temp_path.chmod(0o600)
-            except OSError:
-                pass
-            os.replace(temp_path, self.sticky_degraded_path)
-            temp_path = None
-        except OSError:
-            return
-        finally:
-            if temp_path is not None:
+            for attempt in range(3):
                 try:
-                    temp_path.unlink(missing_ok=True)
+                    self.sticky_degraded_path.unlink(missing_ok=True)
+                    return True
+                except OSError:
+                    if attempt < 2:
+                        time.sleep(0.002)
+            return not self.sticky_degraded_path.exists()
+        payload = (reason[:64] + "\n").encode("utf-8")
+        for attempt in range(3):
+            temp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=self.root,
+                    prefix=".outbox-degraded-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as stream:
+                    temp_path = Path(stream.name)
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    temp_path.chmod(0o600)
                 except OSError:
                     pass
+                if attempt > 0:
+                    try:
+                        self.sticky_degraded_path.chmod(0o600)
+                    except OSError:
+                        pass
+                os.replace(temp_path, self.sticky_degraded_path)
+                temp_path = None
+                return True
+            except OSError:
+                if attempt < 2:
+                    time.sleep(0.002)
+            finally:
+                if temp_path is not None:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return False
 
     def _init_sqlite_backend(self) -> None:
         json_exists = self.state_path.exists()
@@ -616,9 +636,14 @@ class RuntimeEventOutbox:
             self._state.pop("sticky_degraded_reason", None)
             if len(_canonical_bytes(self._state)) > self.bounds.max_disk_bytes:
                 self._state["degraded_reason"] = None
-        self._persist(self._state)
         if self._sticky_degraded_reason is not None:
-            self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
+            marker_ok = (
+                self._read_sticky_degraded_file_unlocked() == self._sticky_degraded_reason
+                or self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
+            )
+            if not marker_ok and self._state.get("degraded_reason") is None:
+                raise RuntimeOutboxError("Runtime outbox could not persist its degraded health warning")
+        self._persist(self._state)
         self._json_stream_owners.clear()
 
     @staticmethod
@@ -2137,6 +2162,36 @@ class RuntimeEventOutbox:
         return sorted(first_seen, key=lambda pair: (pair[0], first_seen[pair], pair[1]))
 
     @_synchronized
+    def pending_counts_by_stream(self) -> dict[tuple[str, str], int]:
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return {}
+            rows = conn.execute(
+                """
+                SELECT conversation_key, stream_id, COUNT(*) AS cnt
+                FROM outbox_entries
+                GROUP BY conversation_key, stream_id
+                """
+            ).fetchall()
+            return {
+                (str(row["conversation_key"]), str(row["stream_id"])): int(row["cnt"])
+                for row in rows
+                if int(row["cnt"]) > 0
+            }
+        counts: dict[tuple[str, str], int] = {}
+        for entry in self._state["entries"]:
+            pair = (str(entry["conversation_key"]), str(entry["stream_id"]))
+            counts[pair] = counts.get(pair, 0) + 1
+        return counts
+
+    @_synchronized
+    def snapshot_pending_tick(
+        self,
+    ) -> tuple[list[RuntimeConversationIdentity], dict[tuple[str, str], int]]:
+        return self.pending_identities(), self.pending_counts_by_stream()
+
+    @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
         self._ensure_writable()
         required = {"runtime_id", "generation", "lease_token", "provider_runtime_ref"}
@@ -3195,20 +3250,34 @@ class RuntimeEventOutbox:
             self._degraded_reason = self._sticky_degraded_reason or safe_reason
         if self._read_only:
             return
+        marker_saved = False
+        primary_saved = False
+        storage_exc: BaseException | None = None
         if self._sticky_degraded_reason is not None:
-            self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
+            marker_saved = self._write_sticky_degraded_file_locked(self._sticky_degraded_reason)
         if self.backend == "sqlite":
-            if self._conn is None:
-                return
-            try:
-                with self._sqlite_tx() as conn:
-                    self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", self._degraded_reason)
-                    if self._sticky_degraded_reason is not None:
-                        self._upsert_sqlite_meta_key_locked(
-                            conn, "sticky_degraded_reason", self._sticky_degraded_reason
-                        )
-            except (OSError, RuntimeOutboxError):
-                return
+            if self._conn is not None:
+                try:
+                    with self._sqlite_tx() as conn:
+                        self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", self._degraded_reason)
+                        if self._sticky_degraded_reason is not None:
+                            self._upsert_sqlite_meta_key_locked(
+                                conn, "sticky_degraded_reason", self._sticky_degraded_reason
+                            )
+                    primary_saved = True
+                except (OSError, sqlite3.Error, RuntimeOutboxError) as exc:
+                    storage_exc = exc
+            if self._sticky_degraded_reason is not None:
+                if not marker_saved and not primary_saved:
+                    self._degraded_reason = "persistence_failure"
+                    raise RuntimeOutboxError(
+                        "Runtime outbox could not persist its degraded health warning"
+                    ) from storage_exc
+            elif not primary_saved:
+                self._degraded_reason = "persistence_failure"
+                raise RuntimeOutboxError(
+                    "Runtime outbox could not persist its degraded health warning"
+                ) from storage_exc
             return
         candidate = deepcopy(self._state)
         candidate["degraded_reason"] = self._degraded_reason
@@ -3236,13 +3305,27 @@ class RuntimeEventOutbox:
             candidate["previous_producer_epoch"] = None
         try:
             self._persist(candidate)
-        except (OSError, RuntimeOutboxError):
+            primary_saved = True
+        except (OSError, RuntimeOutboxError) as exc:
+            storage_exc = exc
+        if primary_saved:
+            self._state = candidate
+            if candidate.get("previous_producer_epoch") is None:
+                self.previous_producer_epoch = None
+            if isinstance(candidate.get("archived_quarantine_keys_ring"), list):
+                self._archived_quarantine_keys_ring = list(candidate["archived_quarantine_keys_ring"])
             return
-        self._state = candidate
-        if candidate.get("previous_producer_epoch") is None:
-            self.previous_producer_epoch = None
-        if isinstance(candidate.get("archived_quarantine_keys_ring"), list):
-            self._archived_quarantine_keys_ring = list(candidate["archived_quarantine_keys_ring"])
+        if self._sticky_degraded_reason is not None:
+            if not marker_saved:
+                self._degraded_reason = "persistence_failure"
+                raise RuntimeOutboxError(
+                    "Runtime outbox could not persist its degraded health warning"
+                ) from storage_exc
+        elif isinstance(storage_exc, OSError):
+            self._degraded_reason = "persistence_failure"
+            raise RuntimeOutboxError(
+                "Runtime outbox could not persist its degraded health warning"
+            ) from storage_exc
 
     @_synchronized
     def archive_expired_quarantined(
@@ -3508,6 +3591,17 @@ class RuntimeEventOutbox:
             candidate["sticky_degraded_reason"] = next_reason
             if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
                 candidate.pop("sticky_degraded_reason", None)
+            if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+                marker_ok = (
+                    self._read_sticky_degraded_file_unlocked() == next_reason
+                    or self._write_sticky_degraded_file_locked(next_reason)
+                )
+                if not marker_ok:
+                    self._degraded_reason = "persistence_failure"
+                    raise RuntimeOutboxError(
+                        "Runtime outbox could not persist its degraded health warning"
+                    )
+                candidate["degraded_reason"] = None
         self._persist_candidate(candidate)
         self._degraded_reason = next_reason
 
@@ -3686,7 +3780,25 @@ class RuntimeEventPublisher:
         self.unsupported_callback = unsupported_callback
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._state_lock = RLock()
-        self._active_tick_budget: int | None = None
+        self._tick_scope_local = threading.local()
+
+    def _current_tick_scope(self) -> _TickFlushScope | None:
+        stack = getattr(self._tick_scope_local, "stack", None)
+        if not stack:
+            return None
+        return stack[-1]
+
+    @contextmanager
+    def _use_tick_scope(self, scope: _TickFlushScope | None) -> Iterator[None]:
+        stack = getattr(self._tick_scope_local, "stack", None)
+        if stack is None:
+            stack = []
+            self._tick_scope_local.stack = stack
+        stack.append(scope)
+        try:
+            yield
+        finally:
+            stack.pop()
 
     def prepare(self, identity: RuntimeConversationIdentity) -> str:
         """Open through the existing durable producer without emitting events."""
@@ -3734,18 +3846,20 @@ class RuntimeEventPublisher:
         ):
             self.outbox.mark_degraded("invalid_server_advertisement")
             raise RuntimeOutboxError("Runtime server advertisement is invalid")
+        tick_scope = self._current_tick_scope() if max_events_to_send is None else None
         pending_streams = [
             stream_id
             for conversation_key, stream_id in self.outbox.pending_streams()
             if conversation_key == identity.conversation_key
+            and (
+                tick_scope is None
+                or tick_scope.remaining_by_stream.get((identity.conversation_key, stream_id), 0) > 0
+            )
         ]
         if not pending_streams:
             return 0
         binding: dict[str, Any] | None = None
         sent = 0
-        eff_max_send = (
-            max_events_to_send if max_events_to_send is not None else self._active_tick_budget
-        )
         batch_bound = min(int(limits["max_batch_bytes"]), 262_144)
         event_budget = batch_bound - 4096
         if event_budget < 256:
@@ -3756,6 +3870,10 @@ class RuntimeEventPublisher:
                 stream_id
                 for conversation_key, stream_id in self.outbox.pending_streams()
                 if conversation_key == identity.conversation_key
+                and (
+                    tick_scope is None
+                    or tick_scope.remaining_by_stream.get((identity.conversation_key, stream_id), 0) > 0
+                )
             ]
             if not raw_pending_streams:
                 break
@@ -3771,6 +3889,9 @@ class RuntimeEventPublisher:
             skipped_for_retiring = False
             for stream_id in pending_streams:
                 while True:
+                    if tick_scope is not None:
+                        if tick_scope.remaining_by_stream.get((identity.conversation_key, stream_id), 0) <= 0:
+                            break
                     if (identity.conversation_key, stream_id) not in self.outbox.pending_streams():
                         break
                     current_binding = self.outbox.runtime_binding(identity.conversation_key)
@@ -3792,11 +3913,18 @@ class RuntimeEventPublisher:
                     submitted_runtime_id = str(binding["runtime_id"])
                     submitted_generation = int(binding["generation"])
                     batch_max_ev = min(int(limits["max_events_per_batch"]), 100)
-                    if eff_max_send is not None:
-                        rem_budget = eff_max_send - sent
+                    if max_events_to_send is not None:
+                        rem_budget = max_events_to_send - sent
                         if rem_budget <= 0:
                             return sent
                         batch_max_ev = min(batch_max_ev, rem_budget)
+                    if tick_scope is not None:
+                        rem_stream = tick_scope.remaining_by_stream.get(
+                            (identity.conversation_key, stream_id), 0
+                        )
+                        if rem_stream <= 0:
+                            break
+                        batch_max_ev = min(batch_max_ev, rem_stream)
                     try:
                         batch = self.outbox.prepare_batch(
                             identity.conversation_key,
@@ -3899,8 +4027,15 @@ class RuntimeEventPublisher:
                             exit_send_fn(identity.conversation_key, stream_id)
                     if applied:
                         made_progress = True
-                        sent += deleted_out[0] if deleted_out else len(acked_canonical_subset)
-                        if eff_max_send is not None and sent >= eff_max_send:
+                        n_acked = deleted_out[0] if deleted_out else len(acked_canonical_subset)
+                        sent += n_acked
+                        if tick_scope is not None and n_acked > 0:
+                            pair_key = (identity.conversation_key, stream_id)
+                            tick_scope.remaining_by_stream[pair_key] = max(
+                                0, tick_scope.remaining_by_stream.get(pair_key, 0) - n_acked
+                            )
+                            tick_scope.acked_count += n_acked
+                        if max_events_to_send is not None and sent >= max_events_to_send:
                             return sent
                     else:
                         break

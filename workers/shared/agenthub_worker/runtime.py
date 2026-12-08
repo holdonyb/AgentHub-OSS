@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,7 @@ from agenthub_worker.runtime_events import (
     RuntimeEventPublisher,
     RuntimeOutboxBounds,
     RuntimeOutboxFull,
+    _TickFlushScope,
 )
 
 SESSION_DISCOVERY_BATCH_SIZE = 25
@@ -385,6 +387,10 @@ class WorkerRuntime:
     def flush_runtime_events(self, identity: RuntimeConversationIdentity) -> int:
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None:
             return 0
+        use_scope = getattr(self.runtime_event_publisher, "_use_tick_scope", None)
+        if callable(use_scope):
+            with use_scope(None):
+                return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
         return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
 
     def prepare_runtime(self, identity: RuntimeConversationIdentity) -> str:
@@ -414,39 +420,48 @@ class WorkerRuntime:
             self._sweep_expired_quarantined_outbox()
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None or self.runtime_event_outbox is None:
             return 0
-        flushed = 0
         newly_quarantined = False
         deferred_identities: list[RuntimeConversationIdentity] = []
         later_flushed_after_defer = False
-        initial_identities = self.runtime_event_outbox.pending_identities()
-        tick_budgets: dict[str, int] = {
-            ident.conversation_key: max(
-                1,
-                self.runtime_event_outbox.pending_count_for_conversation(ident.conversation_key),
+        snapshot_fn = getattr(self.runtime_event_outbox, "snapshot_pending_tick", None)
+        if callable(snapshot_fn):
+            initial_identities, initial_stream_counts = snapshot_fn()
+        else:
+            initial_identities = self.runtime_event_outbox.pending_identities()
+            initial_stream_counts = {}
+        tick_scope = _TickFlushScope(remaining_by_stream=dict(initial_stream_counts))
+        use_scope = getattr(self.runtime_event_publisher, "_use_tick_scope", None)
+        scope_cm = use_scope(tick_scope) if callable(use_scope) else nullcontext()
+
+        def _has_remaining_in_scope(conv_key: str) -> bool:
+            if not callable(snapshot_fn):
+                return True
+            return any(
+                ck == conv_key and cnt > 0
+                for (ck, _sid), cnt in tick_scope.remaining_by_stream.items()
             )
-            for ident in initial_identities
-        }
 
         def _flush_one_identity(
             identity: RuntimeConversationIdentity,
             *,
             collect_defer: bool,
-            budget: int,
         ) -> int:
             nonlocal newly_quarantined
             existing_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)  # type: ignore[union-attr]
             if isinstance(existing_binding, dict) and existing_binding.get("quarantined") is True:
                 return 0
-            prev_budget = getattr(self.runtime_event_publisher, "_active_tick_budget", None)
-            self.runtime_event_publisher._active_tick_budget = budget  # type: ignore[union-attr]
+            before_acked = tick_scope.acked_count
             try:
-                return self.runtime_event_publisher.flush(  # type: ignore[union-attr]
+                ret_val = self.runtime_event_publisher.flush(  # type: ignore[union-attr]
                     identity,
                     self.runtime_fabric_settings,
                 )
+                if tick_scope.acked_count == before_acked and isinstance(ret_val, int) and ret_val > 0:
+                    tick_scope.acked_count += ret_val
+                return tick_scope.acked_count - before_acked
             except RuntimeConflictQuarantined:
                 newly_quarantined = True
-                return 0
+                return tick_scope.acked_count - before_acked
             except RuntimeOutboxFull as exc:
                 if collect_defer:
                     deferred_identities.append(identity)
@@ -454,37 +469,33 @@ class WorkerRuntime:
                     f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
                     file=sys.stderr,
                 )
-                return 0
+                return tick_scope.acked_count - before_acked
             except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
                 after_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)  # type: ignore[union-attr]
                 if isinstance(after_binding, dict) and after_binding.get("quarantined") is True:
                     newly_quarantined = True
-                    return 0
+                    return tick_scope.acked_count - before_acked
                 print(
                     f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
                     file=sys.stderr,
                 )
-                return 0
-            finally:
-                self.runtime_event_publisher._active_tick_budget = prev_budget  # type: ignore[union-attr]
+                return tick_scope.acked_count - before_acked
 
-        for identity in initial_identities:
-            budget_1 = tick_budgets.get(identity.conversation_key, 1)
-            sent_one = _flush_one_identity(identity, collect_defer=True, budget=budget_1)
-            tick_budgets[identity.conversation_key] = max(0, budget_1 - sent_one)
-            if sent_one > 0 and deferred_identities:
-                later_flushed_after_defer = True
-            flushed += sent_one
+        with scope_cm:
+            for identity in initial_identities:
+                had_deferred_before = bool(deferred_identities)
+                acked_delta = _flush_one_identity(identity, collect_defer=True)
+                if acked_delta > 0 and had_deferred_before:
+                    later_flushed_after_defer = True
 
-        if deferred_identities and later_flushed_after_defer:
-            for identity in deferred_identities:
-                rem_b = tick_budgets.get(identity.conversation_key, 0)
-                if rem_b > 0:
-                    flushed += _flush_one_identity(identity, collect_defer=False, budget=rem_b)
+            if deferred_identities and later_flushed_after_defer:
+                for identity in deferred_identities:
+                    if _has_remaining_in_scope(identity.conversation_key):
+                        _flush_one_identity(identity, collect_defer=False)
 
         if newly_quarantined:
             self._sweep_expired_quarantined_outbox()
-        return flushed
+        return tick_scope.acked_count
 
     def _drain_jobs(self) -> None:
         if self.background_jobs:

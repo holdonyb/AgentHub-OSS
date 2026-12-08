@@ -4163,7 +4163,7 @@ def test_g23_r8_unresolved_sibling_timeout_bounded_same_tick_retry_and_sticky_en
                     if sub_case.endswith("drop_term"):
                         bridge.timeout_after_commit_ids.add(term_id)
                         # Resolves `zz` old FIRST (deleted from outbox), then commits `aa` terminal and drops its response!
-                        assert wr_1.flush_pending_runtime_events() == 0
+                        assert wr_1.flush_pending_runtime_events() == 1
                         assert wr_1.runtime_event_outbox.pending_count == 1
                         assert wr_1.runtime_event_outbox.pending_streams() == [
                             (ident_1.conversation_key, "aa")
@@ -5116,5 +5116,706 @@ def test_g23_r9_held_sibling_both_sides_same_stream_tick_bound_and_exact_4096_js
                     ]
                     assert [rec["dropped_event_count"] for rec in arch_ex] == [1]
                     ob_re2.close()
+    finally:
+        app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r10_overlapping_tick_scopes_entry_set_deferral_accounting_and_marker_retry(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    import os
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import RuntimeEventRecord
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+    t0 = datetime(2026, 12, 8, 8, 0, 0, tzinfo=timezone.utc)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r10-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r10-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r10-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R10Bridge:
+                def __init__(self) -> None:
+                    self.post_commit_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+                    self.timeout_after_commit_ids: set[str] = set()
+
+                def heartbeat(self, _payload: Any) -> dict[str, Any]:
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload: Any, *, previous_lease_token: str | None = None) -> dict[str, Any]:
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload: Any, *, lease_token: str) -> dict[str, Any]:
+                    ev0 = str(payload["events"][0]["event_id"])
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    gate = self.post_commit_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        gate[0].set()
+                        assert gate[1].wait(timeout=10.0)
+                    if ev0 in self.timeout_after_commit_ids:
+                        self.timeout_after_commit_ids.discard(ev0)
+                        raise httpx.ReadTimeout("simulated post-commit timeout")
+                    return r.json()
+
+            bridge = R10Bridge()
+
+            # --- R9-1a: Overlapping worker ticks + finite producer (8 & 32) + direct flush of 3 rows ---
+            for supply_cap in (8, 32):
+                sid_ov = f"sid-r10-ov-{supply_cap}"
+                _seed_session(sid_ov)
+                ident_ov = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r10-ov-{supply_cap}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r10-ov-{supply_cap}",
+                    provider_runtime_ref=f"ref-r10-ov-{supply_cap}",
+                    compat_session_id=sid_ov,
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                ov_root = tmp_path / f"r10-ov-{supply_cap}-{backend}"
+                wr_ov = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    runtime_event_state_dir=ov_root,
+                )
+                assert wr_ov.runtime_event_outbox is not None and wr_ov.runtime_event_publisher is not None
+                try:
+                    wr_ov.runtime_fabric_enabled = True
+                    wr_ov.runtime_fabric_settings = adv
+                    ob_ov = wr_ov.runtime_event_outbox
+
+                    wr_ov.queue_runtime_event(
+                        ident_ov,
+                        "s1",
+                        {
+                            **_event(f"r10-ov-{supply_cap}-0"),
+                            "provider_event_id": f"prov-r10-ov-{supply_cap}-0",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    hold_1_enter, hold_1_rel = threading.Event(), threading.Event()
+                    bridge.post_commit_gates[f"r10-ov-{supply_cap}-0"] = (hold_1_enter, hold_1_rel)
+
+                    supplied = [0]
+                    replenish_enabled = [True]
+                    orig_ack_ov = ob_ov.acknowledge
+
+                    def _ov_ack(*args: Any, **kwargs: Any) -> bool:
+                        res = orig_ack_ov(*args, **kwargs)
+                        if res and replenish_enabled[0] and supplied[0] < supply_cap:
+                            supplied[0] += 1
+                            idx = supplied[0]
+                            wr_ov.queue_runtime_event(
+                                ident_ov,
+                                "s1",
+                                {
+                                    **_event(f"r10-ov-{supply_cap}-{idx}"),
+                                    "provider_event_id": f"prov-r10-ov-{supply_cap}-{idx}",
+                                    "payload": {"execution": "running"},
+                                },
+                            )
+                        return res
+
+                    ob_ov.acknowledge = _ov_ack  # type: ignore[method-assign]
+
+                    res_t1: list[int] = []
+                    res_t2: list[int] = []
+                    th_t1 = threading.Thread(
+                        target=lambda: res_t1.append(wr_ov.flush_pending_runtime_events())
+                    )
+                    th_t1.start()
+                    assert hold_1_enter.wait(timeout=10.0)
+
+                    # Pause second tick in its initial stream lookup AFTER scope installation!
+                    t2_thread_id: list[int] = []
+                    ps_enter, ps_rel = threading.Event(), threading.Event()
+                    paused_once = [False]
+                    orig_ps_ov = ob_ov.pending_streams
+
+                    def _paused_ps() -> list[tuple[str, str]]:
+                        if (
+                            t2_thread_id
+                            and threading.get_ident() == t2_thread_id[0]
+                            and not paused_once[0]
+                        ):
+                            paused_once[0] = True
+                            ps_enter.set()
+                            assert ps_rel.wait(timeout=10.0)
+                        return orig_ps_ov()
+
+                    ob_ov.pending_streams = _paused_ps  # type: ignore[method-assign]
+
+                    def _run_t2() -> None:
+                        t2_thread_id.append(threading.get_ident())
+                        res_t2.append(wr_ov.flush_pending_runtime_events())
+
+                    th_t2 = threading.Thread(target=_run_t2)
+                    th_t2.start()
+                    assert ps_enter.wait(timeout=10.0)
+
+                    # Release Tick 1 first, wait for it to finish, then resume Tick 2!
+                    hold_1_rel.set()
+                    th_t1.join(timeout=10.0)
+                    assert res_t1 == [1]
+
+                    ps_rel.set()
+                    th_t2.join(timeout=10.0)
+                    assert res_t2 == [1]
+                    assert ob_ov.pending_count == 1
+
+                    # Stop replenishment, top up to 3 pending rows, and verify direct flush drains ALL 3!
+                    replenish_enabled[0] = False
+                    ob_ov.pending_streams = orig_ps_ov  # type: ignore[method-assign]
+                    ob_ov.acknowledge = orig_ack_ov  # type: ignore[method-assign]
+                    for extra_i in (101, 102):
+                        wr_ov.queue_runtime_event(
+                            ident_ov,
+                            "s1",
+                            {
+                                **_event(f"r10-ov-direct-{supply_cap}-{extra_i}"),
+                                "provider_event_id": f"prov-r10-ov-direct-{supply_cap}-{extra_i}",
+                                "payload": {"execution": "running"},
+                            },
+                        )
+                    assert ob_ov.pending_count == 3
+                    assert wr_ov.flush_runtime_events(ident_ov) == 3
+                    assert ob_ov.pending_count == 0
+                finally:
+                    wr_ov.shutdown()
+
+            # --- R9-1b: Worker tick holding response on `s1` while direct flush drains 3 ready rows on `s2` ---
+            _seed_session("sid-r10-ov-direct")
+            ident_od = RuntimeConversationIdentity(
+                conversation_key="codex:r10-ov-direct",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r10-ov-direct",
+                provider_runtime_ref="ref-r10-ov-direct",
+                compat_session_id="sid-r10-ov-direct",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            od_root = tmp_path / f"r10-ov-direct-{backend}"
+            wr_od = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=od_root,
+            )
+            assert wr_od.runtime_event_outbox is not None
+            try:
+                wr_od.runtime_fabric_enabled = True
+                wr_od.runtime_fabric_settings = adv
+                wr_od.queue_runtime_event(
+                    ident_od,
+                    "s1",
+                    {
+                        **_event("r10-od-s1-0"),
+                        "provider_event_id": "prov-r10-od-s1-0",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                od_enter, od_rel = threading.Event(), threading.Event()
+                bridge.post_commit_gates["r10-od-s1-0"] = (od_enter, od_rel)
+                od_tick_res: list[int] = []
+                th_od = threading.Thread(
+                    target=lambda: od_tick_res.append(wr_od.flush_pending_runtime_events())
+                )
+                th_od.start()
+                assert od_enter.wait(timeout=10.0)
+
+                for j in range(3):
+                    wr_od.queue_runtime_event(
+                        ident_od,
+                        "s2",
+                        {
+                            **_event(f"r10-od-s2-{j}"),
+                            "provider_event_id": f"prov-r10-od-s2-{j}",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                assert wr_od.flush_runtime_events(ident_od) == 3
+                od_rel.set()
+                th_od.join(timeout=10.0)
+                assert od_tick_res == [1]
+                assert wr_od.runtime_event_outbox.pending_count == 0
+            finally:
+                wr_od.shutdown()
+
+            # --- R9-2a: Two rows at entry on streams `a` and `z`; later `a` arrival cannot displace `z` ---
+            _seed_session("sid-r10-az")
+            ident_az = RuntimeConversationIdentity(
+                conversation_key="codex:r10-az",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r10-az",
+                provider_runtime_ref="ref-r10-az",
+                compat_session_id="sid-r10-az",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            az_root = tmp_path / f"r10-az-{backend}"
+            wr_az = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=az_root,
+            )
+            assert wr_az.runtime_event_outbox is not None
+            try:
+                wr_az.runtime_fabric_enabled = True
+                wr_az.runtime_fabric_settings = adv
+                ob_az = wr_az.runtime_event_outbox
+                wr_az.queue_runtime_event(
+                    ident_az,
+                    "a",
+                    {
+                        **_event("r10-az-a-orig"),
+                        "provider_event_id": "prov-r10-az-a-orig",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                wr_az.queue_runtime_event(
+                    ident_az,
+                    "z",
+                    {
+                        **_event("r10-az-z-orig"),
+                        "provider_event_id": "prov-r10-az-z-orig",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                a_arrivals = [0]
+                orig_ack_az = ob_az.acknowledge
+
+                def _az_ack(*args: Any, **kwargs: Any) -> bool:
+                    res = orig_ack_az(*args, **kwargs)
+                    if res and len(args) >= 2 and args[1] == "a" and a_arrivals[0] < 4:
+                        a_arrivals[0] += 1
+                        wr_az.queue_runtime_event(
+                            ident_az,
+                            "a",
+                            {
+                                **_event(f"r10-az-a-new-{a_arrivals[0]}"),
+                                "provider_event_id": f"prov-r10-az-a-new-{a_arrivals[0]}",
+                                "payload": {"execution": "running"},
+                            },
+                        )
+                    return res
+
+                ob_az.acknowledge = _az_ack  # type: ignore[method-assign]
+                assert wr_az.flush_pending_runtime_events() == 2
+                assert ob_az.pending_count == 1
+                assert ob_az.pending_streams() == [(ident_az.conversation_key, "a")]
+
+                with app.state.SessionLocal() as db:
+                    assert (
+                        db.scalar(
+                            select(RuntimeEventRecord).where(
+                                RuntimeEventRecord.provider_event_id == "prov-r10-az-a-orig"
+                            )
+                        )
+                        is not None
+                    )
+                    assert (
+                        db.scalar(
+                            select(RuntimeEventRecord).where(
+                                RuntimeEventRecord.provider_event_id == "prov-r10-az-z-orig"
+                            )
+                        )
+                        is not None
+                    )
+                    assert (
+                        db.scalar(
+                            select(RuntimeEventRecord).where(
+                                RuntimeEventRecord.provider_event_id == "prov-r10-az-a-new-1"
+                            )
+                        )
+                        is None
+                    )
+            finally:
+                wr_az.shutdown()
+
+            # --- R9-2b: A enters with 3 rows and B with 1 in 4,096B outbox; partial ACK + new arrival + deferral + relief ---
+            for new_stream_target in ("s2", "s1"):
+                _seed_session(f"sid-r10-def-a-{new_stream_target}")
+                _seed_session(f"sid-r10-def-b-{new_stream_target}")
+                id_da = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r10-def-a-{new_stream_target}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r10-def-a-{new_stream_target}",
+                    provider_runtime_ref=f"ref-r10-def-a-{new_stream_target}",
+                    compat_session_id=f"sid-r10-def-a-{new_stream_target}",
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                id_db = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r10-def-b-{new_stream_target}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r10-def-b-{new_stream_target}",
+                    provider_runtime_ref=f"ref-r10-def-b-{new_stream_target}",
+                    compat_session_id=f"sid-r10-def-b-{new_stream_target}",
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                def_root = tmp_path / f"r10-def-{new_stream_target}-{backend}"
+                wr_def = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    runtime_event_state_dir=def_root,
+                    runtime_outbox_bounds={
+                        "max_events": 32,
+                        "max_disk_bytes": 4096,
+                        "max_event_bytes": 4096,
+                    },
+                )
+                assert wr_def.runtime_event_outbox is not None and wr_def.runtime_event_publisher is not None
+                try:
+                    wr_def.runtime_fabric_enabled = True
+                    wr_def.runtime_fabric_settings = adv
+                    ob_def = wr_def.runtime_event_outbox
+
+                    wr_def.prepare_runtime(id_da)
+                    wr_def.prepare_runtime(id_db)
+
+                    # Prepare & commit B's 1 row on server, dropping its response so next tick gets duplicate ACK!
+                    b_ev_id = f"r10-def-b-0-{new_stream_target}"
+                    bridge.timeout_after_commit_ids.add(b_ev_id)
+                    wr_def.queue_runtime_event(
+                        id_db,
+                        "b-0",
+                        {
+                            "event_id": b_ev_id,
+                            "provider_event_id": f"prov-{b_ev_id}",
+                            "event_type": "timeline.item",
+                            "source": "provider_structured",
+                            "payload_schema": "timeline.item.v1",
+                            "observed_at": t0.isoformat(),
+                            "payload": {
+                                "provider_item_id": "item-b",
+                                "provider_revision": 0,
+                                "text": "b" * 450,
+                            },
+                        },
+                    )
+                    with pytest.raises(httpx.ReadTimeout):
+                        wr_def.flush_runtime_events(id_db)
+                    assert ob_def.pending_count_for_conversation(id_db.conversation_key) == 1
+
+                    # Queue A's 3 pre-existing rows: row1 on `s1`, [row2, row3_term] on `s2`
+                    wr_def.queue_runtime_event(
+                        id_da,
+                        "s1",
+                        {
+                            **_event(f"r10-da-1-{new_stream_target}"),
+                            "provider_event_id": f"prov-r10-da-1-{new_stream_target}",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    wr_def.queue_runtime_event(
+                        id_da,
+                        "s2",
+                        {
+                            **_event(f"r10-da-2-{new_stream_target}"),
+                            "provider_event_id": f"prov-r10-da-2-{new_stream_target}",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    wr_def.queue_runtime_event(
+                        id_da,
+                        "s2",
+                        {
+                            **_event(f"r10-da-3-term-{new_stream_target}"),
+                            "provider_event_id": f"prov-r10-da-3-term-{new_stream_target}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    assert ob_def.pending_count == 4
+
+                    # When A ACKs its 1st row (`s1`), enqueue A's new row sized so `s2` terminal prep hits real disk_bound!
+                    new_ev_id = f"r10-da-new-{new_stream_target}"
+                    injected_new = [False]
+                    a_flush_calls = [0]
+                    orig_ack_def = ob_def.acknowledge
+                    orig_flush_def = wr_def.runtime_event_publisher.flush
+
+                    def _counted_def_flush(ident_arg: RuntimeConversationIdentity, adv_arg: dict[str, Any]) -> int:
+                        if ident_arg.conversation_key == id_da.conversation_key:
+                            a_flush_calls[0] += 1
+                        return orig_flush_def(ident_arg, adv_arg)
+
+                    def _def_ack(*args: Any, **kwargs: Any) -> bool:
+                        res = orig_ack_def(*args, **kwargs)
+                        if (
+                            res
+                            and not injected_new[0]
+                            and len(args) >= 2
+                            and args[0] == id_da.conversation_key
+                            and args[1] == "s1"
+                        ):
+                            injected_new[0] = True
+                            base_new = {
+                                "event_id": new_ev_id,
+                                "provider_event_id": f"prov-{new_ev_id}",
+                                "event_type": "timeline.item",
+                                "source": "provider_structured",
+                                "payload_schema": "timeline.item.v1",
+                                "observed_at": t0.isoformat(),
+                                "payload": {
+                                    "provider_item_id": "item-a-new",
+                                    "provider_revision": 0,
+                                    "text": "",
+                                },
+                            }
+                            target_bytes = 4084 if backend == "sqlite" else 3960
+                            if backend == "sqlite":
+                                cur_b = ob_def.health()["persisted_bytes"]
+                                ov_n = (
+                                    len(
+                                        json.dumps(
+                                            base_new, sort_keys=True, separators=(",", ":")
+                                        ).encode("utf-8")
+                                    )
+                                    + len(id_da.conversation_key.encode("utf-8"))
+                                    + len(new_stream_target.encode("utf-8"))
+                                    + 62
+                                )
+                                pad_n = max(1, target_bytes - cur_b - ov_n)
+                            else:
+                                snap = json.loads((def_root / "outbox-v1.json").read_text(encoding="utf-8"))
+                                snap["entries"].append(
+                                    {
+                                        "conversation_key": id_da.conversation_key,
+                                        "stream_id": new_stream_target,
+                                        "event": base_new,
+                                        "assignment": None,
+                                    }
+                                )
+                                empty_n = len(
+                                    json.dumps(snap, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                                )
+                                pad_n = max(1, target_bytes - empty_n)
+                            base_new["payload"]["text"] = "n" * pad_n
+                            wr_def.queue_runtime_event(id_da, new_stream_target, base_new)
+                        return res
+
+                    wr_def.runtime_event_publisher.flush = _counted_def_flush  # type: ignore[method-assign]
+                    ob_def.acknowledge = _def_ack  # type: ignore[method-assign]
+
+                    # Tick MUST return 4 (3 pre-existing on A + 1 on B), attempt A twice (initial + 1 relief),
+                    # and leave A's newly arrived row in the queue for the next tick!
+                    acked_total = wr_def.flush_pending_runtime_events()
+                    assert injected_new[0] is True
+                    assert a_flush_calls[0] == 2
+                    assert acked_total == 4
+                    assert ob_def.pending_count == 1
+                    assert ob_def.pending_streams() == [(id_da.conversation_key, new_stream_target)]
+
+                    with app.state.SessionLocal() as db:
+                        assert (
+                            db.scalar(
+                                select(RuntimeEventRecord).where(
+                                    RuntimeEventRecord.provider_event_id == f"prov-{new_ev_id}"
+                                )
+                            )
+                            is None
+                        )
+
+                    # Next tick delivers A's new row cleanly!
+                    ob_def.acknowledge = orig_ack_def  # type: ignore[method-assign]
+                    wr_def.runtime_event_publisher.flush = orig_flush_def  # type: ignore[method-assign]
+                    assert wr_def.flush_pending_runtime_events() == 1
+                    assert ob_def.pending_count == 0
+                    assert ob_def.health()["status"] == "healthy"
+                finally:
+                    wr_def.shutdown()
+
+            # --- R9-3: Exact 4,096B recoverable single replacement failure + persistent failure observability ---
+            bounds_4k = RuntimeOutboxBounds(max_events=32, max_disk_bytes=4096, max_event_bytes=4096)
+            for failure_mode in ("single_permission_error", "persistent_os_error"):
+                m_root = tmp_path / f"r10-marker-{failure_mode}-{backend}"
+                ob_m = RuntimeEventOutbox(m_root, bounds=bounds_4k, backend=backend)
+                ident_m = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r10-m-{failure_mode}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r10-m-{failure_mode}",
+                    provider_runtime_ref=f"ref-r10-m-{failure_mode}",
+                    compat_session_id="sid-r10-az",
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                ob_m.set_conversation_identity(ident_m)
+                used_m0 = ob_m.health()["persisted_bytes"]
+                tl_m = {
+                    "event_id": f"r10-m-ev-{failure_mode}",
+                    "provider_event_id": f"prov-r10-m-ev-{failure_mode}",
+                    "event_type": "timeline.item",
+                    "source": "provider_structured",
+                    "payload_schema": "timeline.item.v1",
+                    "observed_at": t0.isoformat(),
+                    "payload": {"provider_item_id": "item-m", "provider_revision": 0, "text": ""},
+                }
+                if backend == "sqlite":
+                    ov_m = (
+                        len(json.dumps(tl_m, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                        + len(ident_m.conversation_key.encode("utf-8"))
+                        + len(b"main")
+                        + 62
+                    )
+                    pad_m = 4096 - used_m0 - ov_m
+                else:
+                    p_state = json.loads((m_root / "outbox-v1.json").read_text(encoding="utf-8"))
+                    p_state["entries"].append(
+                        {
+                            "conversation_key": ident_m.conversation_key,
+                            "stream_id": "main",
+                            "event": tl_m,
+                            "assignment": None,
+                        }
+                    )
+                    pad_m = 4096 - len(
+                        json.dumps(p_state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    )
+                tl_m["payload"]["text"] = "m" * pad_m
+                ob_m.enqueue(ident_m.conversation_key, "main", tl_m)
+                assert ob_m.health()["persisted_bytes"] == 4096
+
+                real_replace = os.replace
+                failed_replaces = [0]
+
+                def _injected_replace(src: Any, dst: Any) -> None:
+                    if Path(dst) == ob_m.sticky_degraded_path:
+                        if failure_mode == "single_permission_error" and failed_replaces[0] == 0:
+                            failed_replaces[0] += 1
+                            raise PermissionError("simulated transient marker replace error")
+                        if failure_mode == "persistent_os_error":
+                            failed_replaces[0] += 1
+                            raise PermissionError("simulated persistent marker replace error")
+                    real_replace(src, dst)
+
+                with monkeypatch.context() as mp_ctx:
+                    mp_ctx.setattr(os, "replace", _injected_replace)
+                    if failure_mode == "single_permission_error":
+                        with pytest.raises(RuntimeOutboxFull):
+                            ob_m.enqueue(ident_m.conversation_key, "main", _event("r10-m-rej-1"))
+                        assert failed_replaces[0] == 1
+                        assert ob_m.sticky_degraded_path.exists()
+                        assert ob_m.health()["status"] == "degraded"
+                        assert ob_m.health()["reason"] == "disk_bound"
+                    else:
+                        if backend == "sqlite":
+                            mp_ctx.setattr(
+                                ob_m,
+                                "_upsert_sqlite_meta_key_locked",
+                                lambda *_a, **_k: (_ for _ in ()).throw(OSError("simulated meta io failure")),
+                            )
+                        with pytest.raises(RuntimeOutboxError) as exc_info:
+                            ob_m.enqueue(ident_m.conversation_key, "main", _event("r10-m-rej-2"))
+                        assert not isinstance(exc_info.value, RuntimeOutboxFull)
+                        assert failed_replaces[0] >= 3
+                        assert ob_m.health()["status"] == "degraded"
+                        assert ob_m.health()["reason"] == "persistence_failure"
+                        assert ob_m.pending_count == 1
+                        assert ob_m.health()["persisted_bytes"] == 4096
+                ob_m.close()
+
+                if failure_mode == "single_permission_error":
+                    ob_m_re = RuntimeEventOutbox(m_root, bounds=bounds_4k, backend=backend)
+                    try:
+                        assert ob_m_re.pending_count == 1
+                        assert ob_m_re.health()["persisted_bytes"] <= 4096
+                        assert ob_m_re.health()["status"] == "degraded"
+                        assert ob_m_re.health()["reason"] == "disk_bound"
+                    finally:
+                        ob_m_re.close()
     finally:
         app.state.db_engine.dispose()
