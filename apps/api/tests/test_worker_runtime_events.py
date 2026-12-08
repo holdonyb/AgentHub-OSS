@@ -2894,3 +2894,457 @@ def test_g23_r5_retiring_stream_isolation_atomic_grace_timestamp_and_prepare_con
                 wr_f3.shutdown()
     finally:
         app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r6_lost_terminal_ack_sibling_turn_slice_grace_and_atomic_identity_enqueue(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import RuntimeEventRecord, RuntimeInstance
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+    t0 = datetime(2026, 12, 8, 2, 0, 0, tzinfo=timezone.utc)
+    clock_ref = [t0]
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r6-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r6-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r6-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R6Bridge:
+                def __init__(self) -> None:
+                    self.drop_next_event_ids: set[str] = set()
+                    self.submitted_events: list[dict[str, object]] = []
+                    self.events_statuses: list[int] = []
+
+                def heartbeat(self, _payload):
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload, *, previous_lease_token=None):
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload, *, lease_token):
+                    self.submitted_events.append(payload)
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    self.events_statuses.append(r.status_code)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    ev0 = payload["events"][0]["event_id"]
+                    if ev0 in self.drop_next_event_ids:
+                        self.drop_next_event_ids.discard(ev0)
+                        resp = httpx.Response(503, request=httpx.Request("POST", "http://test/events"))
+                        raise httpx.HTTPStatusError("dropped terminal ack", request=resp.request, response=resp)
+                    return r.json()
+
+            bridge = R6Bridge()
+
+            # --- R5-1: Lost terminal response on `aa` (Gen 2, seq 1) -> queue next turn on `zz`
+            # (both in-process and across restart) -> MUST reach Gen 3, seq 1 with 0 drops and 0 409s! ---
+            for sub_mode in ("in_process", "restart"):
+                sid_1 = f"sid-r6-f1-{sub_mode}"
+                _seed_session(sid_1)
+                ident_1 = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r6-f1-{sub_mode}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r6-f1-{sub_mode}",
+                    provider_runtime_ref=f"ref-r6-f1-{sub_mode}",
+                    compat_session_id=sid_1,
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                r1_root = tmp_path / f"r6-f1-{sub_mode}-{backend}"
+                wr_1 = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    runtime_event_state_dir=r1_root,
+                )
+                assert wr_1.runtime_event_outbox is not None and wr_1.runtime_event_publisher is not None
+                wr_1.runtime_event_publisher.clock = lambda: clock_ref[0]
+                try:
+                    wr_1.runtime_fabric_enabled = True
+                    wr_1.runtime_fabric_settings = adv
+
+                    # Complete Gen 1 so active turn is Gen 2
+                    wr_1.queue_runtime_event(
+                        ident_1,
+                        "aa",
+                        {**_event(f"g1-done-{sub_mode}"), "payload": {"execution": "succeeded"}},
+                    )
+                    assert wr_1.flush_pending_runtime_events() == 1
+
+                    # Queue terminal event on `aa` (Gen 2, seq 1) -> API commits, response lost!
+                    term_id = f"audit-done-{sub_mode}"
+                    bridge.drop_next_event_ids.add(term_id)
+                    wr_1.queue_runtime_event(
+                        ident_1,
+                        "aa",
+                        {
+                            **_event(term_id),
+                            "provider_event_id": f"prov-{term_id}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    assert wr_1.flush_pending_runtime_events() == 0
+                    assert wr_1.runtime_event_outbox.pending_count == 1
+
+                    # Queue next turn on sibling stream `zz` BEFORE retry!
+                    next_id = f"audit-next-{sub_mode}"
+                    wr_1.queue_runtime_event(
+                        ident_1,
+                        "zz",
+                        {
+                            **_event(next_id),
+                            "provider_event_id": f"prov-{next_id}",
+                            "observed_at": clock_ref[0].isoformat(),
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    assert wr_1.runtime_event_outbox.pending_count == 2
+                finally:
+                    if sub_mode == "restart":
+                        wr_1.shutdown()
+
+                target_wr = wr_1
+                if sub_mode == "restart":
+                    target_wr = WorkerRuntime(
+                        client=bridge,
+                        worker_id=worker_id,
+                        workspace_roots=[tmp_path],
+                        discover_capabilities=lambda: {"codex": True},
+                        discover_sessions=lambda _roots: [],
+                        runtime_event_state_dir=r1_root,
+                    )
+                    assert target_wr.runtime_event_publisher is not None
+                    target_wr.runtime_event_publisher.clock = lambda: clock_ref[0]
+                    target_wr.runtime_fabric_enabled = True
+                    target_wr.runtime_fabric_settings = adv
+
+                try:
+                    statuses_idx = len(bridge.events_statuses)
+                    assert target_wr.flush_pending_runtime_events() == 2
+                    assert bridge.events_statuses[statuses_idx:] == [200, 200]
+                    assert target_wr.runtime_event_outbox is not None
+                    assert target_wr.runtime_event_outbox.pending_count == 0
+                    assert not (r1_root / "quarantine-archive-v1.jsonl").exists()
+                    b_after = target_wr.runtime_event_outbox.runtime_binding(ident_1.conversation_key)
+                    assert b_after is not None and b_after["generation"] == 3
+                finally:
+                    target_wr.shutdown()
+
+                with app.state.SessionLocal() as db:
+                    row_next = db.scalar(
+                        select(RuntimeEventRecord).where(
+                            RuntimeEventRecord.provider_event_id == f"prov-audit-next-{sub_mode}"
+                        )
+                    )
+                    assert row_next is not None
+                    assert row_next.producer_seq == 1
+                    rtm_next = db.scalar(
+                        select(RuntimeInstance).where(RuntimeInstance.runtime_id == row_next.runtime_id)
+                    )
+                    assert rtm_next is not None and rtm_next.generation == 3
+
+            # --- R5-2: Quarantine E1 at 02:00:00 -> enqueue E2 at 02:59:59 ->
+            # at 03:00:00 ONLY E1 expires (count 1, qat 02:00:00); E2 survives reopen & 03:59:58,
+            # and expires at 03:59:59 (count 1, qat 02:59:59) -> total [1, 1]! ---
+            r2_root = tmp_path / f"r6-f2-{backend}"
+            clock_ref[0] = t0
+            wr_2 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=r2_root,
+            )
+            assert wr_2.runtime_event_outbox is not None and wr_2.runtime_event_publisher is not None
+            wr_2.runtime_event_publisher.clock = lambda: clock_ref[0]
+            ident_2 = RuntimeConversationIdentity(
+                conversation_key="codex:r6-f2",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r6-f2-collision",
+                provider_runtime_ref="ref-r6-f2-collision",
+                compat_session_id="sid-r6-f1-in_process",  # Existing owner -> real open 409!
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            try:
+                wr_2.runtime_fabric_enabled = True
+                wr_2.runtime_fabric_settings = adv
+                wr_2.queue_runtime_event(
+                    ident_2,
+                    "s-one",
+                    {**_event("r6-f2-ev1"), "observed_at": t0.isoformat()},
+                )
+                assert wr_2.flush_pending_runtime_events() == 0
+                assert wr_2.runtime_event_outbox.pending_count == 1
+
+                # At 02:59:59 (3,599s into quarantine), enqueue E2 with current observation time!
+                t_late = t0 + timedelta(seconds=3599)
+                clock_ref[0] = t_late
+                wr_2.queue_runtime_event(
+                    ident_2,
+                    "s-two",
+                    {**_event("r6-f2-ev2"), "observed_at": t_late.isoformat()},
+                )
+                assert wr_2.flush_pending_runtime_events() == 0
+                assert wr_2.runtime_event_outbox.pending_count == 2
+
+                # At 03:00:00 (1s later): E1 expires (1 drop), E2 MUST SURVIVE!
+                clock_ref[0] = t0 + timedelta(seconds=3600)
+                assert wr_2.flush_pending_runtime_events() == 0
+                assert wr_2.runtime_event_outbox.pending_count == 1
+                recs_mid = [
+                    json.loads(ln)
+                    for ln in (r2_root / "quarantine-archive-v1.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                assert len(recs_mid) == 1
+                assert recs_mid[0]["dropped_event_count"] == 1
+                assert recs_mid[0]["quarantined_at"] == t0.isoformat()
+            finally:
+                wr_2.shutdown()
+
+            # Reopen between ticks and verify E2 survives through 03:59:58 and expires at 03:59:59!
+            wr_2_re = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=r2_root,
+            )
+            assert wr_2_re.runtime_event_outbox is not None and wr_2_re.runtime_event_publisher is not None
+            wr_2_re.runtime_event_publisher.clock = lambda: clock_ref[0]
+            try:
+                wr_2_re.runtime_fabric_enabled = True
+                wr_2_re.runtime_fabric_settings = adv
+                assert wr_2_re.runtime_event_outbox.pending_count == 1
+
+                clock_ref[0] = t_late + timedelta(seconds=3599)  # 03:59:58
+                assert wr_2_re.flush_pending_runtime_events() == 0
+                assert wr_2_re.runtime_event_outbox.pending_count == 1
+
+                clock_ref[0] = t_late + timedelta(seconds=3600)  # 03:59:59
+                assert wr_2_re.flush_pending_runtime_events() == 0
+                assert wr_2_re.runtime_event_outbox.pending_count == 0
+                assert wr_2_re.runtime_event_outbox.health()["status"] == "healthy"
+
+                recs_end = [
+                    json.loads(ln)
+                    for ln in (r2_root / "quarantine-archive-v1.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                assert [r["dropped_event_count"] for r in recs_end] == [1, 1]
+                assert [r["quarantined_at"] for r in recs_end] == [t0.isoformat(), t_late.isoformat()]
+            finally:
+                wr_2_re.shutdown()
+
+            # --- R5-3: Pause worker enqueue between identity persistence and event insertion while
+            # concurrent worker tick purges expired row + identity -> reopen -> new row MUST stay
+            # discoverable (`pending_identities` non-empty, no `missing_conversation_identity`) and deliver! ---
+            _seed_session("sid-r6-f3")
+            ident_3 = RuntimeConversationIdentity(
+                conversation_key="codex:r6-f3",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r6-f3",
+                provider_runtime_ref="ref-r6-f3",
+                compat_session_id="sid-r6-f3",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            r3_root = tmp_path / f"r6-f3-{backend}"
+            clock_ref[0] = t0
+            wr_3 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=r3_root,
+            )
+            assert wr_3.runtime_event_outbox is not None and wr_3.runtime_event_publisher is not None
+            wr_3.runtime_event_publisher.clock = lambda: clock_ref[0]
+            try:
+                wr_3.runtime_fabric_enabled = True
+                wr_3.runtime_fabric_settings = adv
+                ob_3 = wr_3.runtime_event_outbox
+
+                # Seed 1 expired quarantined row on `ident_3`
+                wr_3.queue_runtime_event(
+                    ident_3,
+                    "codex-app-server",
+                    {**_event("r6-f3-expired"), "observed_at": (t0 - timedelta(hours=2)).isoformat()},
+                )
+                ob_3.set_runtime_binding(
+                    ident_3.conversation_key,
+                    {
+                        "runtime_id": "rtm-old-f3",
+                        "generation": 1,
+                        "lease_token": "old-lease-f3",
+                        "provider_runtime_ref": ident_3.provider_runtime_ref,
+                        "quarantined": True,
+                        "quarantine_reason": "generation_continuity_unproven",
+                        "quarantined_at": (t0 - timedelta(hours=2)).isoformat(),
+                        "quarantined_entry_count": 1,
+                    },
+                )
+
+                orig_set_ident = ob_3.set_conversation_identity
+                ident_paused = threading.Event()
+                ident_resume = threading.Event()
+                arm_ident_pause = True
+
+                def _hooked_set_ident(ident_arg: RuntimeConversationIdentity) -> None:
+                    nonlocal arm_ident_pause
+                    orig_set_ident(ident_arg)
+                    if arm_ident_pause and ident_arg.conversation_key == ident_3.conversation_key:
+                        arm_ident_pause = False
+                        ident_paused.set()
+                        assert ident_resume.wait(timeout=10.0)
+
+                ob_3.set_conversation_identity = _hooked_set_ident  # type: ignore[method-assign]
+                enq_exc: list[BaseException] = []
+
+                def _bg_enqueue() -> None:
+                    try:
+                        wr_3.queue_runtime_event(
+                            ident_3,
+                            "codex-app-server",
+                            {
+                                **_event("r6-f3-live"),
+                                "provider_event_id": "prov-r6-f3-live",
+                                "observed_at": t0.isoformat(),
+                                "payload": {"execution": "running"},
+                            },
+                        )
+                    except BaseException as exc:
+                        enq_exc.append(exc)
+
+                th_enq = threading.Thread(target=_bg_enqueue)
+                th_enq.start()
+                assert ident_paused.wait(timeout=10.0)
+
+                # Concurrent worker tick purges the expired row AND deletes the identity while enqueue is paused!
+                assert wr_3.flush_pending_runtime_events() == 0
+                assert ob_3.pending_count == 0
+
+                # Resume enqueue -> MUST commit identity + event atomically!
+                ident_resume.set()
+                th_enq.join(timeout=10.0)
+                assert not enq_exc
+                ob_3.set_conversation_identity = orig_set_ident  # type: ignore[method-assign]
+            finally:
+                wr_3.shutdown()
+
+            # Reopen and verify the accepted row is discoverable and delivered to the server ledger!
+            wr_3_re = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=r3_root,
+            )
+            assert wr_3_re.runtime_event_outbox is not None and wr_3_re.runtime_event_publisher is not None
+            wr_3_re.runtime_event_publisher.clock = lambda: clock_ref[0]
+            try:
+                wr_3_re.runtime_fabric_enabled = True
+                wr_3_re.runtime_fabric_settings = adv
+                assert wr_3_re.runtime_event_outbox.pending_count == 1
+                assert len(wr_3_re.runtime_event_outbox.pending_identities()) == 1
+                assert wr_3_re.runtime_event_outbox.health()["reason"] != "missing_conversation_identity"
+                assert wr_3_re.flush_pending_runtime_events() == 1
+                assert wr_3_re.runtime_event_outbox.pending_count == 0
+                assert wr_3_re.runtime_event_outbox.health()["status"] == "healthy"
+            finally:
+                wr_3_re.shutdown()
+
+            with app.state.SessionLocal() as db:
+                row_f3 = db.scalar(
+                    select(RuntimeEventRecord).where(
+                        RuntimeEventRecord.provider_event_id == "prov-r6-f3-live"
+                    )
+                )
+                assert row_f3 is not None
+    finally:
+        app.state.db_engine.dispose()
