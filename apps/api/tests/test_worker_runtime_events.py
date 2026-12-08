@@ -6227,3 +6227,308 @@ def test_g23_r11_stable_tick_entry_boundary_and_assigned_batch_replay_deferral(
                 wr_32.shutdown()
     finally:
         app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r12_stale_tick_cannot_reopen_retired_terminal_generation(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import (
+        RuntimeConversation,
+        RuntimeEventRecord,
+        RuntimeInstance,
+        RuntimeProjectionRecord,
+    )
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r12-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r12-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r12-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R12Bridge:
+                def __init__(self) -> None:
+                    self.http_trace: list[tuple[str, int]] = []
+                    self.hold_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+
+                def heartbeat(self, _payload: Any) -> dict[str, Any]:
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload: Any, *, previous_lease_token: str | None = None) -> dict[str, Any]:
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    self.http_trace.append(("open", r.status_code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload: Any, *, lease_token: str) -> dict[str, Any]:
+                    ev0 = str(payload["events"][0]["event_id"])
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    self.http_trace.append(("events", r.status_code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    body = r.json()
+                    gate = self.hold_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        gate[0].set()
+                        assert gate[1].wait(timeout=10.0)
+                    return body
+
+            bridge = R12Bridge()
+
+            def _read_server_state(ref_str: str) -> tuple[int, str, str]:
+                with app.state.SessionLocal() as db:
+                    conv = db.scalar(
+                        select(RuntimeConversation).where(
+                            RuntimeConversation.provider_conversation_ref == ref_str
+                        )
+                    )
+                    assert conv is not None
+                    inst = db.scalar(
+                        select(RuntimeInstance)
+                        .where(
+                            RuntimeInstance.conversation_id == conv.conversation_id,
+                            RuntimeInstance.generation == conv.active_generation,
+                        )
+                    )
+                    proj = db.get(RuntimeProjectionRecord, conv.conversation_id)
+                    assert inst is not None and proj is not None
+                    return int(conv.active_generation), str(inst.lifecycle_state), str(proj.execution_state)
+
+            for pause_variant in ("before_ensure_open_with_next_turn", "inside_ensure_open_empty"):
+                for repeat_idx in range(2):
+                    tag = f"{pause_variant}-{repeat_idx}"
+                    sid = f"sid-r12-{tag}"
+                    ref = f"ref-r12-{tag}"
+                    _seed_session(sid)
+                    ident = RuntimeConversationIdentity(
+                        conversation_key=f"codex:r12-{tag}",
+                        provider="codex",
+                        provider_scope_ref="default",
+                        provider_conversation_ref=ref,
+                        provider_runtime_ref=ref,
+                        compat_session_id=sid,
+                        adapter_name="codex-app-server",
+                        adapter_version="1",
+                    )
+                    wr = WorkerRuntime(
+                        client=bridge,
+                        worker_id=worker_id,
+                        workspace_roots=[tmp_path],
+                        discover_capabilities=lambda: {"codex": True},
+                        discover_sessions=lambda _roots: [],
+                        runtime_event_state_dir=tmp_path / f"r12-{tag}-{backend}",
+                    )
+                    assert wr.runtime_event_outbox is not None and wr.runtime_event_publisher is not None
+                    try:
+                        wr.runtime_fabric_enabled = True
+                        wr.runtime_fabric_settings = adv
+                        ob = wr.runtime_event_outbox
+                        pub = wr.runtime_event_publisher
+
+                        # Complete generation 1 so the tested turn runs in generation 2!
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(f"r12-g1-{tag}"),
+                                "provider_event_id": f"prov-r12-g1-{tag}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        assert wr.flush_runtime_events(ident) == 1
+                        assert _read_server_state(ref) == (1, "terminal", "succeeded")
+
+                        # Direct caller submits generation 2 terminal event; hold response after server commit!
+                        g2_ev_id = f"r12-g2-term-{tag}"
+                        hold_enter, hold_rel = threading.Event(), threading.Event()
+                        bridge.hold_gates[g2_ev_id] = (hold_enter, hold_rel)
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(g2_ev_id),
+                                "provider_event_id": f"prov-{g2_ev_id}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        direct_res: list[int] = []
+                        th_direct = threading.Thread(
+                            target=lambda: direct_res.append(wr.flush_runtime_events(ident))
+                        )
+                        th_direct.start()
+                        assert hold_enter.wait(timeout=10.0)
+                        assert _read_server_state(ref) == (2, "terminal", "succeeded")
+
+                        tick_paused = threading.Event()
+                        tick_rel = threading.Event()
+                        tick_tid: list[int] = []
+                        tick_res: list[int] = []
+                        paused_flag = [False]
+
+                        if pause_variant == "before_ensure_open_with_next_turn":
+                            orig_ensure_open = pub._ensure_open
+
+                            def _paused_ensure_open(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                                if (
+                                    tick_tid
+                                    and threading.get_ident() == tick_tid[0]
+                                    and not paused_flag[0]
+                                ):
+                                    paused_flag[0] = True
+                                    tick_paused.set()
+                                    assert tick_rel.wait(timeout=10.0)
+                                return orig_ensure_open(*args, **kwargs)
+
+                            pub._ensure_open = _paused_ensure_open  # type: ignore[method-assign]
+                        else:
+                            orig_pcount = ob.pending_count_for_conversation
+
+                            def _paused_pcount(ck: str) -> int:
+                                cnt = orig_pcount(ck)
+                                if (
+                                    tick_tid
+                                    and threading.get_ident() == tick_tid[0]
+                                    and not paused_flag[0]
+                                ):
+                                    assert cnt == 1
+                                    paused_flag[0] = True
+                                    tick_paused.set()
+                                    assert tick_rel.wait(timeout=10.0)
+                                return cnt
+
+                            ob.pending_count_for_conversation = _paused_pcount  # type: ignore[method-assign]
+
+                        def _run_r12_tick() -> None:
+                            tick_tid.append(threading.get_ident())
+                            tick_res.append(wr.flush_pending_runtime_events())
+
+                        th_tick = threading.Thread(target=_run_r12_tick)
+                        th_tick.start()
+                        assert tick_paused.wait(timeout=10.0)
+
+                        # Release direct caller -> locally ACKs 1 and retires generation 2!
+                        hold_rel.set()
+                        th_direct.join(timeout=10.0)
+                        assert direct_res == [1]
+                        assert ob.runtime_binding(ident.conversation_key) is None
+
+                        next_ev_id = f"r12-next-turn-{tag}"
+                        if pause_variant == "before_ensure_open_with_next_turn":
+                            wr.queue_runtime_event(
+                                ident,
+                                "s",
+                                {
+                                    **_event(next_ev_id),
+                                    "provider_event_id": f"prov-{next_ev_id}",
+                                    "payload": {"execution": "running"},
+                                },
+                            )
+
+                        assert _read_server_state(ref) == (2, "terminal", "succeeded")
+                        trace_idx = len(bridge.http_trace)
+
+                        # Resume paused tick -> MUST issue ZERO HTTP requests and leave generation 2 terminal & succeeded!
+                        tick_rel.set()
+                        th_tick.join(timeout=10.0)
+
+                        assert tick_res == [0]
+                        assert bridge.http_trace[trace_idx:] == []
+                        assert ob.runtime_binding(ident.conversation_key) is None
+                        assert _read_server_state(ref) == (2, "terminal", "succeeded")
+
+                        if pause_variant == "before_ensure_open_with_next_turn":
+                            pub._ensure_open = orig_ensure_open  # type: ignore[method-assign]
+                            assert ob.pending_count == 1
+                            # Next eligible tick opens generation 3 and delivers `next-turn` at seq 1!
+                            trace_next_idx = len(bridge.http_trace)
+                            assert wr.flush_pending_runtime_events() == 1
+                            assert bridge.http_trace[trace_next_idx:] == [("open", 200), ("events", 200)]
+                            assert ob.pending_count == 0
+                            assert _read_server_state(ref) == (3, "active", "running")
+                            with app.state.SessionLocal() as db:
+                                rec_nt = db.scalar(
+                                    select(RuntimeEventRecord).where(
+                                        RuntimeEventRecord.provider_event_id == f"prov-{next_ev_id}"
+                                    )
+                                )
+                                assert rec_nt is not None and rec_nt.producer_seq == 1
+                                inst_nt = db.get(RuntimeInstance, rec_nt.runtime_id)
+                                assert inst_nt is not None and inst_nt.generation == 3
+                        else:
+                            ob.pending_count_for_conversation = orig_pcount  # type: ignore[method-assign]
+                            assert ob.pending_count == 0
+                    finally:
+                        wr.shutdown()
+    finally:
+        app.state.db_engine.dispose()

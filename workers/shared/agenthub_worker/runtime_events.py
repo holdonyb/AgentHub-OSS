@@ -2287,8 +2287,7 @@ class RuntimeEventOutbox:
         max_seq = max(_json_entry_seq(entry) for entry in self._state["entries"])
         return self.pending_identities(), max_seq
 
-    @_synchronized
-    def eligible_streams_for_tick(
+    def _eligible_streams_for_tick_locked(
         self,
         conversation_key: str,
         *,
@@ -2384,6 +2383,43 @@ class RuntimeEventOutbox:
                 continue
             eligible_j_sids.append(sid)
         return eligible_j_sids
+
+    @_synchronized
+    def eligible_streams_for_tick(
+        self,
+        conversation_key: str,
+        *,
+        max_entry_seq: int,
+    ) -> list[str]:
+        return self._eligible_streams_for_tick_locked(
+            conversation_key,
+            max_entry_seq=max_entry_seq,
+        )
+
+    @_synchronized
+    def snapshot_open_decision(
+        self,
+        conversation_key: str,
+        *,
+        max_entry_seq: int | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        eff_bound = max_entry_seq if max_entry_seq is not None else self._current_entry_bound()
+        raw_binding = (
+            self._bindings_cache.get(conversation_key)
+            if self.backend == "sqlite"
+            else self._state["bindings"].get(conversation_key)
+        )
+        binding_copy = deepcopy(raw_binding) if isinstance(raw_binding, dict) else None
+        if eff_bound is not None:
+            has_eligible = bool(
+                self._eligible_streams_for_tick_locked(
+                    conversation_key,
+                    max_entry_seq=eff_bound,
+                )
+            )
+        else:
+            has_eligible = self._count_entries_for_key_locked(conversation_key) > 0
+        return binding_copy, has_eligible
 
     @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
@@ -4256,11 +4292,34 @@ class RuntimeEventPublisher:
         *,
         require_pending: bool = True,
     ) -> dict[str, Any]:
+        tick_scope = self._current_tick_scope() if require_pending else None
+        eff_max_entry_seq = tick_scope.max_entry_seq if tick_scope is not None else None
+        snap_open_fn = getattr(self.outbox, "snapshot_open_decision", None)
         while True:
-            had_pending_before = self.outbox.pending_count_for_conversation(identity.conversation_key) > 0
+            if callable(snap_open_fn):
+                snap_prev_1, snap_elig_1 = snap_open_fn(
+                    identity.conversation_key,
+                    max_entry_seq=eff_max_entry_seq,
+                )
+            else:
+                snap_prev_1 = self.outbox.runtime_binding(identity.conversation_key)
+                snap_elig_1 = True
+            pending_total = self.outbox.pending_count_for_conversation(identity.conversation_key)
+            had_pending_before = snap_elig_1 and (pending_total > 0)
             if require_pending and not had_pending_before:
                 raise _StaleBindingRetry("Pending entries drained before runtime open")
             previous = self.outbox.runtime_binding(identity.conversation_key)
+            if callable(snap_open_fn):
+                snap_prev_2, snap_elig_2 = snap_open_fn(
+                    identity.conversation_key,
+                    max_entry_seq=eff_max_entry_seq,
+                )
+                if (
+                    (require_pending and not snap_elig_2)
+                    or snap_prev_2 != snap_prev_1
+                    or previous != snap_prev_1
+                ):
+                    continue
             if previous is not None and previous.get("quarantined") is True:
                 self.outbox.mark_degraded("generation_continuity_unproven")
                 raise RuntimeOutboxError(
@@ -4272,6 +4331,13 @@ class RuntimeEventPublisher:
                 and not self._renewal_due(previous)
             ):
                 return previous
+            if callable(snap_open_fn):
+                snap_prev_3, snap_elig_3 = snap_open_fn(
+                    identity.conversation_key,
+                    max_entry_seq=eff_max_entry_seq,
+                )
+                if (require_pending and not snap_elig_3) or snap_prev_3 != previous:
+                    continue
             open_identity = "|".join(
                 [self.outbox.producer_epoch, identity.conversation_key, identity.provider_runtime_ref or ""]
             )
@@ -4338,8 +4404,19 @@ class RuntimeEventPublisher:
                             ),
                         )
                     except _StaleConflictSuperseded:
-                        if require_pending and self.outbox.pending_count_for_conversation(identity.conversation_key) == 0:
-                            raise _StaleBindingRetry("Pending entries drained during open conflict") from None
+                        if require_pending:
+                            if callable(snap_open_fn):
+                                if not snap_open_fn(
+                                    identity.conversation_key,
+                                    max_entry_seq=eff_max_entry_seq,
+                                )[1]:
+                                    raise _StaleBindingRetry(
+                                        "Pending entries drained during open conflict"
+                                    ) from None
+                            elif self.outbox.pending_count_for_conversation(identity.conversation_key) == 0:
+                                raise _StaleBindingRetry(
+                                    "Pending entries drained during open conflict"
+                                ) from None
                         continue
                 raise
             required = {"runtime_id", "generation", "lease_token", "producer_epoch"}
