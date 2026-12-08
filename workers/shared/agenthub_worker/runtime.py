@@ -36,6 +36,7 @@ from agenthub_worker.runtime_events import (
     RuntimeEventOutbox,
     RuntimeEventPublisher,
     RuntimeOutboxBounds,
+    RuntimeOutboxFull,
 )
 
 SESSION_DISCOVERY_BATCH_SIZE = 25
@@ -415,24 +416,36 @@ class WorkerRuntime:
             return 0
         flushed = 0
         newly_quarantined = False
-        for identity in self.runtime_event_outbox.pending_identities():
-            existing_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
-            if isinstance(existing_binding, dict) and existing_binding.get("quarantined") is True:
-                continue
-            try:
-                flushed += self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
-            except RuntimeConflictQuarantined:
-                newly_quarantined = True
-                continue
-            except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
-                after_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
-                if isinstance(after_binding, dict) and after_binding.get("quarantined") is True:
+        while True:
+            pass_flushed = 0
+            deferred_capacity = False
+            for identity in self.runtime_event_outbox.pending_identities():
+                existing_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
+                if isinstance(existing_binding, dict) and existing_binding.get("quarantined") is True:
+                    continue
+                try:
+                    pass_flushed += self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
+                except RuntimeConflictQuarantined:
                     newly_quarantined = True
                     continue
-                print(
-                    f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
-                    file=sys.stderr,
-                )
+                except RuntimeOutboxFull as exc:
+                    deferred_capacity = True
+                    print(
+                        f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
+                        file=sys.stderr,
+                    )
+                except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
+                    after_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
+                    if isinstance(after_binding, dict) and after_binding.get("quarantined") is True:
+                        newly_quarantined = True
+                        continue
+                    print(
+                        f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
+                        file=sys.stderr,
+                    )
+            flushed += pass_flushed
+            if not (deferred_capacity and pass_flushed > 0):
+                break
         if newly_quarantined:
             self._sweep_expired_quarantined_outbox()
         return flushed

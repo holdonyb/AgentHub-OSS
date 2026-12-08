@@ -232,6 +232,7 @@ class RuntimeEventOutbox:
         self._committed_purge_seq: int = 0
         self._last_committed_archive_key: str | None = None
         self._maybe_uncommitted_archive_tail: bool = False
+        self._transient_prep_disk_bound: bool = False
         self._entry_count = 0
         self._stream_next_seq: dict[tuple[str, str], int] = {}
         self._json_stream_owners: dict[str, str] = {}
@@ -1194,8 +1195,9 @@ class RuntimeEventOutbox:
                     b_bytes_new = len(b_text_new.encode("utf-8"))
                     key_bytes = len(conversation_key.encode("utf-8")) + 4
                     prev_b_bytes = len(_canonical_bytes(live_binding)) + key_bytes
-                    if self._logical_bytes + (b_bytes_new + key_bytes - prev_b_bytes) <= self.bounds.max_disk_bytes:
-                        updated_sqlite_binding = cand_b
+                    if self._logical_bytes + (b_bytes_new + key_bytes - prev_b_bytes) > self.bounds.max_disk_bytes:
+                        self._degrade_transient_prep_and_raise()
+                    updated_sqlite_binding = cand_b
 
             if assignments or updated_sqlite_binding is not None:
                 with self._sqlite_tx() as tx_conn:
@@ -1310,18 +1312,25 @@ class RuntimeEventOutbox:
                 cand_jb["retiring_stream_counts"] = dict(inflight_j)
             if cand_jb != live_binding:
                 if candidate_json is None:
-                    candidate_with_b = deepcopy(self._state)
-                    candidate_with_b["bindings"][conversation_key] = cand_jb
-                    if len(_canonical_bytes(candidate_with_b)) <= self.bounds.max_disk_bytes:
-                        candidate_json = candidate_with_b
-                else:
-                    with_b = deepcopy(candidate_json)
-                    with_b["bindings"][conversation_key] = cand_jb
-                    if len(_canonical_bytes(with_b)) <= self.bounds.max_disk_bytes:
-                        candidate_json = with_b
+                    candidate_json = deepcopy(self._state)
+                candidate_json["bindings"][conversation_key] = cand_jb
+                if isinstance(candidate_json.get("archived_quarantine_keys_ring"), list):
+                    while (
+                        candidate_json["archived_quarantine_keys_ring"]
+                        and len(_canonical_bytes(candidate_json)) > self.bounds.max_disk_bytes
+                    ):
+                        candidate_json["archived_quarantine_keys_ring"] = candidate_json[
+                            "archived_quarantine_keys_ring"
+                        ][1:]
 
         if candidate_json is not None:
+            if len(_canonical_bytes(candidate_json)) > self.bounds.max_disk_bytes:
+                self._degrade_transient_prep_and_raise()
             self._persist_candidate(candidate_json)
+            if isinstance(candidate_json.get("archived_quarantine_keys_ring"), list):
+                self._archived_quarantine_keys_ring = list(
+                    candidate_json["archived_quarantine_keys_ring"]
+                )
             if stream_key_json is not None:
                 self._json_stream_owners[stream_key_json] = conversation_key
         events = []
@@ -1547,20 +1556,26 @@ class RuntimeEventOutbox:
                                 (conversation_key, b_text, b_bytes),
                             )
                             staged_binding = staged_candidate
-                elif (
-                    deleted_count > 0
-                    and isinstance(existing_binding, dict)
-                    and isinstance(existing_binding.get("inflight_stream_counts"), dict)
-                ):
-                    next_inflight: dict[str, int] = {}
-                    for sk, sv in existing_binding["inflight_stream_counts"].items():
-                        sk_str = str(sk)
-                        rem_val = int(sv) - (deleted_count if sk_str == stream_id else 0)
-                        rem_val = min(rem_val, actual_by_stream.get(sk_str, 0))
-                        if rem_val > 0:
-                            next_inflight[sk_str] = rem_val
+                elif deleted_count > 0 and isinstance(existing_binding, dict):
                     cand_inf = deepcopy(existing_binding)
-                    cand_inf["inflight_stream_counts"] = next_inflight
+                    if isinstance(existing_binding.get("inflight_stream_counts"), dict):
+                        next_inflight: dict[str, int] = {}
+                        for sk, sv in existing_binding["inflight_stream_counts"].items():
+                            sk_str = str(sk)
+                            rem_val = int(sv) - (deleted_count if sk_str == stream_id else 0)
+                            rem_val = min(rem_val, actual_by_stream.get(sk_str, 0))
+                            if rem_val > 0:
+                                next_inflight[sk_str] = rem_val
+                        cand_inf["inflight_stream_counts"] = next_inflight
+                    if isinstance(existing_binding.get("retiring_stream_counts"), dict):
+                        next_ret_sub: dict[str, int] = {}
+                        for sk, sv in existing_binding["retiring_stream_counts"].items():
+                            sk_str = str(sk)
+                            rem_val = int(sv) - (deleted_count if sk_str == stream_id else 0)
+                            rem_val = min(rem_val, actual_by_stream.get(sk_str, 0))
+                            if rem_val > 0:
+                                next_ret_sub[sk_str] = rem_val
+                        cand_inf["retiring_stream_counts"] = next_ret_sub
                     if cand_inf != existing_binding:
                         b_text = _canonical_text(cand_inf)
                         b_bytes = len(b_text.encode("utf-8"))
@@ -1576,12 +1591,31 @@ class RuntimeEventOutbox:
                         )
                         staged_binding = cand_inf
 
+                heal_bound_sqlite = False
+                if (
+                    (deleted_count > 0 or retired_completely)
+                    and self._transient_prep_disk_bound
+                    and self._degraded_reason == "disk_bound"
+                ):
+                    any_q = any(
+                        (other_k != conversation_key or not retired_completely)
+                        and isinstance(b_val, dict)
+                        and b_val.get("quarantined") is True
+                        for other_k, b_val in self._bindings_cache.items()
+                    )
+                    if not any_q:
+                        self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", None)
+                        heal_bound_sqlite = True
+
             if retired_completely:
                 self._bindings_cache.pop(conversation_key, None)
                 for pair in [pair for pair in self._stream_next_seq if pair[0] == conversation_key]:
                     del self._stream_next_seq[pair]
             elif staged_binding is not None:
                 self._bindings_cache[conversation_key] = staged_binding
+            if heal_bound_sqlite:
+                self._degraded_reason = None
+                self._transient_prep_disk_bound = False
             if self._conn is not None:
                 self._recompute_sqlite_counters_locked(self._conn)
             if _deleted_out is not None:
@@ -1714,21 +1748,47 @@ class RuntimeEventOutbox:
                 candidate["bindings"][conversation_key]["terminal_retiring"] = True
                 candidate["bindings"][conversation_key]["retiring_stream_counts"] = next_json_counts
                 candidate["bindings"][conversation_key]["inflight_stream_counts"] = dict(next_json_counts)
-        elif (
-            deleted_count_json > 0
-            and isinstance(candidate["bindings"].get(conversation_key), dict)
-            and isinstance(candidate["bindings"][conversation_key].get("inflight_stream_counts"), dict)
+        elif deleted_count_json > 0 and isinstance(
+            candidate["bindings"].get(conversation_key), dict
         ):
-            next_j_inf: dict[str, int] = {}
-            for sk, sv in candidate["bindings"][conversation_key]["inflight_stream_counts"].items():
-                sk_str = str(sk)
-                rem_val = int(sv) - (deleted_count_json if sk_str == stream_id else 0)
-                rem_val = min(rem_val, actual_json_by_stream.get(sk_str, 0))
-                if rem_val > 0:
-                    next_j_inf[sk_str] = rem_val
-            candidate["bindings"][conversation_key]["inflight_stream_counts"] = next_j_inf
+            cur_jb_ack = candidate["bindings"][conversation_key]
+            if isinstance(cur_jb_ack.get("inflight_stream_counts"), dict):
+                next_j_inf: dict[str, int] = {}
+                for sk, sv in cur_jb_ack["inflight_stream_counts"].items():
+                    sk_str = str(sk)
+                    rem_val = int(sv) - (deleted_count_json if sk_str == stream_id else 0)
+                    rem_val = min(rem_val, actual_json_by_stream.get(sk_str, 0))
+                    if rem_val > 0:
+                        next_j_inf[sk_str] = rem_val
+                cur_jb_ack["inflight_stream_counts"] = next_j_inf
+            if isinstance(cur_jb_ack.get("retiring_stream_counts"), dict):
+                next_j_ret: dict[str, int] = {}
+                for sk, sv in cur_jb_ack["retiring_stream_counts"].items():
+                    sk_str = str(sk)
+                    rem_val = int(sv) - (deleted_count_json if sk_str == stream_id else 0)
+                    rem_val = min(rem_val, actual_json_by_stream.get(sk_str, 0))
+                    if rem_val > 0:
+                        next_j_ret[sk_str] = rem_val
+                cur_jb_ack["retiring_stream_counts"] = next_j_ret
+
+        heal_bound_json = False
+        if (
+            (deleted_count_json > 0 or retired_json)
+            and self._transient_prep_disk_bound
+            and self._degraded_reason == "disk_bound"
+        ):
+            any_qj = any(
+                isinstance(b_val, dict) and b_val.get("quarantined") is True
+                for b_val in candidate["bindings"].values()
+            )
+            if not any_qj:
+                candidate["degraded_reason"] = None
+                heal_bound_json = True
 
         self._persist_candidate(candidate)
+        if heal_bound_json:
+            self._degraded_reason = None
+            self._transient_prep_disk_bound = False
         if retired_json:
             for skey in known_skeys:
                 self._json_stream_owners.pop(skey, None)
@@ -1777,7 +1837,7 @@ class RuntimeEventOutbox:
             prev_bytes = (len(_canonical_bytes(prev)) + key_bytes) if prev is not None else 0
             delta = (b_bytes + key_bytes) - prev_bytes
             if self._logical_bytes + delta > self.bounds.max_disk_bytes:
-                self._degrade_and_raise("disk_bound")
+                self._degrade_transient_prep_and_raise()
             with self._sqlite_tx() as conn:
                 conn.execute(
                     """
@@ -1795,6 +1855,8 @@ class RuntimeEventOutbox:
 
         candidate = deepcopy(self._state)
         candidate["bindings"][conversation_key] = binding_copy
+        if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+            self._degrade_transient_prep_and_raise()
         self._persist_candidate(candidate)
 
     @_synchronized
@@ -1881,6 +1943,13 @@ class RuntimeEventOutbox:
             self._bindings_cache.pop(conversation_key, None)
             for pair in [pair for pair in self._stream_next_seq if pair[0] == conversation_key]:
                 del self._stream_next_seq[pair]
+            if self._transient_prep_disk_bound and self._degraded_reason == "disk_bound":
+                if not any(
+                    isinstance(b_val, dict) and b_val.get("quarantined") is True
+                    for b_val in self._bindings_cache.values()
+                ):
+                    self._degraded_reason = None
+                    self._transient_prep_disk_bound = False
             if self._conn is not None:
                 self._recompute_sqlite_counters_locked(self._conn)
             return
@@ -1898,7 +1967,18 @@ class RuntimeEventOutbox:
         candidate["bindings"].pop(conversation_key, None)
         for skey in known_skeys:
             candidate["streams"].pop(skey, None)
+        heal_clear_json = False
+        if self._transient_prep_disk_bound and self._degraded_reason == "disk_bound":
+            if not any(
+                isinstance(b_val, dict) and b_val.get("quarantined") is True
+                for b_val in candidate["bindings"].values()
+            ):
+                candidate["degraded_reason"] = None
+                heal_clear_json = True
         self._persist_candidate(candidate)
+        if heal_clear_json:
+            self._degraded_reason = None
+            self._transient_prep_disk_bound = False
         for skey in known_skeys:
             self._json_stream_owners.pop(skey, None)
 
@@ -2099,18 +2179,17 @@ class RuntimeEventOutbox:
         events: list[dict[str, Any]],
         *,
         effective_now: datetime,
-    ) -> tuple[str | None, int]:
+    ) -> tuple[str, int]:
         if not events:
             return effective_now.isoformat(), 0
         first_ev = events[0]
         obs0 = _parse_iso_utc(first_ev.get("observed_at")) if isinstance(first_ev, dict) else None
-        if obs0 is None:
-            return None, 1
-        anchor_dt = min(effective_now, obs0)
+        anchor_dt = min(effective_now, obs0) if obs0 is not None else effective_now
         count = 1
         for ev in events[1:]:
             obs_i = _parse_iso_utc(ev.get("observed_at")) if isinstance(ev, dict) else None
-            if obs_i is not None and min(effective_now, obs_i) <= anchor_dt:
+            ev_dt = min(effective_now, obs_i) if obs_i is not None else effective_now
+            if ev_dt <= anchor_dt:
                 count += 1
             else:
                 break
@@ -2289,6 +2368,8 @@ class RuntimeEventOutbox:
             self._last_committed_archive_key = archive_key
             self._maybe_uncommitted_archive_tail = False
             self._degraded_reason = next_reason
+            if should_heal:
+                self._transient_prep_disk_bound = False
             if self._conn is not None:
                 self._recompute_sqlite_counters_locked(self._conn)
             return fully_purged
@@ -2374,6 +2455,7 @@ class RuntimeEventOutbox:
         self._maybe_uncommitted_archive_tail = False
         if should_heal_json:
             self._degraded_reason = None
+            self._transient_prep_disk_bound = False
         return fully_purged_json
 
     def _verify_conflict_fence_locked(
@@ -2755,6 +2837,7 @@ class RuntimeEventOutbox:
 
     @_synchronized
     def mark_degraded(self, reason: str) -> None:
+        self._transient_prep_disk_bound = False
         self._degraded_reason = reason[:64]
         if self._read_only:
             return
@@ -2960,6 +3043,10 @@ class RuntimeEventOutbox:
                         rem_evs, effective_now=effective_now
                     )
                     upd_b = {**deepcopy(binding), "quarantined_at": nqat, "quarantined_entry_count": ncov}
+                    if "purge_entry_digest" in upd_b:
+                        upd_b["purge_entry_digest"] = self._compute_pending_entries_digest_locked(
+                            key, limit=ncov
+                        )
                     self.set_runtime_binding(key, upd_b)
                 else:
                     rem_evs_j = [
@@ -2971,6 +3058,10 @@ class RuntimeEventOutbox:
                         rem_evs_j, effective_now=effective_now
                     )
                     upd_bj = {**deepcopy(binding), "quarantined_at": nqat, "quarantined_entry_count": ncov}
+                    if "purge_entry_digest" in upd_bj:
+                        upd_bj["purge_entry_digest"] = self._compute_pending_entries_digest_locked(
+                            key, limit=ncov
+                        )
                     self.set_runtime_binding(key, upd_bj)
                 break
             existing_lines, _, existing_file_keys = self._read_archive_lines_and_records_locked()
@@ -3096,8 +3187,15 @@ class RuntimeEventOutbox:
             raise RuntimeOutboxFull("Runtime outbox state is unavailable; existing data was preserved")
 
     def _degrade_and_raise(self, reason: str) -> None:
+        self._transient_prep_disk_bound = False
         self.mark_degraded(reason)
         raise RuntimeOutboxFull(f"Runtime outbox rejected an event at the {reason}")
+
+    def _degrade_transient_prep_and_raise(self) -> None:
+        if self._degraded_reason is None:
+            self._degraded_reason = "disk_bound"
+            self._transient_prep_disk_bound = True
+        raise RuntimeOutboxFull("Runtime outbox withheld batch preparation at the disk_bound")
 
     def _persist_candidate(self, candidate: dict[str, Any]) -> None:
         self._validate_state(candidate)
