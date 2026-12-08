@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from app.core.resource_access import grant_worker_creator
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
 
 from app.core.audit import write_event
 from app.core.deps import Actor, DbSession, require_worker
@@ -17,6 +17,7 @@ from app.routers.internal import (
     _recover_orphaned_running_jobs,
     _recover_stale_running_jobs,
     _runtime_fabric_advertisement,
+    _touch_deferred_running_jobs,
     claim_job as claim_job_internal,
     complete_job as complete_job_internal,
     discovered_sessions as discovered_sessions_internal,
@@ -44,6 +45,7 @@ from app.schemas import (
     TimelinePublishIn,
     WorkerEnrollIn,
     WorkerHeartbeatIn,
+    WorkerRelayClaimJobIn,
 )
 from app.services import worker_out
 
@@ -151,6 +153,8 @@ def heartbeat_public(
         worker.capabilities_json = dumps_json(payload.capabilities)
     if payload.active_job_ids is not None:
         _recover_orphaned_running_jobs(db, worker.worker_id, worker.space_id, payload.active_job_ids)
+    if payload.deferred_job_ids is not None:
+        _touch_deferred_running_jobs(db, worker.worker_id, worker.space_id, payload.deferred_job_ids)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
     cancelled_work_job_ids = []
     active_work_leases = []
@@ -210,11 +214,25 @@ def claim_job_public(
     response: Response,
     request: Request,
     db: DbSession,
+    payload: WorkerRelayClaimJobIn | None = Body(default=None),
     actor: Actor = Depends(require_worker),
 ):
-    worker = actor.worker
+    worker = (
+        _assert_worker_binding(actor, payload.worker_id)
+        if payload is not None and payload.worker_id is not None
+        else actor.worker
+    )
     assert worker is not None
-    return claim_job_internal(ClaimJobIn(worker_id=worker.worker_id), response=response, request=request, db=db, actor=actor)
+    return claim_job_internal(
+        ClaimJobIn(
+            worker_id=worker.worker_id,
+            deferred_job_ids=payload.deferred_job_ids if payload is not None else None,
+        ),
+        response=response,
+        request=request,
+        db=db,
+        actor=actor,
+    )
 
 
 @router.post("/api/worker/jobs/{job_id}/complete")

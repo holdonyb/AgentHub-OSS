@@ -7,6 +7,8 @@ import json
 import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,10 +33,15 @@ from agenthub_worker.providers import (
 from agenthub_worker.remote_assist import RemoteAssistSupervisor
 from agenthub_worker.remote_desktop_posix import is_posix_gui_available
 from agenthub_worker.runtime_events import (
+    RuntimeConflictQuarantined,
     RuntimeConversationIdentity,
     RuntimeEventOutbox,
     RuntimeEventPublisher,
     RuntimeOutboxBounds,
+    RuntimeOutboxError,
+    RuntimeOutboxFull,
+    RuntimePreparationDeferred,
+    _TickFlushScope,
 )
 
 SESSION_DISCOVERY_BATCH_SIZE = 25
@@ -251,6 +258,8 @@ class WorkerRuntime:
         self._executor: ThreadPoolExecutor | None = self._build_executor() if self.background_jobs else None
         self._active_jobs: dict[Future[None], str] = {}
         self._synchronous_job_ids: set[str] = set()
+        self._deferred_claimed_jobs: dict[str, dict[str, Any]] = {}
+        self._retrying_deferred_job_ids: set[str] = set()
         self._work_cancellations: dict[str, threading.Event] = {}
         self._active_jobs_lock = threading.Lock()
         self._job_poller_stop: threading.Event | None = None
@@ -383,12 +392,69 @@ class WorkerRuntime:
     def flush_runtime_events(self, identity: RuntimeConversationIdentity) -> int:
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None:
             return 0
+        use_scope = getattr(self.runtime_event_publisher, "_use_tick_scope", None)
+        if callable(use_scope):
+            with use_scope(None):
+                return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
         return self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
+
+    @staticmethod
+    def _is_retryable_runtime_prep_error(
+        exc: Exception,
+        outbox: RuntimeEventOutbox | None,
+        conversation_key: str,
+    ) -> bool:
+        if isinstance(exc, RuntimePreparationDeferred):
+            return True
+        if isinstance(exc, RuntimeOutboxFull):
+            return True
+        if outbox is not None:
+            binding = outbox.runtime_binding(conversation_key)
+            if isinstance(binding, dict) and binding.get("quarantined") is True:
+                return False
+        if isinstance(exc, RuntimeOutboxError):
+            return False
+        if isinstance(exc, httpx.TransportError):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in {408, 429} or exc.response.status_code >= 500
+        return False
 
     def prepare_runtime(self, identity: RuntimeConversationIdentity) -> str:
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None:
             raise RuntimeError("Runtime preparation requires negotiated Runtime Fabric and a durable outbox")
-        return self.runtime_event_publisher.prepare(identity)
+        if self.runtime_event_outbox is not None and self.runtime_fabric_settings.get("enabled") is True:
+            is_inflight_fn = getattr(self.runtime_event_publisher, "_is_terminal_send_in_flight", None)
+            unsettled_fn = getattr(self.runtime_event_outbox, "has_unsettled_terminal_state", None)
+            if (
+                callable(unsettled_fn)
+                and unsettled_fn(identity.conversation_key)
+                and not (callable(is_inflight_fn) and is_inflight_fn(identity.conversation_key))
+            ):
+                try:
+                    self.flush_runtime_events(identity)
+                except Exception as exc:
+                    if self._is_retryable_runtime_prep_error(
+                        exc, self.runtime_event_outbox, identity.conversation_key
+                    ):
+                        if isinstance(exc, RuntimePreparationDeferred):
+                            raise
+                        raise RuntimePreparationDeferred(
+                            "Runtime terminal settlement encountered a transient error; retry workspace preparation"
+                        ) from exc
+                    raise
+        try:
+            return self.runtime_event_publisher.prepare(identity)
+        except Exception as exc:
+            if self._is_retryable_runtime_prep_error(
+                exc, self.runtime_event_outbox, identity.conversation_key
+            ):
+                if isinstance(exc, RuntimePreparationDeferred):
+                    raise
+                raise RuntimePreparationDeferred(
+                    "Runtime preparation encountered a transient error; retry workspace preparation"
+                ) from exc
+            raise
 
     def _sweep_expired_quarantined_outbox(self) -> int:
         if self.runtime_event_outbox is None:
@@ -412,43 +478,217 @@ class WorkerRuntime:
             self._sweep_expired_quarantined_outbox()
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None or self.runtime_event_outbox is None:
             return 0
-        flushed = 0
-        for identity in self.runtime_event_outbox.pending_identities():
+        newly_quarantined = False
+        deferred_identities: list[RuntimeConversationIdentity] = []
+        later_flushed_after_defer = False
+        snapshot_fn = getattr(self.runtime_event_outbox, "snapshot_pending_tick", None)
+        elig_fn = getattr(self.runtime_event_outbox, "eligible_streams_for_tick", None)
+        if callable(snapshot_fn):
+            initial_identities, max_entry_seq = snapshot_fn()
+            if not initial_identities or max_entry_seq <= 0:
+                return 0
+        else:
+            initial_identities = self.runtime_event_outbox.pending_identities()
+            max_entry_seq = 1
+        tick_scope = _TickFlushScope(max_entry_seq=max_entry_seq)
+        use_scope = getattr(self.runtime_event_publisher, "_use_tick_scope", None)
+        scope_cm = use_scope(tick_scope) if callable(use_scope) else nullcontext()
+
+        def _has_remaining_in_scope(conv_key: str) -> bool:
+            if not callable(elig_fn):
+                return True
+            return bool(elig_fn(conv_key, max_entry_seq=tick_scope.max_entry_seq))
+
+        def _flush_one_identity(
+            identity: RuntimeConversationIdentity,
+            *,
+            collect_defer: bool,
+        ) -> int:
+            nonlocal newly_quarantined
+            existing_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)  # type: ignore[union-attr]
+            if isinstance(existing_binding, dict) and existing_binding.get("quarantined") is True:
+                return 0
+            before_acked = tick_scope.acked_count
             try:
-                flushed += self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
-            except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
+                ret_val = self.runtime_event_publisher.flush(  # type: ignore[union-attr]
+                    identity,
+                    self.runtime_fabric_settings,
+                )
+                if tick_scope.acked_count == before_acked and isinstance(ret_val, int) and ret_val > 0:
+                    tick_scope.acked_count += ret_val
+                return tick_scope.acked_count - before_acked
+            except RuntimeConflictQuarantined:
+                newly_quarantined = True
+                return tick_scope.acked_count - before_acked
+            except RuntimeOutboxFull as exc:
+                if collect_defer:
+                    deferred_identities.append(identity)
                 print(
                     f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
                     file=sys.stderr,
                 )
-        return flushed
+                return tick_scope.acked_count - before_acked
+            except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
+                after_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)  # type: ignore[union-attr]
+                if isinstance(after_binding, dict) and after_binding.get("quarantined") is True:
+                    newly_quarantined = True
+                    return tick_scope.acked_count - before_acked
+                print(
+                    f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                return tick_scope.acked_count - before_acked
+
+        with scope_cm:
+            for identity in initial_identities:
+                had_deferred_before = bool(deferred_identities)
+                acked_delta = _flush_one_identity(identity, collect_defer=True)
+                if acked_delta > 0 and had_deferred_before:
+                    later_flushed_after_defer = True
+
+            if deferred_identities and later_flushed_after_defer:
+                for identity in deferred_identities:
+                    if _has_remaining_in_scope(identity.conversation_key):
+                        _flush_one_identity(identity, collect_defer=False)
+
+        if newly_quarantined:
+            self._sweep_expired_quarantined_outbox()
+        return tick_scope.acked_count
+
+    def _can_retry_deferred_job(self, job: dict[str, Any]) -> bool:
+        if (
+            job.get("kind") == "workspace_prepare"
+            and self.runtime_event_state_dir is not None
+            and self.runtime_event_publisher is not None
+        ):
+            try:
+                from agenthub_worker.work_preparation import preparation_identity
+
+                ident = preparation_identity(job, self.runtime_event_state_dir)
+                if self.runtime_event_publisher._is_terminal_send_in_flight(ident.conversation_key):
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _claim_job_from_client(self, deferred_ids: list[str]) -> dict[str, Any] | None:
+        if deferred_ids:
+            try:
+                sig = inspect.signature(self.client.claim_job)
+                accepts_deferred = "deferred_job_ids" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_deferred = False
+            if accepts_deferred:
+                return self.client.claim_job(deferred_job_ids=deferred_ids)  # type: ignore[call-arg]
+        return self.client.claim_job()
 
     def _drain_jobs(self) -> None:
         if self.background_jobs:
             self._drain_jobs_background()
             return
+        with self._active_jobs_lock:
+            deferred_ids = list(self._deferred_claimed_jobs.keys())
+        for d_job_id in deferred_ids:
+            with self._active_jobs_lock:
+                peek_job = self._deferred_claimed_jobs.get(d_job_id)
+            if peek_job is None or not self._can_retry_deferred_job(peek_job):
+                continue
+            with self._active_jobs_lock:
+                d_job = self._deferred_claimed_jobs.pop(d_job_id, None)
+                if d_job is None:
+                    continue
+                self._synchronous_job_ids.add(d_job_id)
+                self._retrying_deferred_job_ids.add(d_job_id)
+                self._register_work_cancellation_locked(d_job)
+            try:
+                result = self._execute_scoped_job(d_job)
+            except WorkExecutionCancelled:
+                pass
+            except RuntimePreparationDeferred as exc:
+                with self._active_jobs_lock:
+                    self._deferred_claimed_jobs[d_job_id] = deepcopy(d_job)
+                print(
+                    f"AgentHub workspace preparation deferred while runtime settles for {d_job_id}: {exc}",
+                    file=sys.stderr,
+                )
+            except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
+                try:
+                    self.client.fail_job(d_job_id, str(exc))
+                except Exception as report_exc:  # noqa: BLE001 - keep worker alive even if API reporting fails
+                    print(
+                        f"AgentHub worker failed to report job failure for {d_job_id}: {report_exc}",
+                        file=sys.stderr,
+                    )
+            else:
+                try:
+                    self.client.complete_job(d_job_id, result)
+                except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
+                    if not _preparation_rejection_was_recorded(d_job, exc):
+                        print(
+                            f"AgentHub worker failed to report job completion for {d_job_id}: {exc}",
+                            file=sys.stderr,
+                        )
+            finally:
+                with self._active_jobs_lock:
+                    self._synchronous_job_ids.discard(d_job_id)
+                    self._retrying_deferred_job_ids.discard(d_job_id)
+                    event = self._work_cancellations.pop(d_job_id, None)
+                    if event is not None:
+                        event.set()
+        with self._active_jobs_lock:
+            if len(self._deferred_claimed_jobs) >= self.max_concurrent_jobs:
+                return
         while True:
+            with self._active_jobs_lock:
+                if len(self._deferred_claimed_jobs) >= self.max_concurrent_jobs:
+                    break
+                cur_deferred = sorted(
+                    set(self._deferred_claimed_jobs) | self._retrying_deferred_job_ids
+                )
             claim_started = time.monotonic()
-            job = self.client.claim_job()
+            job = self._claim_job_from_client(cur_deferred)
             if job is None:
                 break
-            job_id = job["job_id"]
+            job_id = str(job["job_id"])
             with self._active_jobs_lock:
-                self._synchronous_job_ids.add(str(job_id))
+                self._synchronous_job_ids.add(job_id)
                 self._register_work_cancellation_locked(job, request_started=claim_started)
             try:
-                self.client.complete_job(job_id, self._execute_scoped_job(job))
+                result = self._execute_scoped_job(job)
             except WorkExecutionCancelled:
                 # The control plane already fenced this attempt. Do not turn a
                 # stop request into another terminal callback or report.
                 pass
+            except RuntimePreparationDeferred as exc:
+                with self._active_jobs_lock:
+                    self._deferred_claimed_jobs[job_id] = deepcopy(job)
+                print(
+                    f"AgentHub workspace preparation deferred while runtime settles for {job_id}: {exc}",
+                    file=sys.stderr,
+                )
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
-                if not _preparation_rejection_was_recorded(job, exc):
+                try:
                     self.client.fail_job(job_id, str(exc))
+                except Exception as report_exc:  # noqa: BLE001 - keep worker alive even if API reporting fails
+                    print(
+                        f"AgentHub worker failed to report job failure for {job_id}: {report_exc}",
+                        file=sys.stderr,
+                    )
+            else:
+                try:
+                    self.client.complete_job(job_id, result)
+                except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
+                    if not _preparation_rejection_was_recorded(job, exc):
+                        print(
+                            f"AgentHub worker failed to report job completion for {job_id}: {exc}",
+                            file=sys.stderr,
+                        )
             finally:
                 with self._active_jobs_lock:
-                    self._synchronous_job_ids.discard(str(job_id))
-                    event = self._work_cancellations.pop(str(job_id), None)
+                    self._synchronous_job_ids.discard(job_id)
+                    event = self._work_cancellations.pop(job_id, None)
                     if event is not None:
                         event.set()
 
@@ -631,20 +871,32 @@ class WorkerRuntime:
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         try:
-            result = self._execute_scoped_job(job)
-        except WorkExecutionCancelled:
-            return
-        except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:
-                self.client.fail_job(job_id, str(exc))
-            except Exception as report_exc:  # noqa: BLE001 - keep worker alive even if API reporting fails
-                print(f"AgentHub worker failed to report job failure for {job_id}: {report_exc}", file=sys.stderr)
-            return
-        try:
-            self.client.complete_job(job_id, result)
-        except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
-            if not _preparation_rejection_was_recorded(job, exc):
-                print(f"AgentHub worker failed to report job completion for {job_id}: {exc}", file=sys.stderr)
+                result = self._execute_scoped_job(job)
+            except WorkExecutionCancelled:
+                return
+            except RuntimePreparationDeferred as exc:
+                with self._active_jobs_lock:
+                    self._deferred_claimed_jobs[job_id] = deepcopy(job)
+                print(
+                    f"AgentHub workspace preparation deferred while runtime settles for {job_id}: {exc}",
+                    file=sys.stderr,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
+                try:
+                    self.client.fail_job(job_id, str(exc))
+                except Exception as report_exc:  # noqa: BLE001 - keep worker alive even if API reporting fails
+                    print(f"AgentHub worker failed to report job failure for {job_id}: {report_exc}", file=sys.stderr)
+                return
+            try:
+                self.client.complete_job(job_id, result)
+            except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
+                if not _preparation_rejection_was_recorded(job, exc):
+                    print(f"AgentHub worker failed to report job completion for {job_id}: {exc}", file=sys.stderr)
+        finally:
+            with self._active_jobs_lock:
+                self._retrying_deferred_job_ids.discard(job_id)
 
     def _collect_finished_jobs(self) -> None:
         finished = [future for future in self._active_jobs if future.done()]
@@ -663,16 +915,45 @@ class WorkerRuntime:
     def _active_job_ids_snapshot(self) -> list[str]:
         with self._active_jobs_lock:
             self._collect_finished_jobs()
-            return sorted(set(self._active_jobs.values()) | self._synchronous_job_ids)
+            return sorted(
+                set(self._active_jobs.values())
+                | self._synchronous_job_ids
+                | set(self._deferred_claimed_jobs)
+            )
+
+    def _deferred_job_ids_snapshot(self) -> list[str]:
+        with self._active_jobs_lock:
+            self._collect_finished_jobs()
+            return sorted(set(self._deferred_claimed_jobs) | self._retrying_deferred_job_ids)
 
     def _drain_jobs_background(self) -> None:
         if self._executor is None:
             raise RuntimeError("background job executor is not initialized")
         with self._active_jobs_lock:
             self._collect_finished_jobs()
-            while len(self._active_jobs) < self.max_concurrent_jobs:
+            for d_job_id in list(self._deferred_claimed_jobs.keys()):
+                if len(self._active_jobs) >= self.max_concurrent_jobs:
+                    break
+                if d_job_id in self._active_jobs.values():
+                    continue
+                peek_job = self._deferred_claimed_jobs.get(d_job_id)
+                if peek_job is None or not self._can_retry_deferred_job(peek_job):
+                    continue
+                d_job = self._deferred_claimed_jobs.pop(d_job_id)
+                self._retrying_deferred_job_ids.add(d_job_id)
+                self._register_work_cancellation_locked(d_job)
+                future = self._executor.submit(self._run_job_and_report, d_job)
+                self._active_jobs[future] = d_job_id
+            self._collect_finished_jobs()
+            while (
+                len(set(self._active_jobs.values()) | set(self._deferred_claimed_jobs))
+                < self.max_concurrent_jobs
+            ):
+                cur_deferred = sorted(
+                    set(self._deferred_claimed_jobs) | self._retrying_deferred_job_ids
+                )
                 claim_started = time.monotonic()
-                job = self.client.claim_job()
+                job = self._claim_job_from_client(cur_deferred)
                 if job is None:
                     break
                 job_id = str(job["job_id"])
@@ -742,23 +1023,28 @@ class WorkerRuntime:
             and self.runtime_event_outbox.health()["status"] == "degraded"
         )
         heartbeat_started = time.monotonic()
-        response = self.client.heartbeat(
-            {
-                "status": "online" if reachable_backends and not outbox_degraded else "degraded",
-                "reachable_backends": reachable_backends,
-                "workspace_roots": workspace_roots,
-                "capabilities": advertised_capabilities,
-                "active_job_ids": self._active_job_ids_snapshot(),
-            }
-        )
+        active_job_ids = self._active_job_ids_snapshot()
+        deferred_job_ids = self._deferred_job_ids_snapshot()
+        hb_payload: dict[str, Any] = {
+            "status": "online" if reachable_backends and not outbox_degraded else "degraded",
+            "reachable_backends": reachable_backends,
+            "workspace_roots": workspace_roots,
+            "capabilities": advertised_capabilities,
+            "active_job_ids": active_job_ids,
+        }
+        if deferred_job_ids:
+            hb_payload["deferred_job_ids"] = deferred_job_ids
+        response = self.client.heartbeat(hb_payload)
         runtime_settings = None
         if isinstance(response, dict):
             cancelled_ids = response.get("cancelled_work_job_ids")
             if isinstance(cancelled_ids, list):
                 with self._active_jobs_lock:
                     for job_id in cancelled_ids[:64]:
-                        if isinstance(job_id, str) and job_id in self._work_cancellations:
-                            self._work_cancellations[job_id].set()
+                        if isinstance(job_id, str):
+                            self._deferred_claimed_jobs.pop(job_id, None)
+                            if job_id in self._work_cancellations:
+                                self._work_cancellations[job_id].set()
             leases = response.get("active_work_leases")
             if isinstance(leases, list):
                 with self._active_jobs_lock:
@@ -906,6 +1192,8 @@ class WorkerRuntime:
         with self._active_jobs_lock:
             for event in self._work_cancellations.values():
                 event.set()
+            self._deferred_claimed_jobs.clear()
+            self._retrying_deferred_job_ids.clear()
         if self.codex_warm_pool is not None:
             self.codex_warm_pool.close()
         self.stop_fs_watcher()

@@ -17,7 +17,11 @@ from app.core.config import get_settings
 from app.core.deps import Actor, DbSession, require_worker
 from app.core.event_retention import should_emit_sampled_telemetry_event
 from app.core.job_blobs import resolve_job_payload_json, set_job_bodies, update_job_bodies
-from app.core.job_recovery import recover_orphaned_running_jobs, recover_stale_running_jobs
+from app.core.job_recovery import (
+    recover_orphaned_running_jobs,
+    recover_stale_running_jobs,
+    touch_deferred_running_jobs,
+)
 from app.core.json import dumps_json, loads_json
 from app.core.secrets import purpose_hmac
 from app.core.session_state import set_session_status
@@ -461,6 +465,15 @@ def _recover_orphaned_running_jobs(db: DbSession, worker_id: str, space_id: str 
     return recover_orphaned_running_jobs(db, worker_id, space_id, active_job_ids)
 
 
+def _touch_deferred_running_jobs(
+    db: DbSession,
+    worker_id: str,
+    space_id: str | None,
+    deferred_job_ids: list[str] | None,
+) -> int:
+    return touch_deferred_running_jobs(db, worker_id, space_id, deferred_job_ids)
+
+
 def _compact_choice_label(value: str, limit: int = 120) -> str:
     label = re.sub(r"^[`*_~\s]+|[`*_~\s]+$", "", " ".join(value.split()))
     return f"{label[: limit - 1]}…" if len(label) > limit else label
@@ -610,6 +623,8 @@ def claim_job(
     inference_only = inference_only_worker(worker)
     if not inference_only:
         _enqueue_due_schedules(db, worker)
+    if payload.deferred_job_ids is not None:
+        _touch_deferred_running_jobs(db, worker.worker_id, worker.space_id, payload.deferred_job_ids)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
     candidates = (
         db.query(Job)
