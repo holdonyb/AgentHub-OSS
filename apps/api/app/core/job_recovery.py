@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy import inspect as sa_inspect, or_, text, update
 from sqlalchemy.orm import Session, object_session
 
 from app.core.audit import write_event
@@ -71,28 +71,50 @@ def job_stale_after_seconds(job: Job, db: Session | None = None) -> int:
     return max(settings.claimed_job_stale_seconds, payload_timeout + 60)
 
 
-def _cas_guard_running_job_for_recovery(db: Session, job: Job) -> bool:
+def _naive_utc(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _cas_guard_running_job_for_recovery(
+    db: Session,
+    job: Job,
+    *,
+    stale_cutoff: datetime | None = None,
+) -> bool:
     if is_job_privacy_erased(db, job):
         return False
-    if not has_job_blobs_schema(db) or not sa_inspect(job).persistent or not job.id:
+    if not sa_inspect(job).persistent or not job.id:
         return True
-    if "body_version" in job.__dict__:
-        expected_bv = int(job.__dict__["body_version"] or 1)
-    else:
-        row = db.connection().execute(
-            text("SELECT body_version FROM jobs WHERE id = :id"),
-            {"id": job.id},
-        ).first()
-        if row is None:
-            return False
-        expected_bv = int(row[0] or 1)
-        job.__dict__["body_version"] = expected_bv
-    cas = db.connection().execute(
-        text(
-            "UPDATE jobs SET updated_at = updated_at "
-            "WHERE id = :id AND body_version = :bv AND status = 'running'"
-        ),
-        {"id": job.id, "bv": expected_bv},
+    expected_bv: int | None = None
+    if has_job_blobs_schema(db):
+        if "body_version" in job.__dict__:
+            expected_bv = int(job.__dict__["body_version"] or 1)
+        else:
+            row = db.connection().execute(
+                text("SELECT body_version FROM jobs WHERE id = :id"),
+                {"id": job.id},
+            ).first()
+            if row is None:
+                return False
+            expected_bv = int(row[0] or 1)
+            job.__dict__["body_version"] = expected_bv
+    stmt = update(Job).where(
+        Job.id == job.id,
+        Job.status == "running",
+        Job.claimed_at.is_not(None),
+    )
+    if expected_bv is not None:
+        stmt = stmt.where(Job.body_version == expected_bv)
+    if stale_cutoff is not None:
+        cutoff_naive = _naive_utc(stale_cutoff)
+        stmt = stmt.where(Job.claimed_at <= cutoff_naive)
+        if job.kind == "workspace_prepare":
+            stmt = stmt.where(or_(Job.updated_at.is_(None), Job.updated_at <= cutoff_naive))
+    cas = db.execute(
+        stmt.values(updated_at=Job.updated_at),
+        execution_options={"synchronize_session": False},
     )
     if cas.rowcount != 1:
         db.expire(job)
@@ -103,7 +125,7 @@ def _cas_guard_running_job_for_recovery(db: Session, job: Job) -> bool:
 
 
 def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str) -> int:
-    now = utcnow()
+    now = _naive_utc(utcnow())
     recovered = 0
     for job in jobs:
         if job.status != "running" or job.claimed_at is None:
@@ -120,7 +142,9 @@ def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str)
         )
         if last_attested_at + timedelta(seconds=stale_after) > now:
             continue
-        if not _cas_guard_running_job_for_recovery(db, job):
+        guard_now = _naive_utc(utcnow())
+        stale_cutoff = guard_now - timedelta(seconds=stale_after)
+        if not _cas_guard_running_job_for_recovery(db, job, stale_cutoff=stale_cutoff):
             continue
         error_text = f"Worker job timed out after {stale_after} seconds and was released to unblock queued input."
         retried, attempt = schedule_snapshot_job_retry(
@@ -309,7 +333,7 @@ def touch_deferred_running_jobs(
     }
     if not deferred_ids:
         return 0
-    now = utcnow()
+    now = _naive_utc(utcnow())
     jobs = (
         db.query(Job)
         .filter(Job.space_id == space_id)
@@ -320,15 +344,41 @@ def touch_deferred_running_jobs(
         .filter(Job.job_id.in_(sorted(deferred_ids)))
         .all()
     )
+    has_blobs = has_job_blobs_schema(db)
     touched = 0
     for job in jobs:
         if is_job_privacy_erased(db, job):
             continue
-        if job.updated_at is None or now > job.updated_at:
-            job.updated_at = now
+        expected_bv: int | None = None
+        if has_blobs and sa_inspect(job).persistent and job.id:
+            if "body_version" in job.__dict__:
+                expected_bv = int(job.__dict__["body_version"] or 1)
+            else:
+                bv_row = db.connection().execute(
+                    text("SELECT body_version FROM jobs WHERE id = :id"),
+                    {"id": job.id},
+                ).first()
+                if bv_row is None:
+                    continue
+                expected_bv = int(bv_row[0] or 1)
+        stmt = update(Job).where(
+            Job.id == job.id,
+            Job.space_id == space_id,
+            Job.worker_id == worker_id,
+            Job.kind == "workspace_prepare",
+            Job.status == "running",
+            Job.claimed_at.is_not(None),
+            or_(Job.updated_at.is_(None), Job.updated_at < now),
+        )
+        if expected_bv is not None:
+            stmt = stmt.where(Job.body_version == expected_bv)
+        res = db.execute(
+            stmt.values(updated_at=now),
+            execution_options={"synchronize_session": False},
+        )
+        db.expire(job)
+        if res.rowcount == 1:
             touched += 1
-    if touched:
-        db.flush()
     return touched
 
 

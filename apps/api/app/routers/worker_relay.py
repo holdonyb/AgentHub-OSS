@@ -45,6 +45,7 @@ from app.schemas import (
     TimelinePublishIn,
     WorkerEnrollIn,
     WorkerHeartbeatIn,
+    WorkerRelayClaimJobIn,
 )
 from app.services import worker_out
 
@@ -213,10 +214,14 @@ def claim_job_public(
     response: Response,
     request: Request,
     db: DbSession,
-    payload: ClaimJobIn | None = Body(default=None),
+    payload: WorkerRelayClaimJobIn | None = Body(default=None),
     actor: Actor = Depends(require_worker),
 ):
-    worker = actor.worker
+    worker = (
+        _assert_worker_binding(actor, payload.worker_id)
+        if payload is not None and payload.worker_id is not None
+        else actor.worker
+    )
     assert worker is not None
     return claim_job_internal(
         ClaimJobIn(

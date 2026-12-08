@@ -1367,6 +1367,11 @@ class ClaimJobIn(BaseModel):
     deferred_job_ids: list[str] | None = None
 
 
+class WorkerRelayClaimJobIn(BaseModel):
+    worker_id: str | None = None
+    deferred_job_ids: list[str] | None = None
+
+
 class CompleteJobIn(BaseModel):
     worker_id: str
     result_text: str = ""
