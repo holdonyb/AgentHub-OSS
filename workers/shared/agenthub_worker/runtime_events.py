@@ -71,6 +71,14 @@ class RuntimeConflictQuarantined(RuntimeOutboxError):
     pass
 
 
+class _StaleBindingRetry(RuntimeOutboxError):
+    pass
+
+
+class _StaleConflictSuperseded(RuntimeOutboxError):
+    pass
+
+
 @dataclass(frozen=True)
 class RuntimeOutboxBounds:
     max_events: int = 4096
@@ -146,6 +154,44 @@ def _canonical_text(value: Any) -> str:
     )
 
 
+def _canonical_event_without_seq(event: dict[str, Any]) -> str:
+    return _canonical_text({k: v for k, v in event.items() if k != "seq"})
+
+
+def _normalize_canonical_event_text(raw_text: str) -> str:
+    try:
+        parsed = json.loads(raw_text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return raw_text
+    if isinstance(parsed, dict):
+        return _canonical_event_without_seq(parsed)
+    return raw_text
+
+
+def _is_terminal_execution_event(event: Any) -> bool:
+    return (
+        isinstance(event, dict)
+        and event.get("event_type") == "execution.changed"
+        and isinstance(event.get("payload"), dict)
+        and event["payload"].get("execution") in TERMINAL_EXECUTION_VALUES
+    )
+
+
+def _parse_digest_archive_key(archive_key: str) -> tuple[str, int, int] | None:
+    if "@" not in archive_key:
+        return None
+    left, seq_part = archive_key.rsplit("@", 1)
+    if not seq_part.isdigit() or ":" not in left:
+        return None
+    left2, count_part = left.rsplit(":", 1)
+    if not count_part.isdigit() or "|" not in left2:
+        return None
+    _, digest_part = left2.rsplit("|", 1)
+    if len(digest_part) != 24 or any(ch not in "0123456789abcdef" for ch in digest_part):
+        return None
+    return digest_part, int(count_part), int(seq_part)
+
+
 def _synchronized(method: Any) -> Any:
     @wraps(method)
     def guarded(self: "RuntimeEventOutbox", *args: Any, **kwargs: Any) -> Any:
@@ -183,6 +229,8 @@ class RuntimeEventOutbox:
         self.previous_producer_epoch: str | None = None
         self._last_imported_json_sha256: str | None = None
         self._archived_quarantine_keys_ring: list[str] = []
+        self._committed_purge_seq: int = 0
+        self._last_committed_archive_key: str | None = None
         self._entry_count = 0
         self._stream_next_seq: dict[tuple[str, str], int] = {}
         self._json_stream_owners: dict[str, str] = {}
@@ -260,6 +308,16 @@ class RuntimeEventOutbox:
             ][-QUARANTINE_RING_MAX_KEYS:]
         else:
             self._archived_quarantine_keys_ring = []
+        raw_purge_seq = meta.get("committed_purge_seq")
+        self._committed_purge_seq = (
+            int(raw_purge_seq)
+            if isinstance(raw_purge_seq, int) and not isinstance(raw_purge_seq, bool) and raw_purge_seq >= 0
+            else 0
+        )
+        raw_last_arch = meta.get("last_committed_archive_key")
+        self._last_committed_archive_key = (
+            str(raw_last_arch) if isinstance(raw_last_arch, str) and raw_last_arch else None
+        )
 
         if loaded_json is not None and json_sha256 is not None:
             last_imported_sha = meta.get("last_imported_json_sha256")
@@ -296,6 +354,17 @@ class RuntimeEventOutbox:
                     else None
                 )
                 self._last_imported_json_sha256 = json_sha256
+                json_ring = loaded_json.get("archived_quarantine_keys_ring")
+                if isinstance(json_ring, list):
+                    self._archived_quarantine_keys_ring = [
+                        str(item) for item in json_ring if isinstance(item, str) and item
+                    ][-QUARANTINE_RING_MAX_KEYS:]
+                json_pseq = loaded_json.get("committed_purge_seq")
+                if isinstance(json_pseq, int) and not isinstance(json_pseq, bool) and json_pseq > self._committed_purge_seq:
+                    self._committed_purge_seq = int(json_pseq)
+                json_last_arch = loaded_json.get("last_committed_archive_key")
+                if isinstance(json_last_arch, str) and json_last_arch:
+                    self._last_committed_archive_key = json_last_arch
                 with self._sqlite_tx():
                     conn.execute("DELETE FROM outbox_streams")
                     conn.execute("DELETE FROM outbox_entries")
@@ -410,6 +479,12 @@ class RuntimeEventOutbox:
                     self._archived_quarantine_keys_ring = [
                         str(k) for k in ring_raw if isinstance(k, str) and k
                     ][-QUARANTINE_RING_MAX_KEYS:]
+                raw_pseq = loaded.get("committed_purge_seq")
+                if isinstance(raw_pseq, int) and not isinstance(raw_pseq, bool) and raw_pseq >= 0:
+                    self._committed_purge_seq = int(raw_pseq)
+                raw_last_arch = loaded.get("last_committed_archive_key")
+                if isinstance(raw_last_arch, str) and raw_last_arch:
+                    self._last_committed_archive_key = raw_last_arch
             except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
                 self._read_only = True
                 self._degraded_reason = "state_corrupt"
@@ -549,6 +624,8 @@ class RuntimeEventOutbox:
             ("degraded_reason", self._degraded_reason),
             ("last_imported_json_sha256", self._last_imported_json_sha256),
             ("archived_quarantine_keys_ring", self._archived_quarantine_keys_ring[-QUARANTINE_RING_MAX_KEYS:]),
+            ("committed_purge_seq", self._committed_purge_seq),
+            ("last_committed_archive_key", self._last_committed_archive_key),
         )
         conn.executemany(
             """
@@ -677,12 +754,6 @@ class RuntimeEventOutbox:
             except Exception:
                 pass
             raise
-        except BaseException:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
 
     @staticmethod
     def _read_full_state_from_sqlite_file(db_path: Path) -> tuple[dict[str, Any], list[str]]:
@@ -744,6 +815,14 @@ class RuntimeEventOutbox:
             "entries": entries,
             "degraded_reason": meta.get("degraded_reason"),
         }
+        if ring:
+            state["archived_quarantine_keys_ring"] = ring
+        raw_pseq = meta.get("committed_purge_seq")
+        if isinstance(raw_pseq, int) and not isinstance(raw_pseq, bool) and raw_pseq > 0:
+            state["committed_purge_seq"] = int(raw_pseq)
+        raw_last_arch = meta.get("last_committed_archive_key")
+        if isinstance(raw_last_arch, str) and raw_last_arch:
+            state["last_committed_archive_key"] = raw_last_arch
         RuntimeEventOutbox._validate_state(state)
         return state, ring
 
@@ -813,6 +892,14 @@ class RuntimeEventOutbox:
             "entries": entries,
             "degraded_reason": self._degraded_reason,
         }
+        if self._archived_quarantine_keys_ring:
+            exported_state["archived_quarantine_keys_ring"] = list(
+                self._archived_quarantine_keys_ring[-QUARANTINE_RING_MAX_KEYS:]
+            )
+        if self._committed_purge_seq > 0:
+            exported_state["committed_purge_seq"] = self._committed_purge_seq
+        if self._last_committed_archive_key:
+            exported_state["last_committed_archive_key"] = self._last_committed_archive_key
         self._validate_state(exported_state)
         payload = _canonical_bytes(exported_state)
         if len(payload) > self.bounds.max_disk_bytes:
@@ -854,6 +941,7 @@ class RuntimeEventOutbox:
             "degraded_reason": self._degraded_reason,
             "last_imported_json_sha256": self._last_imported_json_sha256,
             "archived_quarantine_keys_ring": list(self._archived_quarantine_keys_ring),
+            "committed_purge_seq": self._committed_purge_seq,
         }
 
     @_synchronized
@@ -930,10 +1018,32 @@ class RuntimeEventOutbox:
         *,
         max_events: int,
         max_bytes: int,
+        expected_runtime_id: str | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any] | None:
         self._ensure_writable()
         if max_events < 1 or max_bytes < 256:
             raise ValueError("Runtime batch bounds are invalid")
+        if expected_runtime_id is not None or expected_generation is not None:
+            live_binding = (
+                self._bindings_cache.get(conversation_key)
+                if self.backend == "sqlite"
+                else self._state["bindings"].get(conversation_key)
+            )
+            if (
+                not isinstance(live_binding, dict)
+                or live_binding.get("quarantined") is True
+                or live_binding.get("producer_epoch") != self.producer_epoch
+                or (
+                    expected_runtime_id is not None
+                    and str(live_binding.get("runtime_id")) != expected_runtime_id
+                )
+                or (
+                    expected_generation is not None
+                    and int(live_binding.get("generation", -1)) != int(expected_generation)
+                )
+            ):
+                raise _StaleBindingRetry("Runtime binding changed before batch preparation")
 
         if self.backend == "sqlite":
             conn = self._conn
@@ -1097,10 +1207,21 @@ class RuntimeEventOutbox:
         expected_runtime_id: str | None = None,
         expected_generation: int | None = None,
         acked_canonical_by_seq: dict[int, str] | None = None,
+        _deleted_out: list[int] | None = None,
     ) -> bool:
         self._ensure_writable()
         if producer_epoch != self.producer_epoch or acked_through < 0:
             return False
+
+        normalized_ack_map: dict[int, str] | None = None
+        if acked_canonical_by_seq is not None:
+            normalized_ack_map = {
+                int(seq): _normalize_canonical_event_text(str(canon))
+                for seq, canon in acked_canonical_by_seq.items()
+                if int(seq) <= int(acked_through)
+            }
+            if not normalized_ack_map:
+                return False
 
         if self.backend == "sqlite":
             existing_binding = self._bindings_cache.get(conversation_key)
@@ -1118,23 +1239,16 @@ class RuntimeEventOutbox:
                 ):
                     return False
 
-            effective_retire = bool(retire_generation) or (
+            already_retiring = (
                 isinstance(existing_binding, dict)
                 and existing_binding.get("terminal_retiring") is True
             )
             retired_completely = False
             staged_binding: dict[str, Any] | None = None
-            if (
-                effective_retire
-                and isinstance(existing_binding, dict)
-                and existing_binding.get("terminal_retiring") is not True
-            ):
-                staged_candidate = {**deepcopy(existing_binding), "terminal_retiring": True}
-            else:
-                staged_candidate = None
+            deleted_count = 0
 
             with self._sqlite_tx() as conn:
-                if acked_canonical_by_seq is not None:
+                if normalized_ack_map is not None:
                     cand_rows = conn.execute(
                         """
                         SELECT entry_seq, assigned_seq, event_json
@@ -1144,26 +1258,44 @@ class RuntimeEventOutbox:
                           AND assigned_epoch = ?
                           AND assigned_seq IS NOT NULL
                           AND assigned_seq <= ?
+                        ORDER BY assigned_seq ASC, entry_seq ASC
                         """,
                         (conversation_key, stream_id, producer_epoch, int(acked_through)),
                     ).fetchall()
-                    matched_entry_seqs = [
-                        int(r["entry_seq"])
-                        for r in cand_rows
-                        if int(r["assigned_seq"]) in acked_canonical_by_seq
-                        and str(r["event_json"]) == acked_canonical_by_seq[int(r["assigned_seq"])]
-                    ]
-                    if matched_entry_seqs:
-                        placeholders = ",".join("?" for _ in matched_entry_seqs)
-                        conn.execute(
-                            f"DELETE FROM outbox_entries WHERE entry_seq IN ({placeholders})",
-                            matched_entry_seqs,
-                        )
-                    elif acked_canonical_by_seq:
-                        # Submitted batch rows were already drained or superseded; do not touch newer generation state.
+                    if not cand_rows:
                         return False
-                else:
+                    cand_seqs: set[int] = set()
+                    matched_entry_seqs: list[int] = []
+                    matched_events: list[dict[str, Any]] = []
+                    for r in cand_rows:
+                        seq_val = int(r["assigned_seq"])
+                        if seq_val in cand_seqs or seq_val not in normalized_ack_map:
+                            return False
+                        stored_ev = json.loads(str(r["event_json"]))
+                        if not isinstance(stored_ev, dict):
+                            return False
+                        if _canonical_event_without_seq(stored_ev) != normalized_ack_map[seq_val]:
+                            return False
+                        cand_seqs.add(seq_val)
+                        matched_entry_seqs.append(int(r["entry_seq"]))
+                        matched_events.append(stored_ev)
+                    min_cand_seq = min(cand_seqs)
+                    if any(seq >= min_cand_seq and seq not in cand_seqs for seq in normalized_ack_map):
+                        return False
+                    placeholders = ",".join("?" for _ in matched_entry_seqs)
                     conn.execute(
+                        f"DELETE FROM outbox_entries WHERE entry_seq IN ({placeholders})",
+                        matched_entry_seqs,
+                    )
+                    deleted_count = len(matched_entry_seqs)
+                    matched_has_terminal = any(
+                        _is_terminal_execution_event(ev) for ev in matched_events
+                    )
+                    effective_retire = already_retiring or (
+                        bool(retire_generation) and matched_has_terminal
+                    )
+                else:
+                    cur = conn.execute(
                         """
                         DELETE FROM outbox_entries
                         WHERE conversation_key = ?
@@ -1174,6 +1306,8 @@ class RuntimeEventOutbox:
                         """,
                         (conversation_key, stream_id, producer_epoch, int(acked_through)),
                     )
+                    deleted_count = max(0, int(cur.rowcount or 0))
+                    effective_retire = already_retiring or bool(retire_generation)
 
                 if effective_retire:
                     rem_row = conn.execute(
@@ -1181,7 +1315,20 @@ class RuntimeEventOutbox:
                         (conversation_key,),
                     ).fetchone()
                     rem_entries = int(rem_row[0]) if rem_row is not None else 0
-                    if rem_entries == 0:
+                    rem_retiring_row = conn.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM outbox_entries
+                        WHERE conversation_key = ?
+                          AND (
+                              stream_id != ?
+                              OR (assigned_epoch = ? AND assigned_seq IS NOT NULL)
+                          )
+                        """,
+                        (conversation_key, stream_id, producer_epoch),
+                    ).fetchone()
+                    rem_retiring = int(rem_retiring_row[0]) if rem_retiring_row is not None else 0
+                    if rem_entries == 0 or (not already_retiring and rem_retiring == 0):
                         conn.execute(
                             "DELETE FROM outbox_bindings WHERE conversation_key = ?",
                             (conversation_key,),
@@ -1191,7 +1338,8 @@ class RuntimeEventOutbox:
                             (conversation_key,),
                         )
                         retired_completely = True
-                    elif staged_candidate is not None:
+                    elif isinstance(existing_binding, dict) and not already_retiring:
+                        staged_candidate = {**deepcopy(existing_binding), "terminal_retiring": True}
                         b_text = _canonical_text(staged_candidate)
                         b_bytes = len(b_text.encode("utf-8"))
                         conn.execute(
@@ -1214,6 +1362,8 @@ class RuntimeEventOutbox:
                 self._bindings_cache[conversation_key] = staged_binding
             if self._conn is not None:
                 self._recompute_sqlite_counters_locked(self._conn)
+            if _deleted_out is not None:
+                _deleted_out.append(deleted_count)
             return True
 
         existing_binding = self._state["bindings"].get(conversation_key)
@@ -1232,7 +1382,7 @@ class RuntimeEventOutbox:
                 return False
 
         current_skey = self._stream_key(conversation_key, stream_id)
-        effective_retire = bool(retire_generation) or (
+        already_retiring = (
             isinstance(existing_binding, dict)
             and existing_binding.get("terminal_retiring") is True
         )
@@ -1245,8 +1395,8 @@ class RuntimeEventOutbox:
                 known_skeys.add(skey)
 
         candidate = deepcopy(self._state)
-        removed_any_json = False
         kept_entries: list[dict[str, Any]] = []
+        target_entries: list[dict[str, Any]] = []
         for entry in candidate["entries"]:
             is_target_stream = (
                 entry["conversation_key"] == conversation_key
@@ -1256,26 +1406,55 @@ class RuntimeEventOutbox:
                 and int(entry["assignment"].get("seq", 0)) <= acked_through
             )
             if is_target_stream:
+                target_entries.append(entry)
+            else:
+                kept_entries.append(entry)
+
+        if normalized_ack_map is not None:
+            if not target_entries:
+                return False
+            seen_seqs: set[int] = set()
+            for entry in target_entries:
                 seq_val = int(entry["assignment"]["seq"])
-                if acked_canonical_by_seq is None or (
-                    seq_val in acked_canonical_by_seq
-                    and _canonical_text(entry["event"]) == acked_canonical_by_seq[seq_val]
-                ):
-                    removed_any_json = True
-                    continue
-            kept_entries.append(entry)
+                if seq_val in seen_seqs or seq_val not in normalized_ack_map:
+                    return False
+                ev_obj = entry.get("event")
+                if not isinstance(ev_obj, dict):
+                    return False
+                if _canonical_event_without_seq(ev_obj) != normalized_ack_map[seq_val]:
+                    return False
+                seen_seqs.add(seq_val)
+            min_seen_seq = min(seen_seqs)
+            if any(seq >= min_seen_seq and seq not in seen_seqs for seq in normalized_ack_map):
+                return False
+            matched_has_terminal = any(
+                _is_terminal_execution_event(entry.get("event")) for entry in target_entries
+            )
+            effective_retire = already_retiring or (
+                bool(retire_generation) and matched_has_terminal
+            )
+        else:
+            effective_retire = already_retiring or bool(retire_generation)
 
-        if acked_canonical_by_seq and not removed_any_json:
-            return False
-
+        deleted_count_json = len(target_entries)
         candidate["entries"] = kept_entries
         retired_json = False
         if effective_retire:
-            has_remaining = any(
-                entry.get("conversation_key") == conversation_key
+            rem_for_conv = [
+                entry
                 for entry in candidate["entries"]
-            )
-            if not has_remaining:
+                if entry.get("conversation_key") == conversation_key
+            ]
+            rem_retiring_json = [
+                entry
+                for entry in rem_for_conv
+                if entry.get("stream_id") != stream_id
+                or (
+                    isinstance(entry.get("assignment"), dict)
+                    and entry["assignment"].get("producer_epoch") == producer_epoch
+                )
+            ]
+            if not rem_for_conv or (not already_retiring and not rem_retiring_json):
                 candidate["bindings"].pop(conversation_key, None)
                 for skey in known_skeys:
                     candidate["streams"].pop(skey, None)
@@ -1289,6 +1468,8 @@ class RuntimeEventOutbox:
                 self._json_stream_owners.pop(skey, None)
         elif current_skey in self._state["streams"]:
             self._json_stream_owners[current_skey] = conversation_key
+        if _deleted_out is not None:
+            _deleted_out.append(deleted_count_json)
         return True
 
     @_synchronized
@@ -1351,6 +1532,45 @@ class RuntimeEventOutbox:
         self._persist_candidate(candidate)
 
     @_synchronized
+    def compare_and_set_runtime_binding(
+        self,
+        conversation_key: str,
+        binding: dict[str, Any],
+        *,
+        expected_previous: dict[str, Any] | None,
+        carry_terminal_retiring_on_reattach: bool = False,
+    ) -> dict[str, Any] | None:
+        self._ensure_writable()
+        required = {"runtime_id", "generation", "lease_token", "provider_runtime_ref"}
+        if not required.issubset(binding):
+            raise ValueError("Runtime binding is incomplete")
+        live = (
+            self._bindings_cache.get(conversation_key)
+            if self.backend == "sqlite"
+            else self._state["bindings"].get(conversation_key)
+        )
+        if expected_previous is None:
+            if live is not None:
+                return None
+        else:
+            if (
+                not isinstance(live, dict)
+                or live.get("quarantined") is True
+                or live.get("runtime_id") != expected_previous.get("runtime_id")
+                or live.get("generation") != expected_previous.get("generation")
+            ):
+                return None
+        binding_copy = deepcopy(binding)
+        if (
+            carry_terminal_retiring_on_reattach
+            and isinstance(live, dict)
+            and live.get("terminal_retiring") is True
+        ):
+            binding_copy["terminal_retiring"] = True
+        self.set_runtime_binding(conversation_key, binding_copy)
+        return deepcopy(binding_copy)
+
+    @_synchronized
     def runtime_binding(self, conversation_key: str) -> dict[str, Any] | None:
         if self.backend == "sqlite":
             binding = self._bindings_cache.get(conversation_key)
@@ -1405,46 +1625,433 @@ class RuntimeEventOutbox:
         for skey in known_skeys:
             self._json_stream_owners.pop(skey, None)
 
-    def _compute_pending_entries_digest_locked(self, conversation_key: str) -> str:
+    def _count_entries_for_key_locked(self, conversation_key: str) -> int:
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None:
+                return 0
+            row = conn.execute(
+                "SELECT COUNT(*) FROM outbox_entries WHERE conversation_key = ?",
+                (conversation_key,),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+        return sum(
+            1 for entry in self._state["entries"] if entry.get("conversation_key") == conversation_key
+        )
+
+    def _compute_pending_entries_digest_locked(
+        self,
+        conversation_key: str,
+        *,
+        limit: int | None = None,
+    ) -> str:
         hasher = hashlib.sha256()
         hasher.update(conversation_key.encode("utf-8"))
         hasher.update(b"\0")
         if self.backend == "sqlite":
             conn = self._conn
             if conn is not None:
-                rows = conn.execute(
-                    """
-                    SELECT stream_id, event_json
-                    FROM outbox_entries
-                    WHERE conversation_key = ?
-                    ORDER BY entry_seq ASC
-                    """,
-                    (conversation_key,),
-                ).fetchall()
+                if limit is not None:
+                    rows = conn.execute(
+                        """
+                        SELECT stream_id, event_json
+                        FROM outbox_entries
+                        WHERE conversation_key = ?
+                        ORDER BY entry_seq ASC
+                        LIMIT ?
+                        """,
+                        (conversation_key, max(0, int(limit))),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT stream_id, event_json
+                        FROM outbox_entries
+                        WHERE conversation_key = ?
+                        ORDER BY entry_seq ASC
+                        """,
+                        (conversation_key,),
+                    ).fetchall()
                 for row in rows:
                     hasher.update(str(row["stream_id"]).encode("utf-8"))
                     hasher.update(b"\0")
-                    hasher.update(str(row["event_json"]).encode("utf-8"))
+                    hasher.update(_normalize_canonical_event_text(str(row["event_json"])).encode("utf-8"))
                     hasher.update(b"\n")
             return hasher.hexdigest()[:24]
 
+        seen = 0
         for entry in self._state["entries"]:
             if entry.get("conversation_key") == conversation_key:
+                if limit is not None and seen >= limit:
+                    break
                 hasher.update(str(entry.get("stream_id") or "").encode("utf-8"))
                 hasher.update(b"\0")
-                hasher.update(_canonical_bytes(entry.get("event")))
+                ev_obj = entry.get("event")
+                ev_canon = _canonical_event_without_seq(ev_obj) if isinstance(ev_obj, dict) else _canonical_text(ev_obj)
+                hasher.update(ev_canon.encode("utf-8"))
                 hasher.update(b"\n")
+                seen += 1
         return hasher.hexdigest()[:24]
 
-    def _allocate_archive_key_locked(self, base_key: str) -> str:
-        if base_key not in self._archived_quarantine_keys_ring:
+    def _read_archive_lines_and_records_locked(
+        self,
+    ) -> tuple[list[bytes], list[dict[str, Any]], set[str]]:
+        try:
+            raw_existing = self.quarantine_archive_path.read_bytes()
+        except FileNotFoundError:
+            return [], [], set()
+        except OSError as exc:
+            self._degraded_reason = "persistence_failure"
+            raise RuntimeOutboxError("Runtime outbox could not persist quarantine archive") from exc
+        existing_lines: list[bytes] = []
+        parsed_records: list[dict[str, Any]] = []
+        file_keys: set[str] = set()
+        if raw_existing:
+            for raw_line in raw_existing.splitlines():
+                if not raw_line.strip():
+                    continue
+                existing_lines.append(raw_line + b"\n")
+                try:
+                    parsed = json.loads(raw_line.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        parsed_records.append(parsed)
+                        ak = parsed.get("archive_key")
+                        if isinstance(ak, str) and ak:
+                            file_keys.add(ak)
+                except (UnicodeError, ValueError, TypeError):
+                    pass
+        return existing_lines, parsed_records, file_keys
+
+    def _allocate_archive_key_locked(
+        self,
+        key: str,
+        binding: dict[str, Any],
+        *,
+        dropped_count: int,
+        existing_file_keys: set[str],
+    ) -> str:
+        runtime_id = binding.get("runtime_id")
+        next_seq = self._committed_purge_seq + 1
+        purge_digest = binding.get("purge_entry_digest")
+        if isinstance(purge_digest, str) and purge_digest:
+            return f"{key}|{runtime_id}|{purge_digest}:{int(dropped_count)}@{next_seq}"
+        raw_qat = binding.get("quarantined_at")
+        raw_lexp = binding.get("lease_expires_at")
+        quarantined_at: str | None = (
+            raw_qat
+            if isinstance(raw_qat, str) and raw_qat
+            else (raw_lexp if isinstance(raw_lexp, str) and raw_lexp else None)
+        )
+        base_key = f"{key}|{runtime_id}|{quarantined_at}"
+        if base_key not in self._archived_quarantine_keys_ring and base_key not in existing_file_keys:
             return base_key
-        suffix = 2
-        while True:
-            candidate = f"{base_key}#{suffix}"
-            if candidate not in self._archived_quarantine_keys_ring:
-                return candidate
-            suffix += 1
+        return f"{base_key}@{next_seq}"
+
+    def _recover_uncommitted_archive_tail_locked(self) -> tuple[set[str], set[str]]:
+        _, parsed_records, _ = self._read_archive_lines_and_records_locked()
+        if not parsed_records:
+            return set(), set()
+        last_rec = parsed_records[-1]
+        arch_key = last_rec.get("archive_key")
+        target_key = last_rec.get("conversation_key")
+        if (
+            not isinstance(arch_key, str)
+            or not arch_key
+            or not isinstance(target_key, str)
+            or not target_key
+        ):
+            return set(), set()
+        if arch_key == self._last_committed_archive_key or arch_key in self._archived_quarantine_keys_ring:
+            return set(), set()
+
+        total_for_key = self._count_entries_for_key_locked(target_key)
+        digest_info = _parse_digest_archive_key(arch_key)
+        limit_k: int | None = None
+        if digest_info is not None:
+            digest_part, k_val, seq_num = digest_info
+            if (
+                seq_num == self._committed_purge_seq + 1
+                and total_for_key >= k_val
+                and self._compute_pending_entries_digest_locked(target_key, limit=k_val) == digest_part
+            ):
+                limit_k = k_val
+        else:
+            bindings_map = (
+                self._bindings_cache if self.backend == "sqlite" else self._state["bindings"]
+            )
+            cur_b = bindings_map.get(target_key)
+            raw_dropped = last_rec.get("dropped_event_count")
+            if (
+                isinstance(cur_b, dict)
+                and cur_b.get("quarantined") is True
+                and "purge_entry_digest" not in cur_b
+                and isinstance(raw_dropped, int)
+                and not isinstance(raw_dropped, bool)
+                and 0 <= raw_dropped <= total_for_key
+            ):
+                cur_qat = cur_b.get("quarantined_at") or cur_b.get("lease_expires_at")
+                seq_ok = True
+                if "@" in arch_key:
+                    _, tail_seq = arch_key.rsplit("@", 1)
+                    if tail_seq.isdigit() and int(tail_seq) != self._committed_purge_seq + 1:
+                        seq_ok = False
+                if (
+                    seq_ok
+                    and cur_b.get("runtime_id") == last_rec.get("runtime_id")
+                    and cur_qat == last_rec.get("quarantined_at")
+                ):
+                    limit_k = int(raw_dropped)
+
+        if limit_k is None:
+            return set(), set()
+
+        fully_purged = self._commit_prefix_quarantined_key_locked(
+            target_key,
+            limit=limit_k,
+            archive_key=arch_key,
+        )
+        return {target_key}, ({target_key} if fully_purged else set())
+
+    def _commit_prefix_quarantined_key_locked(
+        self,
+        key: str,
+        *,
+        limit: int,
+        archive_key: str,
+    ) -> bool:
+        next_ring = self._next_quarantine_ring(archive_key)
+        next_seq = self._committed_purge_seq + 1
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None:
+                raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+            total_for_key = self._count_entries_for_key_locked(key)
+            del_rows = (
+                conn.execute(
+                    """
+                    SELECT entry_seq
+                    FROM outbox_entries
+                    WHERE conversation_key = ?
+                    ORDER BY entry_seq ASC
+                    LIMIT ?
+                    """,
+                    (key, int(limit)),
+                ).fetchall()
+                if limit > 0
+                else []
+            )
+            del_seqs = [int(r["entry_seq"]) for r in del_rows]
+            rem_after = max(0, total_for_key - len(del_seqs))
+            fully_purged = rem_after == 0
+            other_quarantined = any(
+                (other_key != key or not fully_purged)
+                and isinstance(b, dict)
+                and b.get("quarantined") is True
+                for other_key, b in self._bindings_cache.items()
+            )
+            should_heal = not other_quarantined and (
+                self._degraded_reason in QUARANTINE_DEGRADED_REASONS
+                or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
+            )
+            next_reason = None if should_heal else self._degraded_reason
+
+            with self._sqlite_tx() as tx_conn:
+                tx_conn.execute("DELETE FROM outbox_streams WHERE conversation_key = ?", (key,))
+                if del_seqs:
+                    placeholders = ",".join("?" for _ in del_seqs)
+                    tx_conn.execute(
+                        f"DELETE FROM outbox_entries WHERE entry_seq IN ({placeholders})",
+                        del_seqs,
+                    )
+                if fully_purged:
+                    tx_conn.execute("DELETE FROM outbox_bindings WHERE conversation_key = ?", (key,))
+                    tx_conn.execute(
+                        """
+                        DELETE FROM outbox_identities
+                        WHERE conversation_key = ?
+                          AND NOT EXISTS (SELECT 1 FROM outbox_entries WHERE conversation_key = ?)
+                        """,
+                        (key, key),
+                    )
+                else:
+                    tx_conn.execute(
+                        """
+                        UPDATE outbox_entries
+                        SET assigned_epoch = NULL, assigned_seq = NULL
+                        WHERE conversation_key = ?
+                        """,
+                        (key,),
+                    )
+                self._upsert_sqlite_meta_key_locked(tx_conn, "archived_quarantine_keys_ring", next_ring)
+                self._upsert_sqlite_meta_key_locked(tx_conn, "committed_purge_seq", next_seq)
+                self._upsert_sqlite_meta_key_locked(tx_conn, "last_committed_archive_key", archive_key)
+                if should_heal:
+                    self._upsert_sqlite_meta_key_locked(tx_conn, "degraded_reason", None)
+
+            for pair in [pair for pair in self._stream_next_seq if pair[0] == key]:
+                del self._stream_next_seq[pair]
+            if fully_purged:
+                self._bindings_cache.pop(key, None)
+                self._identities_cache.pop(key, None)
+            self._archived_quarantine_keys_ring = next_ring
+            self._committed_purge_seq = next_seq
+            self._last_committed_archive_key = archive_key
+            self._degraded_reason = next_reason
+            if self._conn is not None:
+                self._recompute_sqlite_counters_locked(self._conn)
+            return fully_purged
+
+        candidate = deepcopy(self._state)
+        staged_removed_stream_keys: set[str] = set()
+        kept_entries: list[dict[str, Any]] = []
+        removed_for_key = 0
+        rem_for_key = 0
+        for entry in candidate["entries"]:
+            if entry.get("conversation_key") == key:
+                sid = str(entry.get("stream_id") or "")
+                if sid:
+                    skey = self._stream_key(key, sid)
+                    candidate["streams"].pop(skey, None)
+                    staged_removed_stream_keys.add(skey)
+                if removed_for_key < limit:
+                    removed_for_key += 1
+                    continue
+                entry["assignment"] = None
+                rem_for_key += 1
+            kept_entries.append(entry)
+        for skey, owner in self._json_stream_owners.items():
+            if owner == key:
+                candidate["streams"].pop(skey, None)
+                staged_removed_stream_keys.add(skey)
+        candidate["entries"] = kept_entries
+        fully_purged_json = rem_for_key == 0
+        if fully_purged_json:
+            candidate["bindings"].pop(key, None)
+            candidate["identities"].pop(key, None)
+        trimmed_ring = list(next_ring)
+        candidate["archived_quarantine_keys_ring"] = trimmed_ring
+        candidate["committed_purge_seq"] = next_seq
+        candidate["last_committed_archive_key"] = archive_key
+        other_quarantined_json = any(
+            isinstance(b, dict) and b.get("quarantined") is True
+            for b in candidate["bindings"].values()
+        )
+        should_heal_json = not other_quarantined_json and (
+            self._degraded_reason in QUARANTINE_DEGRADED_REASONS
+            or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
+        )
+        if should_heal_json:
+            candidate["degraded_reason"] = None
+        while trimmed_ring and len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+            trimmed_ring = trimmed_ring[1:]
+            candidate["archived_quarantine_keys_ring"] = trimmed_ring
+        if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+            candidate.pop("last_committed_archive_key", None)
+        self._persist_candidate(candidate)
+        for skey in staged_removed_stream_keys:
+            self._json_stream_owners.pop(skey, None)
+        self._archived_quarantine_keys_ring = trimmed_ring
+        self._committed_purge_seq = next_seq
+        self._last_committed_archive_key = candidate.get("last_committed_archive_key")
+        if should_heal_json:
+            self._degraded_reason = None
+        return fully_purged_json
+
+    def _verify_conflict_fence_locked(
+        self,
+        conversation_key: str,
+        *,
+        expected_unopened: bool,
+        expected_runtime_id: str | None,
+        expected_generation: int | None,
+        rejected_stream_id: str | None,
+        rejected_canonical_by_seq: dict[int, str] | None,
+    ) -> bool:
+        """Return True if already quarantined for the same target; raise _StaleConflictSuperseded if superseded."""
+        live_binding = (
+            self._bindings_cache.get(conversation_key)
+            if self.backend == "sqlite"
+            else self._state["bindings"].get(conversation_key)
+        )
+        if expected_unopened:
+            if live_binding is not None:
+                if (
+                    isinstance(live_binding, dict)
+                    and live_binding.get("quarantined") is True
+                    and live_binding.get("runtime_id") is None
+                ):
+                    return True
+                raise _StaleConflictSuperseded("Runtime opened concurrently before open conflict")
+            if self._count_entries_for_key_locked(conversation_key) == 0:
+                raise _StaleConflictSuperseded("Pending entries already drained before open conflict")
+            return False
+
+        if expected_runtime_id is not None or expected_generation is not None:
+            if not isinstance(live_binding, dict):
+                raise _StaleConflictSuperseded("Runtime binding already retired before conflict")
+            if (
+                expected_runtime_id is not None
+                and str(live_binding.get("runtime_id")) != expected_runtime_id
+            ):
+                raise _StaleConflictSuperseded("Runtime ID superseded before conflict")
+            if (
+                expected_generation is not None
+                and int(live_binding.get("generation", -1)) != int(expected_generation)
+            ):
+                raise _StaleConflictSuperseded("Runtime generation superseded before conflict")
+            if live_binding.get("quarantined") is True:
+                return True
+
+        if rejected_canonical_by_seq is not None and rejected_stream_id is not None:
+            norm_rejected = {
+                int(seq): _normalize_canonical_event_text(str(canon))
+                for seq, canon in rejected_canonical_by_seq.items()
+            }
+            if not norm_rejected:
+                raise _StaleConflictSuperseded("Empty rejected batch")
+            if self.backend == "sqlite":
+                conn = self._conn
+                if conn is None:
+                    raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+                rows = conn.execute(
+                    """
+                    SELECT assigned_seq, event_json
+                    FROM outbox_entries
+                    WHERE conversation_key = ?
+                      AND stream_id = ?
+                      AND assigned_epoch = ?
+                      AND assigned_seq IS NOT NULL
+                    """,
+                    (conversation_key, rejected_stream_id, self.producer_epoch),
+                ).fetchall()
+                matched_any = False
+                for r in rows:
+                    s_val = int(r["assigned_seq"])
+                    if s_val in norm_rejected:
+                        ev_obj = json.loads(str(r["event_json"]))
+                        if not isinstance(ev_obj, dict) or _canonical_event_without_seq(ev_obj) != norm_rejected[s_val]:
+                            raise _StaleConflictSuperseded("Rejected batch row superseded")
+                        matched_any = True
+                if not matched_any:
+                    raise _StaleConflictSuperseded("Rejected batch already drained")
+            else:
+                matched_any_json = False
+                for entry in self._state["entries"]:
+                    if (
+                        entry.get("conversation_key") == conversation_key
+                        and entry.get("stream_id") == rejected_stream_id
+                        and isinstance(entry.get("assignment"), dict)
+                        and entry["assignment"].get("producer_epoch") == self.producer_epoch
+                    ):
+                        s_val = int(entry["assignment"]["seq"])
+                        if s_val in norm_rejected:
+                            ev_obj = entry.get("event")
+                            if not isinstance(ev_obj, dict) or _canonical_event_without_seq(ev_obj) != norm_rejected[s_val]:
+                                raise _StaleConflictSuperseded("Rejected batch row superseded")
+                            matched_any_json = True
+                if not matched_any_json:
+                    raise _StaleConflictSuperseded("Rejected batch already drained")
+        return False
 
     @_synchronized
     def quarantine_permanent_conflict(
@@ -1455,12 +2062,36 @@ class RuntimeEventOutbox:
         reason: str,
         now_utc: datetime,
         grace_seconds: int = 3600,
+        expected_unopened: bool = False,
+        expected_runtime_id: str | None = None,
+        expected_generation: int | None = None,
+        rejected_stream_id: str | None = None,
+        rejected_canonical_by_seq: dict[int, str] | None = None,
     ) -> bool:
         self._ensure_writable()
         required = {"runtime_id", "generation", "lease_token", "provider_runtime_ref"}
         if not required.issubset(binding):
             raise ValueError("Runtime binding is incomplete")
+        already_quarantined_same_gen = self._verify_conflict_fence_locked(
+            conversation_key,
+            expected_unopened=expected_unopened,
+            expected_runtime_id=expected_runtime_id,
+            expected_generation=expected_generation,
+            rejected_stream_id=rejected_stream_id,
+            rejected_canonical_by_seq=rejected_canonical_by_seq,
+        )
+        recovered_any, _ = self._recover_uncommitted_archive_tail_locked()
+        remaining_for_conv = self._count_entries_for_key_locked(conversation_key)
+        if conversation_key in recovered_any and remaining_for_conv == 0:
+            return True
+        if already_quarantined_same_gen:
+            return False
+
         binding_copy = deepcopy(binding)
+        if conversation_key in recovered_any and remaining_for_conv > 0:
+            rem_obs = self.latest_pending_observed_at(conversation_key)
+            eff_qat = min(now_utc, rem_obs) if rem_obs is not None else now_utc
+            binding_copy["quarantined_at"] = eff_qat.isoformat()
         binding_copy["purge_entry_digest"] = self._compute_pending_entries_digest_locked(
             conversation_key
         )
@@ -1519,91 +2150,35 @@ class RuntimeEventOutbox:
         # Direct durable archive-and-purge when already expired OR when outbox is at max_disk_bytes capacity:
         # Step ①: Make archive metadata durable FIRST while pending events remain untouched on disk.
         archived_at_iso = now_utc.isoformat()
-        if self.backend == "sqlite":
-            conn = self._conn
-            if conn is None:
-                raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
-            dropped_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM outbox_entries WHERE conversation_key = ?",
-                    (conversation_key,),
-                ).fetchone()[0]
-            )
-            record = self._build_quarantine_archive_record(
-                conversation_key,
-                binding_copy,
-                dropped_event_count=dropped_count,
-                archived_at_iso=archived_at_iso,
-            )
-            record["archive_key"] = self._allocate_archive_key_locked(str(record["archive_key"]))
-            try:
-                self._append_single_quarantine_archive_if_needed(record)
-            except OSError as exc:
-                self._degraded_reason = "persistence_failure"
-                raise RuntimeOutboxError("Runtime outbox could not persist quarantine archive") from exc
-            self._commit_single_quarantined_key_sqlite(conversation_key, str(record["archive_key"]))
-            return True
-
-        matching_entries = [
-            entry
-            for entry in self._state["entries"]
-            if entry.get("conversation_key") == conversation_key
-        ]
+        existing_lines, _, existing_file_keys = self._read_archive_lines_and_records_locked()
+        dropped_count = self._count_entries_for_key_locked(conversation_key)
+        binding_copy["purge_entry_digest"] = self._compute_pending_entries_digest_locked(
+            conversation_key,
+            limit=dropped_count,
+        )
         record = self._build_quarantine_archive_record(
             conversation_key,
             binding_copy,
-            dropped_event_count=len(matching_entries),
+            dropped_event_count=dropped_count,
             archived_at_iso=archived_at_iso,
         )
-        record["archive_key"] = self._allocate_archive_key_locked(str(record["archive_key"]))
+        record["archive_key"] = self._allocate_archive_key_locked(
+            conversation_key,
+            binding_copy,
+            dropped_count=dropped_count,
+            existing_file_keys=existing_file_keys,
+        )
+        archive_key = str(record["archive_key"])
         try:
-            self._append_single_quarantine_archive_if_needed(record)
+            self._write_quarantine_archive_record_locked(record, existing_lines)
         except OSError as exc:
             self._degraded_reason = "persistence_failure"
             raise RuntimeOutboxError("Runtime outbox could not persist quarantine archive") from exc
-
-        archive_key = str(record["archive_key"])
-        candidate = deepcopy(self._state)
-        staged_removed_stream_keys: set[str] = set()
-        for entry in matching_entries:
-            sid = str(entry.get("stream_id") or "")
-            if sid:
-                skey = self._stream_key(conversation_key, sid)
-                candidate["streams"].pop(skey, None)
-                staged_removed_stream_keys.add(skey)
-        for skey, owner in self._json_stream_owners.items():
-            if owner == conversation_key:
-                candidate["streams"].pop(skey, None)
-                staged_removed_stream_keys.add(skey)
-        candidate["entries"] = [
-            entry
-            for entry in candidate["entries"]
-            if entry.get("conversation_key") != conversation_key
-        ]
-        candidate["bindings"].pop(conversation_key, None)
-        if not any(entry.get("conversation_key") == conversation_key for entry in candidate["entries"]):
-            candidate["identities"].pop(conversation_key, None)
-        next_ring = self._next_quarantine_ring(archive_key)
-        candidate["archived_quarantine_keys_ring"] = next_ring
-        other_quarantined = any(
-            isinstance(b, dict) and b.get("quarantined") is True
-            for b in candidate["bindings"].values()
+        self._commit_prefix_quarantined_key_locked(
+            conversation_key,
+            limit=dropped_count,
+            archive_key=archive_key,
         )
-        should_heal = not other_quarantined and (
-            self._degraded_reason in QUARANTINE_DEGRADED_REASONS
-            or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
-        )
-        if should_heal:
-            candidate["degraded_reason"] = None
-        while next_ring and len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
-            next_ring = next_ring[1:]
-            candidate["archived_quarantine_keys_ring"] = next_ring
-        self._persist_candidate(candidate)
-        for skey in staged_removed_stream_keys:
-            self._json_stream_owners.pop(skey, None)
-        self._archived_quarantine_keys_ring = next_ring
-        if should_heal:
-            self._degraded_reason = None
         return True
 
     @_synchronized
@@ -1786,6 +2361,7 @@ class RuntimeEventOutbox:
         else:
             effective_now = effective_now.astimezone(timezone.utc)
 
+        _, recovered_fully_purged = self._recover_uncommitted_archive_tail_locked()
         bindings_source = self._bindings_cache if self.backend == "sqlite" else self._state.get("bindings", {})
         expired_keys: list[str] = []
         for key in sorted(bindings_source):
@@ -1805,15 +2381,12 @@ class RuntimeEventOutbox:
             )
             if not remaining_quarantined and self._degraded_reason in QUARANTINE_DEGRADED_REASONS:
                 self._heal_quarantine_degraded_locked()
-            return 0
+            return len(recovered_fully_purged)
 
         archived_at_iso = effective_now.isoformat()
         for key in expired_keys:
-            if self.backend == "sqlite":
-                self._archive_single_quarantined_key_sqlite(key, archived_at_iso)
-            else:
-                self._archive_single_quarantined_key_json(key, archived_at_iso)
-        return len(expired_keys)
+            self._archive_single_quarantined_key_locked(key, archived_at_iso)
+        return len(recovered_fully_purged | set(expired_keys))
 
     @staticmethod
     def _build_quarantine_archive_record(
@@ -1851,35 +2424,20 @@ class RuntimeEventOutbox:
             "archive_key": archive_key,
         }
 
-    def _append_single_quarantine_archive_if_needed(self, record: dict[str, Any]) -> None:
-        archive_key = str(record["archive_key"])
-        if archive_key in self._archived_quarantine_keys_ring:
-            return
-        existing_lines: list[bytes] = []
-        try:
-            raw_existing = self.quarantine_archive_path.read_bytes()
-        except FileNotFoundError:
-            raw_existing = b""
-        if raw_existing:
-            for raw_line in raw_existing.splitlines():
-                if not raw_line.strip():
-                    continue
-                try:
-                    parsed = json.loads(raw_line.decode("utf-8"))
-                    if isinstance(parsed, dict) and parsed.get("archive_key") == archive_key:
-                        return
-                except (UnicodeError, ValueError, TypeError):
-                    pass
-                existing_lines.append(raw_line + b"\n")
-
+    def _write_quarantine_archive_record_locked(
+        self,
+        record: dict[str, Any],
+        existing_lines: list[bytes],
+    ) -> None:
         encoded_line = _canonical_bytes(record) + b"\n"
+        lines_to_write = list(existing_lines)
         if len(encoded_line) <= MAX_QUARANTINE_ARCHIVE_BYTES:
-            existing_lines.append(encoded_line)
-        total_bytes = sum(len(line) for line in existing_lines)
-        while total_bytes > MAX_QUARANTINE_ARCHIVE_BYTES and existing_lines:
-            removed = existing_lines.pop(0)
+            lines_to_write.append(encoded_line)
+        total_bytes = sum(len(line) for line in lines_to_write)
+        while total_bytes > MAX_QUARANTINE_ARCHIVE_BYTES and lines_to_write:
+            removed = lines_to_write.pop(0)
             total_bytes -= len(removed)
-        payload = b"".join(existing_lines)
+        payload = b"".join(lines_to_write)
         temp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1915,23 +2473,23 @@ class RuntimeEventOutbox:
         ring.append(archive_key)
         return ring[-QUARANTINE_RING_MAX_KEYS:]
 
-    def _archive_single_quarantined_key_sqlite(self, key: str, archived_at_iso: str) -> None:
-        conn = self._conn
-        if conn is None:
-            raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
-        binding = self._bindings_cache.get(key)
+    def _archive_single_quarantined_key_locked(self, key: str, archived_at_iso: str) -> None:
+        bindings_map = self._bindings_cache if self.backend == "sqlite" else self._state["bindings"]
+        binding = bindings_map.get(key)
         if not isinstance(binding, dict):
             return
+        existing_lines, _, existing_file_keys = self._read_archive_lines_and_records_locked()
+        dropped_count = self._count_entries_for_key_locked(key)
         binding_for_record = (
-            {**binding, "purge_entry_digest": self._compute_pending_entries_digest_locked(key)}
+            {
+                **binding,
+                "purge_entry_digest": self._compute_pending_entries_digest_locked(
+                    key,
+                    limit=dropped_count,
+                ),
+            }
             if "purge_entry_digest" in binding
             else binding
-        )
-        dropped_count = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM outbox_entries WHERE conversation_key = ?",
-                (key,),
-            ).fetchone()[0]
         )
         record = self._build_quarantine_archive_record(
             key,
@@ -1939,116 +2497,23 @@ class RuntimeEventOutbox:
             dropped_event_count=dropped_count,
             archived_at_iso=archived_at_iso,
         )
-        record["archive_key"] = self._allocate_archive_key_locked(str(record["archive_key"]))
-        archive_key = str(record["archive_key"])
-        # Step ①: Append single line to `quarantine-archive-v1.jsonl` (with 262,144B wrap-around) if not already archived.
-        try:
-            self._append_single_quarantine_archive_if_needed(record)
-        except OSError as exc:
-            self._degraded_reason = "persistence_failure"
-            raise RuntimeOutboxError("Runtime outbox could not persist quarantine archive") from exc
-        # Step ②: Single-key SQLite transaction deleting ONLY this expired key's state + updating 512-key ring.
-        self._commit_single_quarantined_key_sqlite(key, archive_key)
-
-    def _commit_single_quarantined_key_sqlite(self, key: str, archive_key: str) -> None:
-        other_quarantined = any(
-            other_key != key and isinstance(b, dict) and b.get("quarantined") is True
-            for other_key, b in self._bindings_cache.items()
-        )
-        should_heal = not other_quarantined and (
-            self._degraded_reason in QUARANTINE_DEGRADED_REASONS
-            or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
-        )
-        next_ring = self._next_quarantine_ring(archive_key)
-        next_reason = None if should_heal else self._degraded_reason
-
-        with self._sqlite_tx() as conn:
-            conn.execute("DELETE FROM outbox_streams WHERE conversation_key = ?", (key,))
-            conn.execute("DELETE FROM outbox_entries WHERE conversation_key = ?", (key,))
-            conn.execute("DELETE FROM outbox_bindings WHERE conversation_key = ?", (key,))
-            conn.execute(
-                """
-                DELETE FROM outbox_identities
-                WHERE conversation_key = ?
-                  AND NOT EXISTS (SELECT 1 FROM outbox_entries WHERE conversation_key = ?)
-                """,
-                (key, key),
-            )
-            self._upsert_sqlite_meta_key_locked(conn, "archived_quarantine_keys_ring", next_ring)
-            if should_heal:
-                self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", None)
-
-        for pair in [pair for pair in self._stream_next_seq if pair[0] == key]:
-            del self._stream_next_seq[pair]
-        self._bindings_cache.pop(key, None)
-        self._identities_cache.pop(key, None)
-        self._archived_quarantine_keys_ring = next_ring
-        self._degraded_reason = next_reason
-        if self._conn is not None:
-            self._recompute_sqlite_counters_locked(self._conn)
-
-    def _archive_single_quarantined_key_json(self, key: str, archived_at_iso: str) -> None:
-        binding = self._state["bindings"].get(key)
-        if not isinstance(binding, dict):
-            return
-        binding_for_record = (
-            {**binding, "purge_entry_digest": self._compute_pending_entries_digest_locked(key)}
-            if "purge_entry_digest" in binding
-            else binding
-        )
-        matching_entries = [
-            entry for entry in self._state["entries"] if entry.get("conversation_key") == key
-        ]
-        record = self._build_quarantine_archive_record(
+        record["archive_key"] = self._allocate_archive_key_locked(
             key,
             binding_for_record,
-            dropped_event_count=len(matching_entries),
-            archived_at_iso=archived_at_iso,
+            dropped_count=dropped_count,
+            existing_file_keys=existing_file_keys,
         )
-        record["archive_key"] = self._allocate_archive_key_locked(str(record["archive_key"]))
         archive_key = str(record["archive_key"])
         try:
-            self._append_single_quarantine_archive_if_needed(record)
+            self._write_quarantine_archive_record_locked(record, existing_lines)
         except OSError as exc:
             self._degraded_reason = "persistence_failure"
             raise RuntimeOutboxError("Runtime outbox could not persist quarantine archive") from exc
-
-        candidate = deepcopy(self._state)
-        staged_removed_stream_keys: set[str] = set()
-        for entry in matching_entries:
-            stream_id = str(entry.get("stream_id") or "")
-            if stream_id:
-                skey = self._stream_key(key, stream_id)
-                candidate["streams"].pop(skey, None)
-                staged_removed_stream_keys.add(skey)
-        for skey, owner in self._json_stream_owners.items():
-            if owner == key:
-                candidate["streams"].pop(skey, None)
-                staged_removed_stream_keys.add(skey)
-        candidate["entries"] = [
-            entry for entry in candidate["entries"] if entry.get("conversation_key") != key
-        ]
-        candidate["bindings"].pop(key, None)
-        if not any(entry.get("conversation_key") == key for entry in candidate["entries"]):
-            candidate["identities"].pop(key, None)
-        next_ring = self._next_quarantine_ring(archive_key)
-        candidate["archived_quarantine_keys_ring"] = next_ring
-        other_quarantined = any(
-            isinstance(b, dict) and b.get("quarantined") is True
-            for b in candidate["bindings"].values()
+        self._commit_prefix_quarantined_key_locked(
+            key,
+            limit=dropped_count,
+            archive_key=archive_key,
         )
-        should_heal = not other_quarantined and (
-            self._degraded_reason in QUARANTINE_DEGRADED_REASONS
-            or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
-        )
-        if should_heal:
-            candidate["degraded_reason"] = None
-        self._persist_candidate(candidate)
-        for skey in staged_removed_stream_keys:
-            self._json_stream_owners.pop(skey, None)
-        self._archived_quarantine_keys_ring = next_ring
-        if should_heal:
-            self._degraded_reason = None
 
     def _heal_quarantine_degraded_locked(self) -> None:
         if self.backend == "sqlite":
@@ -2277,7 +2742,7 @@ class RuntimeEventPublisher:
         ]
         if not pending_streams:
             return 0
-        binding = self._ensure_open(identity)
+        binding: dict[str, Any] | None = None
         sent = 0
         batch_bound = min(int(limits["max_batch_bytes"]), 262_144)
         event_budget = batch_bound - 4096
@@ -2290,7 +2755,8 @@ class RuntimeEventPublisher:
                     break
                 current_binding = self.outbox.runtime_binding(identity.conversation_key)
                 if (
-                    current_binding is None
+                    binding is None
+                    or current_binding is None
                     or current_binding.get("quarantined") is True
                     or current_binding.get("producer_epoch") != self.outbox.producer_epoch
                     or current_binding.get("runtime_id") != binding["runtime_id"]
@@ -2300,12 +2766,19 @@ class RuntimeEventPublisher:
                     binding = self._ensure_open(identity)
                 else:
                     binding = current_binding
-                batch = self.outbox.prepare_batch(
-                    identity.conversation_key,
-                    stream_id,
-                    max_events=min(int(limits["max_events_per_batch"]), 100),
-                    max_bytes=event_budget,
-                )
+                submitted_runtime_id = str(binding["runtime_id"])
+                submitted_generation = int(binding["generation"])
+                try:
+                    batch = self.outbox.prepare_batch(
+                        identity.conversation_key,
+                        stream_id,
+                        max_events=min(int(limits["max_events_per_batch"]), 100),
+                        max_bytes=event_budget,
+                        expected_runtime_id=submitted_runtime_id,
+                        expected_generation=submitted_generation,
+                    )
+                except _StaleBindingRetry:
+                    continue
                 if batch is None:
                     break
                 if any(event.get("payload_schema") not in schemas for event in batch["events"]):
@@ -2317,10 +2790,8 @@ class RuntimeEventPublisher:
                 ):
                     self.outbox.mark_degraded("server_event_bound")
                     raise RuntimeOutboxError("Runtime event exceeds the negotiated server bound")
-                submitted_runtime_id = str(binding["runtime_id"])
-                submitted_generation = int(binding["generation"])
                 batch_canonical_by_seq = {
-                    int(ev["seq"]): _canonical_text({k: v for k, v in ev.items() if k != "seq"})
+                    int(ev["seq"]): _canonical_event_without_seq(ev)
                     for ev in batch["events"]
                 }
                 request = {
@@ -2341,11 +2812,19 @@ class RuntimeEventPublisher:
                     self._handle_transport_exception(exc)
                     conflict_code = self._extract_conflict_code(exc)
                     if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
-                        self._quarantine_permanent_conflict(
-                            identity,
-                            previous=binding,
-                            conflict_code=conflict_code,
-                        )
+                        try:
+                            self._quarantine_permanent_conflict(
+                                identity,
+                                previous=binding,
+                                conflict_code=conflict_code,
+                                expected_unopened=False,
+                                expected_runtime_id=submitted_runtime_id,
+                                expected_generation=submitted_generation,
+                                rejected_stream_id=stream_id,
+                                rejected_canonical_by_seq=batch_canonical_by_seq,
+                            )
+                        except _StaleConflictSuperseded:
+                            continue
                     raise
                 if not isinstance(response, dict):
                     self.outbox.mark_degraded("invalid_ack")
@@ -2362,14 +2841,12 @@ class RuntimeEventPublisher:
                     for seq, canon in batch_canonical_by_seq.items()
                     if seq <= acked_through
                 }
-                acked_count = len(acked_canonical_subset)
                 acked_terminal = any(
                     int(ev.get("seq", 0)) <= acked_through
-                    and ev.get("event_type") == "execution.changed"
-                    and isinstance(ev.get("payload"), dict)
-                    and ev["payload"].get("execution") in TERMINAL_EXECUTION_VALUES
+                    and _is_terminal_execution_event(ev)
                     for ev in batch["events"]
                 )
+                deleted_out: list[int] = []
                 applied = self.outbox.acknowledge(
                     identity.conversation_key,
                     stream_id,
@@ -2379,97 +2856,125 @@ class RuntimeEventPublisher:
                     expected_runtime_id=submitted_runtime_id,
                     expected_generation=submitted_generation,
                     acked_canonical_by_seq=acked_canonical_subset,
+                    _deleted_out=deleted_out,
                 )
                 if applied:
-                    sent += acked_count
+                    sent += deleted_out[0] if deleted_out else len(acked_canonical_subset)
                 else:
                     break
         return sent
 
     @_synchronized
     def _ensure_open(self, identity: RuntimeConversationIdentity) -> dict[str, Any]:
-        previous = self.outbox.runtime_binding(identity.conversation_key)
-        if previous is not None and previous.get("quarantined") is True:
-            self.outbox.mark_degraded("generation_continuity_unproven")
-            raise RuntimeOutboxError(
-                "Pending Runtime events are quarantined after an unproven generation change"
-            )
-        if (
-            previous is not None
-            and previous.get("producer_epoch") == self.outbox.producer_epoch
-            and not self._renewal_due(previous)
-        ):
-            return previous
-        open_identity = "|".join(
-            [self.outbox.producer_epoch, identity.conversation_key, identity.provider_runtime_ref or ""]
-        )
-        payload = {
-            "worker_id": self.worker_id,
-            "producer_epoch": self.outbox.producer_epoch,
-            "provider": identity.provider,
-            "provider_scope_ref": identity.provider_scope_ref,
-            "provider_conversation_ref": identity.provider_conversation_ref,
-            "provider_runtime_ref": identity.provider_runtime_ref,
-            "compat_session_id": identity.compat_session_id,
-            "adapter": {"name": identity.adapter_name, "version": identity.adapter_version},
-            "protocol_version": "1",
-            "mode": identity.mode,
-            "open_idempotency_key": f"open-{hashlib.sha256(open_identity.encode('utf-8')).hexdigest()[:48]}",
-            "previous": {
-                "runtime_id": previous.get("runtime_id") if previous else None,
-                "generation": previous.get("generation") if previous else None,
-            },
-        }
-        try:
-            opened = self.client.open_runtime(
-                payload,
-                previous_lease_token=(
-                    str(previous.get("lease_token"))
-                    if previous is not None and previous.get("lease_token")
-                    else None
-                ),
-            )
-        except Exception as exc:
-            self._handle_transport_exception(exc)
-            conflict_code = self._extract_conflict_code(exc)
-            if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
-                self._quarantine_permanent_conflict(
-                    identity,
-                    previous=previous,
-                    conflict_code=conflict_code,
+        while True:
+            previous = self.outbox.runtime_binding(identity.conversation_key)
+            if previous is not None and previous.get("quarantined") is True:
+                self.outbox.mark_degraded("generation_continuity_unproven")
+                raise RuntimeOutboxError(
+                    "Pending Runtime events are quarantined after an unproven generation change"
                 )
-            raise
-        required = {"runtime_id", "generation", "lease_token", "producer_epoch"}
-        if not isinstance(opened, dict) or not required.issubset(opened):
-            self.outbox.mark_degraded("invalid_open_response")
-            raise RuntimeOutboxError("Runtime open response is invalid")
-        if opened.get("producer_epoch") != self.outbox.producer_epoch:
-            self.outbox.mark_degraded("producer_epoch_mismatch")
-            raise RuntimeOutboxError("Runtime server returned a different producer epoch")
-        binding = {
-            "runtime_id": str(opened["runtime_id"]),
-            "generation": int(opened["generation"]),
-            "lease_token": str(opened["lease_token"]),
-            "provider_runtime_ref": identity.provider_runtime_ref,
-            "producer_epoch": self.outbox.producer_epoch,
-            "lease_renew_by": opened.get("lease_renew_by"),
-            "lease_expires_at": opened.get("lease_expires_at"),
-        }
-        if (
-            previous is not None
-            and previous.get("terminal_retiring") is True
-            and opened.get("reattached") is True
-        ):
-            binding["terminal_retiring"] = True
-        if previous is not None and opened.get("reattached") is not True:
-            binding["quarantined"] = True
-            binding["quarantine_reason"] = "generation_continuity_unproven"
-            binding["quarantined_at"] = self.clock().isoformat()
-            self.outbox.set_runtime_binding(identity.conversation_key, binding)
-            self.outbox.mark_degraded("generation_changed_with_pending_events")
-            raise RuntimeOutboxError("Pending Runtime events cannot cross an unproven generation")
-        self.outbox.set_runtime_binding(identity.conversation_key, binding)
-        return binding
+            if (
+                previous is not None
+                and previous.get("producer_epoch") == self.outbox.producer_epoch
+                and not self._renewal_due(previous)
+            ):
+                return previous
+            open_identity = "|".join(
+                [self.outbox.producer_epoch, identity.conversation_key, identity.provider_runtime_ref or ""]
+            )
+            payload = {
+                "worker_id": self.worker_id,
+                "producer_epoch": self.outbox.producer_epoch,
+                "provider": identity.provider,
+                "provider_scope_ref": identity.provider_scope_ref,
+                "provider_conversation_ref": identity.provider_conversation_ref,
+                "provider_runtime_ref": identity.provider_runtime_ref,
+                "compat_session_id": identity.compat_session_id,
+                "adapter": {"name": identity.adapter_name, "version": identity.adapter_version},
+                "protocol_version": "1",
+                "mode": identity.mode,
+                "open_idempotency_key": f"open-{hashlib.sha256(open_identity.encode('utf-8')).hexdigest()[:48]}",
+                "previous": {
+                    "runtime_id": previous.get("runtime_id") if previous else None,
+                    "generation": previous.get("generation") if previous else None,
+                },
+            }
+            try:
+                opened = self.client.open_runtime(
+                    payload,
+                    previous_lease_token=(
+                        str(previous.get("lease_token"))
+                        if previous is not None and previous.get("lease_token")
+                        else None
+                    ),
+                )
+            except Exception as exc:
+                self._handle_transport_exception(exc)
+                conflict_code = self._extract_conflict_code(exc)
+                if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
+                    try:
+                        self._quarantine_permanent_conflict(
+                            identity,
+                            previous=previous,
+                            conflict_code=conflict_code,
+                            expected_unopened=previous is None,
+                            expected_runtime_id=(
+                                str(previous["runtime_id"])
+                                if isinstance(previous, dict) and previous.get("runtime_id") is not None
+                                else None
+                            ),
+                            expected_generation=(
+                                int(previous["generation"])
+                                if isinstance(previous, dict) and isinstance(previous.get("generation"), int)
+                                else None
+                            ),
+                        )
+                    except _StaleConflictSuperseded:
+                        continue
+                raise
+            required = {"runtime_id", "generation", "lease_token", "producer_epoch"}
+            if not isinstance(opened, dict) or not required.issubset(opened):
+                self.outbox.mark_degraded("invalid_open_response")
+                raise RuntimeOutboxError("Runtime open response is invalid")
+            if opened.get("producer_epoch") != self.outbox.producer_epoch:
+                self.outbox.mark_degraded("producer_epoch_mismatch")
+                raise RuntimeOutboxError("Runtime server returned a different producer epoch")
+            binding = {
+                "runtime_id": str(opened["runtime_id"]),
+                "generation": int(opened["generation"]),
+                "lease_token": str(opened["lease_token"]),
+                "provider_runtime_ref": identity.provider_runtime_ref,
+                "producer_epoch": self.outbox.producer_epoch,
+                "lease_renew_by": opened.get("lease_renew_by"),
+                "lease_expires_at": opened.get("lease_expires_at"),
+            }
+            if (
+                previous is not None
+                and previous.get("terminal_retiring") is True
+                and opened.get("reattached") is True
+            ):
+                binding["terminal_retiring"] = True
+            if previous is not None and opened.get("reattached") is not True:
+                binding["quarantined"] = True
+                binding["quarantine_reason"] = "generation_continuity_unproven"
+                binding["quarantined_at"] = self.clock().isoformat()
+                installed_q = self.outbox.compare_and_set_runtime_binding(
+                    identity.conversation_key,
+                    binding,
+                    expected_previous=previous,
+                )
+                if installed_q is None:
+                    continue
+                self.outbox.mark_degraded("generation_changed_with_pending_events")
+                raise RuntimeOutboxError("Pending Runtime events cannot cross an unproven generation")
+            installed = self.outbox.compare_and_set_runtime_binding(
+                identity.conversation_key,
+                binding,
+                expected_previous=previous,
+                carry_terminal_retiring_on_reattach=opened.get("reattached") is True,
+            )
+            if installed is not None:
+                return installed
 
     def _renewal_due(self, binding: dict[str, Any]) -> bool:
         raw = binding.get("lease_renew_by")
@@ -2507,6 +3012,11 @@ class RuntimeEventPublisher:
         *,
         previous: dict[str, Any] | None,
         conflict_code: str,
+        expected_unopened: bool = False,
+        expected_runtime_id: str | None = None,
+        expected_generation: int | None = None,
+        rejected_stream_id: str | None = None,
+        rejected_canonical_by_seq: dict[int, str] | None = None,
     ) -> None:
         reason = PERMANENT_CONFLICT_REASON_BY_CODE.get(conflict_code)
         if reason is None:
@@ -2541,6 +3051,11 @@ class RuntimeEventPublisher:
             binding,
             reason=reason,
             now_utc=now_utc,
+            expected_unopened=expected_unopened,
+            expected_runtime_id=expected_runtime_id,
+            expected_generation=expected_generation,
+            rejected_stream_id=rejected_stream_id,
+            rejected_canonical_by_seq=rejected_canonical_by_seq,
         )
         raise RuntimeConflictQuarantined(
             f"Pending Runtime events quarantined due to permanent server conflict ({conflict_code})"

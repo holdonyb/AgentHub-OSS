@@ -1957,3 +1957,561 @@ def test_g23_r3_concurrent_delayed_ack_revalidation_archive_key_and_read_error(
     finally:
         app.state.db_engine.dispose()
 
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r4_prepare_fence_prefix_recovery_ring_eviction_seq_ack_and_partial_match(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    import os
+    from pathlib import Path as _Path
+    import sqlite3
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import RuntimeEventRecord
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+    t_now = datetime(2026, 12, 8, 3, 0, 0, tzinfo=timezone.utc)
+    aged_obs = (t_now - timedelta(days=4)).isoformat()
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r4-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r4-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r4-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R4Bridge:
+                def __init__(self) -> None:
+                    self.events_statuses: list[int] = []
+                    self.hold_before_publish_event_id: str | None = None
+                    self.pub_enter = threading.Event()
+                    self.pub_release = threading.Event()
+
+                def heartbeat(self, _payload):
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload, *, previous_lease_token=None):
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload, *, lease_token):
+                    first_ev_id = payload["events"][0]["event_id"]
+                    if self.hold_before_publish_event_id == first_ev_id:
+                        self.hold_before_publish_event_id = None
+                        self.pub_enter.set()
+                        assert self.pub_release.wait(timeout=10.0)
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    self.events_statuses.append(r.status_code)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    return r.json()
+
+            bridge = R4Bridge()
+
+            # --- R3-1a: Pause BG flush at entry to prepare_batch after reading Gen-2 binding;
+            # FG delivers Gen-2 terminal, opens Gen-3, delivers Gen-3 seq=1, queues Gen-3 2nd (aged) event.
+            # BG resumes -> MUST NOT send Gen-3's 2nd event to Gen-2 or purge it! ---
+            _seed_session("sid-r4-f1")
+            ident_f1 = RuntimeConversationIdentity(
+                conversation_key="codex:r4-f1",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r4-f1",
+                provider_runtime_ref="ref-r4-f1",
+                compat_session_id="sid-r4-f1",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            f1_root = tmp_path / f"r4-f1-{backend}"
+            wr_f1 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=f1_root,
+            )
+            assert wr_f1.runtime_event_outbox is not None and wr_f1.runtime_event_publisher is not None
+            wr_f1.runtime_event_publisher.clock = lambda: t_now
+            try:
+                wr_f1.runtime_fabric_enabled = True
+                wr_f1.runtime_fabric_settings = adv
+
+                # Complete Gen 1 so active turn is Gen 2
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {**_event("r4-g1-done"), "payload": {"execution": "succeeded"}},
+                )
+                assert wr_f1.flush_runtime_events(ident_f1) == 1
+
+                # Open Gen 2 with an initial running event, then queue Gen 2 terminal event
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {**_event("r4-g2-start"), "payload": {"execution": "running"}},
+                )
+                assert wr_f1.flush_runtime_events(ident_f1) == 1
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {
+                        **_event("r4-g2-term"),
+                        "provider_event_id": "prov-r4-g2-term",
+                        "payload": {"execution": "succeeded"},
+                    },
+                )
+
+                outbox_f1 = wr_f1.runtime_event_outbox
+                orig_prepare = outbox_f1.prepare_batch
+                bg_paused = threading.Event()
+                bg_resume = threading.Event()
+                pause_armed = True
+                bg_thread_id: list[int] = []
+
+                def _hooked_prepare(*args, **kwargs):
+                    nonlocal pause_armed
+                    if pause_armed and bg_thread_id and threading.get_ident() == bg_thread_id[0]:
+                        pause_armed = False
+                        bg_paused.set()
+                        assert bg_resume.wait(timeout=10.0)
+                    return orig_prepare(*args, **kwargs)
+
+                outbox_f1.prepare_batch = _hooked_prepare  # type: ignore[method-assign]
+                bg_result: list[int] = []
+                bg_exc: list[BaseException] = []
+
+                def _bg_worker() -> None:
+                    bg_thread_id.append(threading.get_ident())
+                    try:
+                        bg_result.append(wr_f1.flush_pending_runtime_events())
+                    except BaseException as exc:
+                        bg_exc.append(exc)
+
+                th_bg = threading.Thread(target=_bg_worker)
+                th_bg.start()
+                assert bg_paused.wait(timeout=10.0)
+
+                # FG delivers Gen 2 terminal, opens Gen 3, delivers Gen 3 1st event, queues aged 2nd event
+                assert wr_f1.flush_runtime_events(ident_f1) == 1
+                assert outbox_f1.runtime_binding(ident_f1.conversation_key) is None
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {
+                        **_event("r4-g3-ev1"),
+                        "provider_event_id": "prov-r4-g3-ev1",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                assert wr_f1.flush_runtime_events(ident_f1) == 1
+                b_g3 = outbox_f1.runtime_binding(ident_f1.conversation_key)
+                assert b_g3 is not None and b_g3["generation"] == 3
+
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {
+                        **_event("r4-g3-ev2"),
+                        "provider_event_id": "prov-r4-g3-ev2",
+                        "observed_at": aged_obs,
+                        "payload": {"execution": "running"},
+                    },
+                )
+
+                statuses_before_resume = len(bridge.events_statuses)
+                bg_resume.set()
+                th_bg.join(timeout=10.0)
+                assert not bg_exc
+                assert bg_result == [1]
+                assert bridge.events_statuses[statuses_before_resume:] == [200]
+                assert not (f1_root / "quarantine-archive-v1.jsonl").exists()
+                assert outbox_f1.pending_count == 0
+                outbox_f1.prepare_batch = orig_prepare  # type: ignore[method-assign]
+
+                # --- R3-1b: Pause BG flush AFTER prepare_batch (right before HTTP publish) on Gen 3 terminal;
+                # FG retires Gen 3, opens Gen 4, delivers Gen 4 ev1, queues aged Gen 4 ev2.
+                # BG resumes, hits real 409 RUNTIME_GENERATION_FENCED on stale Gen 3 -> MUST NOT purge Gen 4 ev2! ---
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {
+                        **_event("r4-g3-term"),
+                        "provider_event_id": "prov-r4-g3-term",
+                        "payload": {"execution": "succeeded"},
+                    },
+                )
+                bridge.hold_before_publish_event_id = "r4-g3-term"
+                bg2_exc: list[BaseException] = []
+
+                def _bg2_worker() -> None:
+                    try:
+                        wr_f1.flush_pending_runtime_events()
+                    except BaseException as exc:
+                        bg2_exc.append(exc)
+
+                th_bg2 = threading.Thread(target=_bg2_worker)
+                th_bg2.start()
+                assert bridge.pub_enter.wait(timeout=10.0)
+
+                assert wr_f1.flush_runtime_events(ident_f1) == 1
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {
+                        **_event("r4-g4-ev1"),
+                        "provider_event_id": "prov-r4-g4-ev1",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                assert wr_f1.flush_runtime_events(ident_f1) == 1
+                wr_f1.queue_runtime_event(
+                    ident_f1,
+                    "codex-app-server",
+                    {
+                        **_event("r4-g4-ev2"),
+                        "provider_event_id": "prov-r4-g4-ev2",
+                        "observed_at": aged_obs,
+                        "payload": {"execution": "running"},
+                    },
+                )
+                bridge.pub_release.set()
+                th_bg2.join(timeout=10.0)
+                assert not bg2_exc
+                assert not (f1_root / "quarantine-archive-v1.jsonl").exists()
+                if outbox_f1.pending_count > 0:
+                    assert wr_f1.flush_runtime_events(ident_f1) == 1
+                assert outbox_f1.pending_count == 0
+                b_g4 = outbox_f1.runtime_binding(ident_f1.conversation_key)
+                assert b_g4 is not None and b_g4["generation"] == 4
+            finally:
+                wr_f1.shutdown()
+
+            with app.state.SessionLocal() as db:
+                ledger_ids = set(db.scalars(select(RuntimeEventRecord.provider_event_id)).all())
+                assert {
+                    "prov-r4-g2-term",
+                    "prov-r4-g3-ev1",
+                    "prov-r4-g3-ev2",
+                    "prov-r4-g3-term",
+                    "prov-r4-g4-ev1",
+                    "prov-r4-g4-ev2",
+                }.issubset(ledger_ids)
+
+            # --- R3-2: Open conflict archives 1 aged event -> Step ② commit fails -> reopen ->
+            # enqueue 2nd aged event on same conversation -> retry MUST yield [1, 1] = 2 drops and BOTH keys in ring! ---
+            f2_root = tmp_path / f"r4-f2-{backend}"
+            ob_f2 = RuntimeEventOutbox(f2_root, backend=backend)
+            ident_f2 = RuntimeConversationIdentity(
+                conversation_key="codex:r4-f2",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r4-f2-collision",
+                provider_runtime_ref="ref-r4-f2-collision",
+                compat_session_id="sid-r4-f1",  # Bound to ref-r4-f1 -> real open 409!
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            pub_f2 = RuntimeEventPublisher(bridge, ob_f2, worker_id=worker_id, clock=lambda: t_now)
+            pub_f2.enqueue(
+                ident_f2,
+                "codex-app-server",
+                {**_event("r4-f2-ev1"), "observed_at": aged_obs},
+            )
+            if backend == "sqlite":
+                rc_f2 = ob_f2._conn
+                assert rc_f2 is not None
+
+                class _FailStep2Proxy:
+                    def __init__(self, target):
+                        self._t = target
+
+                    def execute(self, sql, *a, **kw):
+                        if str(sql).strip().upper() == "COMMIT":
+                            raise sqlite3.OperationalError("forced step2 commit failure")
+                        return self._t.execute(sql, *a, **kw)
+
+                    def __getattr__(self, name):
+                        return getattr(self._t, name)
+
+                ob_f2._conn = _FailStep2Proxy(rc_f2)  # type: ignore[assignment]
+                try:
+                    with pytest.raises(RuntimeOutboxError):
+                        pub_f2.flush(ident_f2, adv)
+                finally:
+                    ob_f2._conn = rc_f2
+            else:
+                real_rep_f2 = os.replace
+
+                def _fail_json_replace_f2(src, dst):
+                    if _Path(dst).name == "outbox-v1.json":
+                        raise OSError("forced json step2 failure")
+                    return real_rep_f2(src, dst)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(os, "replace", _fail_json_replace_f2)
+                    with pytest.raises(RuntimeOutboxError):
+                        pub_f2.flush(ident_f2, adv)
+
+            assert ob_f2.pending_count == 1
+            ob_f2.close()
+
+            # Reopen, enqueue 2nd aged event BEFORE retrying, then drain via WorkerRuntime!
+            wr_f2 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=f2_root,
+            )
+            assert wr_f2.runtime_event_outbox is not None and wr_f2.runtime_event_publisher is not None
+            wr_f2.runtime_event_publisher.clock = lambda: t_now
+            try:
+                wr_f2.runtime_fabric_enabled = True
+                wr_f2.runtime_fabric_settings = adv
+                wr_f2.queue_runtime_event(
+                    ident_f2,
+                    "codex-app-server",
+                    {**_event("r4-f2-ev2"), "observed_at": aged_obs},
+                )
+                assert wr_f2.runtime_event_outbox.pending_count == 2
+                assert wr_f2.flush_pending_runtime_events() == 0
+                assert wr_f2.runtime_event_outbox.pending_count == 0
+                assert wr_f2.runtime_event_outbox.pending_identities() == []
+                assert wr_f2.runtime_event_outbox.runtime_binding(ident_f2.conversation_key) is None
+
+                recs_f2 = [
+                    json.loads(ln)
+                    for ln in (f2_root / "quarantine-archive-v1.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                assert [r["dropped_event_count"] for r in recs_f2] == [1, 1]
+                assert sum(r["dropped_event_count"] for r in recs_f2) == 2
+                assert wr_f2.runtime_event_outbox._archived_quarantine_keys_ring == [
+                    r["archive_key"] for r in recs_f2
+                ]
+            finally:
+                wr_f2.shutdown()
+
+            # --- R3-3: 514 one-event purges where #1 and #514 are verbatim identical (below 256KB archive cap)
+            # MUST produce 514 archive records and 514 total drops! ---
+            f3_root = tmp_path / f"r4-f3-{backend}"
+            ob_f3 = RuntimeEventOutbox(f3_root, backend=backend)
+            ident_f3 = RuntimeConversationIdentity(
+                conversation_key="codex:r4-f3",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r4-f3",
+                provider_runtime_ref="ref-r4-f3",
+                compat_session_id="sid-r4-f3",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            q_binding_template = {
+                "runtime_id": None,
+                "generation": 0,
+                "lease_token": "",
+                "provider_runtime_ref": ident_f3.provider_runtime_ref,
+                "producer_epoch": ob_f3.producer_epoch,
+                "quarantined": True,
+                "quarantine_reason": "runtime_conversation_identity_conflict",
+                "quarantined_at": aged_obs,
+            }
+            identical_ev = {**_event("r4-f3-dup"), "observed_at": aged_obs}
+            for i in range(514):
+                ob_f3.set_conversation_identity(ident_f3)
+                ev_i = identical_ev if i in {0, 513} else {**_event(f"r4-f3-mid-{i}"), "observed_at": aged_obs}
+                ob_f3.enqueue(ident_f3.conversation_key, "codex-app-server", ev_i)
+                assert (
+                    ob_f3.quarantine_permanent_conflict(
+                        ident_f3.conversation_key,
+                        q_binding_template,
+                        reason="runtime_conversation_identity_conflict",
+                        now_utc=t_now,
+                    )
+                    is True
+                )
+                assert ob_f3.pending_count == 0
+            raw_f3 = (f3_root / "quarantine-archive-v1.jsonl").read_bytes()
+            assert len(raw_f3) < 262_144
+            recs_f3 = [json.loads(ln) for ln in raw_f3.decode("utf-8").splitlines() if ln.strip()]
+            assert len(recs_f3) == 514
+            assert sum(int(r["dropped_event_count"]) for r in recs_f3) == 514
+            assert len(ob_f3._archived_quarantine_keys_ring) == 512
+            assert ob_f3._archived_quarantine_keys_ring[-1] == recs_f3[-1]["archive_key"]
+            ob_f3.close()
+
+            # --- R3-4: Input envelope carrying explicit `seq=1` (both live enqueue & reopened persisted row)
+            # drains on first flush and returns 0 on second flush! ---
+            _seed_session("sid-r4-f4")
+            ident_f4 = RuntimeConversationIdentity(
+                conversation_key="codex:r4-f4",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r4-f4",
+                provider_runtime_ref="ref-r4-f4",
+                compat_session_id="sid-r4-f4",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            f4_root = tmp_path / f"r4-f4-{backend}"
+            ob_f4 = RuntimeEventOutbox(f4_root, backend=backend)
+            pub_f4 = RuntimeEventPublisher(bridge, ob_f4, worker_id=worker_id, clock=lambda: t_now)
+            pub_f4.enqueue(
+                ident_f4,
+                "codex-app-server",
+                {**_event("r4-seq-live"), "seq": 1},
+            )
+            assert pub_f4.flush(ident_f4, adv) == 1
+            assert ob_f4.pending_count == 0
+            assert pub_f4.flush(ident_f4, adv) == 0
+
+            # Also verify already-persisted event with explicit `"seq": 99` across reopen
+            pub_f4.enqueue(
+                ident_f4,
+                "codex-app-server",
+                {**_event("r4-seq-persisted"), "seq": 99},
+            )
+            ob_f4.close()
+            ob_f4_re = RuntimeEventOutbox(f4_root, backend=backend)
+            pub_f4_re = RuntimeEventPublisher(bridge, ob_f4_re, worker_id=worker_id, clock=lambda: t_now)
+            assert pub_f4_re.flush(ident_f4, adv) == 1
+            assert ob_f4_re.pending_count == 0
+            assert pub_f4_re.flush(ident_f4, adv) == 0
+            ob_f4_re.close()
+
+            # --- R3-5: Direct outbox.acknowledge with partial canonical mismatch MUST reject atomically
+            # (return False, delete 0 rows, and NEVER mark binding `terminal_retiring=True`)! ---
+            f5_root = tmp_path / f"r4-f5-{backend}"
+            ob_f5 = RuntimeEventOutbox(f5_root, backend=backend)
+            ob_f5.set_runtime_binding(
+                "conv-f5",
+                {
+                    "runtime_id": "rtm-f5",
+                    "generation": 2,
+                    "lease_token": "lease-f5",
+                    "provider_runtime_ref": "ref-f5",
+                    "producer_epoch": ob_f5.producer_epoch,
+                },
+            )
+            ev1_nonterm = {**_event("f5-ev1"), "payload": {"execution": "running"}}
+            ev2_nonterm = {**_event("f5-ev2"), "payload": {"execution": "running"}}
+            fake_ev2_term = {**_event("f5-ev2"), "payload": {"execution": "succeeded"}}
+            ob_f5.enqueue("conv-f5", "s1", ev1_nonterm)
+            ob_f5.enqueue("conv-f5", "s1", ev2_nonterm)
+            batch_f5 = ob_f5.prepare_batch(
+                "conv-f5",
+                "s1",
+                max_events=10,
+                max_bytes=65536,
+                expected_runtime_id="rtm-f5",
+                expected_generation=2,
+            )
+            assert batch_f5 is not None and len(batch_f5["events"]) == 2
+            canon_ev1 = json.dumps(ev1_nonterm, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            canon_fake_term = json.dumps(fake_ev2_term, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            applied_mismatch = ob_f5.acknowledge(
+                "conv-f5",
+                "s1",
+                ob_f5.producer_epoch,
+                acked_through=2,
+                retire_generation=True,
+                expected_runtime_id="rtm-f5",
+                expected_generation=2,
+                acked_canonical_by_seq={1: canon_ev1, 2: canon_fake_term},
+            )
+            assert applied_mismatch is False
+            assert ob_f5.pending_count == 2
+            b_f5 = ob_f5.runtime_binding("conv-f5")
+            assert b_f5 is not None and b_f5.get("terminal_retiring") is not True
+
+            # Even when canonical bytes match nonterminal rows, retire_generation=True MUST NOT retire nonterminal rows!
+            canon_ev2 = json.dumps(ev2_nonterm, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            applied_nonterm = ob_f5.acknowledge(
+                "conv-f5",
+                "s1",
+                ob_f5.producer_epoch,
+                acked_through=2,
+                retire_generation=True,
+                expected_runtime_id="rtm-f5",
+                expected_generation=2,
+                acked_canonical_by_seq={1: canon_ev1, 2: canon_ev2},
+            )
+            assert applied_nonterm is True
+            assert ob_f5.pending_count == 0
+            b_f5_after = ob_f5.runtime_binding("conv-f5")
+            assert b_f5_after is not None and b_f5_after.get("terminal_retiring") is not True
+            ob_f5.close()
+    finally:
+        app.state.db_engine.dispose()
+
+
