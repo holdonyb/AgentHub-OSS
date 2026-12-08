@@ -988,3 +988,472 @@ def test_terminal_ack_retires_binding_and_permanent_409_conflicts_quarantine_and
     finally:
         wr.shutdown()
 
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r2_real_api_generation_retirement_multistream_atomicity_rollback_and_full_outbox(
+    tmp_path: Path,
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    import os
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+    now_utc = datetime(2026, 12, 8, 2, 0, 0, tzinfo=timezone.utc)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-api-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        file_transfer_dir=str(tmp_path / f"transfers-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200, hb.text
+            adv = hb.json()["runtime_fabric"]
+
+            def _seed_compat_session(sid: str) -> None:
+                r_disc = api_tc.post(
+                    "/api/internal/sessions/discovered",
+                    headers=w_headers,
+                    json={
+                        "worker_id": worker_id,
+                        "sessions": [
+                            {
+                                "worker_id": worker_id,
+                                "session_id": sid,
+                                "backend": "codex",
+                                "workspace_root": "/tmp/ws",
+                                "project_name": "ws",
+                                "runtime_session_ref": sid,
+                            }
+                        ],
+                    },
+                )
+                assert r_disc.status_code == 200, r_disc.text
+
+            class RealApiBridge:
+                def __init__(self) -> None:
+                    self.drop_next_events_ack = False
+                    self.submitted_batches: list[dict[str, object]] = []
+
+                def heartbeat(self, _payload):
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload, *, previous_lease_token=None):
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open failed", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload, *, lease_token):
+                    self.submitted_batches.append(payload)
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events failed", request=resp.request, response=resp)
+                    if self.drop_next_events_ack:
+                        self.drop_next_events_ack = False
+                        resp = httpx.Response(503, request=httpx.Request("POST", "http://test/events"))
+                        raise httpx.HTTPStatusError("dropped ack", request=resp.request, response=resp)
+                    return r.json()
+
+            # --- Check 1: Real API in-process terminal ACK + lost-ACK replay both reset stream cursor to seq=1 ---
+            _seed_compat_session("sid-f1")
+            ident_f1 = RuntimeConversationIdentity(
+                conversation_key="codex:f1",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-f1",
+                provider_runtime_ref="ref-f1",
+                compat_session_id="sid-f1",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            bridge = RealApiBridge()
+            f1_root = tmp_path / f"f1-{backend}"
+            ob1 = RuntimeEventOutbox(f1_root, backend=backend)
+            pub1 = RuntimeEventPublisher(bridge, ob1, worker_id=worker_id, clock=lambda: now_utc)
+            pub1.enqueue(
+                ident_f1,
+                "codex-app-server",
+                {**_event("f1-g1-done"), "payload": {"execution": "succeeded"}},
+            )
+            assert pub1.flush(ident_f1, adv) == 1
+            assert ob1.runtime_binding(ident_f1.conversation_key) is None
+
+            # Immediately flush next turn in-process WITHOUT restart -> MUST use first_seq == 1!
+            pub1.enqueue(
+                ident_f1,
+                "codex-app-server",
+                {**_event("f1-g2-run"), "payload": {"execution": "running"}},
+            )
+            assert pub1.flush(ident_f1, adv) == 1
+            assert bridge.submitted_batches[-1]["first_seq"] == 1
+            assert bridge.submitted_batches[-1]["generation"] == 2
+            assert ob1.pending_count == 0
+
+            # Now lost-ACK on Generation 2 terminal event -> restart -> replay -> Generation 3 starts at seq=1!
+            bridge.drop_next_events_ack = True
+            pub1.enqueue(
+                ident_f1,
+                "codex-app-server",
+                {**_event("f1-g2-done"), "payload": {"execution": "succeeded"}},
+            )
+            with pytest.raises(httpx.HTTPStatusError):
+                pub1.flush(ident_f1, adv)
+            ob1.close()
+
+            ob1_r = RuntimeEventOutbox(f1_root, backend=backend)
+            pub1_r = RuntimeEventPublisher(bridge, ob1_r, worker_id=worker_id, clock=lambda: now_utc)
+            assert pub1_r.flush(ident_f1, adv) == 1
+            assert ob1_r.runtime_binding(ident_f1.conversation_key) is None
+            pub1_r.enqueue(
+                ident_f1,
+                "codex-app-server",
+                {**_event("f1-g3-run"), "payload": {"execution": "running"}},
+            )
+            assert pub1_r.flush(ident_f1, adv) == 1
+            assert bridge.submitted_batches[-1]["first_seq"] == 1
+            assert bridge.submitted_batches[-1]["generation"] == 3
+            ob1_r.close()
+
+            # --- Check 2: Multi-stream terminal ACK remembered across remaining duplicate stream (in-process & restart) ---
+            for sub_mode in ("in_process", "restart_between_streams"):
+                sid_m = f"sid-f2-{sub_mode}"
+                _seed_compat_session(sid_m)
+                ident_m = RuntimeConversationIdentity(
+                    conversation_key=f"codex:f2-{sub_mode}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-f2-{sub_mode}",
+                    provider_runtime_ref=f"ref-f2-{sub_mode}",
+                    compat_session_id=sid_m,
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                m_root = tmp_path / f"f2-{sub_mode}-{backend}"
+                ob_m = RuntimeEventOutbox(m_root, backend=backend)
+                pub_m = RuntimeEventPublisher(bridge, ob_m, worker_id=worker_id, clock=lambda: now_utc)
+
+                # Commit transcript event on `z-transcript` with dropped ACK so it stays in outbox
+                bridge.drop_next_events_ack = True
+                pub_m.enqueue(
+                    ident_m,
+                    "z-transcript",
+                    {
+                        "event_id": f"tl-{sub_mode}-1",
+                        "provider_event_id": f"ptl-{sub_mode}-1",
+                        "event_type": "timeline.item",
+                        "source": "transcript_backfill",
+                        "payload_schema": "timeline.item.v1",
+                        "provider_at": None,
+                        "observed_at": now_utc.isoformat(),
+                        "payload": {"provider_item_id": "item-1", "provider_revision": None, "text": "hi"},
+                    },
+                )
+                with pytest.raises(httpx.HTTPStatusError):
+                    pub_m.flush(ident_m, adv)
+
+                # Enqueue terminal event on `codex-app-server` (sorts BEFORE `z-transcript`!)
+                pub_m.enqueue(
+                    ident_m,
+                    "codex-app-server",
+                    {**_event(f"term-{sub_mode}"), "payload": {"execution": "succeeded"}},
+                )
+                if sub_mode == "in_process":
+                    assert pub_m.flush(ident_m, adv) == 2
+                    assert ob_m.pending_count == 0
+                    assert ob_m.runtime_binding(ident_m.conversation_key) is None
+                    pub_m.enqueue(
+                        ident_m,
+                        "codex-app-server",
+                        {**_event(f"next-{sub_mode}"), "payload": {"execution": "running"}},
+                    )
+                    assert pub_m.flush(ident_m, adv) == 1
+                    assert bridge.submitted_batches[-1]["first_seq"] == 1
+                    assert bridge.submitted_batches[-1]["generation"] == 2
+                    ob_m.close()
+                else:
+                    # Drop the duplicate ACK of `z-transcript` after `codex-app-server` terminal ACK commits!
+                    orig_pub = bridge.publish_runtime_events
+                    calls_seen = 0
+
+                    def _drop_second_stream(payload, *, lease_token):
+                        nonlocal calls_seen
+                        calls_seen += 1
+                        res = orig_pub(payload, lease_token=lease_token)
+                        if calls_seen == 2:
+                            resp = httpx.Response(503, request=httpx.Request("POST", "http://test/events"))
+                            raise httpx.HTTPStatusError("interrupt before 2nd stream ack", request=resp.request, response=resp)
+                        return res
+
+                    bridge.publish_runtime_events = _drop_second_stream  # type: ignore[method-assign]
+                    try:
+                        with pytest.raises(httpx.HTTPStatusError):
+                            pub_m.flush(ident_m, adv)
+                    finally:
+                        bridge.publish_runtime_events = orig_pub  # type: ignore[method-assign]
+                    b_mid = ob_m.runtime_binding(ident_m.conversation_key)
+                    assert b_mid is not None and b_mid.get("terminal_retiring") is True
+                    ob_m.close()
+
+                    ob_m2 = RuntimeEventOutbox(m_root, backend=backend)
+                    pub_m2 = RuntimeEventPublisher(bridge, ob_m2, worker_id=worker_id, clock=lambda: now_utc)
+                    assert pub_m2.flush(ident_m, adv) == 1
+                    assert ob_m2.pending_count == 0
+                    assert ob_m2.runtime_binding(ident_m.conversation_key) is None
+                    pub_m2.enqueue(
+                        ident_m,
+                        "codex-app-server",
+                        {**_event(f"next-{sub_mode}"), "payload": {"execution": "running"}},
+                    )
+                    assert pub_m2.flush(ident_m, adv) == 1
+                    assert bridge.submitted_batches[-1]["first_seq"] == 1
+                    assert bridge.submitted_batches[-1]["generation"] == 2
+                    ob_m2.close()
+
+            # --- Check 3 & 4: Atomic single-commit retirement & rollback cache/byte preservation ---
+            _seed_compat_session("sid-f34")
+            ident_f34 = RuntimeConversationIdentity(
+                conversation_key="codex:f34",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-f34",
+                provider_runtime_ref="ref-f34",
+                compat_session_id="sid-f34",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            f34_root = tmp_path / f"f34-{backend}"
+            ob_34 = RuntimeEventOutbox(f34_root, backend=backend)
+            pub_34 = RuntimeEventPublisher(bridge, ob_34, worker_id=worker_id, clock=lambda: now_utc)
+            # Open generation 1 and flush a running event so binding + stream cursor exist
+            pub_34.enqueue(ident_f34, "codex-app-server", {**_event("f34-run"), "payload": {"execution": "running"}})
+            assert pub_34.flush(ident_f34, adv) == 1
+            binding_before = ob_34.runtime_binding(ident_f34.conversation_key)
+            bytes_before_clear = ob_34.health()["persisted_bytes"]
+            assert binding_before is not None
+
+            # Force commit/replace failure on clear_runtime_binding -> cache and persisted_bytes MUST NOT change!
+            if backend == "sqlite":
+                real_conn = ob_34._conn
+                assert real_conn is not None
+
+                class _FailCommitConnProxy:
+                    def __init__(self, target):
+                        self._t = target
+
+                    def execute(self, sql, *a, **kw):
+                        if str(sql).strip().upper() == "COMMIT":
+                            raise sqlite3.OperationalError("simulated commit failure")
+                        return self._t.execute(sql, *a, **kw)
+
+                    def __getattr__(self, name):
+                        return getattr(self._t, name)
+
+                ob_34._conn = _FailCommitConnProxy(real_conn)  # type: ignore[assignment]
+                try:
+                    with pytest.raises(RuntimeOutboxError):
+                        ob_34.clear_runtime_binding(ident_f34.conversation_key)
+                finally:
+                    ob_34._conn = real_conn
+            else:
+                def _fail_replace(_src, _dst):
+                    raise OSError("simulated replace failure")
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(os, "replace", _fail_replace)
+                    with pytest.raises(RuntimeOutboxError):
+                        ob_34.clear_runtime_binding(ident_f34.conversation_key)
+
+            assert ob_34.runtime_binding(ident_f34.conversation_key) == binding_before
+            assert ob_34.health()["persisted_bytes"] == bytes_before_clear
+            if backend == "json":
+                assert len((f34_root / "outbox-v1.json").read_bytes()) == bytes_before_clear
+            ob_34.close()
+
+            # Reopen and verify persisted state matches pre-failure state
+            ob_34_re = RuntimeEventOutbox(f34_root, backend=backend)
+            assert ob_34_re.runtime_binding(ident_f34.conversation_key) == binding_before
+            if backend == "sqlite":
+                assert ob_34_re.health()["persisted_bytes"] == bytes_before_clear
+
+            # Force failure at commit boundary of terminal ACK -> neither ACK nor binding removal commits,
+            # so restart replays terminal batch and then cleanly opens next generation!
+            pub_34_re = RuntimeEventPublisher(bridge, ob_34_re, worker_id=worker_id, clock=lambda: now_utc)
+            pub_34_re.enqueue(ident_f34, "codex-app-server", {**_event("f34-done"), "payload": {"execution": "succeeded"}})
+            orig_ack = ob_34_re.acknowledge
+
+            def _fail_ack_commit(*args, **kwargs):
+                if backend == "sqlite":
+                    rc = ob_34_re._conn
+                    assert rc is not None
+                    ob_34_re._conn = _FailCommitConnProxy(rc)  # type: ignore[assignment]
+                    try:
+                        return orig_ack(*args, **kwargs)
+                    finally:
+                        ob_34_re._conn = rc
+                else:
+                    with monkeypatch.context() as mp:
+                        mp.setattr(
+                            os,
+                            "replace",
+                            lambda _s, _d: (_ for _ in ()).throw(OSError("ack replace failed")),
+                        )
+                        return orig_ack(*args, **kwargs)
+
+            ob_34_re.acknowledge = _fail_ack_commit  # type: ignore[method-assign]
+            with pytest.raises(RuntimeOutboxError):
+                pub_34_re.flush(ident_f34, adv)
+            assert ob_34_re.pending_count == 1
+            assert ob_34_re.runtime_binding(ident_f34.conversation_key) is not None
+            ob_34_re.close()
+
+            ob_34_final = RuntimeEventOutbox(f34_root, backend=backend)
+            pub_34_final = RuntimeEventPublisher(bridge, ob_34_final, worker_id=worker_id, clock=lambda: now_utc)
+            assert pub_34_final.flush(ident_f34, adv) == 1
+            assert ob_34_final.pending_count == 0
+            assert ob_34_final.runtime_binding(ident_f34.conversation_key) is None
+            pub_34_final.enqueue(ident_f34, "codex-app-server", {**_event("f34-g2"), "payload": {"execution": "running"}})
+            assert pub_34_final.flush(ident_f34, adv) == 1
+            assert bridge.submitted_batches[-1]["first_seq"] == 1
+            assert bridge.submitted_batches[-1]["generation"] == 2
+            ob_34_final.close()
+
+            # --- Check 5: Full-capacity (4,050 / 4,096B) permanent 409 recovery (aged & young) + archive-first durability ---
+            for age_case, obs_dt in (
+                ("aged", now_utc - timedelta(days=5)),
+                ("young_at_disk_bound", now_utc - timedelta(seconds=10)),
+            ):
+                full_root = tmp_path / f"f5-{age_case}-{backend}"
+                bounds_4k = RuntimeOutboxBounds(max_events=8, max_disk_bytes=4096, max_event_bytes=4096)
+                ob_full = RuntimeEventOutbox(full_root, bounds=bounds_4k, backend=backend)
+                ident_full = RuntimeConversationIdentity(
+                    conversation_key=f"codex:full-{age_case}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-full-collision-{age_case}",
+                    provider_runtime_ref=f"ref-full-collision-{age_case}",
+                    compat_session_id="sid-f1",  # Already bound to ref-f1 -> guaranteed real-API 409!
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                ob_full.set_conversation_identity(ident_full)
+                # Size payload so persisted_bytes lands right around ~4,050 / 4,096 bytes (leaving < 60B free)
+                base_bytes = ob_full.health()["persisted_bytes"]
+                target_pad = max(64, 4050 - base_bytes - 260)
+                while target_pad > 64:
+                    ev_big = {
+                        **_event(f"ev-big-{age_case}", text="X" * target_pad),
+                        "observed_at": obs_dt.isoformat(),
+                    }
+                    try:
+                        ob_full.enqueue(ident_full.conversation_key, "codex-app-server", ev_big)
+                        break
+                    except RuntimeOutboxFull:
+                        target_pad -= 32
+                used_bytes = ob_full.health()["persisted_bytes"]
+                assert 3950 <= used_bytes <= 4096, f"Expected near-full outbox, got {used_bytes}"
+                ob_full.close()
+
+                open_attempts = 0
+                orig_open = bridge.open_runtime
+
+                def _counting_open(payload, *, previous_lease_token=None):
+                    nonlocal open_attempts
+                    open_attempts += 1
+                    return orig_open(payload, previous_lease_token=previous_lease_token)
+
+                bridge.open_runtime = _counting_open  # type: ignore[method-assign]
+                wr_full = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    runtime_event_state_dir=full_root,
+                    runtime_outbox_bounds={"max_events": 8, "max_disk_bytes": 4096, "max_event_bytes": 4096},
+                )
+                assert wr_full.runtime_event_publisher is not None
+                wr_full.runtime_event_publisher.clock = lambda: now_utc
+                try:
+                    wr_full.runtime_fabric_enabled = True
+                    wr_full.runtime_fabric_settings = adv
+
+                    # 5a) If archive write fails BEFORE quarantine-archive-v1.jsonl is durable, event stays recoverable!
+                    real_os_replace = os.replace
+
+                    def _fail_archive_replace(src, dst):
+                        if Path(dst).name == "quarantine-archive-v1.jsonl":
+                            raise OSError("archive disk write failed")
+                        return real_os_replace(src, dst)
+
+                    with monkeypatch.context() as mp:
+                        mp.setattr(os, "replace", _fail_archive_replace)
+                        capsys.readouterr()
+                        assert wr_full.flush_pending_runtime_events() == 0
+                    assert wr_full.runtime_event_outbox is not None
+                    assert wr_full.runtime_event_outbox.pending_count == 1
+                    capsys.readouterr()
+
+                    # 5b) Now archive succeeds: Tick 1 archives durably & purges cleanly; Tick 2 makes 0 HTTP calls!
+                    opens_before_ok = open_attempts
+                    assert wr_full.flush_pending_runtime_events() == 0
+                    assert capsys.readouterr().err == ""
+                    assert open_attempts - opens_before_ok == 1
+                    assert wr_full.runtime_event_outbox.pending_count == 0
+                    assert wr_full.runtime_event_outbox.health()["status"] == "healthy"
+                    assert wr_full.runtime_event_outbox.health()["reason"] is None
+                    assert wr_full.runtime_event_outbox.health()["persisted_bytes"] <= 4096
+
+                    # Tick 2: zero HTTP calls, zero stderr!
+                    assert wr_full.flush_pending_runtime_events() == 0
+                    assert open_attempts - opens_before_ok == 1
+                    assert capsys.readouterr().err == ""
+
+                    arch_file = full_root / "quarantine-archive-v1.jsonl"
+                    assert arch_file.is_file()
+                    arch_txt = arch_file.read_text(encoding="utf-8")
+                    assert "XXXX" not in arch_txt
+                finally:
+                    bridge.open_runtime = orig_open  # type: ignore[method-assign]
+                    wr_full.shutdown()
+    finally:
+        app.state.db_engine.dispose()
+

@@ -31,6 +31,7 @@ from agenthub_worker.providers import (
 from agenthub_worker.remote_assist import RemoteAssistSupervisor
 from agenthub_worker.remote_desktop_posix import is_posix_gui_available
 from agenthub_worker.runtime_events import (
+    RuntimeConflictQuarantined,
     RuntimeConversationIdentity,
     RuntimeEventOutbox,
     RuntimeEventPublisher,
@@ -420,6 +421,9 @@ class WorkerRuntime:
                 continue
             try:
                 flushed += self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
+            except RuntimeConflictQuarantined:
+                newly_quarantined = True
+                continue
             except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
                 after_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
                 if isinstance(after_binding, dict) and after_binding.get("quarantined") is True:
