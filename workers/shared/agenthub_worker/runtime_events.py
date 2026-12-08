@@ -83,8 +83,22 @@ class _StaleConflictSuperseded(RuntimeOutboxError):
 
 @dataclass
 class _TickFlushScope:
-    remaining_by_stream: dict[tuple[str, str], int]
+    max_entry_seq: int
     acked_count: int = 0
+
+
+class _JsonOutboxEntry(dict):
+    _local_entry_seq: int = 0
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_JsonOutboxEntry":
+        copied = _JsonOutboxEntry({k: deepcopy(v, memo) for k, v in self.items()})
+        copied._local_entry_seq = self._local_entry_seq
+        memo[id(self)] = copied
+        return copied
+
+
+def _json_entry_seq(entry: Any) -> int:
+    return int(getattr(entry, "_local_entry_seq", 0))
 
 
 @dataclass(frozen=True)
@@ -244,6 +258,8 @@ class RuntimeEventOutbox:
         self._transient_prep_disk_bound: bool = False
         self._sticky_degraded_reason: str | None = None
         self._active_http_streams: dict[tuple[str, str], int] = {}
+        self._entry_bound_local = threading.local()
+        self._next_json_entry_seq: int = 1
         self._entry_count = 0
         self._stream_next_seq: dict[tuple[str, str], int] = {}
         self._json_stream_owners: dict[str, str] = {}
@@ -644,6 +660,7 @@ class RuntimeEventOutbox:
             if not marker_ok and self._state.get("degraded_reason") is None:
                 raise RuntimeOutboxError("Runtime outbox could not persist its degraded health warning")
         self._persist(self._state)
+        self._ensure_json_entries_sequenced_locked(self._state)
         self._json_stream_owners.clear()
 
     @staticmethod
@@ -1179,7 +1196,7 @@ class RuntimeEventOutbox:
         candidate = deepcopy(self._state)
         if identity is not None:
             candidate["identities"][conversation_key] = identity.to_dict()
-        candidate["entries"].append(
+        new_json_entry = _JsonOutboxEntry(
             {
                 "conversation_key": conversation_key,
                 "stream_id": stream_id,
@@ -1187,6 +1204,9 @@ class RuntimeEventOutbox:
                 "assignment": None,
             }
         )
+        new_json_entry._local_entry_seq = self._next_json_entry_seq
+        self._next_json_entry_seq += 1
+        candidate["entries"].append(new_json_entry)
         self._persist_candidate(candidate)
 
     @_synchronized
@@ -1207,6 +1227,38 @@ class RuntimeEventOutbox:
     def _is_stream_send_active(self, conversation_key: str, stream_id: str) -> bool:
         return self._active_http_streams.get((conversation_key, stream_id), 0) > 0
 
+    def _ensure_json_entries_sequenced_locked(self, state: dict[str, Any]) -> None:
+        entries = state.get("entries")
+        if not isinstance(entries, list):
+            return
+        for idx, raw_entry in enumerate(entries):
+            if isinstance(raw_entry, _JsonOutboxEntry) and raw_entry._local_entry_seq > 0:
+                if raw_entry._local_entry_seq >= self._next_json_entry_seq:
+                    self._next_json_entry_seq = raw_entry._local_entry_seq + 1
+                continue
+            wrapped = _JsonOutboxEntry(raw_entry)
+            wrapped._local_entry_seq = self._next_json_entry_seq
+            self._next_json_entry_seq += 1
+            entries[idx] = wrapped
+
+    def _current_entry_bound(self) -> int | None:
+        stack = getattr(self._entry_bound_local, "stack", None)
+        if not stack:
+            return None
+        return stack[-1]
+
+    @contextmanager
+    def _use_entry_bound(self, max_entry_seq: int | None) -> Iterator[None]:
+        stack = getattr(self._entry_bound_local, "stack", None)
+        if stack is None:
+            stack = []
+            self._entry_bound_local.stack = stack
+        stack.append(max_entry_seq)
+        try:
+            yield
+        finally:
+            stack.pop()
+
     @_synchronized
     def prepare_batch(
         self,
@@ -1217,10 +1269,14 @@ class RuntimeEventOutbox:
         max_bytes: int,
         expected_runtime_id: str | None = None,
         expected_generation: int | None = None,
+        max_entry_seq: int | None = None,
     ) -> dict[str, Any] | None:
         self._ensure_writable()
         if max_events < 1 or max_bytes < 256:
             raise ValueError("Runtime batch bounds are invalid")
+        eff_max_entry_seq = (
+            max_entry_seq if max_entry_seq is not None else self._current_entry_bound()
+        )
         retiring_limit: int | None = None
         live_binding: dict[str, Any] | None = None
         is_closing_binding = False
@@ -1355,6 +1411,10 @@ class RuntimeEventOutbox:
                 selected_assigned = (
                     assigned_rows[:retiring_limit] if retiring_limit is not None else assigned_rows
                 )
+                if eff_max_entry_seq is not None and any(
+                    int(row["entry_seq"]) > eff_max_entry_seq for row in selected_assigned
+                ):
+                    return None
                 for row in selected_assigned:
                     ev = json.loads(str(row["event_json"]))
                     ev["seq"] = int(row["assigned_seq"])
@@ -1370,7 +1430,19 @@ class RuntimeEventOutbox:
                         for r in conv_rows
                         if str(r["stream_id"]) == stream_id
                         and (first_term_seq is None or int(r["entry_seq"]) <= first_term_seq)
+                        and (eff_max_entry_seq is None or int(r["entry_seq"]) <= eff_max_entry_seq)
                     ][:effective_max_events]
+                elif eff_max_entry_seq is not None:
+                    candidate_rows = conn.execute(
+                        """
+                        SELECT entry_seq, event_json, event_bytes
+                        FROM outbox_entries
+                        WHERE conversation_key = ? AND stream_id = ? AND entry_seq <= ?
+                        ORDER BY entry_seq ASC
+                        LIMIT ?
+                        """,
+                        (conversation_key, stream_id, int(eff_max_entry_seq), effective_max_events),
+                    ).fetchall()
                 else:
                     candidate_rows = conn.execute(
                         """
@@ -1489,6 +1561,7 @@ class RuntimeEventOutbox:
                 "events": events,
             }
 
+        self._ensure_json_entries_sequenced_locked(self._state)
         conv_entries_j = [
             entry for entry in self._state["entries"] if entry["conversation_key"] == conversation_key
         ]
@@ -1562,7 +1635,15 @@ class RuntimeEventOutbox:
         ]
         candidate_json: dict[str, Any] | None = None
         stream_key_json: str | None = None
-        if not assigned:
+        if assigned:
+            assigned.sort(key=lambda entry: int(entry["assignment"]["seq"]))
+            if retiring_limit is not None:
+                assigned = assigned[:retiring_limit]
+            if eff_max_entry_seq is not None and any(
+                _json_entry_seq(entry) > eff_max_entry_seq for entry in assigned
+            ):
+                return None
+        else:
             candidate_json = deepcopy(self._state)
             cand_conv_entries = [
                 entry
@@ -1575,10 +1656,14 @@ class RuntimeEventOutbox:
                     for idx_c, entry in enumerate(cand_conv_entries)
                     if entry["stream_id"] == stream_id
                     and (first_term_idx_j is None or idx_c <= first_term_idx_j)
+                    and (eff_max_entry_seq is None or _json_entry_seq(entry) <= eff_max_entry_seq)
                 ]
             else:
                 candidate_matching = [
-                    entry for entry in cand_conv_entries if entry["stream_id"] == stream_id
+                    entry
+                    for entry in cand_conv_entries
+                    if entry["stream_id"] == stream_id
+                    and (eff_max_entry_seq is None or _json_entry_seq(entry) <= eff_max_entry_seq)
                 ]
             if not candidate_matching:
                 return None
@@ -1608,10 +1693,8 @@ class RuntimeEventOutbox:
                 return None
             candidate_json["streams"][stream_key_json] = next_seq
             assigned = selected
-
-        assigned.sort(key=lambda entry: int(entry["assignment"]["seq"]))
-        if retiring_limit is not None:
-            assigned = assigned[:retiring_limit]
+            if retiring_limit is not None:
+                assigned = assigned[:retiring_limit]
         if not assigned:
             return None
         if (
@@ -2188,8 +2271,119 @@ class RuntimeEventOutbox:
     @_synchronized
     def snapshot_pending_tick(
         self,
-    ) -> tuple[list[RuntimeConversationIdentity], dict[tuple[str, str], int]]:
-        return self.pending_identities(), self.pending_counts_by_stream()
+    ) -> tuple[list[RuntimeConversationIdentity], int]:
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return [], 0
+            row = conn.execute(
+                "SELECT COALESCE(MAX(entry_seq), 0) AS max_seq FROM outbox_entries"
+            ).fetchone()
+            max_seq = int(row["max_seq"]) if row is not None else 0
+            return self.pending_identities(), max_seq
+        self._ensure_json_entries_sequenced_locked(self._state)
+        if not self._state["entries"]:
+            return [], 0
+        max_seq = max(_json_entry_seq(entry) for entry in self._state["entries"])
+        return self.pending_identities(), max_seq
+
+    @_synchronized
+    def eligible_streams_for_tick(
+        self,
+        conversation_key: str,
+        *,
+        max_entry_seq: int,
+    ) -> list[str]:
+        if max_entry_seq <= 0:
+            return []
+        live_binding = (
+            self._bindings_cache.get(conversation_key)
+            if self.backend == "sqlite"
+            else self._state["bindings"].get(conversation_key)
+        )
+        ret_counts: dict[str, Any] | None = None
+        if (
+            isinstance(live_binding, dict)
+            and live_binding.get("quarantined") is not True
+            and live_binding.get("producer_epoch") == self.producer_epoch
+            and (
+                live_binding.get("terminal_retiring") is True
+                or live_binding.get("terminal_batch_prepared") is True
+            )
+            and isinstance(live_binding.get("retiring_stream_counts"), dict)
+        ):
+            ret_counts = live_binding["retiring_stream_counts"]
+
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return []
+            rows = conn.execute(
+                """
+                SELECT entry_seq, stream_id, assigned_epoch, assigned_seq
+                FROM outbox_entries
+                WHERE conversation_key = ?
+                ORDER BY entry_seq ASC
+                """,
+                (conversation_key,),
+            ).fetchall()
+            if not rows:
+                return []
+            first_seq_by_s: dict[str, int] = {}
+            has_eligible_by_s: dict[str, bool] = {}
+            assigned_by_s: dict[str, list[tuple[int, int]]] = {}
+            for r in rows:
+                sid = str(r["stream_id"])
+                eseq = int(r["entry_seq"])
+                if sid not in first_seq_by_s:
+                    first_seq_by_s[sid] = eseq
+                if eseq <= max_entry_seq:
+                    has_eligible_by_s[sid] = True
+                if r["assigned_epoch"] == self.producer_epoch and r["assigned_seq"] is not None:
+                    assigned_by_s.setdefault(sid, []).append((int(r["assigned_seq"]), eseq))
+            eligible_sids: list[str] = []
+            for sid in sorted(first_seq_by_s, key=lambda s: (first_seq_by_s[s], s)):
+                if not has_eligible_by_s.get(sid, False):
+                    continue
+                assigned_list = sorted(assigned_by_s.get(sid, []))
+                if ret_counts is not None:
+                    allowed = int(ret_counts.get(sid, 0))
+                    if allowed > 0:
+                        assigned_list = assigned_list[:allowed]
+                if assigned_list and any(eseq > max_entry_seq for _aseq, eseq in assigned_list):
+                    continue
+                eligible_sids.append(sid)
+            return eligible_sids
+
+        self._ensure_json_entries_sequenced_locked(self._state)
+        first_idx_by_s: dict[str, int] = {}
+        has_eligible_j: dict[str, bool] = {}
+        assigned_by_j: dict[str, list[tuple[int, int]]] = {}
+        for idx, entry in enumerate(self._state["entries"]):
+            if entry.get("conversation_key") != conversation_key:
+                continue
+            sid = str(entry["stream_id"])
+            eseq = _json_entry_seq(entry)
+            if sid not in first_idx_by_s:
+                first_idx_by_s[sid] = idx
+            if eseq <= max_entry_seq:
+                has_eligible_j[sid] = True
+            asg = entry.get("assignment")
+            if isinstance(asg, dict) and asg.get("producer_epoch") == self.producer_epoch:
+                assigned_by_j.setdefault(sid, []).append((int(asg["seq"]), eseq))
+        eligible_j_sids: list[str] = []
+        for sid in sorted(first_idx_by_s, key=lambda s: (first_idx_by_s[s], s)):
+            if not has_eligible_j.get(sid, False):
+                continue
+            assigned_list_j = sorted(assigned_by_j.get(sid, []))
+            if ret_counts is not None:
+                allowed = int(ret_counts.get(sid, 0))
+                if allowed > 0:
+                    assigned_list_j = assigned_list_j[:allowed]
+            if assigned_list_j and any(eseq > max_entry_seq for _aseq, eseq in assigned_list_j):
+                continue
+            eligible_j_sids.append(sid)
+        return eligible_j_sids
 
     @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
@@ -3691,6 +3885,7 @@ class RuntimeEventOutbox:
         except OSError as exc:
             self._degraded_reason = "persistence_failure"
             raise RuntimeOutboxError("Runtime outbox could not persist its next state") from exc
+        self._ensure_json_entries_sequenced_locked(candidate)
         self._state = candidate
 
     def _persist(self, state: dict[str, Any]) -> None:
@@ -3795,8 +3990,14 @@ class RuntimeEventPublisher:
             stack = []
             self._tick_scope_local.stack = stack
         stack.append(scope)
+        use_entry_bound = getattr(self.outbox, "_use_entry_bound", None)
+        bound_val = scope.max_entry_seq if scope is not None else None
         try:
-            yield
+            if callable(use_entry_bound):
+                with use_entry_bound(bound_val):
+                    yield
+            else:
+                yield
         finally:
             stack.pop()
 
@@ -3847,17 +4048,23 @@ class RuntimeEventPublisher:
             self.outbox.mark_degraded("invalid_server_advertisement")
             raise RuntimeOutboxError("Runtime server advertisement is invalid")
         tick_scope = self._current_tick_scope() if max_events_to_send is None else None
-        pending_streams = [
+        elig_fn = getattr(self.outbox, "eligible_streams_for_tick", None)
+        all_pending_streams = [
             stream_id
             for conversation_key, stream_id in self.outbox.pending_streams()
             if conversation_key == identity.conversation_key
-            and (
-                tick_scope is None
-                or tick_scope.remaining_by_stream.get((identity.conversation_key, stream_id), 0) > 0
-            )
         ]
-        if not pending_streams:
+        if not all_pending_streams:
             return 0
+        if tick_scope is not None and callable(elig_fn):
+            elig_set = set(
+                elig_fn(identity.conversation_key, max_entry_seq=tick_scope.max_entry_seq)
+            )
+            pending_streams = [s for s in all_pending_streams if s in elig_set]
+            if not pending_streams:
+                return 0
+        else:
+            pending_streams = all_pending_streams
         binding: dict[str, Any] | None = None
         sent = 0
         batch_bound = min(int(limits["max_batch_bytes"]), 262_144)
@@ -3866,15 +4073,18 @@ class RuntimeEventPublisher:
             self.outbox.mark_degraded("server_batch_bound")
             raise RuntimeOutboxError("Runtime server batch bound leaves no safe envelope budget")
         while True:
-            raw_pending_streams = [
+            raw_all_streams = [
                 stream_id
                 for conversation_key, stream_id in self.outbox.pending_streams()
                 if conversation_key == identity.conversation_key
-                and (
-                    tick_scope is None
-                    or tick_scope.remaining_by_stream.get((identity.conversation_key, stream_id), 0) > 0
-                )
             ]
+            if tick_scope is not None and callable(elig_fn):
+                elig_loop_set = set(
+                    elig_fn(identity.conversation_key, max_entry_seq=tick_scope.max_entry_seq)
+                )
+                raw_pending_streams = [s for s in raw_all_streams if s in elig_loop_set]
+            else:
+                raw_pending_streams = raw_all_streams
             if not raw_pending_streams:
                 break
             is_send_active_fn = getattr(self.outbox, "_is_stream_send_active", None)
@@ -3889,8 +4099,10 @@ class RuntimeEventPublisher:
             skipped_for_retiring = False
             for stream_id in pending_streams:
                 while True:
-                    if tick_scope is not None:
-                        if tick_scope.remaining_by_stream.get((identity.conversation_key, stream_id), 0) <= 0:
+                    if tick_scope is not None and callable(elig_fn):
+                        if stream_id not in elig_fn(
+                            identity.conversation_key, max_entry_seq=tick_scope.max_entry_seq
+                        ):
                             break
                     if (identity.conversation_key, stream_id) not in self.outbox.pending_streams():
                         break
@@ -3918,13 +4130,6 @@ class RuntimeEventPublisher:
                         if rem_budget <= 0:
                             return sent
                         batch_max_ev = min(batch_max_ev, rem_budget)
-                    if tick_scope is not None:
-                        rem_stream = tick_scope.remaining_by_stream.get(
-                            (identity.conversation_key, stream_id), 0
-                        )
-                        if rem_stream <= 0:
-                            break
-                        batch_max_ev = min(batch_max_ev, rem_stream)
                     try:
                         batch = self.outbox.prepare_batch(
                             identity.conversation_key,
@@ -3937,7 +4142,12 @@ class RuntimeEventPublisher:
                     except _StaleBindingRetry:
                         continue
                     if batch is None:
-                        if (identity.conversation_key, stream_id) in self.outbox.pending_streams():
+                        if tick_scope is not None and callable(elig_fn):
+                            if stream_id in elig_fn(
+                                identity.conversation_key, max_entry_seq=tick_scope.max_entry_seq
+                            ):
+                                skipped_for_retiring = True
+                        elif (identity.conversation_key, stream_id) in self.outbox.pending_streams():
                             skipped_for_retiring = True
                         break
                     if any(event.get("payload_schema") not in schemas for event in batch["events"]):
@@ -4030,10 +4240,6 @@ class RuntimeEventPublisher:
                         n_acked = deleted_out[0] if deleted_out else len(acked_canonical_subset)
                         sent += n_acked
                         if tick_scope is not None and n_acked > 0:
-                            pair_key = (identity.conversation_key, stream_id)
-                            tick_scope.remaining_by_stream[pair_key] = max(
-                                0, tick_scope.remaining_by_stream.get(pair_key, 0) - n_acked
-                            )
                             tick_scope.acked_count += n_acked
                         if max_events_to_send is not None and sent >= max_events_to_send:
                             return sent

@@ -2223,11 +2223,14 @@ def test_g23_r4_prepare_fence_prefix_recovery_ring_eviction_seq_ack_and_partial_
                 bg_resume.set()
                 th_bg.join(timeout=10.0)
                 assert not bg_exc
-                assert bg_result == [1]
-                assert bridge.events_statuses[statuses_before_resume:] == [200]
+                assert bg_result == [0]
+                assert bridge.events_statuses[statuses_before_resume:] == []
                 assert not (f1_root / "quarantine-archive-v1.jsonl").exists()
-                assert outbox_f1.pending_count == 0
+                assert outbox_f1.pending_count == 1
                 outbox_f1.prepare_batch = orig_prepare  # type: ignore[method-assign]
+                assert wr_f1.flush_pending_runtime_events() == 1
+                assert bridge.events_statuses[statuses_before_resume:] == [200]
+                assert outbox_f1.pending_count == 0
 
                 # --- R3-1b: Pause BG flush AFTER prepare_batch (right before HTTP publish) on Gen 3 terminal;
                 # FG retires Gen 3, opens Gen 4, delivers Gen 4 ev1, queues aged Gen 4 ev2.
@@ -5340,12 +5343,16 @@ def test_g23_r10_overlapping_tick_scopes_entry_set_deferral_accounting_and_marke
 
                     ps_rel.set()
                     th_t2.join(timeout=10.0)
-                    assert res_t2 == [1]
+                    assert res_t2 == [0]
+                    assert ob_ov.pending_count == 1
+
+                    # Fresh tick snapshots the newly arrived row and respects its 1-row bound under replenishment!
+                    ob_ov.pending_streams = orig_ps_ov  # type: ignore[method-assign]
+                    assert wr_ov.flush_pending_runtime_events() == 1
                     assert ob_ov.pending_count == 1
 
                     # Stop replenishment, top up to 3 pending rows, and verify direct flush drains ALL 3!
                     replenish_enabled[0] = False
-                    ob_ov.pending_streams = orig_ps_ov  # type: ignore[method-assign]
                     ob_ov.acknowledge = orig_ack_ov  # type: ignore[method-assign]
                     for extra_i in (101, 102):
                         wr_ov.queue_runtime_event(
@@ -5817,5 +5824,406 @@ def test_g23_r10_overlapping_tick_scopes_entry_set_deferral_accounting_and_marke
                         assert ob_m_re.health()["reason"] == "disk_bound"
                     finally:
                         ob_m_re.close()
+    finally:
+        app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r11_stable_tick_entry_boundary_and_assigned_batch_replay_deferral(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import RuntimeEventRecord
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r11-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r11-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r11-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R11Bridge:
+                def __init__(self) -> None:
+                    self.open_requests = 0
+                    self.outgoing_batches: list[tuple[int, str, list[str]]] = []
+                    self.responses_log: list[tuple[int, dict[str, Any]]] = []
+                    self.timeout_before_commit_first: set[str] = set()
+                    self.timeout_after_commit_first: set[str] = set()
+                    self.hold_after_commit_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+
+                def heartbeat(self, _payload: Any) -> dict[str, Any]:
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload: Any, *, previous_lease_token: str | None = None) -> dict[str, Any]:
+                    self.open_requests += 1
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload: Any, *, lease_token: str) -> dict[str, Any]:
+                    tid = threading.get_ident()
+                    ev_ids = [str(ev["event_id"]) for ev in payload["events"]]
+                    batch_id = str(payload["batch_id"])
+                    self.outgoing_batches.append((tid, batch_id, ev_ids))
+                    ev0 = ev_ids[0]
+                    if ev0 in self.timeout_before_commit_first:
+                        self.timeout_before_commit_first.discard(ev0)
+                        raise httpx.ReadTimeout("simulated pre-commit timeout")
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    body = r.json()
+                    self.responses_log.append((tid, body))
+                    gate = self.hold_after_commit_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        gate[0].set()
+                        assert gate[1].wait(timeout=10.0)
+                    if ev0 in self.timeout_after_commit_first:
+                        self.timeout_after_commit_first.discard(ev0)
+                        raise httpx.ReadTimeout("simulated post-commit timeout")
+                    return body
+
+            bridge = R11Bridge()
+
+            def _pause_tick_after_snapshot(
+                wr: WorkerRuntime,
+            ) -> tuple[threading.Thread, threading.Event, threading.Event, list[int], list[int]]:
+                ob = wr.runtime_event_outbox
+                assert ob is not None
+                orig_snap = ob.snapshot_pending_tick
+                snap_done = threading.Event()
+                snap_rel = threading.Event()
+                tick_tid: list[int] = []
+                tick_res: list[int] = []
+                paused = [False]
+
+                def _hooked_snap() -> tuple[list[RuntimeConversationIdentity], int]:
+                    res = orig_snap()
+                    if tick_tid and threading.get_ident() == tick_tid[0] and not paused[0]:
+                        paused[0] = True
+                        snap_done.set()
+                        assert snap_rel.wait(timeout=10.0)
+                    return res
+
+                ob.snapshot_pending_tick = _hooked_snap  # type: ignore[method-assign]
+
+                def _run_tick() -> None:
+                    tick_tid.append(threading.get_ident())
+                    try:
+                        tick_res.append(wr.flush_pending_runtime_events())
+                    finally:
+                        ob.snapshot_pending_tick = orig_snap  # type: ignore[method-assign]
+
+                th = threading.Thread(target=_run_tick)
+                th.start()
+                assert snap_done.wait(timeout=10.0)
+                return th, snap_done, snap_rel, tick_tid, tick_res
+
+            # --- Schedule 1 (Merge Blocker 1): Direct flush removes `entry`, `later-1` enqueued -> tick sends 0, returns 0 ---
+            _seed_session("sid-r11-s1")
+            ident_s1 = RuntimeConversationIdentity(
+                conversation_key="codex:r11-s1",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r11-s1",
+                provider_runtime_ref="ref-r11-s1",
+                compat_session_id="sid-r11-s1",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            wr_s1 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=tmp_path / f"r11-s1-{backend}",
+            )
+            assert wr_s1.runtime_event_outbox is not None
+            try:
+                wr_s1.runtime_fabric_enabled = True
+                wr_s1.runtime_fabric_settings = adv
+                wr_s1.queue_runtime_event(
+                    ident_s1,
+                    "s",
+                    {
+                        **_event("r11-s1-entry"),
+                        "provider_event_id": "prov-r11-s1-entry",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                th_1, _sd1, sr1, tid_1, res_1 = _pause_tick_after_snapshot(wr_s1)
+
+                assert wr_s1.flush_runtime_events(ident_s1) == 1
+                wr_s1.queue_runtime_event(
+                    ident_s1,
+                    "s",
+                    {
+                        **_event("r11-s1-later-1"),
+                        "provider_event_id": "prov-r11-s1-later-1",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                opens_before = bridge.open_requests
+                batches_before = len(bridge.outgoing_batches)
+                sr1.set()
+                th_1.join(timeout=10.0)
+
+                assert res_1 == [0]
+                assert bridge.open_requests == opens_before
+                assert bridge.outgoing_batches[batches_before:] == []
+                assert wr_s1.runtime_event_outbox.pending_count == 1
+
+                # Next tick delivers `later-1`!
+                assert wr_s1.flush_pending_runtime_events() == 1
+                assert bridge.outgoing_batches[-1][2] == ["r11-s1-later-1"]
+                assert wr_s1.runtime_event_outbox.pending_count == 0
+            finally:
+                wr_s1.shutdown()
+
+            # --- Schedules 2 & 3 (Merge Blocker 2, 7 later rows, pre-commit timeout & post-commit response loss) ---
+            for loss_mode in ("timeout_before_commit", "response_lost_after_commit"):
+                sid_2 = f"sid-r11-{loss_mode}"
+                _seed_session(sid_2)
+                ident_2 = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r11-{loss_mode}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r11-{loss_mode}",
+                    provider_runtime_ref=f"ref-r11-{loss_mode}",
+                    compat_session_id=sid_2,
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                wr_2 = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    runtime_event_state_dir=tmp_path / f"r11-{loss_mode}-{backend}",
+                )
+                assert wr_2.runtime_event_outbox is not None
+                try:
+                    wr_2.runtime_fabric_enabled = True
+                    wr_2.runtime_fabric_settings = adv
+                    entry_ev_id = f"r11-{loss_mode}-entry"
+                    wr_2.queue_runtime_event(
+                        ident_2,
+                        "s",
+                        {
+                            **_event(entry_ev_id),
+                            "provider_event_id": f"prov-{entry_ev_id}",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    th_2, _sd2, sr2, _tid2, res_2 = _pause_tick_after_snapshot(wr_2)
+
+                    expected_ids = [entry_ev_id]
+                    for k in range(1, 8):
+                        lid = f"r11-{loss_mode}-later-{k}"
+                        expected_ids.append(lid)
+                        wr_2.queue_runtime_event(
+                            ident_2,
+                            "s",
+                            {
+                                **_event(lid),
+                                "provider_event_id": f"prov-{lid}",
+                                "payload": {"execution": "running"},
+                            },
+                        )
+
+                    if loss_mode == "timeout_before_commit":
+                        bridge.timeout_before_commit_first.add(entry_ev_id)
+                    else:
+                        bridge.timeout_after_commit_first.add(entry_ev_id)
+
+                    with pytest.raises(httpx.ReadTimeout):
+                        wr_2.flush_runtime_events(ident_2)
+                    _, direct_batch_id, direct_ev_ids = bridge.outgoing_batches[-1]
+                    assert direct_ev_ids == expected_ids
+                    assert wr_2.runtime_event_outbox.pending_count == 8
+
+                    # Resume paused 1-row tick: MUST defer the 8-row assigned batch intact!
+                    opens_b2 = bridge.open_requests
+                    batches_b2 = len(bridge.outgoing_batches)
+                    sr2.set()
+                    th_2.join(timeout=10.0)
+
+                    assert res_2 == [0]
+                    assert bridge.open_requests == opens_b2
+                    assert bridge.outgoing_batches[batches_b2:] == []
+                    assert wr_2.runtime_event_outbox.pending_count == 8
+
+                    # Next tick snapshots all 8 rows and replays the EXACT SAME batch_id and contents!
+                    assert wr_2.flush_pending_runtime_events() == 8
+                    _, replay_batch_id, replay_ev_ids = bridge.outgoing_batches[-1]
+                    assert replay_batch_id == direct_batch_id
+                    assert replay_ev_ids == expected_ids
+                    expected_status = (
+                        "accepted" if loss_mode == "timeout_before_commit" else "duplicate"
+                    )
+                    assert bridge.responses_log[-1][1]["status"] == expected_status
+                    assert wr_2.runtime_event_outbox.pending_count == 0
+                finally:
+                    wr_2.shutdown()
+
+            # --- Schedule 4 (Merge Blocker 2, 31 later rows, held successful response until tick finishes) ---
+            _seed_session("sid-r11-held32")
+            ident_32 = RuntimeConversationIdentity(
+                conversation_key="codex:r11-held32",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r11-held32",
+                provider_runtime_ref="ref-r11-held32",
+                compat_session_id="sid-r11-held32",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            wr_32 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=tmp_path / f"r11-held32-{backend}",
+            )
+            assert wr_32.runtime_event_outbox is not None
+            try:
+                wr_32.runtime_fabric_enabled = True
+                wr_32.runtime_fabric_settings = adv
+                e32_0 = "r11-held32-entry"
+                wr_32.queue_runtime_event(
+                    ident_32,
+                    "s",
+                    {
+                        **_event(e32_0),
+                        "provider_event_id": f"prov-{e32_0}",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                th_32_tick, _sd32, sr32, tid_32_tick, res_32_tick = _pause_tick_after_snapshot(wr_32)
+
+                expected_32_ids = [e32_0]
+                for k in range(1, 32):
+                    lid32 = f"r11-held32-later-{k}"
+                    expected_32_ids.append(lid32)
+                    wr_32.queue_runtime_event(
+                        ident_32,
+                        "s",
+                        {
+                            **_event(lid32),
+                            "provider_event_id": f"prov-{lid32}",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+
+                h32_enter, h32_rel = threading.Event(), threading.Event()
+                bridge.hold_after_commit_gates[e32_0] = (h32_enter, h32_rel)
+                direct_32_res: list[int] = []
+                th_32_direct = threading.Thread(
+                    target=lambda: direct_32_res.append(wr_32.flush_runtime_events(ident_32))
+                )
+                th_32_direct.start()
+                assert h32_enter.wait(timeout=10.0)
+                assert bridge.outgoing_batches[-1][2] == expected_32_ids
+
+                # Resume 1-row tick WHILE direct flush holds the 32-row committed response!
+                batches_b32 = len(bridge.outgoing_batches)
+                sr32.set()
+                th_32_tick.join(timeout=10.0)
+
+                assert res_32_tick == [0]
+                assert [b for b in bridge.outgoing_batches[batches_b32:] if b[0] == tid_32_tick[0]] == []
+                assert wr_32.runtime_event_outbox.pending_count == 32
+
+                # Release held direct caller -> acknowledges all 32 rows!
+                h32_rel.set()
+                th_32_direct.join(timeout=10.0)
+                assert direct_32_res == [32]
+                assert wr_32.runtime_event_outbox.pending_count == 0
+
+                with app.state.SessionLocal() as db:
+                    stored_32 = set(
+                        db.scalars(
+                            select(RuntimeEventRecord.provider_event_id).where(
+                                RuntimeEventRecord.provider_event_id.in_(
+                                    [f"prov-{eid}" for eid in expected_32_ids]
+                                )
+                            )
+                        ).all()
+                    )
+                    assert len(stored_32) == 32
+            finally:
+                wr_32.shutdown()
     finally:
         app.state.db_engine.dispose()

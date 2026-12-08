@@ -424,22 +424,22 @@ class WorkerRuntime:
         deferred_identities: list[RuntimeConversationIdentity] = []
         later_flushed_after_defer = False
         snapshot_fn = getattr(self.runtime_event_outbox, "snapshot_pending_tick", None)
+        elig_fn = getattr(self.runtime_event_outbox, "eligible_streams_for_tick", None)
         if callable(snapshot_fn):
-            initial_identities, initial_stream_counts = snapshot_fn()
+            initial_identities, max_entry_seq = snapshot_fn()
+            if not initial_identities or max_entry_seq <= 0:
+                return 0
         else:
             initial_identities = self.runtime_event_outbox.pending_identities()
-            initial_stream_counts = {}
-        tick_scope = _TickFlushScope(remaining_by_stream=dict(initial_stream_counts))
+            max_entry_seq = 1
+        tick_scope = _TickFlushScope(max_entry_seq=max_entry_seq)
         use_scope = getattr(self.runtime_event_publisher, "_use_tick_scope", None)
         scope_cm = use_scope(tick_scope) if callable(use_scope) else nullcontext()
 
         def _has_remaining_in_scope(conv_key: str) -> bool:
-            if not callable(snapshot_fn):
+            if not callable(elig_fn):
                 return True
-            return any(
-                ck == conv_key and cnt > 0
-                for (ck, _sid), cnt in tick_scope.remaining_by_stream.items()
-            )
+            return bool(elig_fn(conv_key, max_entry_seq=tick_scope.max_entry_seq))
 
         def _flush_one_identity(
             identity: RuntimeConversationIdentity,
