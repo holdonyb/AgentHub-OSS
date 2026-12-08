@@ -233,6 +233,8 @@ class RuntimeEventOutbox:
         self._last_committed_archive_key: str | None = None
         self._maybe_uncommitted_archive_tail: bool = False
         self._transient_prep_disk_bound: bool = False
+        self._sticky_degraded_reason: str | None = None
+        self._active_http_streams: dict[tuple[str, str], int] = {}
         self._entry_count = 0
         self._stream_next_seq: dict[tuple[str, str], int] = {}
         self._json_stream_owners: dict[str, str] = {}
@@ -339,6 +341,14 @@ class RuntimeEventOutbox:
                     if isinstance(persisted_reason, str) and persisted_reason
                     else None
                 )
+                raw_sticky = meta.get("sticky_degraded_reason")
+                if isinstance(raw_sticky, str) and raw_sticky:
+                    self._sticky_degraded_reason = raw_sticky[:64]
+                elif (
+                    self._degraded_reason is not None
+                    and self._degraded_reason not in QUARANTINE_DEGRADED_REASONS
+                ):
+                    self._sticky_degraded_reason = self._degraded_reason
                 with self._sqlite_tx():
                     conn.execute("DELETE FROM outbox_streams")
                     conn.execute("UPDATE outbox_entries SET assigned_epoch = NULL, assigned_seq = NULL")
@@ -356,6 +366,16 @@ class RuntimeEventOutbox:
                     if isinstance(persisted_reason, str) and persisted_reason
                     else None
                 )
+                raw_j_sticky = loaded_json.get("sticky_degraded_reason")
+                if isinstance(raw_j_sticky, str) and raw_j_sticky:
+                    self._sticky_degraded_reason = raw_j_sticky[:64]
+                elif (
+                    self._degraded_reason is not None
+                    and self._degraded_reason not in QUARANTINE_DEGRADED_REASONS
+                ):
+                    self._sticky_degraded_reason = self._degraded_reason
+                if self._degraded_reason is None and self._sticky_degraded_reason is not None:
+                    self._degraded_reason = self._sticky_degraded_reason
                 self._last_imported_json_sha256 = json_sha256
                 json_ring = loaded_json.get("archived_quarantine_keys_ring")
                 if isinstance(json_ring, list):
@@ -430,9 +450,21 @@ class RuntimeEventOutbox:
                     if isinstance(persisted_reason, str) and persisted_reason
                     else None
                 )
+                raw_sticky = meta.get("sticky_degraded_reason")
+                if isinstance(raw_sticky, str) and raw_sticky:
+                    self._sticky_degraded_reason = raw_sticky[:64]
+                elif (
+                    self._degraded_reason is not None
+                    and self._degraded_reason not in QUARANTINE_DEGRADED_REASONS
+                ):
+                    self._sticky_degraded_reason = self._degraded_reason
             else:
                 self.previous_producer_epoch = None
                 self._degraded_reason = None
+                self._sticky_degraded_reason = None
+
+            if self._degraded_reason is None and self._sticky_degraded_reason is not None:
+                self._degraded_reason = self._sticky_degraded_reason
 
             with self._sqlite_tx():
                 conn.execute("DELETE FROM outbox_streams")
@@ -477,6 +509,17 @@ class RuntimeEventOutbox:
                     if isinstance(persisted_reason, str) and persisted_reason
                     else None
                 )
+                raw_sticky_j = loaded.get("sticky_degraded_reason")
+                if isinstance(raw_sticky_j, str) and raw_sticky_j:
+                    self._sticky_degraded_reason = raw_sticky_j[:64]
+                elif (
+                    self._degraded_reason is not None
+                    and self._degraded_reason not in QUARANTINE_DEGRADED_REASONS
+                ):
+                    self._sticky_degraded_reason = self._degraded_reason
+                if self._degraded_reason is None and self._sticky_degraded_reason is not None:
+                    self._degraded_reason = self._sticky_degraded_reason
+                    self._state["degraded_reason"] = self._degraded_reason
                 ring_raw = loaded.get("archived_quarantine_keys_ring")
                 if isinstance(ring_raw, list):
                     self._archived_quarantine_keys_ring = [
@@ -625,6 +668,7 @@ class RuntimeEventOutbox:
             ("producer_epoch", self.producer_epoch),
             ("previous_producer_epoch", self.previous_producer_epoch),
             ("degraded_reason", self._degraded_reason),
+            ("sticky_degraded_reason", self._sticky_degraded_reason),
             ("last_imported_json_sha256", self._last_imported_json_sha256),
             ("archived_quarantine_keys_ring", self._archived_quarantine_keys_ring[-QUARANTINE_RING_MAX_KEYS:]),
             ("committed_purge_seq", self._committed_purge_seq),
@@ -826,6 +870,9 @@ class RuntimeEventOutbox:
         raw_last_arch = meta.get("last_committed_archive_key")
         if isinstance(raw_last_arch, str) and raw_last_arch:
             state["last_committed_archive_key"] = raw_last_arch
+        raw_sticky_meta = meta.get("sticky_degraded_reason")
+        if isinstance(raw_sticky_meta, str) and raw_sticky_meta:
+            state["sticky_degraded_reason"] = raw_sticky_meta[:64]
         RuntimeEventOutbox._validate_state(state)
         return state, ring
 
@@ -903,6 +950,8 @@ class RuntimeEventOutbox:
             exported_state["committed_purge_seq"] = self._committed_purge_seq
         if self._last_committed_archive_key:
             exported_state["last_committed_archive_key"] = self._last_committed_archive_key
+        if self._sticky_degraded_reason:
+            exported_state["sticky_degraded_reason"] = self._sticky_degraded_reason
         self._validate_state(exported_state)
         payload = _canonical_bytes(exported_state)
         if len(payload) > self.bounds.max_disk_bytes:
@@ -1048,6 +1097,24 @@ class RuntimeEventOutbox:
         self._persist_candidate(candidate)
 
     @_synchronized
+    def _enter_stream_send(self, conversation_key: str, stream_id: str) -> None:
+        pair = (conversation_key, stream_id)
+        self._active_http_streams[pair] = self._active_http_streams.get(pair, 0) + 1
+
+    @_synchronized
+    def _exit_stream_send(self, conversation_key: str, stream_id: str) -> None:
+        pair = (conversation_key, stream_id)
+        nxt = self._active_http_streams.get(pair, 0) - 1
+        if nxt > 0:
+            self._active_http_streams[pair] = nxt
+        else:
+            self._active_http_streams.pop(pair, None)
+
+    @_synchronized
+    def _is_stream_send_active(self, conversation_key: str, stream_id: str) -> bool:
+        return self._active_http_streams.get((conversation_key, stream_id), 0) > 0
+
+    @_synchronized
     def prepare_batch(
         self,
         conversation_key: str,
@@ -1103,6 +1170,80 @@ class RuntimeEventOutbox:
             conn = self._conn
             if conn is None:
                 raise RuntimeOutboxError("Runtime outbox SQLite connection is unavailable")
+            conv_rows: list[sqlite3.Row] = []
+            min_seq_by_stream: dict[str, int] = {}
+            stream_has_terminal: dict[str, bool] = {}
+            first_term_seq: int | None = None
+            if isinstance(live_binding, dict):
+                conv_rows = conn.execute(
+                    """
+                    SELECT entry_seq, stream_id, event_json, event_bytes
+                    FROM outbox_entries
+                    WHERE conversation_key = ?
+                    ORDER BY entry_seq ASC
+                    """,
+                    (conversation_key,),
+                ).fetchall()
+                ret_caps = (
+                    live_binding.get("retiring_stream_counts")
+                    if is_closing_binding and isinstance(live_binding.get("retiring_stream_counts"), dict)
+                    else None
+                )
+                seen_per_stream: dict[str, int] = {}
+                for r in conv_rows:
+                    r_seq = int(r["entry_seq"])
+                    r_sk = str(r["stream_id"])
+                    if r_sk not in min_seq_by_stream:
+                        min_seq_by_stream[r_sk] = r_seq
+                    ev_parsed = json.loads(str(r["event_json"]))
+                    is_term_ev = _is_terminal_execution_event(ev_parsed)
+                    if is_term_ev and first_term_seq is None:
+                        first_term_seq = r_seq
+                    seen_cnt = seen_per_stream.get(r_sk, 0) + 1
+                    seen_per_stream[r_sk] = seen_cnt
+                    within_gen = (
+                        seen_cnt <= int(ret_caps.get(r_sk, 0))
+                        if ret_caps is not None
+                        else (first_term_seq is None or r_seq <= first_term_seq)
+                    )
+                    if within_gen and is_term_ev:
+                        stream_has_terminal[r_sk] = True
+
+            def _has_unresolved_sibling_sqlite() -> bool:
+                if not isinstance(live_binding, dict):
+                    return False
+                my_min = min_seq_by_stream.get(stream_id, 0)
+                if is_closing_binding:
+                    ret_map = live_binding.get("retiring_stream_counts")
+                    if not isinstance(ret_map, dict):
+                        return False
+                    for sk_raw, sv_raw in ret_map.items():
+                        sk_o = str(sk_raw)
+                        if (
+                            sk_o != stream_id
+                            and int(sv_raw) > 0
+                            and sk_o in min_seq_by_stream
+                            and self._active_http_streams.get((conversation_key, sk_o), 0) <= 0
+                            and (not stream_has_terminal.get(sk_o, False) or min_seq_by_stream[sk_o] < my_min)
+                        ):
+                            return True
+                    return False
+                inflight_prev = live_binding.get("inflight_stream_counts") or {}
+                for sk_o, sk_min in min_seq_by_stream.items():
+                    if sk_o == stream_id:
+                        continue
+                    if self._active_http_streams.get((conversation_key, sk_o), 0) > 0:
+                        continue
+                    older_or_prepared = (
+                        (first_term_seq is not None and sk_min < first_term_seq)
+                        or int(inflight_prev.get(sk_o, 0)) > 0
+                    )
+                    if older_or_prepared and (
+                        not stream_has_terminal.get(sk_o, False) or sk_min < my_min
+                    ):
+                        return True
+                return False
+
             assigned_rows = conn.execute(
                 """
                 SELECT entry_seq, event_json, assigned_seq
@@ -1130,17 +1271,27 @@ class RuntimeEventOutbox:
                     events.append(ev)
                 if not events:
                     return None
+                if any(_is_terminal_execution_event(ev) for ev in events) and _has_unresolved_sibling_sqlite():
+                    return None
             else:
-                candidate_rows = conn.execute(
-                    """
-                    SELECT entry_seq, event_json, event_bytes
-                    FROM outbox_entries
-                    WHERE conversation_key = ? AND stream_id = ?
-                    ORDER BY entry_seq ASC
-                    LIMIT ?
-                    """,
-                    (conversation_key, stream_id, effective_max_events),
-                ).fetchall()
+                if isinstance(live_binding, dict) and not is_closing_binding:
+                    candidate_rows = [
+                        r
+                        for r in conv_rows
+                        if str(r["stream_id"]) == stream_id
+                        and (first_term_seq is None or int(r["entry_seq"]) <= first_term_seq)
+                    ][:effective_max_events]
+                else:
+                    candidate_rows = conn.execute(
+                        """
+                        SELECT entry_seq, event_json, event_bytes
+                        FROM outbox_entries
+                        WHERE conversation_key = ? AND stream_id = ?
+                        ORDER BY entry_seq ASC
+                        LIMIT ?
+                        """,
+                        (conversation_key, stream_id, effective_max_events),
+                    ).fetchall()
                 if not candidate_rows:
                     return None
                 next_seq = self._stream_next_seq.get(stream_pair)
@@ -1152,6 +1303,7 @@ class RuntimeEventOutbox:
                     ).fetchone()
                     next_seq = int(stream_row["next_seq"]) if stream_row is not None else 1
                 selected_bytes = 0
+                unresolved_sib_sq = _has_unresolved_sibling_sqlite()
                 for row in candidate_rows:
                     if len(events) >= effective_max_events:
                         break
@@ -1161,11 +1313,15 @@ class RuntimeEventOutbox:
                     if not events and ev_bytes > max_bytes:
                         self._degrade_and_raise("server_batch_bound")
                     ev = json.loads(str(row["event_json"]))
+                    if _is_terminal_execution_event(ev) and unresolved_sib_sq:
+                        break
                     ev["seq"] = next_seq
                     events.append(ev)
                     assignments.append((self.producer_epoch, next_seq, int(row["entry_seq"])))
                     next_seq += 1
                     selected_bytes += ev_bytes
+                if not events:
+                    return None
                 next_seq_sqlite = next_seq
 
             updated_sqlite_binding: dict[str, Any] | None = None
@@ -1243,11 +1399,72 @@ class RuntimeEventOutbox:
                 "events": events,
             }
 
-        matching = [
-            entry
-            for entry in self._state["entries"]
-            if entry["conversation_key"] == conversation_key and entry["stream_id"] == stream_id
+        conv_entries_j = [
+            entry for entry in self._state["entries"] if entry["conversation_key"] == conversation_key
         ]
+        min_idx_by_stream_j: dict[str, int] = {}
+        stream_has_term_j: dict[str, bool] = {}
+        first_term_idx_j: int | None = None
+        if isinstance(live_binding, dict):
+            ret_caps_j = (
+                live_binding.get("retiring_stream_counts")
+                if is_closing_binding and isinstance(live_binding.get("retiring_stream_counts"), dict)
+                else None
+            )
+            seen_per_j: dict[str, int] = {}
+            for idx_j, e_j in enumerate(conv_entries_j):
+                sk_j = str(e_j["stream_id"])
+                if sk_j not in min_idx_by_stream_j:
+                    min_idx_by_stream_j[sk_j] = idx_j
+                is_term_j = _is_terminal_execution_event(e_j.get("event"))
+                if is_term_j and first_term_idx_j is None:
+                    first_term_idx_j = idx_j
+                sc_j = seen_per_j.get(sk_j, 0) + 1
+                seen_per_j[sk_j] = sc_j
+                within_gen_j = (
+                    sc_j <= int(ret_caps_j.get(sk_j, 0))
+                    if ret_caps_j is not None
+                    else (first_term_idx_j is None or idx_j <= first_term_idx_j)
+                )
+                if within_gen_j and is_term_j:
+                    stream_has_term_j[sk_j] = True
+
+        def _has_unresolved_sibling_json() -> bool:
+            if not isinstance(live_binding, dict):
+                return False
+            my_min_j = min_idx_by_stream_j.get(stream_id, 0)
+            if is_closing_binding:
+                ret_map_j = live_binding.get("retiring_stream_counts")
+                if not isinstance(ret_map_j, dict):
+                    return False
+                for sk_raw, sv_raw in ret_map_j.items():
+                    sk_o = str(sk_raw)
+                    if (
+                        sk_o != stream_id
+                        and int(sv_raw) > 0
+                        and sk_o in min_idx_by_stream_j
+                        and self._active_http_streams.get((conversation_key, sk_o), 0) <= 0
+                        and (not stream_has_term_j.get(sk_o, False) or min_idx_by_stream_j[sk_o] < my_min_j)
+                    ):
+                        return True
+                return False
+            inflight_prev_j = live_binding.get("inflight_stream_counts") or {}
+            for sk_o, sk_min in min_idx_by_stream_j.items():
+                if sk_o == stream_id:
+                    continue
+                if self._active_http_streams.get((conversation_key, sk_o), 0) > 0:
+                    continue
+                older_or_prep_j = (
+                    (first_term_idx_j is not None and sk_min < first_term_idx_j)
+                    or int(inflight_prev_j.get(sk_o, 0)) > 0
+                )
+                if older_or_prep_j and (
+                    not stream_has_term_j.get(sk_o, False) or sk_min < my_min_j
+                ):
+                    return True
+            return False
+
+        matching = [entry for entry in conv_entries_j if entry["stream_id"] == stream_id]
         if not matching:
             return None
         assigned = [
@@ -1260,15 +1477,29 @@ class RuntimeEventOutbox:
         stream_key_json: str | None = None
         if not assigned:
             candidate_json = deepcopy(self._state)
-            candidate_matching = [
+            cand_conv_entries = [
                 entry
                 for entry in candidate_json["entries"]
-                if entry["conversation_key"] == conversation_key and entry["stream_id"] == stream_id
+                if entry["conversation_key"] == conversation_key
             ]
+            if isinstance(live_binding, dict) and not is_closing_binding:
+                candidate_matching = [
+                    entry
+                    for idx_c, entry in enumerate(cand_conv_entries)
+                    if entry["stream_id"] == stream_id
+                    and (first_term_idx_j is None or idx_c <= first_term_idx_j)
+                ]
+            else:
+                candidate_matching = [
+                    entry for entry in cand_conv_entries if entry["stream_id"] == stream_id
+                ]
+            if not candidate_matching:
+                return None
             stream_key_json = self._stream_key(conversation_key, stream_id)
             next_seq = int(candidate_json["streams"].get(stream_key_json, 1))
             selected: list[dict[str, Any]] = []
             selected_bytes = 0
+            unresolved_sib_j = _has_unresolved_sibling_json()
             for entry in candidate_matching:
                 if len(selected) >= effective_max_events:
                     break
@@ -1277,6 +1508,8 @@ class RuntimeEventOutbox:
                     break
                 if not selected and event_bytes > max_bytes:
                     self._degrade_and_raise("server_batch_bound")
+                if _is_terminal_execution_event(entry["event"]) and unresolved_sib_j:
+                    break
                 entry["assignment"] = {
                     "producer_epoch": self.producer_epoch,
                     "seq": next_seq,
@@ -1284,6 +1517,8 @@ class RuntimeEventOutbox:
                 next_seq += 1
                 selected_bytes += event_bytes
                 selected.append(entry)
+            if not selected:
+                return None
             candidate_json["streams"][stream_key_json] = next_seq
             assigned = selected
 
@@ -1291,6 +1526,11 @@ class RuntimeEventOutbox:
         if retiring_limit is not None:
             assigned = assigned[:retiring_limit]
         if not assigned:
+            return None
+        if (
+            any(_is_terminal_execution_event(e.get("event")) for e in assigned)
+            and _has_unresolved_sibling_json()
+        ):
             return None
 
         if isinstance(live_binding, dict) and not is_closing_binding:
@@ -1566,7 +1806,10 @@ class RuntimeEventOutbox:
                             rem_val = min(rem_val, actual_by_stream.get(sk_str, 0))
                             if rem_val > 0:
                                 next_inflight[sk_str] = rem_val
-                        cand_inf["inflight_stream_counts"] = next_inflight
+                        if next_inflight:
+                            cand_inf["inflight_stream_counts"] = next_inflight
+                        else:
+                            cand_inf.pop("inflight_stream_counts", None)
                     if isinstance(existing_binding.get("retiring_stream_counts"), dict):
                         next_ret_sub: dict[str, int] = {}
                         for sk, sv in existing_binding["retiring_stream_counts"].items():
@@ -1604,7 +1847,9 @@ class RuntimeEventOutbox:
                         for other_k, b_val in self._bindings_cache.items()
                     )
                     if not any_q:
-                        self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", None)
+                        self._upsert_sqlite_meta_key_locked(
+                            conn, "degraded_reason", self._sticky_degraded_reason
+                        )
                         heal_bound_sqlite = True
 
             if retired_completely:
@@ -1614,7 +1859,7 @@ class RuntimeEventOutbox:
             elif staged_binding is not None:
                 self._bindings_cache[conversation_key] = staged_binding
             if heal_bound_sqlite:
-                self._degraded_reason = None
+                self._degraded_reason = self._sticky_degraded_reason
                 self._transient_prep_disk_bound = False
             if self._conn is not None:
                 self._recompute_sqlite_counters_locked(self._conn)
@@ -1760,7 +2005,10 @@ class RuntimeEventOutbox:
                     rem_val = min(rem_val, actual_json_by_stream.get(sk_str, 0))
                     if rem_val > 0:
                         next_j_inf[sk_str] = rem_val
-                cur_jb_ack["inflight_stream_counts"] = next_j_inf
+                if next_j_inf:
+                    cur_jb_ack["inflight_stream_counts"] = next_j_inf
+                else:
+                    cur_jb_ack.pop("inflight_stream_counts", None)
             if isinstance(cur_jb_ack.get("retiring_stream_counts"), dict):
                 next_j_ret: dict[str, int] = {}
                 for sk, sv in cur_jb_ack["retiring_stream_counts"].items():
@@ -1782,12 +2030,18 @@ class RuntimeEventOutbox:
                 for b_val in candidate["bindings"].values()
             )
             if not any_qj:
-                candidate["degraded_reason"] = None
+                candidate["degraded_reason"] = self._sticky_degraded_reason
                 heal_bound_json = True
+        if self._sticky_degraded_reason is not None:
+            if candidate.get("degraded_reason") is None:
+                candidate["degraded_reason"] = self._sticky_degraded_reason
+            candidate["sticky_degraded_reason"] = self._sticky_degraded_reason
+            if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+                candidate.pop("sticky_degraded_reason", None)
 
         self._persist_candidate(candidate)
         if heal_bound_json:
-            self._degraded_reason = None
+            self._degraded_reason = self._sticky_degraded_reason
             self._transient_prep_disk_bound = False
         if retired_json:
             for skey in known_skeys:
@@ -1806,18 +2060,19 @@ class RuntimeEventOutbox:
                 return []
             rows = conn.execute(
                 """
-                SELECT DISTINCT conversation_key, stream_id
+                SELECT conversation_key, stream_id
                 FROM outbox_entries
-                ORDER BY conversation_key ASC, stream_id ASC
+                GROUP BY conversation_key, stream_id
+                ORDER BY conversation_key ASC, MIN(entry_seq) ASC, stream_id ASC
                 """
             ).fetchall()
             return [(str(row["conversation_key"]), str(row["stream_id"])) for row in rows]
-        return sorted(
-            {
-                (str(entry["conversation_key"]), str(entry["stream_id"]))
-                for entry in self._state["entries"]
-            }
-        )
+        first_seen: dict[tuple[str, str], int] = {}
+        for idx, entry in enumerate(self._state["entries"]):
+            pair = (str(entry["conversation_key"]), str(entry["stream_id"]))
+            if pair not in first_seen:
+                first_seen[pair] = idx
+        return sorted(first_seen, key=lambda pair: (pair[0], first_seen[pair], pair[1]))
 
     @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
@@ -1948,7 +2203,7 @@ class RuntimeEventOutbox:
                     isinstance(b_val, dict) and b_val.get("quarantined") is True
                     for b_val in self._bindings_cache.values()
                 ):
-                    self._degraded_reason = None
+                    self._degraded_reason = self._sticky_degraded_reason
                     self._transient_prep_disk_bound = False
             if self._conn is not None:
                 self._recompute_sqlite_counters_locked(self._conn)
@@ -1973,11 +2228,17 @@ class RuntimeEventOutbox:
                 isinstance(b_val, dict) and b_val.get("quarantined") is True
                 for b_val in candidate["bindings"].values()
             ):
-                candidate["degraded_reason"] = None
+                candidate["degraded_reason"] = self._sticky_degraded_reason
                 heal_clear_json = True
+        if self._sticky_degraded_reason is not None:
+            if candidate.get("degraded_reason") is None:
+                candidate["degraded_reason"] = self._sticky_degraded_reason
+            candidate["sticky_degraded_reason"] = self._sticky_degraded_reason
+            if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+                candidate.pop("sticky_degraded_reason", None)
         self._persist_candidate(candidate)
         if heal_clear_json:
-            self._degraded_reason = None
+            self._degraded_reason = self._sticky_degraded_reason
             self._transient_prep_disk_bound = False
         for skey in known_skeys:
             self._json_stream_owners.pop(skey, None)
@@ -2306,9 +2567,10 @@ class RuntimeEventOutbox:
             )
             should_heal = not other_quarantined and (
                 self._degraded_reason in QUARANTINE_DEGRADED_REASONS
-                or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
+                or self._degraded_reason in {None, "persistence_failure"}
+                or (self._transient_prep_disk_bound and self._degraded_reason == "disk_bound")
             )
-            next_reason = None if should_heal else self._degraded_reason
+            next_reason = self._sticky_degraded_reason if should_heal else self._degraded_reason
 
             with self._sqlite_tx() as tx_conn:
                 tx_conn.execute("DELETE FROM outbox_streams WHERE conversation_key = ?", (key,))
@@ -2354,7 +2616,11 @@ class RuntimeEventOutbox:
                 self._upsert_sqlite_meta_key_locked(tx_conn, "committed_purge_seq", next_seq)
                 self._upsert_sqlite_meta_key_locked(tx_conn, "last_committed_archive_key", archive_key)
                 if should_heal:
-                    self._upsert_sqlite_meta_key_locked(tx_conn, "degraded_reason", None)
+                    self._upsert_sqlite_meta_key_locked(tx_conn, "degraded_reason", next_reason)
+                if self._sticky_degraded_reason is not None:
+                    self._upsert_sqlite_meta_key_locked(
+                        tx_conn, "sticky_degraded_reason", self._sticky_degraded_reason
+                    )
 
             for pair in [pair for pair in self._stream_next_seq if pair[0] == key]:
                 del self._stream_next_seq[pair]
@@ -2437,15 +2703,22 @@ class RuntimeEventOutbox:
         )
         should_heal_json = not other_quarantined_json and (
             self._degraded_reason in QUARANTINE_DEGRADED_REASONS
-            or self._degraded_reason in {None, "persistence_failure", "disk_bound"}
+            or self._degraded_reason in {None, "persistence_failure"}
+            or (self._transient_prep_disk_bound and self._degraded_reason == "disk_bound")
         )
         if should_heal_json:
-            candidate["degraded_reason"] = None
+            candidate["degraded_reason"] = self._sticky_degraded_reason
+        if self._sticky_degraded_reason is not None:
+            candidate["sticky_degraded_reason"] = self._sticky_degraded_reason
         while trimmed_ring and len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
             trimmed_ring = trimmed_ring[1:]
             candidate["archived_quarantine_keys_ring"] = trimmed_ring
         if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
             candidate.pop("last_committed_archive_key", None)
+        if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes and candidate.get(
+            "degraded_reason"
+        ) == self._sticky_degraded_reason:
+            candidate.pop("sticky_degraded_reason", None)
         self._persist_candidate(candidate)
         for skey in staged_removed_stream_keys:
             self._json_stream_owners.pop(skey, None)
@@ -2454,7 +2727,7 @@ class RuntimeEventOutbox:
         self._last_committed_archive_key = candidate.get("last_committed_archive_key")
         self._maybe_uncommitted_archive_tail = False
         if should_heal_json:
-            self._degraded_reason = None
+            self._degraded_reason = self._sticky_degraded_reason
             self._transient_prep_disk_bound = False
         return fully_purged_json
 
@@ -2624,6 +2897,7 @@ class RuntimeEventOutbox:
                     delta = (b_bytes + key_bytes) - prev_bytes
                 if self._logical_bytes + delta <= self.bounds.max_disk_bytes:
                     safe_reason = reason[:64]
+                    eff_reason = self._sticky_degraded_reason or safe_reason
                     with self._sqlite_tx() as conn:
                         conn.execute(
                             """
@@ -2635,25 +2909,38 @@ class RuntimeEventOutbox:
                             """,
                             (conversation_key, b_text, b_bytes),
                         )
-                        self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", safe_reason)
+                        self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", eff_reason)
+                        if self._sticky_degraded_reason is not None:
+                            self._upsert_sqlite_meta_key_locked(
+                                conn, "sticky_degraded_reason", self._sticky_degraded_reason
+                            )
                     self._bindings_cache[conversation_key] = binding_copy
-                    self._degraded_reason = safe_reason
+                    self._degraded_reason = eff_reason
                     if self._conn is not None:
                         self._recompute_sqlite_counters_locked(self._conn)
                     return False
             else:
                 safe_reason = reason[:64]
+                eff_reason = self._sticky_degraded_reason or safe_reason
                 candidate = deepcopy(self._state)
                 candidate["bindings"][conversation_key] = binding_copy
-                candidate["degraded_reason"] = safe_reason
+                candidate["degraded_reason"] = eff_reason
+                if self._sticky_degraded_reason is not None:
+                    candidate["sticky_degraded_reason"] = self._sticky_degraded_reason
+                    if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+                        candidate.pop("sticky_degraded_reason", None)
                 if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
                     self.archive_expired_quarantined(now=now_utc, grace_seconds=grace_seconds)
                     candidate = deepcopy(self._state)
                     candidate["bindings"][conversation_key] = binding_copy
-                    candidate["degraded_reason"] = safe_reason
+                    candidate["degraded_reason"] = eff_reason
+                    if self._sticky_degraded_reason is not None:
+                        candidate["sticky_degraded_reason"] = self._sticky_degraded_reason
+                        if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+                            candidate.pop("sticky_degraded_reason", None)
                 if len(_canonical_bytes(candidate)) <= self.bounds.max_disk_bytes:
                     self._persist_candidate(candidate)
-                    self._degraded_reason = safe_reason
+                    self._degraded_reason = eff_reason
                     return False
 
         # Direct durable archive-and-purge when already expired OR when outbox is at max_disk_bytes capacity:
@@ -2838,7 +3125,12 @@ class RuntimeEventOutbox:
     @_synchronized
     def mark_degraded(self, reason: str) -> None:
         self._transient_prep_disk_bound = False
-        self._degraded_reason = reason[:64]
+        safe_reason = reason[:64]
+        if safe_reason not in QUARANTINE_DEGRADED_REASONS:
+            self._sticky_degraded_reason = safe_reason
+            self._degraded_reason = safe_reason
+        else:
+            self._degraded_reason = self._sticky_degraded_reason or safe_reason
         if self._read_only:
             return
         if self.backend == "sqlite":
@@ -2847,16 +3139,46 @@ class RuntimeEventOutbox:
             try:
                 with self._sqlite_tx() as conn:
                     self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", self._degraded_reason)
+                    if self._sticky_degraded_reason is not None:
+                        self._upsert_sqlite_meta_key_locked(
+                            conn, "sticky_degraded_reason", self._sticky_degraded_reason
+                        )
             except (OSError, RuntimeOutboxError):
                 return
             return
         candidate = deepcopy(self._state)
         candidate["degraded_reason"] = self._degraded_reason
+        if self._sticky_degraded_reason is not None:
+            candidate["sticky_degraded_reason"] = self._sticky_degraded_reason
+            if (
+                len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes
+                and candidate.get("degraded_reason") == self._sticky_degraded_reason
+            ):
+                candidate.pop("sticky_degraded_reason", None)
+        if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes and isinstance(
+            candidate.get("archived_quarantine_keys_ring"), list
+        ):
+            while (
+                candidate["archived_quarantine_keys_ring"]
+                and len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes
+            ):
+                candidate["archived_quarantine_keys_ring"] = candidate[
+                    "archived_quarantine_keys_ring"
+                ][1:]
+        if (
+            len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes
+            and candidate.get("previous_producer_epoch") is not None
+        ):
+            candidate["previous_producer_epoch"] = None
         try:
             self._persist(candidate)
         except (OSError, RuntimeOutboxError):
             return
         self._state = candidate
+        if candidate.get("previous_producer_epoch") is None:
+            self.previous_producer_epoch = None
+        if isinstance(candidate.get("archived_quarantine_keys_ring"), list):
+            self._archived_quarantine_keys_ring = list(candidate["archived_quarantine_keys_ring"])
 
     @_synchronized
     def archive_expired_quarantined(
@@ -3108,17 +3430,22 @@ class RuntimeEventOutbox:
         return archived_any
 
     def _heal_quarantine_degraded_locked(self) -> None:
+        next_reason = self._sticky_degraded_reason
         if self.backend == "sqlite":
             if self._conn is None:
                 return
             with self._sqlite_tx() as conn:
-                self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", None)
-            self._degraded_reason = None
+                self._upsert_sqlite_meta_key_locked(conn, "degraded_reason", next_reason)
+            self._degraded_reason = next_reason
             return
         candidate = deepcopy(self._state)
-        candidate["degraded_reason"] = None
+        candidate["degraded_reason"] = next_reason
+        if next_reason is not None:
+            candidate["sticky_degraded_reason"] = next_reason
+            if len(_canonical_bytes(candidate)) > self.bounds.max_disk_bytes:
+                candidate.pop("sticky_degraded_reason", None)
         self._persist_candidate(candidate)
-        self._degraded_reason = None
+        self._degraded_reason = next_reason
 
     def _close_sqlite_unlocked(self) -> None:
         conn = self._conn
@@ -3355,13 +3682,21 @@ class RuntimeEventPublisher:
             self.outbox.mark_degraded("server_batch_bound")
             raise RuntimeOutboxError("Runtime server batch bound leaves no safe envelope budget")
         while True:
-            pending_streams = [
+            raw_pending_streams = [
                 stream_id
                 for conversation_key, stream_id in self.outbox.pending_streams()
                 if conversation_key == identity.conversation_key
             ]
-            if not pending_streams:
+            if not raw_pending_streams:
                 break
+            is_send_active_fn = getattr(self.outbox, "_is_stream_send_active", None)
+            if callable(is_send_active_fn):
+                idle_streams = [
+                    s for s in raw_pending_streams if not is_send_active_fn(identity.conversation_key, s)
+                ]
+                pending_streams = idle_streams if idle_streams else raw_pending_streams
+            else:
+                pending_streams = raw_pending_streams
             made_progress = False
             skipped_for_retiring = False
             for stream_id in pending_streams:
@@ -3423,61 +3758,69 @@ class RuntimeEventPublisher:
                     if len(_canonical_bytes(request)) > batch_bound:
                         self.outbox.mark_degraded("server_batch_bound")
                         raise RuntimeOutboxError("Runtime batch exceeds the negotiated server bound")
+                    enter_send_fn = getattr(self.outbox, "_enter_stream_send", None)
+                    exit_send_fn = getattr(self.outbox, "_exit_stream_send", None)
+                    if callable(enter_send_fn):
+                        enter_send_fn(identity.conversation_key, stream_id)
                     try:
-                        response = self.client.publish_runtime_events(
-                            request,
-                            lease_token=binding["lease_token"],
+                        try:
+                            response = self.client.publish_runtime_events(
+                                request,
+                                lease_token=binding["lease_token"],
+                            )
+                        except Exception as exc:
+                            self._handle_transport_exception(exc)
+                            conflict_code = self._extract_conflict_code(exc)
+                            if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
+                                try:
+                                    self._quarantine_permanent_conflict(
+                                        identity,
+                                        previous=binding,
+                                        conflict_code=conflict_code,
+                                        expected_unopened=False,
+                                        expected_runtime_id=submitted_runtime_id,
+                                        expected_generation=submitted_generation,
+                                        rejected_stream_id=stream_id,
+                                        rejected_canonical_by_seq=batch_canonical_by_seq,
+                                    )
+                                except _StaleConflictSuperseded:
+                                    continue
+                            raise
+                        if not isinstance(response, dict):
+                            self.outbox.mark_degraded("invalid_ack")
+                            raise RuntimeOutboxError("Runtime event acknowledgement is invalid")
+                        if response.get("status") == "resync_required":
+                            self.outbox.mark_degraded("server_resync_required")
+                            raise RuntimeOutboxError("Runtime server requested a bounded resync")
+                        acked_through = response.get("acked_through")
+                        if not isinstance(acked_through, int) or acked_through < batch["first_seq"]:
+                            self.outbox.mark_degraded("invalid_ack")
+                            raise RuntimeOutboxError("Runtime event acknowledgement is not contiguous")
+                        acked_canonical_subset = {
+                            seq: canon
+                            for seq, canon in batch_canonical_by_seq.items()
+                            if seq <= acked_through
+                        }
+                        acked_terminal = any(
+                            int(ev.get("seq", 0)) <= acked_through
+                            and _is_terminal_execution_event(ev)
+                            for ev in batch["events"]
                         )
-                    except Exception as exc:
-                        self._handle_transport_exception(exc)
-                        conflict_code = self._extract_conflict_code(exc)
-                        if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
-                            try:
-                                self._quarantine_permanent_conflict(
-                                    identity,
-                                    previous=binding,
-                                    conflict_code=conflict_code,
-                                    expected_unopened=False,
-                                    expected_runtime_id=submitted_runtime_id,
-                                    expected_generation=submitted_generation,
-                                    rejected_stream_id=stream_id,
-                                    rejected_canonical_by_seq=batch_canonical_by_seq,
-                                )
-                            except _StaleConflictSuperseded:
-                                continue
-                        raise
-                    if not isinstance(response, dict):
-                        self.outbox.mark_degraded("invalid_ack")
-                        raise RuntimeOutboxError("Runtime event acknowledgement is invalid")
-                    if response.get("status") == "resync_required":
-                        self.outbox.mark_degraded("server_resync_required")
-                        raise RuntimeOutboxError("Runtime server requested a bounded resync")
-                    acked_through = response.get("acked_through")
-                    if not isinstance(acked_through, int) or acked_through < batch["first_seq"]:
-                        self.outbox.mark_degraded("invalid_ack")
-                        raise RuntimeOutboxError("Runtime event acknowledgement is not contiguous")
-                    acked_canonical_subset = {
-                        seq: canon
-                        for seq, canon in batch_canonical_by_seq.items()
-                        if seq <= acked_through
-                    }
-                    acked_terminal = any(
-                        int(ev.get("seq", 0)) <= acked_through
-                        and _is_terminal_execution_event(ev)
-                        for ev in batch["events"]
-                    )
-                    deleted_out: list[int] = []
-                    applied = self.outbox.acknowledge(
-                        identity.conversation_key,
-                        stream_id,
-                        self.outbox.producer_epoch,
-                        acked_through=acked_through,
-                        retire_generation=acked_terminal,
-                        expected_runtime_id=submitted_runtime_id,
-                        expected_generation=submitted_generation,
-                        acked_canonical_by_seq=acked_canonical_subset,
-                        _deleted_out=deleted_out,
-                    )
+                        deleted_out: list[int] = []
+                        applied = self.outbox.acknowledge(
+                            identity.conversation_key,
+                            stream_id,
+                            self.outbox.producer_epoch,
+                            acked_through=acked_through,
+                            retire_generation=acked_terminal,
+                            expected_runtime_id=submitted_runtime_id,
+                            expected_generation=submitted_generation,
+                            acked_canonical_by_seq=acked_canonical_subset,
+                            _deleted_out=deleted_out,
+                        )
+                    finally:
+                        if callable(exit_send_fn):
+                            exit_send_fn(identity.conversation_key, stream_id)
                     if applied:
                         made_progress = True
                         sent += deleted_out[0] if deleted_out else len(acked_canonical_subset)

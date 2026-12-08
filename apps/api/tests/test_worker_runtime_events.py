@@ -1171,32 +1171,29 @@ def test_g23_r2_real_api_generation_retirement_multistream_atomicity_rollback_an
                 ob_m = RuntimeEventOutbox(m_root, backend=backend)
                 pub_m = RuntimeEventPublisher(bridge, ob_m, worker_id=worker_id, clock=lambda: now_utc)
 
-                # Commit transcript event on `z-transcript` with dropped ACK so it stays in outbox
-                bridge.drop_next_events_ack = True
-                pub_m.enqueue(
-                    ident_m,
-                    "z-transcript",
-                    {
-                        "event_id": f"tl-{sub_mode}-1",
-                        "provider_event_id": f"ptl-{sub_mode}-1",
-                        "event_type": "timeline.item",
-                        "source": "transcript_backfill",
-                        "payload_schema": "timeline.item.v1",
-                        "provider_at": None,
-                        "observed_at": now_utc.isoformat(),
-                        "payload": {"provider_item_id": "item-1", "provider_revision": None, "text": "hi"},
-                    },
-                )
-                with pytest.raises(httpx.HTTPStatusError):
-                    pub_m.flush(ident_m, adv)
-
-                # Enqueue terminal event on `codex-app-server` (sorts BEFORE `z-transcript`!)
-                pub_m.enqueue(
-                    ident_m,
-                    "codex-app-server",
-                    {**_event(f"term-{sub_mode}"), "payload": {"execution": "succeeded"}},
-                )
                 if sub_mode == "in_process":
+                    bridge.drop_next_events_ack = True
+                    pub_m.enqueue(
+                        ident_m,
+                        "z-transcript",
+                        {
+                            "event_id": f"tl-{sub_mode}-1",
+                            "provider_event_id": f"ptl-{sub_mode}-1",
+                            "event_type": "timeline.item",
+                            "source": "transcript_backfill",
+                            "payload_schema": "timeline.item.v1",
+                            "provider_at": None,
+                            "observed_at": now_utc.isoformat(),
+                            "payload": {"provider_item_id": "item-1", "provider_revision": None, "text": "hi"},
+                        },
+                    )
+                    with pytest.raises(httpx.HTTPStatusError):
+                        pub_m.flush(ident_m, adv)
+                    pub_m.enqueue(
+                        ident_m,
+                        "codex-app-server",
+                        {**_event(f"term-{sub_mode}"), "payload": {"execution": "succeeded"}},
+                    )
                     assert pub_m.flush(ident_m, adv) == 2
                     assert ob_m.pending_count == 0
                     assert ob_m.runtime_binding(ident_m.conversation_key) is None
@@ -1210,23 +1207,60 @@ def test_g23_r2_real_api_generation_retirement_multistream_atomicity_rollback_an
                     assert bridge.submitted_batches[-1]["generation"] == 2
                     ob_m.close()
                 else:
-                    # Drop the duplicate ACK of `z-transcript` after `codex-app-server` terminal ACK commits!
-                    orig_pub = bridge.publish_runtime_events
-                    calls_seen = 0
+                    # Hold `z-transcript` in flight while `codex-app-server` terminal ACK commits first,
+                    # then drop `z-transcript`'s response so `terminal_retiring = True` persists across restart!
+                    import threading as _th_r2
 
-                    def _drop_second_stream(payload, *, lease_token):
-                        nonlocal calls_seen
-                        calls_seen += 1
+                    orig_pub = bridge.publish_runtime_events
+                    tl_in_flight = _th_r2.Event()
+                    tl_release = _th_r2.Event()
+
+                    def _hold_and_drop_transcript(payload, *, lease_token):
                         res = orig_pub(payload, lease_token=lease_token)
-                        if calls_seen == 2:
+                        if payload.get("stream_id") == "z-transcript" and not tl_release.is_set():
+                            tl_in_flight.set()
+                            assert tl_release.wait(timeout=10.0)
                             resp = httpx.Response(503, request=httpx.Request("POST", "http://test/events"))
-                            raise httpx.HTTPStatusError("interrupt before 2nd stream ack", request=resp.request, response=resp)
+                            raise httpx.HTTPStatusError("dropped transcript ack", request=resp.request, response=resp)
                         return res
 
-                    bridge.publish_runtime_events = _drop_second_stream  # type: ignore[method-assign]
+                    bridge.publish_runtime_events = _hold_and_drop_transcript  # type: ignore[method-assign]
                     try:
-                        with pytest.raises(httpx.HTTPStatusError):
-                            pub_m.flush(ident_m, adv)
+                        pub_m.enqueue(
+                            ident_m,
+                            "z-transcript",
+                            {
+                                "event_id": f"tl-{sub_mode}-1",
+                                "provider_event_id": f"ptl-{sub_mode}-1",
+                                "event_type": "timeline.item",
+                                "source": "transcript_backfill",
+                                "payload_schema": "timeline.item.v1",
+                                "provider_at": None,
+                                "observed_at": now_utc.isoformat(),
+                                "payload": {"provider_item_id": "item-1", "provider_revision": None, "text": "hi"},
+                            },
+                        )
+                        th_tl_errs: list[BaseException] = []
+
+                        def _send_tl() -> None:
+                            try:
+                                pub_m.flush(ident_m, adv)
+                            except BaseException as exc:
+                                th_tl_errs.append(exc)
+
+                        th_tl = _th_r2.Thread(target=_send_tl)
+                        th_tl.start()
+                        assert tl_in_flight.wait(timeout=10.0)
+
+                        pub_m.enqueue(
+                            ident_m,
+                            "codex-app-server",
+                            {**_event(f"term-{sub_mode}"), "payload": {"execution": "succeeded"}},
+                        )
+                        assert pub_m.flush(ident_m, adv) == 1
+                        tl_release.set()
+                        th_tl.join(timeout=10.0)
+                        assert len(th_tl_errs) == 1
                     finally:
                         bridge.publish_runtime_events = orig_pub  # type: ignore[method-assign]
                     b_mid = ob_m.runtime_binding(ident_m.conversation_key)
@@ -1377,17 +1411,22 @@ def test_g23_r2_real_api_generation_retirement_multistream_atomicity_rollback_an
                 ob_full.set_conversation_identity(ident_full)
                 # Size payload so persisted_bytes lands right around ~4,050 / 4,096 bytes (leaving < 60B free)
                 base_bytes = ob_full.health()["persisted_bytes"]
-                target_pad = max(64, 4050 - base_bytes - 260)
-                while target_pad > 64:
-                    ev_big = {
-                        **_event(f"ev-big-{age_case}", text="X" * target_pad),
-                        "observed_at": obs_dt.isoformat(),
-                    }
-                    try:
-                        ob_full.enqueue(ident_full.conversation_key, "codex-app-server", ev_big)
-                        break
-                    except RuntimeOutboxFull:
-                        target_pad -= 32
+                empty_big = {
+                    **_event(f"ev-big-{age_case}", text=""),
+                    "observed_at": obs_dt.isoformat(),
+                }
+                ov_big = (
+                    len(json.dumps(empty_big, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                    + len(ident_full.conversation_key.encode("utf-8"))
+                    + len(b"codex-app-server")
+                    + 62
+                )
+                target_pad = max(64, 4050 - base_bytes - ov_big)
+                ev_big = {
+                    **_event(f"ev-big-{age_case}", text="X" * target_pad),
+                    "observed_at": obs_dt.isoformat(),
+                }
+                ob_full.enqueue(ident_full.conversation_key, "codex-app-server", ev_big)
                 used_bytes = ob_full.health()["persisted_bytes"]
                 assert 3950 <= used_bytes <= 4096, f"Expected near-full outbox, got {used_bytes}"
                 ob_full.close()
@@ -2666,32 +2705,49 @@ def test_g23_r5_retiring_stream_isolation_atomic_grace_timestamp_and_prepare_con
                 )
                 assert wr_f1.flush_pending_runtime_events() == 1
 
-                # Gen 2 accepts event on `zz`, response lost
-                bridge.drop_response_for_streams.append("zz")
-                wr_f1.queue_runtime_event(
-                    ident_f1,
-                    "zz",
-                    {
-                        **_event("r5-g2-zz"),
-                        "provider_event_id": "prov-r5-g2-zz",
-                        "payload": {"execution": "running"},
-                    },
-                )
-                assert wr_f1.flush_pending_runtime_events() == 0
-                assert wr_f1.runtime_event_outbox.pending_count == 1
+                # Hold Gen 2 `zz` response in flight while `aa` terminal ACK commits first, then drop `zz` response
+                orig_pub_r5 = bridge.publish_runtime_events
+                zz_in_flight_r5 = threading.Event()
+                zz_rel_r5 = threading.Event()
 
-                # Gen 2 accepts terminal event on `aa`, then `zz` duplicate replay response is ALSO lost!
-                bridge.drop_response_for_streams.append("zz")
-                wr_f1.queue_runtime_event(
-                    ident_f1,
-                    "aa",
-                    {
-                        **_event("r5-g2-term"),
-                        "provider_event_id": "prov-r5-g2-term",
-                        "payload": {"execution": "succeeded"},
-                    },
-                )
-                assert wr_f1.flush_pending_runtime_events() == 0
+                def _hold_drop_zz_r5(payload, *, lease_token):
+                    res = orig_pub_r5(payload, lease_token=lease_token)
+                    if payload.get("stream_id") == "zz" and not zz_rel_r5.is_set():
+                        zz_in_flight_r5.set()
+                        assert zz_rel_r5.wait(timeout=10.0)
+                        resp = httpx.Response(503, request=httpx.Request("POST", "http://test/events"))
+                        raise httpx.HTTPStatusError("dropped zz ack", request=resp.request, response=resp)
+                    return res
+
+                bridge.publish_runtime_events = _hold_drop_zz_r5  # type: ignore[method-assign]
+                try:
+                    wr_f1.queue_runtime_event(
+                        ident_f1,
+                        "zz",
+                        {
+                            **_event("r5-g2-zz"),
+                            "provider_event_id": "prov-r5-g2-zz",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    th_zz_r5 = threading.Thread(target=lambda: wr_f1.flush_pending_runtime_events())
+                    th_zz_r5.start()
+                    assert zz_in_flight_r5.wait(timeout=10.0)
+
+                    wr_f1.queue_runtime_event(
+                        ident_f1,
+                        "aa",
+                        {
+                            **_event("r5-g2-term"),
+                            "provider_event_id": "prov-r5-g2-term",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    assert wr_f1.flush_runtime_events(ident_f1) == 1
+                    zz_rel_r5.set()
+                    th_zz_r5.join(timeout=10.0)
+                finally:
+                    bridge.publish_runtime_events = orig_pub_r5  # type: ignore[method-assign]
                 b_retiring = wr_f1.runtime_event_outbox.runtime_binding(ident_f1.conversation_key)
                 assert b_retiring is not None and b_retiring.get("terminal_retiring") is True
                 assert wr_f1.runtime_event_outbox.pending_count == 1
@@ -3903,5 +3959,556 @@ def test_g23_r7_sibling_ack_before_terminal_ack_near_full_withhold_and_missing_o
                 assert [rec["dropped_event_count"] for rec in arch_3600] == [1, 1]
             finally:
                 wr_3_re.shutdown()
+    finally:
+        app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r8_unresolved_sibling_timeout_bounded_same_tick_retry_and_sticky_enqueue_bound(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    import threading
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.factory import create_app
+    from app.models import RuntimeEventRecord, RuntimeInstance
+    from agenthub_worker.runtime import WorkerRuntime
+    from conftest import bootstrap_owner, create_worker
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+    t0 = datetime(2026, 12, 8, 5, 0, 0, tzinfo=timezone.utc)
+    clock_ref = [t0]
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r8-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        file_transfer_dir=str(tmp_path / f"transfers-r8-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            bootstrap_owner(api_tc)
+            w_info = create_worker(api_tc, f"w-g23-r8-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb.status_code == 200
+            adv = hb.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _seed_session(sid: str) -> None:
+                with api_lock:
+                    r = api_tc.post(
+                        "/api/internal/sessions/discovered",
+                        headers=w_headers,
+                        json={
+                            "worker_id": worker_id,
+                            "sessions": [
+                                {
+                                    "worker_id": worker_id,
+                                    "session_id": sid,
+                                    "backend": "codex",
+                                    "workspace_root": "/tmp/ws",
+                                    "project_name": "ws",
+                                    "runtime_session_ref": sid,
+                                }
+                            ],
+                        },
+                    )
+                assert r.status_code == 200, r.text
+
+            class R8Bridge:
+                def __init__(self) -> None:
+                    self.timeout_before_commit_ids: set[str] = set()
+                    self.timeout_after_commit_ids: set[str] = set()
+                    self.hold_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+                    self.events_statuses: list[int] = []
+                    self.on_ack_hooks: dict[str, Any] = {}
+
+                def heartbeat(self, _payload):
+                    return {"runtime_fabric": adv}
+
+                def open_runtime(self, payload, *, previous_lease_token=None):
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload, *, lease_token):
+                    ev0 = str(payload["events"][0]["event_id"])
+                    if ev0 in self.timeout_before_commit_ids:
+                        self.timeout_before_commit_ids.discard(ev0)
+                        raise httpx.ReadTimeout("simulated pre-commit timeout")
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    self.events_statuses.append(r.status_code)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    gate = self.hold_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        accepted_ev, release_ev = gate
+                        accepted_ev.set()
+                        assert release_ev.wait(timeout=10.0)
+                    if ev0 in self.timeout_after_commit_ids:
+                        self.timeout_after_commit_ids.discard(ev0)
+                        raise httpx.ReadTimeout("simulated post-commit timeout")
+                    hook = self.on_ack_hooks.get(ev0)
+                    if callable(hook):
+                        hook()
+                    return r.json()
+
+            bridge = R8Bridge()
+
+            # --- R7-1: Older prepared sibling timeouts on BOTH sides of server commit + dropped/inflight terminal ---
+            for sub_case in (
+                "pre_commit_drop_term",
+                "pre_commit_inflight_term",
+                "post_commit_drop_term",
+            ):
+                sid_1 = f"sid-r8-f1-{sub_case}"
+                _seed_session(sid_1)
+                ident_1 = RuntimeConversationIdentity(
+                    conversation_key=f"codex:r8-f1-{sub_case}",
+                    provider="codex",
+                    provider_scope_ref="default",
+                    provider_conversation_ref=f"ref-r8-f1-{sub_case}",
+                    provider_runtime_ref=f"ref-r8-f1-{sub_case}",
+                    compat_session_id=sid_1,
+                    adapter_name="codex-app-server",
+                    adapter_version="1",
+                )
+                r1_root = tmp_path / f"r8-f1-{sub_case}-{backend}"
+                wr_1 = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    runtime_event_state_dir=r1_root,
+                )
+                assert wr_1.runtime_event_outbox is not None and wr_1.runtime_event_publisher is not None
+                wr_1.runtime_event_publisher.clock = lambda: clock_ref[0]
+                old_id = f"r8-zz-old-{sub_case}"
+                term_id = f"r8-aa-term-{sub_case}"
+                next_id = f"r8-zz-next-{sub_case}"
+                try:
+                    wr_1.runtime_fabric_enabled = True
+                    wr_1.runtime_fabric_settings = adv
+
+                    # Complete Gen 1 so active turn is Gen 2
+                    wr_1.queue_runtime_event(
+                        ident_1,
+                        "aa",
+                        {**_event(f"r8-g1-done-{sub_case}"), "payload": {"execution": "succeeded"}},
+                    )
+                    assert wr_1.flush_pending_runtime_events() == 1
+
+                    # Step 1: Prepare & attempt older `zz` event; inject timeout before or after commit
+                    if sub_case.startswith("pre_commit"):
+                        bridge.timeout_before_commit_ids.add(old_id)
+                    else:
+                        bridge.timeout_after_commit_ids.add(old_id)
+
+                    wr_1.queue_runtime_event(
+                        ident_1,
+                        "zz",
+                        {
+                            **_event(old_id),
+                            "provider_event_id": f"prov-{old_id}",
+                            "payload": {"execution": "running"},
+                        },
+                    )
+                    statuses_idx = len(bridge.events_statuses)
+                    assert wr_1.flush_pending_runtime_events() == 0
+                    assert wr_1.runtime_event_outbox.pending_count == 1
+
+                    # Step 2: Queue terminal event on `aa`!
+                    wr_1.queue_runtime_event(
+                        ident_1,
+                        "aa",
+                        {
+                            **_event(term_id),
+                            "provider_event_id": f"prov-{term_id}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    if sub_case.endswith("drop_term"):
+                        bridge.timeout_after_commit_ids.add(term_id)
+                        # Resolves `zz` old FIRST (deleted from outbox), then commits `aa` terminal and drops its response!
+                        assert wr_1.flush_pending_runtime_events() == 0
+                        assert wr_1.runtime_event_outbox.pending_count == 1
+                        assert wr_1.runtime_event_outbox.pending_streams() == [
+                            (ident_1.conversation_key, "aa")
+                        ]
+                        wr_1.queue_runtime_event(
+                            ident_1,
+                            "zz",
+                            {
+                                **_event(next_id),
+                                "provider_event_id": f"prov-{next_id}",
+                                "payload": {"execution": "running"},
+                            },
+                        )
+                        assert wr_1.flush_pending_runtime_events() == 2
+                    else:
+                        t_acc, t_rel = threading.Event(), threading.Event()
+                        bridge.hold_gates[term_id] = (t_acc, t_rel)
+                        th_errs: list[BaseException] = []
+
+                        def _run_f1_tick() -> None:
+                            try:
+                                wr_1.flush_pending_runtime_events()
+                            except BaseException as exc:
+                                th_errs.append(exc)
+
+                        th_f1 = threading.Thread(target=_run_f1_tick)
+                        th_f1.start()
+                        assert t_acc.wait(timeout=10.0)
+                        wr_1.queue_runtime_event(
+                            ident_1,
+                            "zz",
+                            {
+                                **_event(next_id),
+                                "provider_event_id": f"prov-{next_id}",
+                                "payload": {"execution": "running"},
+                            },
+                        )
+                        t_rel.set()
+                        th_f1.join(timeout=10.0)
+                        assert not th_errs
+                        if wr_1.runtime_event_outbox.pending_count > 0:
+                            wr_1.flush_pending_runtime_events()
+
+                    assert wr_1.runtime_event_outbox.pending_count == 0
+                    assert wr_1.runtime_event_outbox.health()["status"] == "healthy"
+                    assert 409 not in bridge.events_statuses[statuses_idx:]
+                    assert not (r1_root / "quarantine-archive-v1.jsonl").exists()
+                finally:
+                    wr_1.shutdown()
+
+                # Verify reopen + server ledger: old & term in Gen 2 seq 1, next in Gen 3 seq 1!
+                ob_re = RuntimeEventOutbox(r1_root, backend=backend)
+                assert ob_re.pending_count == 0
+                assert ob_re.health()["status"] == "healthy"
+                ob_re.close()
+
+                with app.state.SessionLocal() as db:
+                    ro = db.scalar(
+                        select(RuntimeEventRecord).where(
+                            RuntimeEventRecord.provider_event_id == f"prov-{old_id}"
+                        )
+                    )
+                    rt = db.scalar(
+                        select(RuntimeEventRecord).where(
+                            RuntimeEventRecord.provider_event_id == f"prov-{term_id}"
+                        )
+                    )
+                    rn = db.scalar(
+                        select(RuntimeEventRecord).where(
+                            RuntimeEventRecord.provider_event_id == f"prov-{next_id}"
+                        )
+                    )
+                    assert ro is not None and rt is not None and rn is not None
+                    io = db.get(RuntimeInstance, ro.runtime_id)
+                    it = db.get(RuntimeInstance, rt.runtime_id)
+                    inext = db.get(RuntimeInstance, rn.runtime_id)
+                    assert io is not None and io.generation == 2 and ro.producer_seq == 1
+                    assert it is not None and it.generation == 2 and rt.producer_seq == 1
+                    assert inext is not None and inext.generation == 3 and rn.producer_seq == 1
+
+            # --- R7-2: Bounded per-tick relief retry under sustained arrivals on Conversation B ---
+            _seed_session("sid-r8-f2-a")
+            _seed_session("sid-r8-f2-b")
+            ident_2a = RuntimeConversationIdentity(
+                conversation_key="codex:r8-f2-a",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r8-f2-a",
+                provider_runtime_ref="ref-r8-f2-a",
+                compat_session_id="sid-r8-f2-a",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            ident_2b = RuntimeConversationIdentity(
+                conversation_key="codex:r8-f2-b",
+                provider="codex",
+                provider_scope_ref="default",
+                provider_conversation_ref="ref-r8-f2-b",
+                provider_runtime_ref="ref-r8-f2-b",
+                compat_session_id="sid-r8-f2-b",
+                adapter_name="codex-app-server",
+                adapter_version="1",
+            )
+            r2_root = tmp_path / f"r8-f2-{backend}"
+            wr_2 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=r2_root,
+                runtime_outbox_bounds={
+                    "max_events": 32,
+                    "max_disk_bytes": 4096,
+                    "max_event_bytes": 4096,
+                },
+            )
+            assert wr_2.runtime_event_outbox is not None and wr_2.runtime_event_publisher is not None
+            wr_2.runtime_event_publisher.clock = lambda: clock_ref[0]
+            try:
+                wr_2.runtime_fabric_enabled = True
+                wr_2.runtime_fabric_settings = adv
+                ob_2 = wr_2.runtime_event_outbox
+
+                wr_2.prepare_runtime(ident_2a)
+                wr_2.prepare_runtime(ident_2b)
+
+                def _make_b_ev(idx: int) -> dict[str, Any]:
+                    return {
+                        "event_id": f"r8-b-ev-{idx}",
+                        "provider_event_id": f"prov-r8-b-ev-{idx}",
+                        "event_type": "timeline.item",
+                        "source": "provider_structured",
+                        "payload_schema": "timeline.item.v1",
+                        "observed_at": clock_ref[0].isoformat(),
+                        "payload": {
+                            "provider_item_id": f"item-r8-b-{idx}",
+                            "provider_revision": 0,
+                            "text": "b" * 200,
+                        },
+                    }
+
+                wr_2.queue_runtime_event(ident_2b, "b-0", _make_b_ev(0))
+
+                base_tl_a = {
+                    "event_id": "r8-a-tl",
+                    "provider_event_id": "prov-r8-a-tl",
+                    "event_type": "timeline.item",
+                    "source": "provider_structured",
+                    "payload_schema": "timeline.item.v1",
+                    "observed_at": clock_ref[0].isoformat(),
+                    "payload": {"provider_item_id": "item-r8-a", "provider_revision": 0, "text": ""},
+                }
+                base_tm_a = {
+                    **_event("r8-a-term"),
+                    "provider_event_id": "prov-r8-a-term",
+                    "payload": {"execution": "succeeded"},
+                }
+                cur_used = ob_2.health()["persisted_bytes"]
+                target_after = 4030 if backend == "sqlite" else 3830
+                both_ov = (
+                    len(json.dumps(base_tl_a, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                    + len(json.dumps(base_tm_a, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                    + 2 * (len(ident_2a.conversation_key.encode("utf-8")) + len(b"zz") + 62)
+                )
+                pad_a = max(1, target_after - cur_used - both_ov)
+                base_tl_a["payload"]["text"] = "a" * pad_a
+                wr_2.queue_runtime_event(ident_2a, "zz", base_tl_a)
+                wr_2.queue_runtime_event(ident_2a, "zz", base_tm_a)
+
+                # After each real B ACK (up to 8), queue another B event on an alternating stream!
+                b_seq = [0]
+
+                def _replenish_b() -> None:
+                    if b_seq[0] < 8:
+                        b_seq[0] += 1
+                        nxt_idx = b_seq[0]
+                        bridge.on_ack_hooks[f"r8-b-ev-{nxt_idx}"] = _replenish_b
+
+                        # Queue after ACK completes via post-hook? Wait: publish_runtime_events runs BEFORE
+                        # outbox.acknowledge frees B's old row, so queue right after acknowledge!
+                        pass
+
+                orig_ack_2 = ob_2.acknowledge
+                a_attempts = [0]
+                orig_flush_2 = wr_2.runtime_event_publisher.flush
+
+                def _counted_flush(ident_arg: RuntimeConversationIdentity, adv_arg: dict[str, Any]) -> int:
+                    if ident_arg.conversation_key == ident_2a.conversation_key:
+                        a_attempts[0] += 1
+                    return orig_flush_2(ident_arg, adv_arg)
+
+                def _hooked_ack_2(*args, **kwargs):
+                    res = orig_ack_2(*args, **kwargs)
+                    if res and len(args) >= 1 and args[0] == ident_2b.conversation_key and b_seq[0] < 8:
+                        b_seq[0] += 1
+                        nxt = b_seq[0]
+                        wr_2.queue_runtime_event(ident_2b, f"b-{nxt % 2}", _make_b_ev(nxt))
+                    return res
+
+                wr_2.runtime_event_publisher.flush = _counted_flush  # type: ignore[method-assign]
+                ob_2.acknowledge = _hooked_ack_2  # type: ignore[method-assign]
+
+                # ONE call to flush_pending_runtime_events() MUST bound A to <= 2 attempts and return promptly!
+                sent_tick = wr_2.flush_pending_runtime_events()
+                assert sent_tick >= 1
+                assert a_attempts[0] == 2
+                assert ob_2.pending_count_for_conversation(ident_2a.conversation_key) == 2
+
+                # Stop replenishing B -> next tick drains B and delivers A in the same tick!
+                ob_2.acknowledge = orig_ack_2  # type: ignore[method-assign]
+                wr_2.runtime_event_publisher.flush = orig_flush_2  # type: ignore[method-assign]
+                assert wr_2.flush_pending_runtime_events() >= 2
+                if ob_2.pending_count > 0:
+                    wr_2.flush_pending_runtime_events()
+                assert ob_2.pending_count == 0
+                assert ob_2.health()["status"] == "healthy"
+            finally:
+                wr_2.shutdown()
+
+            # --- R7-3: Preserve sticky rejected-enqueue warning across quarantine install, purge & reopen ---
+            _seed_session("sid-r8-f3-seed")
+            for ordering in ("quarantine_first", "enqueue_first"):
+                for bound_kind in ("disk_bound", "event_count_bound"):
+                    case_tag = f"{ordering}-{bound_kind}"
+                    r3_root = tmp_path / f"r8-f3-{case_tag}-{backend}"
+                    bounds_3 = (
+                        {"max_events": 32, "max_disk_bytes": 4096, "max_event_bytes": 4096}
+                        if bound_kind == "disk_bound"
+                        else {"max_events": 1, "max_disk_bytes": 16384, "max_event_bytes": 4096}
+                    )
+                    clock_ref[0] = t0
+                    wr_3 = WorkerRuntime(
+                        client=bridge,
+                        worker_id=worker_id,
+                        workspace_roots=[tmp_path],
+                        discover_capabilities=lambda: {"codex": True},
+                        discover_sessions=lambda _roots: [],
+                        runtime_event_state_dir=r3_root,
+                        runtime_outbox_bounds=bounds_3,
+                    )
+                    assert wr_3.runtime_event_outbox is not None and wr_3.runtime_event_publisher is not None
+                    wr_3.runtime_event_publisher.clock = lambda: clock_ref[0]
+                    try:
+                        wr_3.runtime_fabric_enabled = True
+                        wr_3.runtime_fabric_settings = adv
+                        ob_3 = wr_3.runtime_event_outbox
+
+                        seed_id_3 = RuntimeConversationIdentity(
+                            conversation_key=f"codex:r8-seed-{case_tag}",
+                            provider="codex",
+                            provider_scope_ref="default",
+                            provider_conversation_ref="existing-r8-f3-seed",
+                            provider_runtime_ref="existing-r8-f3-seed",
+                            compat_session_id="sid-r8-f3-seed",
+                            adapter_name="codex-app-server",
+                            adapter_version="1",
+                        )
+                        wr_3.prepare_runtime(seed_id_3)
+
+                        conf_ident = RuntimeConversationIdentity(
+                            conversation_key=f"codex:r8-conf-{case_tag}",
+                            provider="codex",
+                            provider_scope_ref="default",
+                            provider_conversation_ref=f"conflict-ref-{case_tag}",
+                            provider_runtime_ref=f"conflict-ref-{case_tag}",
+                            compat_session_id="sid-r8-f3-seed",
+                            adapter_name="codex-app-server",
+                            adapter_version="1",
+                        )
+                        other_ident = RuntimeConversationIdentity(
+                            conversation_key=f"codex:r8-other-{case_tag}",
+                            provider="codex",
+                            provider_scope_ref="default",
+                            provider_conversation_ref=f"other-ref-{case_tag}",
+                            provider_runtime_ref=f"other-ref-{case_tag}",
+                            compat_session_id="sid-r8-f3-seed",
+                            adapter_name="codex-app-server",
+                            adapter_version="1",
+                        )
+
+                        wr_3.queue_runtime_event(
+                            conf_ident,
+                            "codex-app-server",
+                            {**_event(f"r8-conf-ev-{case_tag}"), "observed_at": t0.isoformat()},
+                        )
+
+                        def _trigger_reject() -> None:
+                            big_ev = (
+                                {
+                                    "event_id": f"r8-rej-{case_tag}",
+                                    "provider_event_id": f"prov-r8-rej-{case_tag}",
+                                    "event_type": "timeline.item",
+                                    "source": "provider_structured",
+                                    "payload_schema": "timeline.item.v1",
+                                    "observed_at": t0.isoformat(),
+                                    "payload": {
+                                        "provider_item_id": "item-rej",
+                                        "provider_revision": 0,
+                                        "text": "x" * 3400,
+                                    },
+                                }
+                                if bound_kind == "disk_bound"
+                                else _event(f"r8-rej-{case_tag}")
+                            )
+                            with pytest.raises(RuntimeOutboxFull):
+                                wr_3.queue_runtime_event(other_ident, "codex-app-server", big_ev)
+
+                        if ordering == "quarantine_first":
+                            assert wr_3.flush_pending_runtime_events() == 0
+                            assert ob_3.health()["reason"] == "runtime_conversation_identity_conflict"
+                            _trigger_reject()
+                            assert ob_3.health()["reason"] == bound_kind
+                        else:
+                            _trigger_reject()
+                            assert ob_3.health()["reason"] == bound_kind
+                            assert wr_3.flush_pending_runtime_events() == 0
+                            assert ob_3.health()["status"] == "degraded"
+
+                        # Sweep open conflict at 3,600s -> 1 drop archived, sticky bound warning retained!
+                        clock_ref[0] = t0 + timedelta(seconds=3600)
+                        assert ob_3.archive_expired_quarantined(now=clock_ref[0], grace_seconds=3600) == 1
+                        assert ob_3.pending_count == 0
+                        assert ob_3.health()["status"] == "degraded"
+                        assert ob_3.health()["reason"] == bound_kind
+                    finally:
+                        wr_3.shutdown()
+
+                    # Reopen and verify sticky warning STILL retained!
+                    ob_3_re = RuntimeEventOutbox(r3_root, backend=backend)
+                    try:
+                        assert ob_3_re.pending_count == 0
+                        assert ob_3_re.health()["status"] == "degraded"
+                        assert ob_3_re.health()["reason"] == bound_kind
+                        arch_lines = [
+                            json.loads(ln)
+                            for ln in (r3_root / "quarantine-archive-v1.jsonl")
+                            .read_text(encoding="utf-8")
+                            .splitlines()
+                            if ln.strip()
+                        ]
+                        assert [rec["dropped_event_count"] for rec in arch_lines] == [1]
+                    finally:
+                        ob_3_re.close()
     finally:
         app.state.db_engine.dispose()
