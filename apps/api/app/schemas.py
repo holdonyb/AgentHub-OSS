@@ -549,6 +549,7 @@ class WorkerHeartbeatIn(BaseModel):
     workspace_roots: list[str] | None = None
     capabilities: dict[str, Any] | None = None
     active_job_ids: list[str] | None = None
+    deferred_job_ids: list[str] | None = None
 
 
 class WorkerRuntimeSettings(BaseModel):
@@ -1363,6 +1364,7 @@ class MemoryOut(BaseModel):
 
 class ClaimJobIn(BaseModel):
     worker_id: str
+    deferred_job_ids: list[str] | None = None
 
 
 class CompleteJobIn(BaseModel):

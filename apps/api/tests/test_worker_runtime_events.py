@@ -7926,12 +7926,15 @@ def test_g23_r15_deferred_workspace_job_retention_cached_retirement_race_and_set
                         raise httpx.ReadTimeout("simulated post-commit timeout")
                     return body
 
-                def claim_job(self) -> dict[str, Any] | None:
+                def claim_job(self, *, deferred_job_ids: list[str] | None = None) -> dict[str, Any] | None:
+                    body: dict[str, Any] = {"worker_id": worker_id}
+                    if deferred_job_ids:
+                        body["deferred_job_ids"] = list(deferred_job_ids)
                     with api_lock:
                         r = api_tc.post(
                             "/api/internal/jobs/claim",
                             headers=w_headers,
-                            json={"worker_id": worker_id},
+                            json=body,
                         )
                     if r.status_code == 204:
                         return None
@@ -8345,5 +8348,498 @@ def test_g23_r15_deferred_workspace_job_retention_cached_retirement_race_and_set
                         assert conv3 is not None and conv3.active_generation == 3
                 finally:
                     wr3.shutdown()
+    finally:
+        app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r16_deferred_ownership_recovery_orders_abandoned_stale_control_and_spare_slot_fairness(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+    import os
+    import subprocess
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.core.json import dumps_json
+    from app.core.resource_access import grant_worker_creator
+    from app.factory import create_app
+    from app.models import (
+        AgentSession,
+        Event,
+        Job,
+        RuntimeConversation,
+        User,
+        Worker,
+        WorkspaceBinding,
+        utcnow,
+    )
+    import app.core.job_recovery as jr_mod
+    from agenthub_worker.codex_app_server import _runtime_identity
+    from agenthub_worker.runtime import WorkerRuntime
+    from agenthub_worker.strict_process import strict_process_supported
+    from agenthub_worker.work_preparation import preparation_identity
+    from conftest import auth_headers, bootstrap_owner, create_worker
+
+    if not strict_process_supported():
+        pytest.skip("Actual preparation requires Windows Job Objects or a delegated cgroup v2 root")
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r16-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        work_graph_v2_api_enabled=True,
+        work_graph_v2_canonical_writes_enabled=True,
+        orchestration_v1_api_enabled=True,
+        orchestration_v1_writes_enabled=True,
+        file_transfer_dir=str(tmp_path / f"transfers-r16-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            owner_info = bootstrap_owner(api_tc)
+            u_headers = auth_headers(owner_info)
+            w_info = create_worker(api_tc, f"w-g23-r16-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb0 = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb0.status_code == 200
+            adv = hb0.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            repo_template = tmp_path / f"repo-tpl-{backend}"
+            repo_template.mkdir(parents=True)
+            subprocess.run(["git", "init", str(repo_template)], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo_template), "config", "user.email", "test@example.com"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_template), "config", "user.name", "Test"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_template), "remote", "add", "origin", "https://example.com/org/tpl.git"],
+                check=True,
+                capture_output=True,
+            )
+            (repo_template / "README.md").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_template), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_template), "commit", "-m", "init"], check=True, capture_output=True)
+
+            def _make_clean_git_repo(name: str) -> Path:
+                import shutil
+
+                repo = tmp_path / name
+                shutil.copytree(repo_template, repo)
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "remote",
+                        "set-url",
+                        "origin",
+                        f"https://example.com/org/{name}.git",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                return repo
+
+            with app.state.SessionLocal() as db:
+                owner_row = db.query(User).filter(User.email == "owner@example.com").one()
+                w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                w_row.os = "windows" if os.name == "nt" else "linux"
+                w_row.workspace_roots_json = dumps_json([str(tmp_path)])
+                w_row.status = "online"
+                w_row.last_heartbeat_at = utcnow()
+                w_row.capabilities_json = dumps_json(
+                    {
+                        "runtime_events_v1": True,
+                        "work_execution_preparation_v1": True,
+                        "work_execution_workspace_controls_v1": True,
+                        "work_execution_cancellation_v1": True,
+                        "work_execution_lease_watchdog_v1": True,
+                        "work_execution_process_containment_v1": True,
+                    }
+                )
+                grant_worker_creator(db, w_row, owner_row.id)
+                db.commit()
+
+            class R16Bridge:
+                def __init__(self) -> None:
+                    self.hold_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+                    self.open_503_refs: set[str] = set()
+                    self.open_attempts_by_ref: dict[str, int] = {}
+                    self.callback_trace: list[tuple[str, int, str | None]] = []
+
+                def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+                    with api_lock:
+                        r = api_tc.post(
+                            f"/api/workers/{worker_id}/heartbeat",
+                            headers=w_headers,
+                            json=payload,
+                        )
+                    assert r.status_code == 200, r.text
+                    return r.json()
+
+                def open_runtime(self, payload: Any, *, previous_lease_token: str | None = None) -> dict[str, Any]:
+                    cref = str(payload.get("provider_conversation_ref") or "")
+                    self.open_attempts_by_ref[cref] = self.open_attempts_by_ref.get(cref, 0) + 1
+                    if cref in self.open_503_refs:
+                        resp = httpx.Response(
+                            503,
+                            json={"detail": {"code": "SERVICE_UNAVAILABLE", "message": "transient 503"}},
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("503 open error", request=resp.request, response=resp)
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload: Any, *, lease_token: str) -> dict[str, Any]:
+                    ev0 = str(payload["events"][0]["event_id"])
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    assert r.status_code == 200, r.text
+                    body = r.json()
+                    gate = self.hold_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        gate[0].set()
+                        assert gate[1].wait(timeout=10.0)
+                    return body
+
+                def claim_job(self, *, deferred_job_ids: list[str] | None = None) -> dict[str, Any] | None:
+                    body: dict[str, Any] = {"worker_id": worker_id}
+                    if deferred_job_ids:
+                        body["deferred_job_ids"] = list(deferred_job_ids)
+                    with api_lock:
+                        r = api_tc.post("/api/internal/jobs/claim", headers=w_headers, json=body)
+                    if r.status_code == 204:
+                        return None
+                    assert r.status_code == 200, r.text
+                    return r.json()["job"]
+
+                def complete_job(self, job_id: str, result_text: str) -> None:
+                    with api_lock:
+                        r = api_tc.post(
+                            f"/api/internal/jobs/{job_id}/complete",
+                            headers=w_headers,
+                            json={"worker_id": worker_id, "result_text": result_text},
+                        )
+                    code = r.json().get("detail", {}).get("code") if r.status_code >= 400 else None
+                    self.callback_trace.append((job_id, r.status_code, code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", f"http://test/jobs/{job_id}/complete"),
+                        )
+                        raise httpx.HTTPStatusError("complete error", request=resp.request, response=resp)
+
+                def fail_job(self, job_id: str, error_text: str) -> None:
+                    with api_lock:
+                        api_tc.post(
+                            f"/api/internal/jobs/{job_id}/fail",
+                            headers=w_headers,
+                            json={"worker_id": worker_id, "error_text": error_text},
+                        )
+
+            bridge = R16Bridge()
+
+            def _wait_bg_idle(wr_inst: WorkerRuntime) -> None:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    with wr_inst._active_jobs_lock:
+                        wr_inst._collect_finished_jobs()
+                        if not wr_inst._active_jobs:
+                            return
+                    time.sleep(0.02)
+                raise AssertionError("background job executor did not settle in time")
+
+            def _register_session_and_project(tag_name: str) -> tuple[Path, str, str, str]:
+                repo = _make_clean_git_repo(f"repo-r16-{tag_name}-{backend}")
+                sid = f"sid-r16-{tag_name}"
+                rref = str(tmp_path / f"prov-r16-{tag_name}-{backend}.jsonl")
+                with app.state.SessionLocal() as db:
+                    w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                    db.add(
+                        AgentSession(
+                            space_id=w_row.space_id,
+                            session_id=sid,
+                            worker_id=worker_id,
+                            backend="codex",
+                            workspace_root=str(repo),
+                            project_name=tag_name,
+                            status="ready",
+                            runtime_session_ref=rref,
+                        )
+                    )
+                    db.commit()
+                p_resp = api_tc.post(
+                    "/api/work-graph/v2/projects",
+                    headers=u_headers,
+                    json={"mutation_id": f"proj-r16-{tag_name}-{backend}", "name": f"P {tag_name}"},
+                )
+                assert p_resp.status_code == 200, p_resp.text
+                return repo, sid, rref, p_resp.json()["project_id"]
+
+            # --- 1. R15-1: All 6 per-backend combinations (sync/bg x drain_first/run_once/claim_first) at +901s ---
+            for bg_mode in (False, True):
+                for order in ("drain_first", "run_once", "claim_first"):
+                    tag = f"ord-{'bg' if bg_mode else 'sync'}-{order}"
+                    _repo, sid, rref, pid = _register_session_and_project(tag)
+                    sdir = tmp_path / f"sdir-{tag}-{backend}"
+                    wr = WorkerRuntime(
+                        client=bridge,
+                        worker_id=worker_id,
+                        workspace_roots=[tmp_path],
+                        discover_capabilities=lambda: {"codex": True},
+                        discover_sessions=lambda _roots: [],
+                        background_jobs=bg_mode,
+                        runtime_event_state_dir=sdir,
+                    )
+                    g2_rel = threading.Event()
+                    try:
+                        wr.runtime_fabric_enabled = True
+                        wr.runtime_fabric_settings = adv
+                        ident = _runtime_identity(
+                            {"target_session_id": sid, "backend": "codex", "payload": {"runtime_session_ref": rref}},
+                            state_root=sdir,
+                        )
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(f"r16-g1-{tag}"),
+                                "provider_event_id": f"prov-r16-g1-{tag}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        assert wr.flush_runtime_events(ident) == 1
+
+                        g2_ev = f"r16-g2-{tag}"
+                        g2_ent = threading.Event()
+                        bridge.hold_gates[g2_ev] = (g2_ent, g2_rel)
+                        wr.queue_runtime_event(
+                            ident,
+                            "s",
+                            {
+                                **_event(g2_ev),
+                                "provider_event_id": f"prov-{g2_ev}",
+                                "payload": {"execution": "succeeded"},
+                            },
+                        )
+                        d_res: list[int] = []
+                        th_d = threading.Thread(target=lambda: d_res.append(wr.flush_runtime_events(ident)))
+                        th_d.start()
+                        assert g2_ent.wait(timeout=10.0)
+
+                        req = api_tc.post(
+                            f"/api/work-graph/v2/projects/{pid}/execution-environments/prepare",
+                            headers=u_headers,
+                            json={"mutation_id": f"prep-{tag}", "session_id": sid},
+                        )
+                        assert req.status_code == 200, req.text
+                        jid = req.json()["job_id"]
+
+                        wr._drain_jobs()
+                        if bg_mode:
+                            _wait_bg_idle(wr)
+                        assert wr._active_job_ids_snapshot() == [jid]
+                        assert wr._deferred_job_ids_snapshot() == [jid]
+
+                        t_121 = utcnow() + timedelta(seconds=121)
+                        with monkeypatch.context() as mp121:
+                            mp121.setattr(jr_mod, "utcnow", lambda: t_121)
+                            wr.heartbeat_once()
+
+                        g2_rel.set()
+                        th_d.join(timeout=10.0)
+                        assert d_res == [1]
+
+                        t_901 = utcnow() + timedelta(seconds=901)
+                        with monkeypatch.context() as mp901:
+                            mp901.setattr(jr_mod, "utcnow", lambda: t_901)
+                            if order == "run_once":
+                                wr.run_once()
+                            else:
+                                if order == "claim_first":
+                                    assert bridge.claim_job() is None
+                                wr._drain_jobs()
+                            if bg_mode:
+                                _wait_bg_idle(wr)
+
+                        assert wr._active_job_ids_snapshot() == []
+                        assert wr._deferred_job_ids_snapshot() == []
+                        cbs = [c[1:] for c in bridge.callback_trace if c[0] == jid]
+                        assert cbs == [(200, None)]
+                        with app.state.SessionLocal() as db:
+                            j_row = db.query(Job).filter_by(job_id=jid).one()
+                            assert j_row.status == "succeeded"
+                            assert db.query(WorkspaceBinding).filter_by(project_id=pid).count() == 1
+                            evs = [e.event_type for e in db.query(Event).filter_by(source_id=jid).all()]
+                            assert evs == ["job.claim", "job.complete"]
+                            conv = db.scalar(
+                                select(RuntimeConversation).where(
+                                    RuntimeConversation.provider_conversation_ref
+                                    == ident.provider_conversation_ref
+                                )
+                            )
+                            assert conv is not None and conv.active_generation == 3
+                    finally:
+                        g2_rel.set()
+                        if "th_d" in locals():
+                            th_d.join(timeout=5.0)
+                        wr.shutdown()
+
+            # --- 2. Abandoned-work stale recovery control: non-deferred & abandoned deferred jobs STILL fail_stale ---
+            _repo_ab, sid_ab, _rref_ab, pid_ab = _register_session_and_project("abandoned")
+            req_ab = api_tc.post(
+                f"/api/work-graph/v2/projects/{pid_ab}/execution-environments/prepare",
+                headers=u_headers,
+                json={"mutation_id": f"prep-abandoned-{backend}", "session_id": sid_ab},
+            )
+            assert req_ab.status_code == 200
+            jid_ab = req_ab.json()["job_id"]
+            claimed_ab = bridge.claim_job()
+            assert claimed_ab is not None and claimed_ab["job_id"] == jid_ab
+            # Heartbeat at +121s reporting active_job_ids WITHOUT deferred_job_ids (hung/non-deferred job)
+            t_ab_121 = utcnow() + timedelta(seconds=121)
+            with monkeypatch.context() as mp_ab1:
+                mp_ab1.setattr(jr_mod, "utcnow", lambda: t_ab_121)
+                bridge.heartbeat({"status": "online", "active_job_ids": [jid_ab]})
+            # At +901s, stale recovery MUST still mark the hung/abandoned job `failed` with `job.fail_stale`!
+            t_ab_901 = utcnow() + timedelta(seconds=901)
+            with monkeypatch.context() as mp_ab2:
+                mp_ab2.setattr(jr_mod, "utcnow", lambda: t_ab_901)
+                bridge.heartbeat({"status": "online", "active_job_ids": [jid_ab]})
+            with app.state.SessionLocal() as db:
+                j_ab = db.query(Job).filter_by(job_id=jid_ab).one()
+                assert j_ab.status == "failed"
+                assert [e.event_type for e in db.query(Event).filter_by(source_id=jid_ab).all()] == [
+                    "job.claim",
+                    "job.fail_stale",
+                ]
+
+            # --- 3. R15-2: Two-slot background & sync spare-capacity fairness under repeated 503s (+901s sweep) ---
+            for bg_fair in (False, True):
+                ftag = f"fair-{'bg' if bg_fair else 'sync'}"
+                _ra_p, sa, rra, pa = _register_session_and_project(f"{ftag}-a")
+                _rb_p, sb, _rrb, pb = _register_session_and_project(f"{ftag}-b")
+                sdir_f = tmp_path / f"sdir-{ftag}-{backend}"
+                wf = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    background_jobs=bg_fair,
+                    max_concurrent_jobs=2,
+                    runtime_event_state_dir=sdir_f,
+                )
+                try:
+                    wf.runtime_fabric_enabled = True
+                    wf.runtime_fabric_settings = adv
+                    ident_a = preparation_identity(
+                        {
+                            "target_session_id": sa,
+                            "backend": "codex",
+                            "payload": {"session_runtime_ref": rra},
+                        },
+                        sdir_f,
+                    )
+                    bridge.open_503_refs.add(ident_a.provider_conversation_ref)
+
+                    req_a = api_tc.post(
+                        f"/api/work-graph/v2/projects/{pa}/execution-environments/prepare",
+                        headers=u_headers,
+                        json={"mutation_id": f"prep-{ftag}-a", "session_id": sa},
+                    )
+                    assert req_a.status_code == 200
+                    jid_a = req_a.json()["job_id"]
+
+                    # First drain claims A and defers on 503 (#1)
+                    wf._drain_jobs()
+                    if bg_fair:
+                        _wait_bg_idle(wf)
+                    assert wf._deferred_job_ids_snapshot() == [jid_a]
+
+                    # Queue independent job B, then run 3 drains during A's 503 outage (with 3rd drain at +901s!)
+                    req_b = api_tc.post(
+                        f"/api/work-graph/v2/projects/{pb}/execution-environments/prepare",
+                        headers=u_headers,
+                        json={"mutation_id": f"prep-{ftag}-b", "session_id": sb},
+                    )
+                    assert req_b.status_code == 200
+                    jid_b = req_b.json()["job_id"]
+
+                    for drain_idx in range(3):
+                        if drain_idx == 2:
+                            t_f901 = utcnow() + timedelta(seconds=901)
+                            with monkeypatch.context() as mp_f901:
+                                mp_f901.setattr(jr_mod, "utcnow", lambda: t_f901)
+                                wf._drain_jobs()
+                                if bg_fair:
+                                    _wait_bg_idle(wf)
+                        else:
+                            wf._drain_jobs()
+                            if bg_fair:
+                                _wait_bg_idle(wf)
+
+                    assert bridge.open_attempts_by_ref[ident_a.provider_conversation_ref] == 4
+                    assert wf._deferred_job_ids_snapshot() == [jid_a]
+                    with app.state.SessionLocal() as db:
+                        ja_mid = db.query(Job).filter_by(job_id=jid_a).one()
+                        jb_done = db.query(Job).filter_by(job_id=jid_b).one()
+                        assert ja_mid.status == "running"
+                        assert jb_done.status == "succeeded"
+                        assert db.query(WorkspaceBinding).filter_by(project_id=pb).count() == 1
+                        assert db.query(WorkspaceBinding).filter_by(project_id=pa).count() == 0
+
+                    # Restore A's open route -> next drain completes A as well!
+                    bridge.open_503_refs.discard(ident_a.provider_conversation_ref)
+                    wf._drain_jobs()
+                    if bg_fair:
+                        _wait_bg_idle(wf)
+                    assert wf._active_job_ids_snapshot() == []
+                    with app.state.SessionLocal() as db:
+                        ja_done = db.query(Job).filter_by(job_id=jid_a).one()
+                        assert ja_done.status == "succeeded"
+                        assert db.query(WorkspaceBinding).filter_by(project_id=pa).count() == 1
+                finally:
+                    bridge.open_503_refs.clear()
+                    wf.shutdown()
     finally:
         app.state.db_engine.dispose()

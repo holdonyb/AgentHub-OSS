@@ -72,9 +72,12 @@ class AgentHubClient:
         response.raise_for_status()
         return response.json()
 
-    def claim_job(self) -> dict[str, Any] | None:
+    def claim_job(self, *, deferred_job_ids: list[str] | None = None) -> dict[str, Any] | None:
         path = self._worker_path("/api/internal/jobs/claim", "/api/worker/jobs/claim")
-        response = self._post(path, json={"worker_id": self.worker_id})
+        body: dict[str, Any] = {"worker_id": self.worker_id}
+        if deferred_job_ids:
+            body["deferred_job_ids"] = list(deferred_job_ids)
+        response = self._post(path, json=body)
         if response.status_code == 204:
             return None
         response.raise_for_status()

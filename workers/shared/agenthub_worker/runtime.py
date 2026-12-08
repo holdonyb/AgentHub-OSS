@@ -259,6 +259,7 @@ class WorkerRuntime:
         self._active_jobs: dict[Future[None], str] = {}
         self._synchronous_job_ids: set[str] = set()
         self._deferred_claimed_jobs: dict[str, dict[str, Any]] = {}
+        self._retrying_deferred_job_ids: set[str] = set()
         self._work_cancellations: dict[str, threading.Event] = {}
         self._active_jobs_lock = threading.Lock()
         self._job_poller_stop: threading.Event | None = None
@@ -570,6 +571,19 @@ class WorkerRuntime:
                 pass
         return True
 
+    def _claim_job_from_client(self, deferred_ids: list[str]) -> dict[str, Any] | None:
+        if deferred_ids:
+            try:
+                sig = inspect.signature(self.client.claim_job)
+                accepts_deferred = "deferred_job_ids" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_deferred = False
+            if accepts_deferred:
+                return self.client.claim_job(deferred_job_ids=deferred_ids)  # type: ignore[call-arg]
+        return self.client.claim_job()
+
     def _drain_jobs(self) -> None:
         if self.background_jobs:
             self._drain_jobs_background()
@@ -586,6 +600,7 @@ class WorkerRuntime:
                 if d_job is None:
                     continue
                 self._synchronous_job_ids.add(d_job_id)
+                self._retrying_deferred_job_ids.add(d_job_id)
                 self._register_work_cancellation_locked(d_job)
             try:
                 result = self._execute_scoped_job(d_job)
@@ -618,6 +633,7 @@ class WorkerRuntime:
             finally:
                 with self._active_jobs_lock:
                     self._synchronous_job_ids.discard(d_job_id)
+                    self._retrying_deferred_job_ids.discard(d_job_id)
                     event = self._work_cancellations.pop(d_job_id, None)
                     if event is not None:
                         event.set()
@@ -628,8 +644,11 @@ class WorkerRuntime:
             with self._active_jobs_lock:
                 if len(self._deferred_claimed_jobs) >= self.max_concurrent_jobs:
                     break
+                cur_deferred = sorted(
+                    set(self._deferred_claimed_jobs) | self._retrying_deferred_job_ids
+                )
             claim_started = time.monotonic()
-            job = self.client.claim_job()
+            job = self._claim_job_from_client(cur_deferred)
             if job is None:
                 break
             job_id = str(job["job_id"])
@@ -852,28 +871,32 @@ class WorkerRuntime:
     def _run_job_and_report(self, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         try:
-            result = self._execute_scoped_job(job)
-        except WorkExecutionCancelled:
-            return
-        except RuntimePreparationDeferred as exc:
-            with self._active_jobs_lock:
-                self._deferred_claimed_jobs[job_id] = deepcopy(job)
-            print(
-                f"AgentHub workspace preparation deferred while runtime settles for {job_id}: {exc}",
-                file=sys.stderr,
-            )
-            return
-        except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:
-                self.client.fail_job(job_id, str(exc))
-            except Exception as report_exc:  # noqa: BLE001 - keep worker alive even if API reporting fails
-                print(f"AgentHub worker failed to report job failure for {job_id}: {report_exc}", file=sys.stderr)
-            return
-        try:
-            self.client.complete_job(job_id, result)
-        except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
-            if not _preparation_rejection_was_recorded(job, exc):
-                print(f"AgentHub worker failed to report job completion for {job_id}: {exc}", file=sys.stderr)
+                result = self._execute_scoped_job(job)
+            except WorkExecutionCancelled:
+                return
+            except RuntimePreparationDeferred as exc:
+                with self._active_jobs_lock:
+                    self._deferred_claimed_jobs[job_id] = deepcopy(job)
+                print(
+                    f"AgentHub workspace preparation deferred while runtime settles for {job_id}: {exc}",
+                    file=sys.stderr,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
+                try:
+                    self.client.fail_job(job_id, str(exc))
+                except Exception as report_exc:  # noqa: BLE001 - keep worker alive even if API reporting fails
+                    print(f"AgentHub worker failed to report job failure for {job_id}: {report_exc}", file=sys.stderr)
+                return
+            try:
+                self.client.complete_job(job_id, result)
+            except Exception as exc:  # noqa: BLE001 - stale recovery will make the running job visible again
+                if not _preparation_rejection_was_recorded(job, exc):
+                    print(f"AgentHub worker failed to report job completion for {job_id}: {exc}", file=sys.stderr)
+        finally:
+            with self._active_jobs_lock:
+                self._retrying_deferred_job_ids.discard(job_id)
 
     def _collect_finished_jobs(self) -> None:
         finished = [future for future in self._active_jobs if future.done()]
@@ -898,12 +921,16 @@ class WorkerRuntime:
                 | set(self._deferred_claimed_jobs)
             )
 
+    def _deferred_job_ids_snapshot(self) -> list[str]:
+        with self._active_jobs_lock:
+            self._collect_finished_jobs()
+            return sorted(set(self._deferred_claimed_jobs) | self._retrying_deferred_job_ids)
+
     def _drain_jobs_background(self) -> None:
         if self._executor is None:
             raise RuntimeError("background job executor is not initialized")
         with self._active_jobs_lock:
             self._collect_finished_jobs()
-            launched_deferred_retry = False
             for d_job_id in list(self._deferred_claimed_jobs.keys()):
                 if len(self._active_jobs) >= self.max_concurrent_jobs:
                     break
@@ -913,19 +940,20 @@ class WorkerRuntime:
                 if peek_job is None or not self._can_retry_deferred_job(peek_job):
                     continue
                 d_job = self._deferred_claimed_jobs.pop(d_job_id)
+                self._retrying_deferred_job_ids.add(d_job_id)
                 self._register_work_cancellation_locked(d_job)
                 future = self._executor.submit(self._run_job_and_report, d_job)
                 self._active_jobs[future] = d_job_id
-                launched_deferred_retry = True
             self._collect_finished_jobs()
-            if launched_deferred_retry and self._active_jobs:
-                return
             while (
                 len(set(self._active_jobs.values()) | set(self._deferred_claimed_jobs))
                 < self.max_concurrent_jobs
             ):
+                cur_deferred = sorted(
+                    set(self._deferred_claimed_jobs) | self._retrying_deferred_job_ids
+                )
                 claim_started = time.monotonic()
-                job = self.client.claim_job()
+                job = self._claim_job_from_client(cur_deferred)
                 if job is None:
                     break
                 job_id = str(job["job_id"])
@@ -995,15 +1023,18 @@ class WorkerRuntime:
             and self.runtime_event_outbox.health()["status"] == "degraded"
         )
         heartbeat_started = time.monotonic()
-        response = self.client.heartbeat(
-            {
-                "status": "online" if reachable_backends and not outbox_degraded else "degraded",
-                "reachable_backends": reachable_backends,
-                "workspace_roots": workspace_roots,
-                "capabilities": advertised_capabilities,
-                "active_job_ids": self._active_job_ids_snapshot(),
-            }
-        )
+        active_job_ids = self._active_job_ids_snapshot()
+        deferred_job_ids = self._deferred_job_ids_snapshot()
+        hb_payload: dict[str, Any] = {
+            "status": "online" if reachable_backends and not outbox_degraded else "degraded",
+            "reachable_backends": reachable_backends,
+            "workspace_roots": workspace_roots,
+            "capabilities": advertised_capabilities,
+            "active_job_ids": active_job_ids,
+        }
+        if deferred_job_ids:
+            hb_payload["deferred_job_ids"] = deferred_job_ids
+        response = self.client.heartbeat(hb_payload)
         runtime_settings = None
         if isinstance(response, dict):
             cancelled_ids = response.get("cancelled_work_job_ids")
@@ -1162,6 +1193,7 @@ class WorkerRuntime:
             for event in self._work_cancellations.values():
                 event.set()
             self._deferred_claimed_jobs.clear()
+            self._retrying_deferred_job_ids.clear()
         if self.codex_warm_pool is not None:
             self.codex_warm_pool.close()
         self.stop_fs_watcher()

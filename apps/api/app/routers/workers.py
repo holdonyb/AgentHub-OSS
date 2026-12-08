@@ -19,6 +19,7 @@ from app.routers.internal import (
     _recover_orphaned_running_jobs,
     _recover_stale_running_jobs,
     _runtime_fabric_advertisement,
+    _touch_deferred_running_jobs,
 )
 from app.routers.remote_assist import active_worker_remote_assist_directives, get_remote_assist_hub
 from app.schemas import WorkerEnrollmentCreateIn, WorkerHeartbeatIn, WorkerRegisterIn, WorkerRuntimeSettingsPatchIn
@@ -174,6 +175,8 @@ def heartbeat_worker(
     _refresh_worker_runtime_from_space_defaults(worker, runtime_defaults)
     if payload.active_job_ids is not None:
         _recover_orphaned_running_jobs(db, worker.worker_id, worker.space_id, payload.active_job_ids)
+    if payload.deferred_job_ids is not None:
+        _touch_deferred_running_jobs(db, worker.worker_id, worker.space_id, payload.deferred_job_ids)
     _recover_stale_running_jobs(db, worker.worker_id, worker.space_id)
     cancelled_work_job_ids = []
     active_work_leases = []

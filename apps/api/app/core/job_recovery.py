@@ -113,7 +113,12 @@ def _recover_job_rows(db: Session, jobs: list[Job], *, worker_id_for_event: str)
         if job.kind in RETRYABLE_SNAPSHOT_JOB_KINDS:
             continue
         stale_after = job_stale_after_seconds(job, db=db)
-        if job.claimed_at + timedelta(seconds=stale_after) > now:
+        last_attested_at = (
+            max(job.claimed_at, job.updated_at)
+            if job.kind == "workspace_prepare" and job.updated_at is not None
+            else job.claimed_at
+        )
+        if last_attested_at + timedelta(seconds=stale_after) > now:
             continue
         if not _cas_guard_running_job_for_recovery(db, job):
             continue
@@ -287,6 +292,44 @@ def recover_orphaned_running_jobs(
             },
         )
     return recovered
+
+
+def touch_deferred_running_jobs(
+    db: Session,
+    worker_id: str,
+    space_id: str | None,
+    deferred_job_ids: list[str] | None,
+) -> int:
+    if not deferred_job_ids:
+        return 0
+    deferred_ids = {
+        str(job_id).strip()
+        for job_id in deferred_job_ids[:64]
+        if isinstance(job_id, str) and str(job_id).strip()
+    }
+    if not deferred_ids:
+        return 0
+    now = utcnow()
+    jobs = (
+        db.query(Job)
+        .filter(Job.space_id == space_id)
+        .filter(Job.worker_id == worker_id)
+        .filter(Job.kind == "workspace_prepare")
+        .filter(Job.status == "running")
+        .filter(Job.claimed_at.is_not(None))
+        .filter(Job.job_id.in_(sorted(deferred_ids)))
+        .all()
+    )
+    touched = 0
+    for job in jobs:
+        if is_job_privacy_erased(db, job):
+            continue
+        if job.updated_at is None or now > job.updated_at:
+            job.updated_at = now
+            touched += 1
+    if touched:
+        db.flush()
+    return touched
 
 
 def recover_stale_running_jobs(db: Session, worker_id: str, space_id: str | None = None) -> int:
