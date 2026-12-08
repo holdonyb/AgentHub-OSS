@@ -7729,15 +7729,10 @@ def test_g23_r14_send_renewal_ordering_nonterminal_ack_drain_and_workspace_prepa
                     th_dp.join(timeout=10.0)
                     assert dp_res == [1]
 
-                    # Simulate stale-claim re-queue and run normal worker job drain -> opens Gen 3 and binds workspace!
+                    # Next normal worker drain (no DB edits!) retries the retained claim, opens Gen 3, and binds workspace!
                     wr_prep.runtime_event_publisher.clock = lambda: datetime.now(timezone.utc)
-                    with app.state.SessionLocal() as db:
-                        j_row = db.query(Job).filter_by(job_id=prep_job_id).one()
-                        j_row.status = "queued"
-                        j_row.claimed_at = None
-                        db.commit()
-
                     wr_prep._drain_jobs()
+                    assert wr_prep._active_job_ids_snapshot() == []
                     with app.state.SessionLocal() as db:
                         j_done = db.query(Job).filter_by(job_id=prep_job_id).one()
                         assert j_done.status == "succeeded"
@@ -7746,5 +7741,609 @@ def test_g23_r14_send_renewal_ordering_nonterminal_ack_drain_and_workspace_prepa
                 finally:
                     hp_rel.set()
                     wr_prep.shutdown()
+    finally:
+        app.state.db_engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_g23_r15_deferred_workspace_job_retention_cached_retirement_race_and_settlement_timeout_recovery(
+    tmp_path: Path,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    import os
+    import subprocess
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.core.database import reset_database
+    from app.core.json import dumps_json
+    from app.core.resource_access import grant_worker_creator
+    from app.factory import create_app
+    from app.models import (
+        AgentSession,
+        Event,
+        Job,
+        RuntimeConversation,
+        RuntimeInstance,
+        RuntimeWriterLease,
+        User,
+        Worker,
+        WorkspaceBinding,
+        utcnow,
+    )
+    from agenthub_worker.codex_app_server import _runtime_identity
+    from agenthub_worker.runtime import WorkerRuntime
+    from agenthub_worker.strict_process import strict_process_supported
+    from conftest import auth_headers, bootstrap_owner, create_worker
+
+    if not strict_process_supported():
+        pytest.skip("Actual preparation requires Windows Job Objects or a delegated cgroup v2 root")
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+
+    settings = Settings(
+        database_url=f"sqlite+pysqlite:///{(tmp_path / f'g23-r15-{backend}.db').as_posix()}",
+        bootstrap_token="bootstrap-test-token",
+        worker_registration_token="worker-register-test-token",
+        cookie_secure=False,
+        rate_limit_enabled=False,
+        runtime_fabric_enabled=True,
+        runtime_fabric_shadow_enabled=False,
+        work_graph_v2_api_enabled=True,
+        work_graph_v2_canonical_writes_enabled=True,
+        orchestration_v1_api_enabled=True,
+        orchestration_v1_writes_enabled=True,
+        file_transfer_dir=str(tmp_path / f"transfers-r15-{backend}"),
+    )
+    app = create_app(settings)
+    reset_database(app.state.db_engine)
+    try:
+        with TestClient(app) as api_tc:
+            owner_info = bootstrap_owner(api_tc)
+            u_headers = auth_headers(owner_info)
+            w_info = create_worker(api_tc, f"w-g23-r15-{backend}")
+            worker_id = w_info["worker"]["worker_id"]
+            w_headers = {"Authorization": f"Bearer {w_info['worker_token']}"}
+            hb0 = api_tc.post(
+                f"/api/workers/{worker_id}/heartbeat",
+                headers=w_headers,
+                json={"status": "online", "capabilities": {"runtime_events_v1": True}},
+            )
+            assert hb0.status_code == 200
+            adv = hb0.json()["runtime_fabric"]
+            api_lock = threading.Lock()
+
+            def _make_clean_git_repo(name: str) -> Path:
+                repo = tmp_path / name
+                repo.mkdir(parents=True)
+                subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(repo), "config", "user.name", "Test"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "remote",
+                        "add",
+                        "origin",
+                        f"https://example.com/org/{name}.git",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                (repo / "README.md").write_text("clean\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+                return repo
+
+            with app.state.SessionLocal() as db:
+                owner_row = db.query(User).filter(User.email == "owner@example.com").one()
+                w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                w_row.os = "windows" if os.name == "nt" else "linux"
+                w_row.workspace_roots_json = dumps_json([str(tmp_path)])
+                w_row.status = "online"
+                w_row.last_heartbeat_at = utcnow()
+                w_row.capabilities_json = dumps_json(
+                    {
+                        "runtime_events_v1": True,
+                        "work_execution_preparation_v1": True,
+                        "work_execution_workspace_controls_v1": True,
+                        "work_execution_cancellation_v1": True,
+                        "work_execution_lease_watchdog_v1": True,
+                        "work_execution_process_containment_v1": True,
+                    }
+                )
+                grant_worker_creator(db, w_row, owner_row.id)
+                db.commit()
+
+            class R15Bridge:
+                def __init__(self) -> None:
+                    self.http_trace: list[tuple[str, int]] = []
+                    self.hold_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+                    self.timeout_after_commit_ids: set[str] = set()
+                    self.responses_by_ev: list[tuple[str, dict[str, Any]]] = []
+
+                def heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
+                    with api_lock:
+                        r = api_tc.post(
+                            f"/api/workers/{worker_id}/heartbeat",
+                            headers=w_headers,
+                            json=payload,
+                        )
+                    assert r.status_code == 200, r.text
+                    return r.json()
+
+                def open_runtime(self, payload: Any, *, previous_lease_token: str | None = None) -> dict[str, Any]:
+                    hdrs = dict(w_headers)
+                    if previous_lease_token:
+                        hdrs["X-AgentHub-Runtime-Lease"] = previous_lease_token
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/open", headers=hdrs, json=payload)
+                    self.http_trace.append(("open", r.status_code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/open"),
+                        )
+                        raise httpx.HTTPStatusError("open error", request=resp.request, response=resp)
+                    return r.json()
+
+                def publish_runtime_events(self, payload: Any, *, lease_token: str) -> dict[str, Any]:
+                    ev0 = str(payload["events"][0]["event_id"])
+                    hdrs = {**w_headers, "X-AgentHub-Runtime-Lease": lease_token}
+                    with api_lock:
+                        r = api_tc.post("/api/internal/runtime/v1/events", headers=hdrs, json=payload)
+                    self.http_trace.append(("events", r.status_code))
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", "http://test/events"),
+                        )
+                        raise httpx.HTTPStatusError("events error", request=resp.request, response=resp)
+                    body = r.json()
+                    self.responses_by_ev.append((ev0, body))
+                    gate = self.hold_gates.get(ev0)
+                    if gate is not None and not gate[1].is_set():
+                        gate[0].set()
+                        assert gate[1].wait(timeout=10.0)
+                    if ev0 in self.timeout_after_commit_ids:
+                        self.timeout_after_commit_ids.discard(ev0)
+                        raise httpx.ReadTimeout("simulated post-commit timeout")
+                    return body
+
+                def claim_job(self) -> dict[str, Any] | None:
+                    with api_lock:
+                        r = api_tc.post(
+                            "/api/internal/jobs/claim",
+                            headers=w_headers,
+                            json={"worker_id": worker_id},
+                        )
+                    if r.status_code == 204:
+                        return None
+                    assert r.status_code == 200, r.text
+                    return r.json()["job"]
+
+                def complete_job(self, job_id: str, result_text: str) -> None:
+                    with api_lock:
+                        r = api_tc.post(
+                            f"/api/internal/jobs/{job_id}/complete",
+                            headers=w_headers,
+                            json={"worker_id": worker_id, "result_text": result_text},
+                        )
+                    if r.status_code >= 400:
+                        resp = httpx.Response(
+                            r.status_code,
+                            json=r.json(),
+                            request=httpx.Request("POST", f"http://test/jobs/{job_id}/complete"),
+                        )
+                        raise httpx.HTTPStatusError("complete error", request=resp.request, response=resp)
+
+                def fail_job(self, job_id: str, error_text: str) -> None:
+                    with api_lock:
+                        api_tc.post(
+                            f"/api/internal/jobs/{job_id}/fail",
+                            headers=w_headers,
+                            json={"worker_id": worker_id, "error_text": error_text},
+                        )
+
+            bridge = R15Bridge()
+
+            def _wait_bg_idle(wr_inst: WorkerRuntime) -> None:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    with wr_inst._active_jobs_lock:
+                        wr_inst._collect_finished_jobs()
+                        if not wr_inst._active_jobs:
+                            return
+                    time.sleep(0.02)
+                raise AssertionError("background job executor did not settle in time")
+
+            def _register_session_and_project(tag_name: str) -> tuple[Path, str, str, str]:
+                repo = _make_clean_git_repo(f"repo-{tag_name}-{backend}")
+                sid = f"sid-r15-{tag_name}"
+                rref = str(tmp_path / f"prov-{tag_name}-{backend}.jsonl")
+                with app.state.SessionLocal() as db:
+                    w_row = db.query(Worker).filter(Worker.worker_id == worker_id).one()
+                    db.add(
+                        AgentSession(
+                            space_id=w_row.space_id,
+                            session_id=sid,
+                            worker_id=worker_id,
+                            backend="codex",
+                            workspace_root=str(repo),
+                            project_name=tag_name,
+                            status="ready",
+                            runtime_session_ref=rref,
+                        )
+                    )
+                    db.commit()
+                p_resp = api_tc.post(
+                    "/api/work-graph/v2/projects",
+                    headers=u_headers,
+                    json={"mutation_id": f"proj-r15-{tag_name}-{backend}", "name": f"P {tag_name}"},
+                )
+                assert p_resp.status_code == 200, p_resp.text
+                return repo, sid, rref, p_resp.json()["project_id"]
+
+            # --- R14-1: Deferred job retains owner across heartbeat (121s) & completes on next normal drain (sync & bg) ---
+            for bg_mode in (False, True):
+                mode_tag = "bg" if bg_mode else "sync"
+                _repo1, sid1, rref1, pid1 = _register_session_and_project(f"f1-{mode_tag}")
+                sdir1 = tmp_path / f"r15-f1-{mode_tag}-{backend}"
+                wr1 = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    background_jobs=bg_mode,
+                    runtime_event_state_dir=sdir1,
+                )
+                assert wr1.runtime_event_outbox is not None and wr1.runtime_event_publisher is not None
+                g2_rel1 = threading.Event()
+                try:
+                    wr1.runtime_fabric_enabled = True
+                    wr1.runtime_fabric_settings = adv
+                    ident1 = _runtime_identity(
+                        {"target_session_id": sid1, "backend": "codex", "payload": {"runtime_session_ref": rref1}},
+                        state_root=sdir1,
+                    )
+                    wr1.queue_runtime_event(
+                        ident1,
+                        "s",
+                        {
+                            **_event(f"r15-f1-g1-{mode_tag}"),
+                            "provider_event_id": f"prov-r15-f1-g1-{mode_tag}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    assert wr1.flush_runtime_events(ident1) == 1
+
+                    g2_ev1 = f"r15-f1-g2-{mode_tag}"
+                    g2_ent1 = threading.Event()
+                    bridge.hold_gates[g2_ev1] = (g2_ent1, g2_rel1)
+                    wr1.queue_runtime_event(
+                        ident1,
+                        "s",
+                        {
+                            **_event(g2_ev1),
+                            "provider_event_id": f"prov-{g2_ev1}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    d1_res: list[int] = []
+                    th_d1 = threading.Thread(target=lambda: d1_res.append(wr1.flush_runtime_events(ident1)))
+                    th_d1.start()
+                    assert g2_ent1.wait(timeout=10.0)
+
+                    req1 = api_tc.post(
+                        f"/api/work-graph/v2/projects/{pid1}/execution-environments/prepare",
+                        headers=u_headers,
+                        json={"mutation_id": f"prep-r15-f1-{mode_tag}", "session_id": sid1},
+                    )
+                    assert req1.status_code == 200, req1.text
+                    jid1 = req1.json()["job_id"]
+
+                    t_idx1 = len(bridge.http_trace)
+                    wr1._drain_jobs()
+                    if bg_mode:
+                        _wait_bg_idle(wr1)
+
+                    # Deferred job MUST remain in worker's active_job_ids snapshot!
+                    assert bridge.http_trace[t_idx1:] == []
+                    assert wr1._active_job_ids_snapshot() == [jid1]
+
+                    # Advance recovery clock by 121s while deferred: real heartbeat MUST NOT orphan-fail the job!
+                    import app.core.job_recovery as jr_mod
+
+                    t_plus_121 = utcnow() + timedelta(seconds=121)
+                    with monkeypatch.context() as mp_clock:
+                        mp_clock.setattr(jr_mod, "utcnow", lambda: t_plus_121)
+                        wr1.heartbeat_once()
+                    with app.state.SessionLocal() as db:
+                        jr1 = db.query(Job).filter_by(job_id=jid1).one()
+                        assert jr1.status == "running"
+                        assert [
+                            ev.event_type for ev in db.query(Event).filter_by(source_id=jid1).all()
+                        ] == ["job.claim"]
+
+                    # Release terminal response -> acknowledges 1 and retires Gen 2!
+                    g2_rel1.set()
+                    th_d1.join(timeout=10.0)
+                    assert d1_res == [1]
+
+                    # Next normal drain (ZERO DB edits!) completes the original job on active Generation 3,
+                    # even if recovery clock has already advanced past +901s!
+                    t_plus_901 = utcnow() + timedelta(seconds=901)
+                    with monkeypatch.context() as mp_clock2:
+                        mp_clock2.setattr(jr_mod, "utcnow", lambda: t_plus_901)
+                        wr1._drain_jobs()
+                        if bg_mode:
+                            _wait_bg_idle(wr1)
+                        assert wr1._active_job_ids_snapshot() == []
+                        wr1.heartbeat_once()
+                        assert bridge.claim_job() is None
+
+                    with app.state.SessionLocal() as db:
+                        j_ok1 = db.query(Job).filter_by(job_id=jid1).one()
+                        assert j_ok1.status == "succeeded"
+                        assert db.query(WorkspaceBinding).filter_by(project_id=pid1).count() == 1
+                        conv1 = db.scalar(
+                            select(RuntimeConversation).where(
+                                RuntimeConversation.provider_conversation_ref
+                                == ident1.provider_conversation_ref
+                            )
+                        )
+                        assert conv1 is not None and conv1.active_generation == 3
+                finally:
+                    g2_rel1.set()
+                    if "th_d1" in locals():
+                        th_d1.join(timeout=5.0)
+                    wr1.shutdown()
+
+            # --- R14-2: Cached preparation fast-path race where Gen 2 retires after 2nd `snapshot_open_decision` ---
+            _repo2, sid2, rref2, pid2 = _register_session_and_project("f2-cached")
+            sdir2 = tmp_path / f"r15-f2-{backend}"
+            wr2 = WorkerRuntime(
+                client=bridge,
+                worker_id=worker_id,
+                workspace_roots=[tmp_path],
+                discover_capabilities=lambda: {"codex": True},
+                discover_sessions=lambda _roots: [],
+                runtime_event_state_dir=sdir2,
+            )
+            assert wr2.runtime_event_outbox is not None and wr2.runtime_event_publisher is not None
+            h2_rel = threading.Event()
+            try:
+                wr2.runtime_fabric_enabled = True
+                wr2.runtime_fabric_settings = adv
+                ob2 = wr2.runtime_event_outbox
+                ident2 = _runtime_identity(
+                    {"target_session_id": sid2, "backend": "codex", "payload": {"runtime_session_ref": rref2}},
+                    state_root=sdir2,
+                )
+                wr2.queue_runtime_event(
+                    ident2,
+                    "s",
+                    {
+                        **_event("r15-f2-g1"),
+                        "provider_event_id": "prov-r15-f2-g1",
+                        "payload": {"execution": "succeeded"},
+                    },
+                )
+                assert wr2.flush_runtime_events(ident2) == 1
+
+                # Queue workspace job with NO pinned runtime ID right after Gen 1 completed!
+                req2 = api_tc.post(
+                    f"/api/work-graph/v2/projects/{pid2}/execution-environments/prepare",
+                    headers=u_headers,
+                    json={"mutation_id": f"prep-r15-f2-{backend}", "session_id": sid2},
+                )
+                assert req2.status_code == 200, req2.text
+                jid2 = req2.json()["job_id"]
+
+                # Direct flush opens Gen 2 and sends a nonterminal event, holding response!
+                nt2_ev = "r15-f2-g2-nonterm"
+                h2_ent = threading.Event()
+                bridge.hold_gates[nt2_ev] = (h2_ent, h2_rel)
+                wr2.queue_runtime_event(
+                    ident2,
+                    "s",
+                    {
+                        **_event(nt2_ev),
+                        "provider_event_id": "prov-r15-f2-g2-nonterm",
+                        "payload": {"execution": "running"},
+                    },
+                )
+                d2_res: list[int] = []
+                th_d2 = threading.Thread(target=lambda: d2_res.append(wr2.flush_runtime_events(ident2)))
+                th_d2.start()
+                assert h2_ent.wait(timeout=10.0)
+
+                # Pause workspace preparation right after its 2nd real `snapshot_open_decision` returns Gen 2!
+                orig_snap2 = ob2.snapshot_open_decision
+                prep_tid: list[int] = []
+                snap2_cnt = [0]
+                p2_ent, p2_rel = threading.Event(), threading.Event()
+
+                def _hooked_snap2(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, bool]:
+                    res = orig_snap2(*args, **kwargs)
+                    if prep_tid and threading.get_ident() == prep_tid[0]:
+                        snap2_cnt[0] += 1
+                        if snap2_cnt[0] == 2:
+                            assert isinstance(res[0], dict) and res[0]["generation"] == 2
+                            p2_ent.set()
+                            assert p2_rel.wait(timeout=10.0)
+                    return res
+
+                ob2.snapshot_open_decision = _hooked_snap2  # type: ignore[method-assign]
+                th_prep2 = threading.Thread(
+                    target=lambda: (
+                        prep_tid.append(threading.get_ident()),
+                        wr2._drain_jobs(),
+                    )
+                )
+                th_prep2.start()
+                assert p2_ent.wait(timeout=10.0)
+
+                # Enqueue terminal event and release sender -> ACKs both rows and retires Gen 2!
+                wr2.queue_runtime_event(
+                    ident2,
+                    "s",
+                    {
+                        **_event("r15-f2-g2-term"),
+                        "provider_event_id": "prov-r15-f2-g2-term",
+                        "payload": {"execution": "succeeded"},
+                    },
+                )
+                h2_rel.set()
+                th_d2.join(timeout=10.0)
+                assert d2_res == [2]
+                assert ob2.runtime_binding(ident2.conversation_key) is None
+
+                # Resume preparation -> MUST detect retired Gen 2, open active Gen 3, and bind workspace!
+                p2_rel.set()
+                th_prep2.join(timeout=10.0)
+                ob2.snapshot_open_decision = orig_snap2  # type: ignore[method-assign]
+
+                with app.state.SessionLocal() as db:
+                    j_ok2 = db.query(Job).filter_by(job_id=jid2).one()
+                    assert j_ok2.status == "succeeded"
+                    assert db.query(WorkspaceBinding).filter_by(project_id=pid2).count() == 1
+                    conv2 = db.scalar(
+                        select(RuntimeConversation).where(
+                            RuntimeConversation.provider_conversation_ref
+                            == ident2.provider_conversation_ref
+                        )
+                    )
+                    assert conv2 is not None and conv2.active_generation == 3
+                    inst2_g2 = db.scalar(
+                        select(RuntimeInstance).where(
+                            RuntimeInstance.conversation_id == conv2.conversation_id,
+                            RuntimeInstance.generation == 2,
+                        )
+                    )
+                    assert inst2_g2 is not None
+                    leases2 = db.scalars(
+                        select(RuntimeWriterLease).where(
+                            RuntimeWriterLease.runtime_id == inst2_g2.runtime_id
+                        )
+                    ).all()
+                    assert [(int(ls.lease_revision), ls.revocation_reason) for ls in leases2] == [
+                        (1, "runtime_terminal")
+                    ]
+            finally:
+                h2_rel.set()
+                if "p2_rel" in locals():
+                    p2_rel.set()
+                if "th_d2" in locals():
+                    th_d2.join(timeout=5.0)
+                if "th_prep2" in locals():
+                    th_prep2.join(timeout=5.0)
+                wr2.shutdown()
+
+            # --- R14-3: Lost terminal response inside preparation's settlement flush recovers & completes (sync & bg) ---
+            for bg3 in (False, True):
+                m3 = "bg" if bg3 else "sync"
+                _repo3, sid3, rref3, pid3 = _register_session_and_project(f"f3-{m3}")
+                sdir3 = tmp_path / f"r15-f3-{m3}-{backend}"
+                wr3 = WorkerRuntime(
+                    client=bridge,
+                    worker_id=worker_id,
+                    workspace_roots=[tmp_path],
+                    discover_capabilities=lambda: {"codex": True},
+                    discover_sessions=lambda _roots: [],
+                    background_jobs=bg3,
+                    runtime_event_state_dir=sdir3,
+                )
+                assert wr3.runtime_event_outbox is not None and wr3.runtime_event_publisher is not None
+                try:
+                    wr3.runtime_fabric_enabled = True
+                    wr3.runtime_fabric_settings = adv
+                    ident3 = _runtime_identity(
+                        {"target_session_id": sid3, "backend": "codex", "payload": {"runtime_session_ref": rref3}},
+                        state_root=sdir3,
+                    )
+                    wr3.queue_runtime_event(
+                        ident3,
+                        "s",
+                        {
+                            **_event(f"r15-f3-g1-{m3}"),
+                            "provider_event_id": f"prov-r15-f3-g1-{m3}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    assert wr3.flush_runtime_events(ident3) == 1
+
+                    # Queue Gen 2 terminal event and inject a single post-commit ReadTimeout!
+                    lost3_ev = f"r15-f3-g2-term-{m3}"
+                    bridge.timeout_after_commit_ids.add(lost3_ev)
+                    wr3.queue_runtime_event(
+                        ident3,
+                        "s",
+                        {
+                            **_event(lost3_ev),
+                            "provider_event_id": f"prov-{lost3_ev}",
+                            "payload": {"execution": "succeeded"},
+                        },
+                    )
+                    req3 = api_tc.post(
+                        f"/api/work-graph/v2/projects/{pid3}/execution-environments/prepare",
+                        headers=u_headers,
+                        json={"mutation_id": f"prep-r15-f3-{m3}", "session_id": sid3},
+                    )
+                    assert req3.status_code == 200, req3.text
+                    jid3 = req3.json()["job_id"]
+
+                    # First drain hits ReadTimeout inside settlement flush -> defers job safely!
+                    wr3._drain_jobs()
+                    if bg3:
+                        _wait_bg_idle(wr3)
+                    assert wr3.runtime_event_outbox.pending_count == 1
+                    assert wr3._active_job_ids_snapshot() == [jid3]
+                    with app.state.SessionLocal() as db:
+                        j_mid3 = db.query(Job).filter_by(job_id=jid3).one()
+                        assert j_mid3.status == "running"
+                        assert db.query(Event).filter_by(source_id=jid3, event_type="job.fail").count() == 0
+
+                    # Next normal pass replays duplicate, empties queue, and completes the original job on Gen 3
+                    # (test both flush_pending_runtime_events + _drain_jobs in sync and _drain_jobs alone in bg)!
+                    if not bg3:
+                        assert wr3.flush_pending_runtime_events() == 1
+                        assert wr3.runtime_event_outbox.pending_count == 0
+                    wr3._drain_jobs()
+                    if bg3:
+                        _wait_bg_idle(wr3)
+                        assert wr3.runtime_event_outbox.pending_count == 0
+                    assert wr3._active_job_ids_snapshot() == []
+
+                    with app.state.SessionLocal() as db:
+                        j_ok3 = db.query(Job).filter_by(job_id=jid3).one()
+                        assert j_ok3.status == "succeeded"
+                        assert db.query(WorkspaceBinding).filter_by(project_id=pid3).count() == 1
+                        conv3 = db.scalar(
+                            select(RuntimeConversation).where(
+                                RuntimeConversation.provider_conversation_ref
+                                == ident3.provider_conversation_ref
+                            )
+                        )
+                        assert conv3 is not None and conv3.active_generation == 3
+                finally:
+                    wr3.shutdown()
     finally:
         app.state.db_engine.dispose()

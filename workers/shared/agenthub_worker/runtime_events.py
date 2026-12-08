@@ -4484,6 +4484,31 @@ class RuntimeEventPublisher:
                 and previous.get("producer_epoch") == self.outbox.producer_epoch
                 and not self._renewal_due(previous)
             ):
+                with self._conv_open_ack_lock(identity.conversation_key):
+                    if not require_pending and self._terminal_sends_in_flight.get(
+                        identity.conversation_key, 0
+                    ) > 0:
+                        raise RuntimePreparationDeferred(
+                            "Runtime terminal delivery is still settling; retry workspace preparation"
+                        )
+                    if hasattr(self.outbox, "backend") and hasattr(self.outbox, "_state_lock"):
+                        with self.outbox._state_lock:
+                            live_cached = (
+                                self.outbox._bindings_cache.get(identity.conversation_key)
+                                if self.outbox.backend == "sqlite"
+                                else self.outbox._state["bindings"].get(identity.conversation_key)
+                            )
+                            if live_cached != previous:
+                                continue
+                            if (
+                                not require_pending
+                                and self.outbox._has_unsettled_terminal_state_locked(
+                                    identity.conversation_key
+                                )
+                            ):
+                                raise RuntimePreparationDeferred(
+                                    "Runtime terminal delivery is still settling; retry workspace preparation"
+                                )
                 return previous
             if callable(snap_open_fn):
                 snap_prev_3, snap_elig_3 = snap_open_fn(
