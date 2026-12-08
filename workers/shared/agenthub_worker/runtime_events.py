@@ -20,10 +20,21 @@ STATE_VERSION = 1
 MAX_QUARANTINE_ARCHIVE_BYTES = 262_144
 QUARANTINE_RING_MAX_KEYS = 512
 OUTBOX_BACKENDS = frozenset({"sqlite", "json"})
+TERMINAL_EXECUTION_VALUES = frozenset({"succeeded", "failed", "cancelled", "terminated"})
+PERMANENT_CONFLICT_REASON_BY_CODE: dict[str, str] = {
+    "RUNTIME_GENERATION_FENCED": "runtime_generation_fenced",
+    "RUNTIME_PRODUCER_EPOCH_FENCED": "runtime_producer_epoch_fenced",
+    "RUNTIME_CONVERSATION_IDENTITY_CONFLICT": "runtime_conversation_identity_conflict",
+    "RUNTIME_COMPAT_MAPPING_CONFLICT": "runtime_compat_mapping_conflict",
+    "RUNTIME_OPEN_REPLAY_UNAVAILABLE": "runtime_open_replay_unavailable",
+    "RUNTIME_EVENT_DUPLICATE_CONFLICT": "runtime_event_duplicate_conflict",
+    "SESSION_CONTENT_DELETED": "session_content_deleted",
+}
 QUARANTINE_DEGRADED_REASONS = frozenset(
     {
         "generation_continuity_unproven",
         "generation_changed_with_pending_events",
+        *PERMANENT_CONFLICT_REASON_BY_CODE.values(),
     }
 )
 
@@ -1197,6 +1208,69 @@ class RuntimeEventOutbox:
         return deepcopy(binding) if isinstance(binding, dict) else None
 
     @_synchronized
+    def clear_runtime_binding(self, conversation_key: str) -> None:
+        self._ensure_writable()
+        if self.backend == "sqlite":
+            if conversation_key not in self._bindings_cache:
+                return
+            with self._sqlite_tx() as conn:
+                conn.execute(
+                    "DELETE FROM outbox_bindings WHERE conversation_key = ?",
+                    (conversation_key,),
+                )
+                self._bindings_cache.pop(conversation_key, None)
+                self._recompute_sqlite_counters_locked(conn)
+            return
+
+        if conversation_key not in self._state["bindings"]:
+            return
+        candidate = deepcopy(self._state)
+        candidate["bindings"].pop(conversation_key, None)
+        self._persist_candidate(candidate)
+
+    @_synchronized
+    def latest_pending_observed_at(self, conversation_key: str) -> datetime | None:
+        parsed_timestamps: list[datetime] = []
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return None
+            rows = conn.execute(
+                "SELECT event_json FROM outbox_entries WHERE conversation_key = ?",
+                (conversation_key,),
+            ).fetchall()
+            if not rows:
+                return None
+            for row in rows:
+                try:
+                    ev = json.loads(str(row["event_json"]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return None
+                if not isinstance(ev, dict):
+                    return None
+                ts = _parse_iso_utc(ev.get("observed_at"))
+                if ts is None:
+                    return None
+                parsed_timestamps.append(ts)
+            return max(parsed_timestamps) if parsed_timestamps else None
+
+        entries = [
+            entry.get("event")
+            for entry in self._state["entries"]
+            if entry.get("conversation_key") == conversation_key
+        ]
+        if not entries:
+            return None
+        for ev in entries:
+            if not isinstance(ev, dict):
+                return None
+            ts = _parse_iso_utc(ev.get("observed_at"))
+            if ts is None:
+                return None
+            parsed_timestamps.append(ts)
+        return max(parsed_timestamps) if parsed_timestamps else None
+
+    @_synchronized
     def set_conversation_identity(self, identity: RuntimeConversationIdentity) -> None:
         self._ensure_writable()
         ident_dict = identity.to_dict()
@@ -1839,6 +1913,13 @@ class RuntimeEventPublisher:
                     )
                 except Exception as exc:
                     self._handle_transport_exception(exc)
+                    conflict_code = self._extract_conflict_code(exc)
+                    if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
+                        self._quarantine_permanent_conflict(
+                            identity,
+                            previous=binding,
+                            conflict_code=conflict_code,
+                        )
                     raise
                 if not isinstance(response, dict):
                     self.outbox.mark_degraded("invalid_ack")
@@ -1853,12 +1934,23 @@ class RuntimeEventPublisher:
                 acked_count = sum(
                     1 for ev in batch["events"] if int(ev.get("seq", 0)) <= acked_through
                 )
+                acked_terminal = any(
+                    int(ev.get("seq", 0)) <= acked_through
+                    and ev.get("event_type") == "execution.changed"
+                    and isinstance(ev.get("payload"), dict)
+                    and ev["payload"].get("execution") in TERMINAL_EXECUTION_VALUES
+                    for ev in batch["events"]
+                )
                 self.outbox.acknowledge(
                     identity.conversation_key,
                     stream_id,
                     self.outbox.producer_epoch,
                     acked_through=acked_through,
                 )
+                if acked_terminal and not any(
+                    ck == identity.conversation_key for ck, _ in self.outbox.pending_streams()
+                ):
+                    self.outbox.clear_runtime_binding(identity.conversation_key)
                 sent += acked_count
         return sent
 
@@ -1907,6 +1999,13 @@ class RuntimeEventPublisher:
             )
         except Exception as exc:
             self._handle_transport_exception(exc)
+            conflict_code = self._extract_conflict_code(exc)
+            if conflict_code in PERMANENT_CONFLICT_REASON_BY_CODE:
+                self._quarantine_permanent_conflict(
+                    identity,
+                    previous=previous,
+                    conflict_code=conflict_code,
+                )
             raise
         required = {"runtime_id", "generation", "lease_token", "producer_epoch"}
         if not isinstance(opened, dict) or not required.issubset(opened):
@@ -1945,6 +2044,65 @@ class RuntimeEventPublisher:
         if renew_by.tzinfo is None:
             return True
         return renew_by <= self.clock()
+
+    @staticmethod
+    def _extract_conflict_code(exc: Exception) -> str | None:
+        response = getattr(exc, "response", None)
+        if getattr(response, "status_code", None) != 409:
+            return None
+        try:
+            payload = response.json()
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        detail = payload.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("code"), str):
+            return detail["code"].strip() or None
+        if isinstance(payload.get("code"), str):
+            return payload["code"].strip() or None
+        return None
+
+    def _quarantine_permanent_conflict(
+        self,
+        identity: RuntimeConversationIdentity,
+        *,
+        previous: dict[str, Any] | None,
+        conflict_code: str,
+    ) -> None:
+        reason = PERMANENT_CONFLICT_REASON_BY_CODE.get(conflict_code)
+        if reason is None:
+            return
+        now_utc = self.clock()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            now_utc = now_utc.astimezone(timezone.utc)
+        latest_obs = self.outbox.latest_pending_observed_at(identity.conversation_key)
+        effective_qat = min(now_utc, latest_obs) if latest_obs is not None else now_utc
+        binding = {
+            "runtime_id": (
+                str(previous["runtime_id"])
+                if isinstance(previous, dict) and previous.get("runtime_id") is not None
+                else None
+            ),
+            "generation": (
+                int(previous["generation"])
+                if isinstance(previous, dict) and isinstance(previous.get("generation"), int)
+                else 0
+            ),
+            "lease_token": "",
+            "provider_runtime_ref": identity.provider_runtime_ref,
+            "producer_epoch": self.outbox.producer_epoch,
+            "quarantined": True,
+            "quarantine_reason": reason,
+            "quarantined_at": effective_qat.isoformat(),
+        }
+        self.outbox.set_runtime_binding(identity.conversation_key, binding)
+        self.outbox.mark_degraded(reason)
+        raise RuntimeOutboxError(
+            f"Pending Runtime events quarantined due to permanent server conflict ({conflict_code})"
+        )
 
     def _handle_transport_exception(self, exc: Exception) -> None:
         response = getattr(exc, "response", None)

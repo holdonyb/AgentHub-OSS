@@ -690,3 +690,301 @@ def test_legacy_lease_expires_at_quarantine_heals_after_grace_and_bounds_archive
     assert reopened.health()["reason"] is None
     assert reopened.pending_count == 0
     reopened.close()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_terminal_ack_retires_binding_and_permanent_409_conflicts_quarantine_and_self_heal(
+    tmp_path: Path,
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from agenthub_worker.runtime import WorkerRuntime
+
+    monkeypatch.setenv("AGENTHUB_OUTBOX_BACKEND", backend)
+    now_utc = datetime(2026, 12, 8, 1, 0, 0, tzinfo=timezone.utc)
+    now_ref = [now_utc]
+
+    # 1) Turn 1 terminal ACK clears binding so Turn 2 opens Generation 2 cleanly (after lost-ACK replay check)
+    turn_root = tmp_path / f"multi-turn-{backend}"
+    outbox_t1 = RuntimeEventOutbox(turn_root, backend=backend)
+    open_calls: list[dict[str, object]] = []
+
+    class MultiTurnClient:
+        def __init__(self) -> None:
+            self.fail_first_publish = True
+            self.next_gen = 1
+
+        def open_runtime(self, payload, *, previous_lease_token=None):
+            open_calls.append({"payload": payload, "previous_lease_token": previous_lease_token})
+            if payload["previous"]["runtime_id"] == "rtm-gen-1" and previous_lease_token == "lease-gen-1":
+                return {
+                    "runtime_id": "rtm-gen-1",
+                    "generation": 1,
+                    "producer_epoch": payload["producer_epoch"],
+                    "lease_token": "lease-replay-1",
+                    "reattached": True,
+                }
+            gen = self.next_gen
+            self.next_gen += 1
+            return {
+                "runtime_id": f"rtm-gen-{gen}",
+                "generation": gen,
+                "producer_epoch": payload["producer_epoch"],
+                "lease_token": f"lease-gen-{gen}",
+                "reattached": False,
+            }
+
+        def publish_runtime_events(self, payload, *, lease_token):
+            if self.fail_first_publish:
+                self.fail_first_publish = False
+                resp = httpx.Response(503, request=httpx.Request("POST", "https://example/events"))
+                raise httpx.HTTPStatusError("lost ack", request=resp.request, response=resp)
+            return {
+                "status": "duplicate" if lease_token == "lease-replay-1" else "accepted",
+                "acked_through": payload["last_seq"],
+            }
+
+    mt_client = MultiTurnClient()
+    pub_t1 = RuntimeEventPublisher(mt_client, outbox_t1, worker_id="w1", clock=lambda: now_ref[0])
+    term_ev = {**_event("ev-t1-done"), "payload": {"execution": "succeeded"}}
+    pub_t1.enqueue(_identity(), "provider-events", term_ev)
+    with pytest.raises(httpx.HTTPStatusError):
+        pub_t1.flush(_identity(), _advertisement())
+    # Lost ACK preserves binding so restart can use terminal_replay
+    assert outbox_t1.runtime_binding("conversation-1") is not None
+    outbox_t1.close()
+
+    outbox_t1_replay = RuntimeEventOutbox(turn_root, backend=backend)
+    pub_t1_replay = RuntimeEventPublisher(mt_client, outbox_t1_replay, worker_id="w1", clock=lambda: now_ref[0])
+    assert pub_t1_replay.flush(_identity(), _advertisement()) == 1
+    # Once terminal batch is ACKed and queue is empty, binding is retired!
+    assert outbox_t1_replay.runtime_binding("conversation-1") is None
+
+    # Turn 2 on same conversation opens Generation 2 with previous={None, None}!
+    pub_t1_replay.enqueue(_identity(), "provider-events", _event("ev-t2-run"))
+    assert pub_t1_replay.flush(_identity(), _advertisement()) == 1
+    assert open_calls[-1]["payload"]["previous"] == {"runtime_id": None, "generation": None}
+    b_gen2 = outbox_t1_replay.runtime_binding("conversation-1")
+    assert b_gen2 is not None and b_gen2["generation"] == 2
+    outbox_t1_replay.close()
+
+    # 2) Permanent 409 conflicts (aged > 3600s + young < 3600s) vs transient 409 (RUNTIME_OPEN_CONFLICT)
+    conflict_root = tmp_path / f"conflict-heal-{backend}"
+    seed_outbox = RuntimeEventOutbox(conflict_root, backend=backend)
+    old_ts = (now_utc - timedelta(days=12)).isoformat()
+    young_ts = (now_utc - timedelta(seconds=60)).isoformat()
+
+    ident_fenced = RuntimeConversationIdentity(
+        conversation_key="codex:aged-fenced",
+        provider="codex",
+        provider_scope_ref="default",
+        provider_conversation_ref="codex_ref_aged_fenced",
+        provider_runtime_ref="codex_ref_aged_fenced",
+        compat_session_id="sid-1",
+        adapter_name="codex-app-server",
+        adapter_version="1",
+    )
+    ident_collision = RuntimeConversationIdentity(
+        conversation_key="codex:aged-collision",
+        provider="codex",
+        provider_scope_ref="default",
+        provider_conversation_ref="codex_ref_aged_collision",
+        provider_runtime_ref="codex_ref_aged_collision",
+        compat_session_id="sid-1",
+        adapter_name="codex-app-server",
+        adapter_version="1",
+    )
+    ident_young = RuntimeConversationIdentity(
+        conversation_key="codex:young-collision",
+        provider="codex",
+        provider_scope_ref="default",
+        provider_conversation_ref="codex_ref_young_collision",
+        provider_runtime_ref="codex_ref_young_collision",
+        compat_session_id="sid-2",
+        adapter_name="codex-app-server",
+        adapter_version="1",
+    )
+    ident_transient = RuntimeConversationIdentity(
+        conversation_key="codex:transient-409",
+        provider="codex",
+        provider_scope_ref="default",
+        provider_conversation_ref="codex_ref_transient",
+        provider_runtime_ref="codex_ref_transient",
+        compat_session_id="sid-3",
+        adapter_name="codex-app-server",
+        adapter_version="1",
+    )
+
+    seed_outbox.set_conversation_identity(ident_fenced)
+    seed_outbox.set_runtime_binding(
+        ident_fenced.conversation_key,
+        {
+            "runtime_id": "rtm-old-term",
+            "generation": 1,
+            "lease_token": "old-secret-lease",
+            "provider_runtime_ref": ident_fenced.provider_runtime_ref,
+            "producer_epoch": seed_outbox.producer_epoch,
+        },
+    )
+    seed_outbox.enqueue(
+        ident_fenced.conversation_key,
+        "codex-app-server",
+        {**_event("ev-aged-1", text="AGED_SECRET_1"), "observed_at": old_ts},
+    )
+
+    seed_outbox.set_conversation_identity(ident_collision)
+    seed_outbox.enqueue(
+        ident_collision.conversation_key,
+        "codex-app-server",
+        {**_event("ev-aged-2", text="AGED_SECRET_2"), "observed_at": old_ts},
+    )
+
+    seed_outbox.set_conversation_identity(ident_young)
+    seed_outbox.enqueue(
+        ident_young.conversation_key,
+        "codex-app-server",
+        {**_event("ev-young-1", text="YOUNG_SECRET"), "observed_at": young_ts},
+    )
+
+    seed_outbox.set_conversation_identity(ident_transient)
+    seed_outbox.enqueue(
+        ident_transient.conversation_key,
+        "codex-app-server",
+        {**_event("ev-trans-1"), "observed_at": young_ts},
+    )
+    seed_outbox.close()
+
+    http_calls = {"open": 0, "events": 0, "transient_attempts": 0}
+
+    class ConflictServerClient:
+        def heartbeat(self, payload):
+            return {"runtime_fabric": {**_advertisement(), "ttl_seconds": {"structured_state": 60}}}
+
+        def open_runtime(self, payload, *, previous_lease_token=None):
+            http_calls["open"] += 1
+            ref = payload["provider_conversation_ref"]
+            if ref in {"codex_ref_aged_collision", "codex_ref_young_collision"}:
+                resp = httpx.Response(
+                    409,
+                    json={
+                        "detail": {
+                            "code": "RUNTIME_CONVERSATION_IDENTITY_CONFLICT",
+                            "message": "Compatibility identity is already bound",
+                        }
+                    },
+                    request=httpx.Request("POST", "https://example/open"),
+                )
+                raise httpx.HTTPStatusError("409 open", request=resp.request, response=resp)
+            if ref == "codex_ref_transient":
+                http_calls["transient_attempts"] += 1
+                if http_calls["transient_attempts"] == 1:
+                    resp = httpx.Response(
+                        409,
+                        json={
+                            "detail": {
+                                "code": "RUNTIME_OPEN_CONFLICT",
+                                "message": "A concurrent runtime open won this conversation",
+                            }
+                        },
+                        request=httpx.Request("POST", "https://example/open"),
+                    )
+                    raise httpx.HTTPStatusError("409 transient", request=resp.request, response=resp)
+                return {
+                    "runtime_id": "rtm-trans",
+                    "generation": 1,
+                    "producer_epoch": payload["producer_epoch"],
+                    "lease_token": "lease-trans",
+                    "reattached": False,
+                }
+            return {
+                "runtime_id": "rtm-old-term",
+                "generation": 1,
+                "producer_epoch": payload["producer_epoch"],
+                "lease_token": "lease-term-replay",
+                "reattached": True,
+            }
+
+        def publish_runtime_events(self, payload, *, lease_token):
+            http_calls["events"] += 1
+            if payload["runtime_id"] == "rtm-old-term":
+                resp = httpx.Response(
+                    409,
+                    json={
+                        "detail": {
+                            "code": "RUNTIME_GENERATION_FENCED",
+                            "message": "Terminal runtime accepts only an exact committed batch replay",
+                        }
+                    },
+                    request=httpx.Request("POST", "https://example/events"),
+                )
+                raise httpx.HTTPStatusError("409 fenced", request=resp.request, response=resp)
+            return {"status": "accepted", "acked_through": payload["last_seq"]}
+
+    wr = WorkerRuntime(
+        client=ConflictServerClient(),
+        worker_id="w1",
+        workspace_roots=[tmp_path],
+        discover_capabilities=lambda: {"codex": True},
+        discover_sessions=lambda _roots: [],
+        runtime_event_state_dir=conflict_root,
+        runtime_outbox_bounds={"max_events": 4096, "max_disk_bytes": 16 * 1024 * 1024, "max_event_bytes": 65536},
+    )
+    assert wr.runtime_event_outbox is not None
+    assert wr.runtime_event_outbox.backend == backend
+    assert wr.runtime_event_publisher is not None
+    wr.runtime_event_publisher.clock = lambda: now_ref[0]
+    try:
+        wr.runtime_fabric_enabled = True
+        wr.runtime_fabric_settings = {**_advertisement(), "ttl_seconds": {"structured_state": 60}}
+
+        # Tick 1: both aged conflicts quarantine AND immediately self-heal into archive;
+        # young permanent conflict quarantines quietly; transient 409 defers once.
+        capsys.readouterr()
+        assert wr.flush_pending_runtime_events() == 0
+        err_tick1 = capsys.readouterr().err
+        # Only the transient 409 logs a deferred message; permanent quarantines do not spam!
+        assert err_tick1.count("Runtime Fabric flush deferred") == 1
+        assert wr.runtime_event_outbox.runtime_binding(ident_fenced.conversation_key) is None
+        assert wr.runtime_event_outbox.runtime_binding(ident_collision.conversation_key) is None
+        young_b = wr.runtime_event_outbox.runtime_binding(ident_young.conversation_key)
+        assert young_b is not None and young_b["quarantined"] is True
+
+        # Tick 2: transient 409 succeeds, young quarantined makes ZERO HTTP requests & ZERO stderr lines!
+        opens_before_t2 = http_calls["open"]
+        events_before_t2 = http_calls["events"]
+        assert wr.flush_pending_runtime_events() == 1
+        err_tick2 = capsys.readouterr().err
+        assert err_tick2 == ""
+        assert http_calls["open"] - opens_before_t2 == 1  # ONLY transient conversation called open!
+        assert http_calls["events"] - events_before_t2 == 1
+        assert wr.runtime_event_outbox.pending_count == 1  # ONLY young quarantined remains
+
+        # Tick 3 ( still < 3600s ): ZERO HTTP calls, ZERO stderr!
+        opens_before_t3 = http_calls["open"]
+        assert wr.flush_pending_runtime_events() == 0
+        assert http_calls["open"] == opens_before_t3
+        assert capsys.readouterr().err == ""
+
+        # Tick 4 ( >= 3600s ): young quarantined archives & self-heals to healthy!
+        now_ref[0] = now_utc + timedelta(seconds=3601)
+        assert wr.flush_pending_runtime_events() == 0
+        assert wr.runtime_event_outbox.pending_count == 0
+        assert wr.runtime_event_outbox.health()["status"] == "healthy"
+        assert wr.runtime_event_outbox.health()["reason"] is None
+
+        archive_text = (conflict_root / "quarantine-archive-v1.jsonl").read_text(encoding="utf-8")
+        assert "AGED_SECRET_1" not in archive_text
+        assert "AGED_SECRET_2" not in archive_text
+        assert "YOUNG_SECRET" not in archive_text
+        assert "old-secret-lease" not in archive_text
+        archived_keys = [json.loads(line)["conversation_key"] for line in archive_text.splitlines() if line.strip()]
+        assert set(archived_keys) == {
+            "codex:aged-fenced",
+            "codex:aged-collision",
+            "codex:young-collision",
+        }
+    finally:
+        wr.shutdown()
+

@@ -413,14 +413,24 @@ class WorkerRuntime:
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None or self.runtime_event_outbox is None:
             return 0
         flushed = 0
+        newly_quarantined = False
         for identity in self.runtime_event_outbox.pending_identities():
+            existing_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
+            if isinstance(existing_binding, dict) and existing_binding.get("quarantined") is True:
+                continue
             try:
                 flushed += self.runtime_event_publisher.flush(identity, self.runtime_fabric_settings)
             except Exception as exc:  # noqa: BLE001 - durable outbox keeps events for a later tick
+                after_binding = self.runtime_event_outbox.runtime_binding(identity.conversation_key)
+                if isinstance(after_binding, dict) and after_binding.get("quarantined") is True:
+                    newly_quarantined = True
+                    continue
                 print(
                     f"AgentHub Runtime Fabric flush deferred: {type(exc).__name__}",
                     file=sys.stderr,
                 )
+        if newly_quarantined:
+            self._sweep_expired_quarantined_outbox()
         return flushed
 
     def _drain_jobs(self) -> None:
