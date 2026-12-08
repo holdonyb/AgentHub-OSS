@@ -38,6 +38,7 @@ from agenthub_worker.runtime_events import (
     RuntimeEventPublisher,
     RuntimeOutboxBounds,
     RuntimeOutboxFull,
+    RuntimePreparationDeferred,
     _TickFlushScope,
 )
 
@@ -396,6 +397,15 @@ class WorkerRuntime:
     def prepare_runtime(self, identity: RuntimeConversationIdentity) -> str:
         if not self.runtime_fabric_enabled or self.runtime_event_publisher is None:
             raise RuntimeError("Runtime preparation requires negotiated Runtime Fabric and a durable outbox")
+        if self.runtime_event_outbox is not None and self.runtime_fabric_settings.get("enabled") is True:
+            is_inflight_fn = getattr(self.runtime_event_publisher, "_is_terminal_send_in_flight", None)
+            unsettled_fn = getattr(self.runtime_event_outbox, "has_unsettled_terminal_state", None)
+            if (
+                callable(unsettled_fn)
+                and unsettled_fn(identity.conversation_key)
+                and not (callable(is_inflight_fn) and is_inflight_fn(identity.conversation_key))
+            ):
+                self.flush_runtime_events(identity)
         return self.runtime_event_publisher.prepare(identity)
 
     def _sweep_expired_quarantined_outbox(self) -> int:
@@ -516,6 +526,12 @@ class WorkerRuntime:
                 # The control plane already fenced this attempt. Do not turn a
                 # stop request into another terminal callback or report.
                 pass
+            except RuntimePreparationDeferred as exc:
+                print(
+                    f"AgentHub workspace preparation deferred while runtime settles for {job_id}: {exc}",
+                    file=sys.stderr,
+                )
+                break
             except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
                 if not _preparation_rejection_was_recorded(job, exc):
                     self.client.fail_job(job_id, str(exc))
@@ -707,6 +723,12 @@ class WorkerRuntime:
         try:
             result = self._execute_scoped_job(job)
         except WorkExecutionCancelled:
+            return
+        except RuntimePreparationDeferred as exc:
+            print(
+                f"AgentHub workspace preparation deferred while runtime settles for {job_id}: {exc}",
+                file=sys.stderr,
+            )
             return
         except Exception as exc:  # noqa: BLE001 - job failure must be reported to the control plane
             try:

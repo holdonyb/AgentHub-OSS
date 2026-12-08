@@ -73,6 +73,10 @@ class RuntimeConflictQuarantined(RuntimeOutboxError):
     pass
 
 
+class RuntimePreparationDeferred(RuntimeOutboxError):
+    pass
+
+
 class _StaleBindingRetry(RuntimeOutboxError):
     pass
 
@@ -2446,6 +2450,44 @@ class RuntimeEventOutbox:
             )
         return self._count_entries_for_key_locked(conversation_key) > 0
 
+    def _has_unsettled_terminal_state_locked(self, conversation_key: str) -> bool:
+        raw_binding = (
+            self._bindings_cache.get(conversation_key)
+            if self.backend == "sqlite"
+            else self._state["bindings"].get(conversation_key)
+        )
+        if isinstance(raw_binding, dict) and (
+            raw_binding.get("terminal_retiring") is True
+            or raw_binding.get("terminal_batch_prepared") is True
+        ):
+            return True
+        if self.backend == "sqlite":
+            conn = self._conn
+            if conn is None or self._entry_count == 0:
+                return False
+            rows = conn.execute(
+                "SELECT event_json FROM outbox_entries WHERE conversation_key = ?",
+                (conversation_key,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    ev = json.loads(str(r["event_json"]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if _is_terminal_execution_event(ev):
+                    return True
+            return False
+        for entry in self._state["entries"]:
+            if entry.get("conversation_key") == conversation_key and _is_terminal_execution_event(
+                entry.get("event")
+            ):
+                return True
+        return False
+
+    @_synchronized
+    def has_unsettled_terminal_state(self, conversation_key: str) -> bool:
+        return self._has_unsettled_terminal_state_locked(conversation_key)
+
     @_synchronized
     def set_runtime_binding(self, conversation_key: str, binding: dict[str, Any]) -> None:
         self._ensure_writable()
@@ -4050,13 +4092,13 @@ class RuntimeEventPublisher:
             return lock
 
     def _enter_terminal_send(self, conversation_key: str) -> None:
-        with self._conv_locks_guard:
+        with self._conv_open_ack_lock(conversation_key):
             self._terminal_sends_in_flight[conversation_key] = (
                 self._terminal_sends_in_flight.get(conversation_key, 0) + 1
             )
 
     def _exit_terminal_send(self, conversation_key: str) -> None:
-        with self._conv_locks_guard:
+        with self._conv_open_ack_lock(conversation_key):
             nxt = self._terminal_sends_in_flight.get(conversation_key, 0) - 1
             if nxt > 0:
                 self._terminal_sends_in_flight[conversation_key] = nxt
@@ -4064,7 +4106,7 @@ class RuntimeEventPublisher:
                 self._terminal_sends_in_flight.pop(conversation_key, None)
 
     def _is_terminal_send_in_flight(self, conversation_key: str) -> bool:
-        with self._conv_locks_guard:
+        with self._conv_open_ack_lock(conversation_key):
             return self._terminal_sends_in_flight.get(conversation_key, 0) > 0
 
     def _current_tick_scope(self) -> _TickFlushScope | None:
@@ -4094,6 +4136,13 @@ class RuntimeEventPublisher:
     def prepare(self, identity: RuntimeConversationIdentity) -> str:
         """Open through the existing durable producer without emitting events."""
         self.outbox.ensure_conversation_identity(identity)
+        unsettled_fn = getattr(self.outbox, "has_unsettled_terminal_state", None)
+        if self._is_terminal_send_in_flight(identity.conversation_key) or (
+            callable(unsettled_fn) and unsettled_fn(identity.conversation_key)
+        ):
+            raise RuntimePreparationDeferred(
+                "Runtime terminal delivery is still settling; retry workspace preparation"
+            )
         return str(self._ensure_open(identity, require_pending=False)["runtime_id"])
 
     def enqueue(
@@ -4267,10 +4316,33 @@ class RuntimeEventPublisher:
                     )
                     enter_send_fn = getattr(self.outbox, "_enter_stream_send", None)
                     exit_send_fn = getattr(self.outbox, "_exit_stream_send", None)
-                    if callable(enter_send_fn):
-                        enter_send_fn(identity.conversation_key, stream_id)
-                    if batch_has_terminal:
-                        self._enter_terminal_send(identity.conversation_key)
+                    outbox_lock = getattr(self.outbox, "_state_lock", nullcontext())
+                    with self._conv_open_ack_lock(identity.conversation_key):
+                        if hasattr(self.outbox, "backend") and hasattr(self.outbox, "_state_lock"):
+                            with outbox_lock:
+                                live_before_send = (
+                                    self.outbox._bindings_cache.get(identity.conversation_key)
+                                    if self.outbox.backend == "sqlite"
+                                    else self.outbox._state["bindings"].get(identity.conversation_key)
+                                )
+                        else:
+                            live_before_send = self.outbox.runtime_binding(identity.conversation_key)
+                        if (
+                            not isinstance(live_before_send, dict)
+                            or live_before_send.get("quarantined") is True
+                            or live_before_send.get("producer_epoch") != self.outbox.producer_epoch
+                            or str(live_before_send.get("runtime_id")) != submitted_runtime_id
+                            or int(live_before_send.get("generation", -1)) != submitted_generation
+                            or live_before_send.get("lease_token") != binding.get("lease_token")
+                        ):
+                            binding = None
+                            continue
+                        if callable(enter_send_fn):
+                            enter_send_fn(identity.conversation_key, stream_id)
+                        if batch_has_terminal:
+                            self._terminal_sends_in_flight[identity.conversation_key] = (
+                                self._terminal_sends_in_flight.get(identity.conversation_key, 0) + 1
+                            )
                     try:
                         try:
                             response = self.client.publish_runtime_events(
@@ -4316,12 +4388,7 @@ class RuntimeEventPublisher:
                             for ev in batch["events"]
                         )
                         deleted_out: list[int] = []
-                        ack_cm = (
-                            self._conv_open_ack_lock(identity.conversation_key)
-                            if acked_terminal
-                            else nullcontext()
-                        )
-                        with ack_cm:
+                        with self._conv_open_ack_lock(identity.conversation_key):
                             applied = self.outbox.acknowledge(
                                 identity.conversation_key,
                                 stream_id,
@@ -4334,10 +4401,22 @@ class RuntimeEventPublisher:
                                 _deleted_out=deleted_out,
                             )
                     finally:
-                        if batch_has_terminal:
-                            self._exit_terminal_send(identity.conversation_key)
-                        if callable(exit_send_fn):
-                            exit_send_fn(identity.conversation_key, stream_id)
+                        with self._conv_open_ack_lock(identity.conversation_key):
+                            if batch_has_terminal:
+                                nxt_t = (
+                                    self._terminal_sends_in_flight.get(
+                                        identity.conversation_key, 0
+                                    )
+                                    - 1
+                                )
+                                if nxt_t > 0:
+                                    self._terminal_sends_in_flight[identity.conversation_key] = nxt_t
+                                else:
+                                    self._terminal_sends_in_flight.pop(
+                                        identity.conversation_key, None
+                                    )
+                            if callable(exit_send_fn):
+                                exit_send_fn(identity.conversation_key, stream_id)
                     if applied:
                         made_progress = True
                         n_acked = deleted_out[0] if deleted_out else len(acked_canonical_subset)
@@ -4392,6 +4471,14 @@ class RuntimeEventPublisher:
                 raise RuntimeOutboxError(
                     "Pending Runtime events are quarantined after an unproven generation change"
                 )
+            unsettled_term_fn = getattr(self.outbox, "has_unsettled_terminal_state", None)
+            if not require_pending and (
+                self._is_terminal_send_in_flight(identity.conversation_key)
+                or (callable(unsettled_term_fn) and unsettled_term_fn(identity.conversation_key))
+            ):
+                raise RuntimePreparationDeferred(
+                    "Runtime terminal delivery is still settling; retry workspace preparation"
+                )
             if (
                 previous is not None
                 and previous.get("producer_epoch") == self.outbox.producer_epoch
@@ -4426,21 +4513,68 @@ class RuntimeEventPublisher:
                 },
             }
             verify_dispatch_fn = getattr(self.outbox, "_verify_open_dispatch_coherent", None)
+            if self._is_terminal_send_in_flight(identity.conversation_key):
+                if require_pending and previous is not None:
+                    raise _StaleBindingRetry("Terminal event delivery is already in flight")
+                if not require_pending:
+                    raise RuntimePreparationDeferred(
+                        "Runtime terminal delivery is still settling; retry workspace preparation"
+                    )
+            if require_pending and callable(verify_dispatch_fn):
+                if not verify_dispatch_fn(
+                    identity.conversation_key,
+                    expected_previous=previous,
+                    max_entry_seq=eff_max_entry_seq,
+                ):
+                    continue
             try:
                 with self._conv_open_ack_lock(identity.conversation_key):
-                    if (
-                        require_pending
-                        and previous is not None
-                        and self._is_terminal_send_in_flight(identity.conversation_key)
-                    ):
-                        raise _StaleBindingRetry("Terminal event delivery is already in flight")
-                    if require_pending and callable(verify_dispatch_fn):
-                        if not verify_dispatch_fn(
-                            identity.conversation_key,
-                            expected_previous=previous,
-                            max_entry_seq=eff_max_entry_seq,
-                        ):
+                    if self._terminal_sends_in_flight.get(identity.conversation_key, 0) > 0:
+                        if require_pending and previous is not None:
+                            raise _StaleBindingRetry(
+                                "Terminal event delivery is already in flight"
+                            )
+                        if not require_pending:
+                            raise RuntimePreparationDeferred(
+                                "Runtime terminal delivery is still settling; retry workspace preparation"
+                            )
+                    if hasattr(self.outbox, "backend") and hasattr(self.outbox, "_state_lock"):
+                        with self.outbox._state_lock:
+                            raw_b_final = (
+                                self.outbox._bindings_cache.get(identity.conversation_key)
+                                if self.outbox.backend == "sqlite"
+                                else self.outbox._state["bindings"].get(identity.conversation_key)
+                            )
+                            binding_unchanged = raw_b_final == previous
+                            if not binding_unchanged:
+                                still_ok = False
+                            elif require_pending:
+                                if eff_max_entry_seq is not None:
+                                    still_ok = bool(
+                                        self.outbox._eligible_streams_for_tick_locked(
+                                            identity.conversation_key,
+                                            max_entry_seq=eff_max_entry_seq,
+                                        )
+                                    )
+                                else:
+                                    still_ok = (
+                                        self.outbox._count_entries_for_key_locked(
+                                            identity.conversation_key
+                                        )
+                                        > 0
+                                    )
+                            else:
+                                still_ok = not self.outbox._has_unsettled_terminal_state_locked(
+                                    identity.conversation_key
+                                )
+                        if not binding_unchanged:
                             continue
+                        if not still_ok:
+                            if require_pending:
+                                continue
+                            raise RuntimePreparationDeferred(
+                                "Runtime terminal delivery is still settling; retry workspace preparation"
+                            )
                     opened = self.client.open_runtime(
                         payload,
                         previous_lease_token=(
@@ -4449,7 +4583,60 @@ class RuntimeEventPublisher:
                             else None
                         ),
                     )
-            except _StaleBindingRetry:
+                    required = {"runtime_id", "generation", "lease_token", "producer_epoch"}
+                    if not isinstance(opened, dict) or not required.issubset(opened):
+                        self.outbox.mark_degraded("invalid_open_response")
+                        raise RuntimeOutboxError("Runtime open response is invalid")
+                    if opened.get("producer_epoch") != self.outbox.producer_epoch:
+                        self.outbox.mark_degraded("producer_epoch_mismatch")
+                        raise RuntimeOutboxError("Runtime server returned a different producer epoch")
+                    binding = {
+                        "runtime_id": str(opened["runtime_id"]),
+                        "generation": int(opened["generation"]),
+                        "lease_token": str(opened["lease_token"]),
+                        "provider_runtime_ref": identity.provider_runtime_ref,
+                        "producer_epoch": self.outbox.producer_epoch,
+                        "lease_renew_by": opened.get("lease_renew_by"),
+                        "lease_expires_at": opened.get("lease_expires_at"),
+                    }
+                    if previous is not None and opened.get("reattached") is True:
+                        if previous.get("terminal_retiring") is True:
+                            binding["terminal_retiring"] = True
+                        if previous.get("terminal_batch_prepared") is True:
+                            binding["terminal_batch_prepared"] = True
+                        if isinstance(previous.get("retiring_stream_counts"), dict):
+                            binding["retiring_stream_counts"] = deepcopy(
+                                previous["retiring_stream_counts"]
+                            )
+                        if isinstance(previous.get("inflight_stream_counts"), dict):
+                            binding["inflight_stream_counts"] = deepcopy(
+                                previous["inflight_stream_counts"]
+                            )
+                    if previous is not None and opened.get("reattached") is not True:
+                        binding["quarantined"] = True
+                        binding["quarantine_reason"] = "generation_continuity_unproven"
+                        binding["quarantined_at"] = self.clock().isoformat()
+                        installed_q = self.outbox.compare_and_set_runtime_binding(
+                            identity.conversation_key,
+                            binding,
+                            expected_previous=previous,
+                        )
+                        if installed_q is None:
+                            continue
+                        self.outbox.mark_degraded("generation_changed_with_pending_events")
+                        raise RuntimeOutboxError(
+                            "Pending Runtime events cannot cross an unproven generation"
+                        )
+                    installed = self.outbox.compare_and_set_runtime_binding(
+                        identity.conversation_key,
+                        binding,
+                        expected_previous=previous,
+                        carry_terminal_retiring_on_reattach=opened.get("reattached") is True,
+                    )
+                    if installed is not None:
+                        return installed
+                    continue
+            except (_StaleBindingRetry, RuntimeOutboxError):
                 raise
             except Exception as exc:
                 self._handle_transport_exception(exc)
@@ -4503,52 +4690,6 @@ class RuntimeEventPublisher:
                                 ) from None
                         continue
                 raise
-            required = {"runtime_id", "generation", "lease_token", "producer_epoch"}
-            if not isinstance(opened, dict) or not required.issubset(opened):
-                self.outbox.mark_degraded("invalid_open_response")
-                raise RuntimeOutboxError("Runtime open response is invalid")
-            if opened.get("producer_epoch") != self.outbox.producer_epoch:
-                self.outbox.mark_degraded("producer_epoch_mismatch")
-                raise RuntimeOutboxError("Runtime server returned a different producer epoch")
-            binding = {
-                "runtime_id": str(opened["runtime_id"]),
-                "generation": int(opened["generation"]),
-                "lease_token": str(opened["lease_token"]),
-                "provider_runtime_ref": identity.provider_runtime_ref,
-                "producer_epoch": self.outbox.producer_epoch,
-                "lease_renew_by": opened.get("lease_renew_by"),
-                "lease_expires_at": opened.get("lease_expires_at"),
-            }
-            if previous is not None and opened.get("reattached") is True:
-                if previous.get("terminal_retiring") is True:
-                    binding["terminal_retiring"] = True
-                if previous.get("terminal_batch_prepared") is True:
-                    binding["terminal_batch_prepared"] = True
-                if isinstance(previous.get("retiring_stream_counts"), dict):
-                    binding["retiring_stream_counts"] = deepcopy(previous["retiring_stream_counts"])
-                if isinstance(previous.get("inflight_stream_counts"), dict):
-                    binding["inflight_stream_counts"] = deepcopy(previous["inflight_stream_counts"])
-            if previous is not None and opened.get("reattached") is not True:
-                binding["quarantined"] = True
-                binding["quarantine_reason"] = "generation_continuity_unproven"
-                binding["quarantined_at"] = self.clock().isoformat()
-                installed_q = self.outbox.compare_and_set_runtime_binding(
-                    identity.conversation_key,
-                    binding,
-                    expected_previous=previous,
-                )
-                if installed_q is None:
-                    continue
-                self.outbox.mark_degraded("generation_changed_with_pending_events")
-                raise RuntimeOutboxError("Pending Runtime events cannot cross an unproven generation")
-            installed = self.outbox.compare_and_set_runtime_binding(
-                identity.conversation_key,
-                binding,
-                expected_previous=previous,
-                carry_terminal_retiring_on_reattach=opened.get("reattached") is True,
-            )
-            if installed is not None:
-                return installed
 
     def _renewal_due(self, binding: dict[str, Any]) -> bool:
         raw = binding.get("lease_renew_by")
