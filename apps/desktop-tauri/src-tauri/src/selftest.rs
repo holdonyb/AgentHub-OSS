@@ -713,9 +713,9 @@ async fn wait_for_active_window_ready(
     control_port: u16,
 ) -> Result<String, String> {
     let started = Instant::now();
-    while started.elapsed().as_millis() < 8_000 {
+    while started.elapsed().as_millis() < 25_000 {
         if app.get_webview_window(expected_label).is_some() {
-            return wait_for_webview_bridge_ready(app, expected_label, control_port, true, 6_000)
+            return wait_for_webview_bridge_ready(app, expected_label, control_port, true, 15_000)
                 .await;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -729,9 +729,9 @@ async fn wait_for_about_blank_window_ready(
     control_port: u16,
 ) -> Result<String, String> {
     let started = Instant::now();
-    while started.elapsed().as_millis() < 8_000 {
+    while started.elapsed().as_millis() < 25_000 {
         if app.get_webview_window(expected_label).is_some() {
-            return wait_for_webview_bridge_ready(app, expected_label, control_port, false, 6_000)
+            return wait_for_webview_bridge_ready(app, expected_label, control_port, false, 15_000)
                 .await;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

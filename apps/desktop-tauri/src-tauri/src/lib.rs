@@ -767,7 +767,7 @@ fn build_setup_window_once(
     initial_about_blank: bool,
 ) -> Result<WebviewWindow<Wry>, String> {
     let label = format!("setup-ep-{seq}");
-    let designated_setup_url = {
+    let (designated_setup_url, wv_data_dir) = {
         let state = app.state::<Arc<Mutex<DesktopState>>>();
         let mut guard = state.lock().unwrap();
         if guard.inject_window_build_failures_remaining > 0 {
@@ -775,6 +775,7 @@ fn build_setup_window_once(
             return Err(format!("Injected window creation failure for {label}"));
         }
         let url = guard.designated_setup_url.clone();
+        let data_dir = guard.user_data_dir.join(format!("wv-setup-{seq}"));
         guard.windows.insert(
             label.clone(),
             EpochWindowState {
@@ -788,7 +789,7 @@ fn build_setup_window_once(
                 retired: false,
             },
         );
-        url
+        (url, data_dir)
     };
 
     let initial_url: Url = if initial_about_blank {
@@ -809,6 +810,7 @@ fn build_setup_window_once(
     let app_title = app.clone();
 
     let win = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(initial_url))
+        .data_directory(wv_data_dir)
         .title("AgentHub Setup")
         .inner_size(520.0, 420.0)
         .min_inner_size(420.0, 360.0)
@@ -916,7 +918,10 @@ fn build_setup_window_once(
     attach_window_lifecycle_listeners(app, &win, label.clone(), false);
 
     if initial_about_blank {
-        // Ensure WKWebView (macOS) and WebKitGTK (Linux Xvfb) map the window and initialize the WebProcess even when starting at `about:blank`.
+        // `tauri-runtime-wry` skips `with_url` when `url == "about:blank"`, leaving `pending_scripts`
+        // unflushed on WKWebView (macOS) and WebKitGTK (Linux). Explicitly calling `navigate("about:blank")`
+        // triggers `loadRequest`/`load_uri("about:blank")`, commits the blank document, and flushes `eval()`.
+        let _ = win.navigate(Url::parse("about:blank").unwrap());
         let _ = win.show();
     }
 
@@ -1010,13 +1015,14 @@ fn build_console_window_once(
 
     let target_url = build_console_url(origin, view)?;
 
-    {
+    let wv_data_dir = {
         let state = app.state::<Arc<Mutex<DesktopState>>>();
         let mut guard = state.lock().unwrap();
         if guard.inject_window_build_failures_remaining > 0 {
             guard.inject_window_build_failures_remaining -= 1;
             return Err(format!("Injected window creation failure for {label}"));
         }
+        let data_dir = guard.user_data_dir.join(format!("wv-console-{seq}"));
         guard.windows.insert(
             label.clone(),
             EpochWindowState {
@@ -1030,7 +1036,8 @@ fn build_console_window_once(
                 retired: false,
             },
         );
-    }
+        data_dir
+    };
 
     let app_perm = app.clone();
     let label_perm = label.clone();
@@ -1048,6 +1055,7 @@ fn build_console_window_once(
     let origin_load = origin.to_string();
 
     let builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(target_url))
+        .data_directory(wv_data_dir)
         .title(title)
         .inner_size(width, height)
         .min_inner_size(min_w, min_h)
@@ -1294,14 +1302,15 @@ async fn run_build_setup_on_main(
     seq: u64,
     initial_about_blank: bool,
 ) -> Result<WebviewWindow<Wry>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Per `tauri-runtime-wry` (`Context::create_window`), `WebviewWindowBuilder::build()`
+    // dispatches `Message::CreateWindow` to the event loop via proxy and awaits `rx.recv()`,
+    // so it must be invoked from a background thread rather than `run_on_main_thread`.
     let app_clone = app.clone();
-    app.run_on_main_thread(move || {
-        let res = build_setup_window_once(&app_clone, seq, initial_about_blank);
-        let _ = tx.send(res);
+    tokio::task::spawn_blocking(move || {
+        build_setup_window_once(&app_clone, seq, initial_about_blank)
     })
-    .map_err(|e| e.to_string())?;
-    rx.await.map_err(|e| e.to_string())?
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn run_build_console_on_main(
@@ -1310,15 +1319,13 @@ async fn run_build_console_on_main(
     origin: &str,
     view: ConsoleView,
 ) -> Result<WebviewWindow<Wry>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
     let app_clone = app.clone();
     let origin_owned = origin.to_string();
-    app.run_on_main_thread(move || {
-        let res = build_console_window_once(&app_clone, seq, &origin_owned, view);
-        let _ = tx.send(res);
+    tokio::task::spawn_blocking(move || {
+        build_console_window_once(&app_clone, seq, &origin_owned, view)
     })
-    .map_err(|e| e.to_string())?;
-    rx.await.map_err(|e| e.to_string())?
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn wait_bounded_physical_destroy(
@@ -3013,7 +3020,7 @@ pub fn run() {
             let scenario_clone = selftest_scenario.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(origin) = startup_console {
-                    if let Ok(win) = build_console_window_with_recovery(
+                    match build_console_window_with_recovery(
                         &boot_handle,
                         1,
                         &origin,
@@ -3022,19 +3029,31 @@ pub fn run() {
                     )
                     .await
                     {
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        Ok(win) => {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        Err(err) => {
+                            eprintln!("[boot] InitialBootConsole error: {err}");
+                        }
                     }
-                } else if let Ok(win) = build_setup_window_with_recovery(
-                    &boot_handle,
-                    1,
-                    initial_about_blank_for_3step,
-                    "InitialBootSetup",
-                )
-                .await
-                {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                } else {
+                    match build_setup_window_with_recovery(
+                        &boot_handle,
+                        1,
+                        initial_about_blank_for_3step,
+                        "InitialBootSetup",
+                    )
+                    .await
+                    {
+                        Ok(win) => {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        Err(err) => {
+                            eprintln!("[boot] InitialBootSetup error: {err}");
+                        }
+                    }
                 }
 
                 if let Some(scenario) = scenario_clone {
