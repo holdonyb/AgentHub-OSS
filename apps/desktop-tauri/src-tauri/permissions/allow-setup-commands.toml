@@ -1,0 +1,9 @@
+[[set]]
+identifier = "allow-setup-commands"
+description = "Allow AgentHub Setup window commands only"
+permissions = [
+  "allow-get-config",
+  "allow-save-server-url",
+  "allow-clear-server-url",
+  "allow-ipc-transport-ping"
+]

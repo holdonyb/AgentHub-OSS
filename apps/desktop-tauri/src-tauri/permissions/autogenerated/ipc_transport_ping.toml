@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ipc-transport-ping"
+description = "Enables the ipc_transport_ping command without any pre-configured scope."
+commands.allow = ["ipc_transport_ping"]
+
+[[permission]]
+identifier = "deny-ipc-transport-ping"
+description = "Denies the ipc_transport_ping command without any pre-configured scope."
+commands.deny = ["ipc_transport_ping"]

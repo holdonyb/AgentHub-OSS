@@ -1,0 +1,22 @@
+{
+  "name": "@agenthub/desktop-tauri",
+  "version": "1.4.1",
+  "description": "AgentHub Tauri v2 desktop client experiment",
+  "author": "AgentHub contributors",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "tauri": "tauri",
+    "tauri:build": "tauri build -- --locked",
+    "verify:release": "node scripts/verify-release-runtime.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0",
+    "@types/node": "^20.19.0",
+    "typescript": "^5.9.3",
+    "vitest": "3.2.7"
+  }
+}

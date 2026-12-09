@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-external-console"
+description = "Enables the open_external_console command without any pre-configured scope."
+commands.allow = ["open_external_console"]
+
+[[permission]]
+identifier = "deny-open-external-console"
+description = "Denies the open_external_console command without any pre-configured scope."
+commands.deny = ["open_external_console"]

@@ -1,0 +1,103 @@
+name: Experimental Tauri v2 Desktop
+
+on:
+  push:
+    branches:
+      - exp/desktop-tauri-v2
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  verify-tauri-desktop:
+    name: Tauri v2 (${{ matrix.platform_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform_label: linux-x64
+            bundles: deb
+          - os: windows-latest
+            platform_label: win-x64
+            bundles: nsis
+          - os: macos-26
+            platform_label: macos-arm64
+            bundles: dmg,app
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xvfb \
+            xauth
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.1'
+          cache: npm
+          cache-dependency-path: apps/desktop-tauri/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-tauri/src-tauri -> target
+
+      - name: Install package-local Node dependencies
+        working-directory: apps/desktop-tauri
+        run: npm ci
+
+      - name: Run TypeScript unit tests and typecheck
+        working-directory: apps/desktop-tauri
+        run: |
+          npm test
+          npm run typecheck
+
+      - name: Verify locked Cargo graph and run Rust unit tests
+        working-directory: apps/desktop-tauri/src-tauri
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo test --locked
+        shell: bash
+
+      - name: Build Release Tauri bundle (--locked)
+        working-directory: apps/desktop-tauri
+        run: npx tauri build --bundles ${{ matrix.bundles }} -- --locked
+
+      - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Linux Xvfb)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop-tauri
+        run: |
+          xvfb-run -a node scripts/verify-release-runtime.mjs \
+            --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+
+      - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Windows / macOS)
+        if: runner.os != 'Linux'
+        working-directory: apps/desktop-tauri
+        run: |
+          node scripts/verify-release-runtime.mjs \
+            --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+
+      - name: Upload Gate G3-5 verification receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-g35-receipt-${{ matrix.platform_label }}
+          if-no-files-found: error
+          path: apps/desktop-tauri/release/tauri-${{ matrix.platform_label }}-receipt.json

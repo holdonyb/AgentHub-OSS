@@ -1,0 +1,9 @@
+[[set]]
+identifier = "allow-console-commands"
+description = "Allow AgentHub Console and Island window commands only"
+permissions = [
+  "allow-show-main",
+  "allow-show-island",
+  "allow-open-external-console",
+  "allow-ipc-transport-ping"
+]
