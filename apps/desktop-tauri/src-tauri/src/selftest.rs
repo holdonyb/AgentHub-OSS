@@ -358,17 +358,19 @@ async fn wait_for_webview_bridge_ready(
                     const docOk = document && (document.readyState === 'complete' || (!{req_bridge_js} && document.readyState === 'interactive'));
                     if (bridgeOk && docOk) {{
                       const msg = JSON.stringify({{ eventId: '{ev_id}', payload: {{ href: String(window.location.href), hasBridge: Boolean(window.__AGENTHUB_SELFTEST_BRIDGE__) }} }});
-                      if (window.location && window.location.protocol === 'about:') {{
-                        document.title = '__AGENTHUB_EV__:' + msg;
-                      }} else {{
+                      try {{ document.title = '__AGENTHUB_EV__:' + msg; }} catch (_t) {{}}
+                      try {{
+                        const img = new Image();
+                        img.src = 'http://127.0.0.1:{control_port}/__selftest_event_get?d=' + encodeURIComponent(msg);
+                        window.__ah_ev_img = img;
+                      }} catch (_i) {{}}
+                      try {{
                         fetch('http://127.0.0.1:{control_port}/__selftest_event', {{
                           method: 'POST',
-                          headers: {{ 'Content-Type': 'application/json' }},
+                          mode: 'no-cors',
                           body: msg
-                        }}).catch(function() {{
-                          document.title = '__AGENTHUB_EV__:' + msg;
-                        }});
-                      }}
+                        }}).catch(function() {{}});
+                      }} catch (_f) {{}}
                     }}
                   }} catch (_e) {{}}
                 }})();"#
@@ -407,19 +409,21 @@ async fn eval_async_in_window(
             payload = {{ __evalException: String(err && err.message ? err.message : err) }};
           }}
           const msg = JSON.stringify({{ eventId: '{ev_id}', payload: payload }});
+          try {{ document.title = '__AGENTHUB_EV__:' + msg; }} catch (_t) {{}}
+          if (msg.length < 16384) {{
+            try {{
+              const img = new Image();
+              img.src = 'http://127.0.0.1:{control_port}/__selftest_event_get?d=' + encodeURIComponent(msg);
+              window.__ah_ev_img = img;
+            }} catch (_i) {{}}
+          }}
           try {{
-            if (window.location && window.location.protocol === 'about:') {{
-              document.title = '__AGENTHUB_EV__:' + msg;
-              return;
-            }}
             await fetch('http://127.0.0.1:{control_port}/__selftest_event', {{
               method: 'POST',
-              headers: {{ 'Content-Type': 'application/json' }},
+              mode: 'no-cors',
               body: msg
             }});
-          }} catch (_e) {{
-            try {{ document.title = '__AGENTHUB_EV__:' + msg; }} catch (_e2) {{}}
-          }}
+          }} catch (_e) {{}}
         }})();"#
     );
     win.eval(wrapped).map_err(|e| e.to_string())?;

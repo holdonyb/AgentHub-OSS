@@ -84,16 +84,12 @@ jobs:
       - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Linux Xvfb)
         if: runner.os == 'Linux'
         working-directory: apps/desktop-tauri
-        run: |
-          xvfb-run -a node scripts/verify-release-runtime.mjs \
-            --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+        run: xvfb-run -a node scripts/verify-release-runtime.mjs --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
 
       - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Windows / macOS)
         if: runner.os != 'Linux'
         working-directory: apps/desktop-tauri
-        run: |
-          node scripts/verify-release-runtime.mjs \
-            --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+        run: node scripts/verify-release-runtime.mjs --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
 
       - name: Upload Gate G3-5 verification receipt
         uses: actions/upload-artifact@v4

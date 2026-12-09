@@ -454,6 +454,33 @@ fn handle_loopback_http_connection(
         return;
     }
 
+    if selftest_enabled && method == "GET" && path_only == "/__selftest_event_get" {
+        if let Ok(parsed_url) = Url::parse(&format!("http://127.0.0.1{raw_target}")) {
+            for (k, v) in parsed_url.query_pairs() {
+                if k == "d" {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&v) {
+                        if let Some(ev_id) = json.get("eventId").and_then(|val| val.as_str()) {
+                            let payload = json
+                                .get("payload")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            selftest_bus.deliver(ev_id, payload);
+                        }
+                    }
+                }
+            }
+        }
+        // 1x1 transparent GIF so `new Image().src = ...` resolves cleanly on all WebViews including opaque `about:blank`
+        let gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gif.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(gif);
+        return;
+    }
+
     if selftest_enabled && method == "POST" && path_only == "/__selftest_event" {
         let body_bytes = &buf[end..buf.len().min(end + content_length)];
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
@@ -887,6 +914,11 @@ fn build_setup_window_once(
         .map_err(|e| format!("Failed to build Setup window {label}: {e}"))?;
 
     attach_window_lifecycle_listeners(app, &win, label.clone(), false);
+
+    if initial_about_blank {
+        // Ensure WKWebView (macOS) and WebKitGTK (Linux Xvfb) map the window and initialize the WebProcess even when starting at `about:blank`.
+        let _ = win.show();
+    }
 
     // Spawn lightweight host URL observer for active Setup window to detect fragment/replaceState deviations immediately
     spawn_setup_url_observer(app.clone(), label, designated_setup_url);
