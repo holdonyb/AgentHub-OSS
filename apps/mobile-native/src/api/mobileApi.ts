@@ -11,6 +11,8 @@ export interface NativeUser {
 export interface NativeAuthPayload {
   user: NativeUser;
   csrf_token: string;
+  session_tag?: string;
+  issued_session_tag?: string;
   space?: {
     space_id: string;
     name: string;
@@ -18,6 +20,15 @@ export interface NativeAuthPayload {
     mode: string;
     role?: string | null;
   } | null;
+}
+
+export interface NativeAuthResponseMeta {
+  status: number;
+  fromVerifiedHttpResponse: boolean;
+  credentialSelected: 'bearer' | 'cookie' | 'none' | 'unknown';
+  actorMode: 'cookie' | 'pat' | 'worker' | 'unauthenticated' | 'unknown';
+  inboundCookieTag: string;
+  receivedAtMs: number;
 }
 
 export type NativeSessionStatus =
@@ -241,12 +252,19 @@ export interface NativeInboxSyncPayload {
 
 export type InboxSyncOut = NativeInboxSyncPayload;
 
+export interface NativeSessionSyncOptions {
+  afterSeq?: number;
+  cursor?: string;
+  limit?: number;
+}
+
 export interface NativeSessionSyncPayload {
   session: NativeSessionSummary;
   items: NativeTimelineItem[];
   jobs: NativeJob[];
   next_after_seq?: number;
   next_after_cursor?: string;
+  timeline_digest?: string;
   has_more: boolean;
 }
 
@@ -447,10 +465,14 @@ export interface NativeWorkerRuntimeDefaults {
 }
 
 export interface NativeSettings {
-  features?: { organization_enabled?: boolean };
+  features?: {
+    organization_enabled?: boolean;
+    readonly_local_cache_disabled?: boolean;
+    [key: string]: boolean | undefined;
+  };
   preferences: NativeUserPreferences;
   worker_runtime_defaults: NativeWorkerRuntimeDefaults;
-  options: Record<string, unknown>;
+  options: Record<string, unknown> & { cache_continuity_token?: string };
   limits: Record<string, unknown>;
 }
 
@@ -686,7 +708,10 @@ export interface MobileApi {
     sessionId: string,
     options?: NativeTimelinePageOptions,
   ): Promise<NativeTimelinePayload>;
-  getSessionSync(sessionId: string): Promise<NativeSessionSyncPayload>;
+  getSessionSync(
+    sessionId: string,
+    options?: NativeSessionSyncOptions,
+  ): Promise<NativeSessionSyncPayload>;
   listPermissions(
     sessionId?: string,
     status?: NativePermission['status'],
@@ -860,7 +885,8 @@ export interface MobileApi {
   listProviderSnapshots(): Promise<NativeListPayload<NativeProviderSnapshot>>;
   loginProvider(workerId: string, backend: string, csrfToken: string): Promise<{ job: NativeJob }>;
   logoutProvider(workerId: string, backend: string, csrfToken: string): Promise<{ job: NativeJob }>;
-  getSettings(): Promise<NativeSettings>;
+  getSettings(options?: { noStore?: boolean }): Promise<NativeSettings>;
+  getLastResponseMeta?(pathPrefix: string): NativeAuthResponseMeta | null;
   patchPreferences(
     payload: Partial<NativeUserPreferences>,
     csrfToken: string,
@@ -885,14 +911,47 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
   let spaceId = initialSpaceId;
   let activeUserId = '';
   let authEpoch = 0;
+  const lastResponseMetaByPath = new Map<string, NativeAuthResponseMeta>();
+  const nowPerfMs = () =>
+    typeof globalThis.performance !== 'undefined' && typeof globalThis.performance.now === 'function'
+      ? globalThis.performance.now()
+      : Date.now();
   const fetchTransport: FetchLike = fetcher ?? ((input, init) => globalThis.fetch(input, init));
   const transport: FetchLike = async (input, init) => {
+    const pathname = new URL(String(input), baseUrl).pathname;
+    let response: Response;
     try {
-      return await fetchTransport(input, init);
+      response = await fetchTransport(input, init);
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') throw error;
       throw new Error('无法连接服务器，请检查网络或服务器地址后重试。');
     }
+    const rawCred = response.headers?.get?.('X-AgentHub-Credential-Selected') ?? null;
+    const rawActor = response.headers?.get?.('X-AgentHub-Authenticated-Actor-Mode') ?? null;
+    const rawCookieTag = response.headers?.get?.('X-AgentHub-Inbound-Cookie-Tag') ?? null;
+    const credentialSelected: NativeAuthResponseMeta['credentialSelected'] =
+      rawCred === 'bearer' || rawCred === 'cookie' || rawCred === 'none' ? rawCred : 'unknown';
+    const actorMode: NativeAuthResponseMeta['actorMode'] =
+      rawActor === 'cookie' ||
+      rawActor === 'pat' ||
+      rawActor === 'worker' ||
+      rawActor === 'unauthenticated'
+        ? rawActor
+        : 'unknown';
+    const inboundCookieTag =
+      rawCookieTag === 'none' ||
+      (typeof rawCookieTag === 'string' && /^[0-9a-f]{64}$/.test(rawCookieTag))
+        ? rawCookieTag
+        : 'unknown';
+    lastResponseMetaByPath.set(pathname, {
+      status: response.status,
+      fromVerifiedHttpResponse: true,
+      credentialSelected,
+      actorMode,
+      inboundCookieTag,
+      receivedAtMs: nowPerfMs(),
+    });
+    return response;
   };
   const client = createAgentHubClient({ baseUrl, fetcher: (input, init) => {
     const path = new URL(String(input), baseUrl).pathname;
@@ -944,7 +1003,14 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       activeUserId = '';
       return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
     },
-    me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),
+    me: async () => {
+      const auth = bindAuth(await client.get<NativeAuthPayload>('/api/auth/me'));
+      const prev = lastResponseMetaByPath.get('/api/auth/me');
+      if (prev) {
+        lastResponseMetaByPath.set('/api/auth/me', { ...prev, receivedAtMs: nowPerfMs() });
+      }
+      return auth;
+    },
     logout: async (csrfToken, deviceId) => {
       try {
         return await client.post<{ ok: boolean }>(
@@ -971,10 +1037,18 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       const query = [
         ...(input.archived ? ['archived=true'] : []),
         ...(input.include_archived ? ['include_archived=true'] : []),
-        ...(input.cursor ? [`cursor=${encodeURIComponent(input.cursor)}`] : []),
-        ...(input.updated_after ? [`updated_after=${encodeURIComponent(input.updated_after)}`] : []),
-        ...(input.session_after ? [`session_after=${encodeURIComponent(input.session_after)}`] : []),
-        ...(input.known_acl_token ? [`known_acl_token=${encodeURIComponent(input.known_acl_token)}`] : []),
+        ...(typeof input.cursor === 'string' && input.cursor.length > 0
+          ? [`cursor=${encodeURIComponent(input.cursor)}`]
+          : []),
+        ...(typeof input.updated_after === 'string' && input.updated_after.length > 0
+          ? [`updated_after=${encodeURIComponent(input.updated_after)}`]
+          : []),
+        ...(typeof input.session_after === 'string' && input.session_after.length > 0
+          ? [`session_after=${encodeURIComponent(input.session_after)}`]
+          : []),
+        ...(typeof input.known_acl_token === 'string' && input.known_acl_token.length > 0
+          ? [`known_acl_token=${encodeURIComponent(input.known_acl_token)}`]
+          : []),
         ...(typeof input.limit === 'number' ? [`limit=${encodeURIComponent(String(input.limit))}`] : []),
       ];
       return client.get<NativeInboxSyncPayload>(
@@ -986,10 +1060,18 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       const query = [
         ...(input.archived ? ['archived=true'] : []),
         ...(input.include_archived ? ['include_archived=true'] : []),
-        ...(input.cursor ? [`cursor=${encodeURIComponent(input.cursor)}`] : []),
-        ...(input.updated_after ? [`updated_after=${encodeURIComponent(input.updated_after)}`] : []),
-        ...(input.session_after ? [`session_after=${encodeURIComponent(input.session_after)}`] : []),
-        ...(input.known_acl_token ? [`known_acl_token=${encodeURIComponent(input.known_acl_token)}`] : []),
+        ...(typeof input.cursor === 'string' && input.cursor.length > 0
+          ? [`cursor=${encodeURIComponent(input.cursor)}`]
+          : []),
+        ...(typeof input.updated_after === 'string' && input.updated_after.length > 0
+          ? [`updated_after=${encodeURIComponent(input.updated_after)}`]
+          : []),
+        ...(typeof input.session_after === 'string' && input.session_after.length > 0
+          ? [`session_after=${encodeURIComponent(input.session_after)}`]
+          : []),
+        ...(typeof input.known_acl_token === 'string' && input.known_acl_token.length > 0
+          ? [`known_acl_token=${encodeURIComponent(input.known_acl_token)}`]
+          : []),
         ...(typeof input.limit === 'number' ? [`limit=${encodeURIComponent(String(input.limit))}`] : []),
       ];
       return client.get<NativeInboxSyncPayload>(
@@ -1014,10 +1096,20 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       ].join('&');
       return client.get<NativeTimelinePayload>(`${sessionPath(sessionId)}/timeline?${query}`);
     },
-    getSessionSync: (sessionId) =>
-      client.get<NativeSessionSyncPayload>(
-        `/api/sync/session/${encodeURIComponent(sessionId)}?limit=200`,
-      ),
+    getSessionSync: (sessionId, options) => {
+      const query = [
+        ...(typeof options?.afterSeq === 'number'
+          ? [`after_seq=${encodeURIComponent(String(options.afterSeq))}`]
+          : []),
+        ...(typeof options?.cursor === 'string' && options.cursor.length > 0
+          ? [`cursor=${encodeURIComponent(options.cursor)}`]
+          : []),
+        `limit=${encodeURIComponent(String(options?.limit ?? 200))}`,
+      ].join('&');
+      return client.get<NativeSessionSyncPayload>(
+        `/api/sync/session/${encodeURIComponent(sessionId)}?${query}`,
+      );
+    },
     listPermissions: (sessionId, status = 'pending') =>
       client.get<NativeListPayload<NativePermission>>(
         `/api/permissions?status=${encodeURIComponent(status)}${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`,
@@ -1175,7 +1267,20 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
         {},
         { csrfToken },
       ),
-    getSettings: () => client.get<NativeSettings>('/api/settings'),
+    getSettings: (options) =>
+      options?.noStore
+        ? client.get<NativeSettings>('/api/settings', {
+            headers: { 'Cache-Control': 'no-store' },
+          })
+        : client.get<NativeSettings>('/api/settings'),
+    getLastResponseMeta: (pathPrefix) => {
+      const exact = lastResponseMetaByPath.get(pathPrefix);
+      if (exact) return exact;
+      for (const [k, v] of lastResponseMetaByPath.entries()) {
+        if (k.startsWith(pathPrefix)) return v;
+      }
+      return null;
+    },
     patchPreferences: (payload, csrfToken) =>
       client.patch<{ preferences: NativeUserPreferences }>('/api/settings/preferences', payload, { csrfToken }),
     getLatestRelease: () => getLatestReleaseMetadata(fetcher, nativeAndroidApkUrl),

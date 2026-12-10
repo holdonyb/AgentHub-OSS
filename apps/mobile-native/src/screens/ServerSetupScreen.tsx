@@ -26,14 +26,22 @@ const validationMessages: Record<ServerUrlValidationReason, string> = {
 interface ServerSetupScreenProps {
   busy: boolean;
   initialError?: string | null;
+  initialServerUrl?: string;
+  initialAllowPrivateHttp?: boolean;
   onSave(config: ServerConfig): Promise<void>;
 }
 
-export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerSetupScreenProps) {
+export function ServerSetupScreen({
+  busy,
+  initialError = null,
+  initialServerUrl = '',
+  initialAllowPrivateHttp = false,
+  onSave,
+}: ServerSetupScreenProps) {
   const styles = useStyles();
   const colors = useThemeColors();
-  const [serverUrl, setServerUrl] = useState('');
-  const [allowPrivateHttp, setAllowPrivateHttp] = useState(false);
+  const [serverUrl, setServerUrl] = useState(initialServerUrl);
+  const [allowPrivateHttp, setAllowPrivateHttp] = useState(initialAllowPrivateHttp);
   const [error, setError] = useState<string | null>(initialError);
 
   const candidateValidation = validateServerUrl(serverUrl, { allowPrivateHttp: true });

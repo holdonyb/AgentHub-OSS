@@ -46,7 +46,7 @@ import {
   Users,
   UsersRound,
 } from 'lucide-react';
-import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, UIEvent as ReactUIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, startTransition, Suspense, UIEvent as ReactUIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -68,9 +68,106 @@ import type {
   Worker,
 } from '@agenthub/protocol';
 import { AgentHubApiError } from '@agenthub/client-core';
-import { apiGet, apiPatch, apiPost, apiPutRaw, buildInboxSyncUrl, clearActiveSpace, clearLocalSignOut, getStoredSpaceId, localSignOutReason, rememberLocalSignOut, selectSpaceAndReload, setAuthenticatedSpace, setAuthenticatedUser, spaceResourceUrl } from './api';
-import { clearAgentHubSessionStorage, fenceRevokedAccessContext, invalidateAccessContext, subscribeAccessLoss } from './accessRecovery';
+import {
+  apiGet,
+  apiPatch,
+  apiPost,
+  apiPutRaw,
+  buildInboxSyncUrl,
+  clearActiveSpace,
+  clearLocalSignOut,
+  getApiResponseProvenance,
+  getStoredSpaceId,
+  hasExplicitApiResponseProvenance,
+  localSignOutReason,
+  rememberLocalSignOut,
+  selectSpaceAndReload,
+  setAuthenticatedSpace,
+  setAuthenticatedUser,
+  spaceResourceUrl,
+  subscribeApiResponseProvenance,
+} from './api';
+import {
+  clearAgentHubSessionStorage,
+  fenceRevokedAccessContext,
+  invalidateAccessContext,
+  subscribeAccessLoss,
+  subscribeCookieErrorRecovery,
+} from './accessRecovery';
 export { clearAgentHubSessionStorage } from './accessRecovery';
+import {
+  BC_CTRL_CHANNEL,
+  CacheReaderRegistrationHandle,
+  LS_EVICT_OP_PREFIX,
+  LS_LOCAL_SIGN_OUT_V2,
+  LS_RETIRE_OP_PREFIX,
+  LS_SCOPE_EVICT_WAIT_PREFIX,
+  POLICY_TIMEOUT_MS,
+  PolicyAttemptLatch,
+  buildCanonicalScope,
+  bumpCacheMetric,
+  captureSourceOwner,
+  captureWebPolicyBinding,
+  checkWarmCheckpointPrerequisites,
+  compareCacheInboxCursors,
+  deleteSingleTimelineFromScopeTx,
+  deriveScopeHash,
+  evaluateOnlineSessionDeltaAgainstSealedCache,
+  evaluateQuarantineSurvivorValidation,
+  extractContinuityTokenFromSettings,
+  extractExplicitNextAfterCursor,
+  getLazySessionIdsLookup,
+  getPrecomputedSessionIdsSet,
+  getSharedSignedOutSettlement,
+  globalProtectedCacheStore,
+  hasPendingLocalRetireKeys,
+  hasValidExpandedAuthSet,
+  hasWebLocksSupport,
+  healMirrorsAndCaptureDispatch,
+  hydrateCandidateSnapshotFromScope,
+  installPreparedKeyringTx,
+  isAclTokenString,
+  isHex64String,
+  isKnownPrimaryOnlyCanonicalDesc,
+  isLocalAdminCacheDisabled,
+  isTd2DigestString,
+  isTerminalOmittedAuthSet,
+  isValidParsedInboxCursor,
+  normalizeOriginString,
+  parseAuthProvenanceHeaders,
+  peekCurrentSignedOutSettlementId,
+  peekWarmSpaceHintForEarlySettings,
+  persistInboxCheckpointInScope,
+  persistTimelineInScope,
+  promoteValidatedQuarantineSurvivorsTx,
+  purgeScopeCheckpointsAndTimelinesTx,
+  readAnySurvivingSignOutWitness,
+  reconcileCrossDocumentSignedOutObservation,
+  registerActivePrivacyDeletionHandler,
+  retireSingleScopeOnAccessLossTx,
+  runAcyclicRetireRecovery,
+  runCompensatingSignOutSettlement,
+  runCooperativeAuthTransport,
+  runFiveStepRetireWriter,
+  runLocklessAuthenticatedClaimFlow,
+  runReservedTwoLegProbe,
+  runScopedSessionEvictionWriter,
+  runTIssueTx,
+  runTMeReconcileTx,
+  runV0ToV2CandidateReveal,
+  selectDeterministicSessionId,
+  sortSessionsCanonicalDesc,
+  switchActiveSpaceTx,
+  transitionScopeToBranchBQuarantineTx,
+  type AuthProvenanceEcho,
+  type CacheMetaV2,
+  type CachedInboxCheckpointV2,
+  type CandidateSnapshotV2,
+  type PolicyDecisionKind,
+  type PrecomputedWarmScopeIdsV2,
+  type ScopeManifestV2,
+  type SourceOwnerV2,
+} from './features/cache/readonlyLocalCache';
 import { useSpaceEventStream } from './features/sync/useSpaceEventStream';
 import { SpaceSwitcher, type SpaceSummary } from './SpaceSwitcher';
 import { useVoiceActions, VoiceActionPreviewDialog } from './VoiceActionPreview';
@@ -177,6 +274,12 @@ const SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT = 76;
 const SESSION_VIRTUAL_MIN_ROW_HEIGHT = 32;
 const SESSION_VIRTUAL_OVERSCAN = 10;
 const SESSION_PRE_MEASURE_CAP = 50;
+const EMPTY_SESSIONS_LIST: AgentSession[] = [];
+const EMPTY_SUBAGENT_MAP = new Map<string, AgentSession[]>();
+
+function detectIsRealBrowserViewport(): boolean {
+  return typeof document !== 'undefined' && (document.documentElement?.clientHeight ?? 0) > 0;
+}
 
 function shouldVirtualizeSessionList(viewportHeight: number, itemCount: number): boolean {
   if (viewportHeight <= 0 || itemCount <= 0) return false;
@@ -716,6 +819,8 @@ interface AuthPayload {
   csrf_token: string;
   space?: SpaceSummary | null;
   spaces?: SpaceSummary[];
+  issued_session_tag?: string | null;
+  session_tag?: string | null;
 }
 
 function userForSpace(payload: AuthPayload): User {
@@ -751,8 +856,11 @@ interface AgentHubSettings {
     work_graph_v2_canonical_writes_enabled?: boolean;
     orchestration_v1_api_enabled?: boolean;
     orchestration_v1_writes_enabled?: boolean;
+    readonly_local_cache_disabled?: boolean;
+    require_web_locks_for_cookie?: boolean;
   };
   options: {
+    cache_continuity_token?: string;
     locales: Array<{ value: LocaleCode; label: string }>;
     theme_modes: Array<{ value: ThemeMode; label: string }>;
     voice_modes: Array<{ value: VoiceMode; label: string }>;
@@ -1875,9 +1983,18 @@ function parseRequestUserInputPayload(text?: string | null): Record<string, unkn
   }
 }
 
+const EMPTY_PERMISSION_QUESTIONS: PermissionQuestion[] = [];
+
 function requestUserInputTimelineQuestions(item: AgentTimelineItem): PermissionQuestion[] {
+  if (
+    item.item_type !== 'tool_call' &&
+    !item.tool_name &&
+    !(item.text && (item.text.includes('request') || item.text.includes('Request') || item.text.includes('REQUEST')))
+  ) {
+    return EMPTY_PERMISSION_QUESTIONS;
+  }
   const marker = `${item.tool_name ?? ''} ${item.text ?? ''}`.toLowerCase();
-  if (!marker.includes('request_user_input') && !marker.includes('requestuserinput')) return [];
+  if (!marker.includes('request_user_input') && !marker.includes('requestuserinput')) return EMPTY_PERMISSION_QUESTIONS;
   const payloadQuestions = requestUserInputQuestionsFromSource(item.payload?.questions);
   if (payloadQuestions.length > 0) return payloadQuestions;
   const parsed = parseRequestUserInputPayload(item.text);
@@ -2337,10 +2454,34 @@ export function parseApiDate(value?: string | number | null) {
   return ms === null ? null : new Date(ms);
 }
 
+const formattedWhenCache = new Map<number, string>();
+const defaultWhenFormatter =
+  typeof Intl !== 'undefined' && typeof Intl.DateTimeFormat === 'function'
+    ? new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: 'numeric',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: 'numeric',
+        second: 'numeric',
+      })
+    : null;
+// Pre-warm ICU DateTimeFormat tables at module load so first formatWhen() inside flushSync costs 0ms.
+defaultWhenFormatter?.format(0);
+
 function formatWhen(value?: string | null) {
-  const parsed = parseApiDate(value);
-  if (!parsed) return '';
-  return parsed.toLocaleString();
+  const ms = parseApiDateMs(value);
+  if (ms === null) return '';
+  const cached = formattedWhenCache.get(ms);
+  if (cached !== undefined) return cached;
+  const formatted = defaultWhenFormatter
+    ? defaultWhenFormatter.format(ms)
+    : new Date(ms).toLocaleString();
+  if (formattedWhenCache.size >= 4096) {
+    formattedWhenCache.clear();
+  }
+  formattedWhenCache.set(ms, formatted);
+  return formatted;
 }
 
 function formatRelative(value?: string | null, locale: LocaleCode = 'zh-CN') {
@@ -2644,10 +2785,12 @@ function timelineItemPayload(item: AgentTimelineItem) {
   return item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : {};
 }
 
+const EMPTY_TIMELINE_ATTACHMENTS: Array<{ filename: string; content_type: string; size_bytes: number | null }> = [];
+
 function timelineItemAttachments(item: AgentTimelineItem) {
-  const payload = timelineItemPayload(item);
-  const attachments = payload.attachments;
-  if (!Array.isArray(attachments)) return [];
+  if (!item.payload || typeof item.payload !== 'object') return EMPTY_TIMELINE_ATTACHMENTS;
+  const attachments = (item.payload as Record<string, unknown>).attachments;
+  if (!Array.isArray(attachments) || attachments.length === 0) return EMPTY_TIMELINE_ATTACHMENTS;
   return attachments
     .map((attachment) => {
       if (!attachment || typeof attachment !== 'object') return null;
@@ -2792,7 +2935,42 @@ function shouldReplaceTimelineItem(existing: AgentTimelineItem, incoming: AgentT
   return true;
 }
 
+function isoLexSortKind(ts: string): 0 | 1 | 2 | 3 {
+  if (ts.length < 19 || ts.charCodeAt(4) !== 45 || ts.charCodeAt(7) !== 45 || ts.charCodeAt(10) !== 84) {
+    return 0;
+  }
+  if (ts.endsWith('Z')) return 1;
+  if (ts.endsWith('+00:00')) return 2;
+  const lastCh = ts.charCodeAt(ts.length - 1);
+  if (lastCh >= 48 && lastCh <= 57 && !ts.includes('+', 11) && !ts.includes('-', 11)) {
+    return 3;
+  }
+  return 0;
+}
+
+function isStrictlyOrderedTimeline(items: AgentTimelineItem[]): boolean {
+  for (let i = 1; i < items.length; i += 1) {
+    const prev = items[i - 1]!;
+    const cur = items[i]!;
+    if (timelineSeq(prev) >= timelineSeq(cur)) return false;
+    const pTs = prev.created_at ?? '';
+    const cTs = cur.created_at ?? '';
+    const pKind = isoLexSortKind(pTs);
+    if (pKind !== 0 && pKind === isoLexSortKind(cTs) && pTs.length === cTs.length) {
+      if (pTs > cTs) return false;
+      continue;
+    }
+    const pMs = timelineCreatedAtMs(pTs);
+    const cMs = timelineCreatedAtMs(cTs);
+    if (pMs !== null && cMs !== null && pMs > cMs) return false;
+  }
+  return true;
+}
+
 export function mergeTimelineItems(existing: AgentTimelineItem[], incoming: AgentTimelineItem[]) {
+  if (incoming.length === 0 && isStrictlyOrderedTimeline(existing)) {
+    return existing;
+  }
   const bySeq = new Map<number, AgentTimelineItem>();
   [...existing, ...incoming].forEach((item) => {
     const seq = timelineSeq(item);
@@ -2811,13 +2989,14 @@ function normalizedTimelineSearchText(value: string | null | undefined) {
 function timelineReflectsSessionLastMessage(session: AgentSession | null | undefined, items: AgentTimelineItem[]) {
   const lastMessage = normalizedTimelineSearchText(session?.last_message);
   if (!lastMessage) return true;
-  return items.some((item) => {
-    const text = normalizedTimelineSearchText(item.text);
-    if (!text) return false;
+  for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+    const text = normalizedTimelineSearchText(items[idx]!.text);
+    if (!text) continue;
     if (text === lastMessage) return true;
     if (lastMessage.length >= 40 && text.includes(lastMessage)) return true;
-    return text.length >= 40 && lastMessage.includes(text);
-  });
+    if (text.length >= 40 && lastMessage.includes(text)) return true;
+  }
+  return false;
 }
 
 function latestTimelineItemTime(items: AgentTimelineItem[]) {
@@ -2890,11 +3069,29 @@ function timelineMatchesFilter(item: AgentTimelineItem, filter: TimelineFilter) 
   return timelineFilterFor(item) === filter;
 }
 
+function hasMoreThanEightNewlines(value: string): boolean {
+  let count = 0;
+  let pos = 0;
+  while ((pos = value.indexOf('\n', pos)) !== -1) {
+    count += 1;
+    if (count > 8) return true;
+    pos += 1;
+  }
+  return false;
+}
+
+const OFFSCREEN_TIMELINE_ARTICLE_STYLE = {
+  contentVisibility: 'auto' as const,
+  containIntrinsicSize: 'auto 72px',
+};
+
 function timelineTextState(text?: string | null) {
-  const raw = String(text ?? '').replace(/<\/?proposed_plan>/gi, '').trim();
+  const input = text ?? '';
+  const cleaned = input.includes('<') ? input.replace(/<\/?proposed_plan>/gi, '') : input;
+  const raw = cleaned.trim();
   const wasTruncated = raw.includes(AGENTHUB_TRUNCATION_MARKER);
   return {
-    value: raw.replace(/\n{0,2}\[AgentHub truncated this item\]\s*$/, '').trimEnd(),
+    value: wasTruncated ? raw.replace(/\n{0,2}\[AgentHub truncated this item\]\s*$/, '').trimEnd() : raw,
     wasTruncated,
   };
 }
@@ -2994,6 +3191,7 @@ function workspaceFilePathFromLink(href: string, workspaceRoot?: string | null) 
 const TimelineText = memo(function TimelineText({
   text,
   allowRenderPreview = false,
+  deferActions = false,
   onOpenWorkspaceFile,
   onReadWithAssistant,
   messageSeq,
@@ -3001,6 +3199,7 @@ const TimelineText = memo(function TimelineText({
 }: {
   text?: string | null;
   allowRenderPreview?: boolean;
+  deferActions?: boolean;
   onOpenWorkspaceFile?: (href: string) => boolean;
   onReadWithAssistant?: () => void;
   messageSeq?: number;
@@ -3010,7 +3209,7 @@ const TimelineText = memo(function TimelineText({
   const [copied, setCopied] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
   const { value, wasTruncated } = timelineTextState(text);
-  const shouldCollapse = value.length > 640 || value.split('\n').length > 8;
+  const shouldCollapse = value.length > 640 || hasMoreThanEightNewlines(value);
   const displayText = shouldCollapse && !expanded ? `${value.slice(0, 640)}…` : value;
   const hasText = Boolean(value.trim());
   const inlineMarkdown = useMemo(() => allowRenderPreview && value.length <= 1200 && (/(^|\n)\s*(#{1,6}\s|[-*] |```|\|.+?\|)/m.test(value) || /\*\*[^*\n]+\*\*|`[^`\n]+`/.test(value)) ? renderInlineMarkdown(value) : '', [allowRenderPreview, value]);
@@ -3148,9 +3347,14 @@ const TimelineText = memo(function TimelineText({
     <div className="message-text">
       {inlineMarkdown ? <div className="rich-preview inline-markdown" onClick={handleMarkdownPreviewClick} dangerouslySetInnerHTML={{ __html: inlineMarkdown }} /> : <p>{displayText || '暂无输出'}</p>}
       {wasTruncated && <span className="message-truncation-warning">内容已截断</span>}
-      {hasText && (
+      {hasText && !deferActions && (
         <div className="message-actions" aria-label="消息操作">
-          {handleReadWithAssistant ? <button className="message-action-button" type="button" onClick={handleReadWithAssistant}><Bot size={13} /><span className="message-action-label">与管家一起读</span></button> : null}
+          {handleReadWithAssistant ? (
+            <button className="message-action-button" type="button" onClick={handleReadWithAssistant}>
+              <svg aria-hidden="true" width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path d="M20 14h2" /><path d="M15 13v2" /><path d="M9 13v2" /></svg>
+              <span className="message-action-label">与管家一起读</span>
+            </button>
+          ) : null}
           {shouldCollapse && !inlineMarkdown && (
             <button
               className="message-action-button"
@@ -3159,7 +3363,11 @@ const TimelineText = memo(function TimelineText({
               title={expanded ? '收起全文' : '展开全文'}
               onClick={() => setExpanded((current) => !current)}
             >
-              {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              {expanded ? (
+                <svg aria-hidden="true" width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><polyline points="4 14 10 14 10 20" /><polyline points="20 10 14 10 14 4" /><line x1="14" x2="21" y1="10" y2="3" /><line x1="3" x2="10" y1="21" y2="14" /></svg>
+              ) : (
+                <svg aria-hidden="true" width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" x2="14" y1="3" y2="10" /><line x1="3" x2="10" y1="21" y2="14" /></svg>
+              )}
               <span className="message-action-label">{expanded ? '收起' : '展开全文'}</span>
             </button>
           )}
@@ -3170,7 +3378,7 @@ const TimelineText = memo(function TimelineText({
             title={copied ? '已复制全文' : '复制全文'}
             onClick={copyText}
           >
-            <Copy size={13} />
+            <svg aria-hidden="true" width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></svg>
             <span className="message-action-label">{copied ? '已复制' : '复制全文'}</span>
           </button>
           <button
@@ -3180,7 +3388,7 @@ const TimelineText = memo(function TimelineText({
             title="全文阅读"
             onClick={() => setViewerOpen(true)}
           >
-            <Maximize2 size={13} />
+            <svg aria-hidden="true" width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" x2="14" y1="3" y2="10" /><line x1="3" x2="10" y1="21" y2="14" /></svg>
             <span className="message-action-label">全文阅读</span>
           </button>
         </div>
@@ -3987,9 +4195,26 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const streamAnchorCursorRef = useRef('');
   const aclTokenByScopeRef = useRef<Record<string, string>>({});
   const provenAuthorizedByScopeRef = useRef<Record<string, Set<string>>>({});
+  const pendingWarmAuthSetBuilderRef = useRef<Record<string, () => Set<string>>>({});
   const inboxBootstrappedByScopeRef = useRef<Record<string, boolean>>({});
   const forceFullAclOnNextSyncRef = useRef(false);
   const inboxUnsupportedByScopeRef = useRef<Record<string, boolean>>({});
+  const streamBaselineSeededPrefixRef = useRef('');
+  const cacheReaderRef = useRef<CacheReaderRegistrationHandle | null>(null);
+  const cachePolicyRef = useRef<PolicyDecisionKind>('memory_noop');
+  const activeSourceOwnerRef = useRef<SourceOwnerV2 | null>(null);
+  const activeContinuityTokenRef = useRef('');
+  const boundSessionTagRef = useRef<string | null>(null);
+  const sealedTimelineDigestBySessionRef = useRef<Record<string, string>>({});
+  const coldCacheSeedInFlightRef = useRef<Promise<void> | null>(null);
+
+  const getOrCreateCacheReader = useCallback(() => {
+    if (!cacheReaderRef.current) {
+      cacheReaderRef.current = new CacheReaderRegistrationHandle();
+    }
+    return cacheReaderRef.current;
+  }, []);
+
   const prevSyncScopePrefixRef = useRef(syncScopePrefix);
   if (prevSyncScopePrefixRef.current !== syncScopePrefix) {
     prevSyncScopePrefixRef.current = syncScopePrefix;
@@ -4000,6 +4225,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       checkedAuthorizedByScopeRef.current,
       aclTokenByScopeRef.current,
       provenAuthorizedByScopeRef.current,
+      pendingWarmAuthSetBuilderRef.current,
       inboxBootstrappedByScopeRef.current,
       inboxUnsupportedByScopeRef.current,
     ] as Array<Record<string, unknown>>) {
@@ -4010,11 +4236,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       }
     }
     forceFullAclOnNextSyncRef.current = false;
-    streamAnchorCursorRef.current = '';
+    if (streamBaselineSeededPrefixRef.current !== syncScopePrefix) {
+      streamAnchorCursorRef.current = '';
+    }
+    sealedTimelineDigestBySessionRef.current = {};
   }
   useEffect(() => {
     setStreamAnchorCursor(streamAnchorCursorRef.current);
-    setStreamBaselineReady(false);
+    if (streamBaselineSeededPrefixRef.current !== syncScopePrefix) {
+      setStreamBaselineReady(false);
+    }
   }, [syncScopePrefix]);
   const permissionCursorRef = useRef('');
   const sessionAfterSeqRef = useRef<Record<string, number>>({});
@@ -4023,7 +4254,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const selectedTimelineDigestRef = useRef<Record<string, string>>({});
   const sessionListRef = useRef<HTMLElement | null>(null);
   const sessionFilterDrawerRef = useRef<HTMLDivElement | null>(null);
-  const [sessionListViewportHeight, setSessionListViewportHeight] = useState<number | null>(null);
+  const [sessionListViewportHeight, setSessionListViewportHeight] = useState<number | null>(() => {
+    if (!detectIsRealBrowserViewport()) return null;
+    const h = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
+    return Math.max(240, h - 158);
+  });
   const [sessionListScrollTop, setSessionListScrollTop] = useState(0);
   const [sessionRowMeasureVersion, setSessionRowMeasureVersion] = useState(0);
   const sessionRowHeightsRef = useRef<Map<string, number>>(new Map());
@@ -4081,6 +4316,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   const subagentsByParentId = useMemo(() => {
     const grouped = new Map<string, AgentSession[]>();
+    if (isKnownPrimaryOnlyCanonicalDesc(sessions)) return EMPTY_SUBAGENT_MAP;
     for (const session of sessions) {
       if (session.session_role === 'subagent' && session.parent_session_id) {
         const current = grouped.get(session.parent_session_id);
@@ -4110,21 +4346,49 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         .toLowerCase()
         .includes(needle);
 
-    return sessions
-      .filter((session) => {
-        const role = session.session_role ?? 'primary';
-        if (sessionHierarchyFilter === 'primary' && role === 'subagent') return false;
-        if (sessionHierarchyFilter === 'subagent' && role !== 'subagent') return false;
-        if (providerFilter !== 'all' && normalizeBackendId(session.backend) !== providerFilter) return false;
-        if (!needle) return true;
-        if (matchesNeedle(session)) return true;
-        if (sessionHierarchyFilter === 'primary') {
-          const children = subagentsByParentId.get(session.session_id) ?? [];
-          return children.some(matchesNeedle);
+    if (
+      !needle &&
+      providerFilter === 'all' &&
+      (sessionHierarchyFilter === 'primary' || sessionHierarchyFilter === 'all') &&
+      isKnownPrimaryOnlyCanonicalDesc(sessions)
+    ) {
+      return sessions;
+    }
+    const matched = sessions.filter((session) => {
+      const role = session.session_role ?? 'primary';
+      if (sessionHierarchyFilter === 'primary' && role === 'subagent') return false;
+      if (sessionHierarchyFilter === 'subagent' && role !== 'subagent') return false;
+      if (providerFilter !== 'all' && normalizeBackendId(session.backend) !== providerFilter) return false;
+      if (!needle) return true;
+      if (matchesNeedle(session)) return true;
+      if (sessionHierarchyFilter === 'primary') {
+        const children = subagentsByParentId.get(session.session_id) ?? [];
+        return children.some(matchesNeedle);
+      }
+      return false;
+    });
+    let alreadyDescending = true;
+    for (let i = 1; i < matched.length; i += 1) {
+      const leftItem = matched[i - 1]!;
+      const rightItem = matched[i]!;
+      const leftRaw = leftItem.last_activity_at ?? leftItem.updated_at ?? '';
+      const rightRaw = rightItem.last_activity_at ?? rightItem.updated_at ?? '';
+      const leftKind = isoLexSortKind(leftRaw);
+      if (leftKind !== 0 && leftKind === isoLexSortKind(rightRaw) && leftRaw.length === rightRaw.length) {
+        if (leftRaw < rightRaw) {
+          alreadyDescending = false;
+          break;
         }
-        return false;
-      })
-      .sort((left, right) => sessionTimestamp(right) - sessionTimestamp(left));
+        continue;
+      }
+      if (sessionTimestamp(leftItem) < sessionTimestamp(rightItem)) {
+        alreadyDescending = false;
+        break;
+      }
+    }
+    return alreadyDescending
+      ? matched
+      : matched.sort((left, right) => sessionTimestamp(right) - sessionTimestamp(left));
   }, [providerFilter, query, sessionHierarchyFilter, sessions, subagentsByParentId]);
 
   useEffect(() => {
@@ -4135,30 +4399,69 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     timelineBySessionRef.current = timelineBySession;
   }, [timelineBySession]);
 
+  const [isRealBrowserViewport] = useState(() => detectIsRealBrowserViewport());
+  const [postPaintRailHydrated, setPostPaintRailHydrated] = useState(
+    () => !isRealBrowserViewport,
+  );
+  useEffect(() => {
+    if (loadState !== 'ready' || postPaintRailHydrated) return undefined;
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      setPostPaintRailHydrated(true);
+      return undefined;
+    }
+    let timerId: number | null = null;
+    const raf = window.requestAnimationFrame(() => {
+      timerId = window.setTimeout(() => {
+        startTransition(() => {
+          setPostPaintRailHydrated(true);
+        });
+      }, 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [loadState, postPaintRailHydrated]);
+
   const availableProviderFilters = useMemo(
     () =>
       providerFilters(
         locale,
-        sessions,
+        !postPaintRailHydrated && !sessionFiltersOpen && providerFilter === 'all' && sessions.length > 200
+          ? EMPTY_SESSIONS_LIST
+          : sessions,
         providers,
         workers,
       ),
-    [locale, providers, sessions, workers],
+    [locale, postPaintRailHydrated, providerFilter, providers, sessionFiltersOpen, sessions, workers],
   );
 
   const measureSessionListViewport = useCallback(() => {
     const listEl = sessionListRef.current;
     if (!listEl) return;
     const nextHeight = listEl.clientHeight;
-    setSessionListViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    setSessionListViewportHeight((prev) => {
+      if (nextHeight <= 0 && prev !== null && prev > 0) return prev;
+      return prev === nextHeight ? prev : nextHeight;
+    });
+    if (nextHeight <= 0) return;
     const nextScrollTop = listEl.scrollTop;
     setSessionListScrollTop((prev) => (prev === nextScrollTop ? prev : nextScrollTop));
   }, []);
 
   useLayoutEffect(() => {
+    if (loadState !== 'ready') return undefined;
     const listEl = sessionListRef.current;
     if (!listEl) return undefined;
-    measureSessionListViewport();
+    let rafId: number | null = null;
+    if (sessionListViewportHeight === null) {
+      measureSessionListViewport();
+    } else if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measureSessionListViewport();
+      });
+    }
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
@@ -4168,6 +4471,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
     window.addEventListener('resize', measureSessionListViewport);
     return () => {
+      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
       resizeObserver?.disconnect();
       window.removeEventListener('resize', measureSessionListViewport);
     };
@@ -4231,9 +4537,6 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       if (node) {
         sessionRowNodesRef.current.set(sessionId, node);
         sessionRowObserverRef.current?.observe(node);
-        if (sessionListViewportHeight !== null && sessionListViewportHeight > 0) {
-          recordSessionRowElementHeight(sessionId, node);
-        }
       }
     },
     [recordSessionRowElementHeight, sessionListViewportHeight],
@@ -4244,6 +4547,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (sessionListViewportHeight === null) {
       return {
         virtualized: count > SESSION_PRE_MEASURE_CAP,
+        uniformHeight: true,
         offsets: [] as number[],
         heights: [] as number[],
         totalHeight: count * SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT,
@@ -4252,9 +4556,19 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (!shouldVirtualizeSessionList(sessionListViewportHeight, count)) {
       return {
         virtualized: false,
+        uniformHeight: false,
         offsets: [] as number[],
         heights: [] as number[],
         totalHeight: 0,
+      };
+    }
+    if (sessionRowHeightsRef.current.size === 0) {
+      return {
+        virtualized: true,
+        uniformHeight: true,
+        offsets: [] as number[],
+        heights: [] as number[],
+        totalHeight: count * SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT,
       };
     }
     const offsets = new Array<number>(count);
@@ -4268,6 +4582,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     }
     return {
       virtualized: true,
+      uniformHeight: false,
       offsets,
       heights,
       totalHeight: runningOffset,
@@ -4310,12 +4625,40 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         totalHeight: 0,
       };
     }
-    const { offsets, heights, totalHeight } = sessionVirtualLayout;
+    const { offsets, heights, totalHeight, uniformHeight } = sessionVirtualLayout;
     const drawerEl = sessionFilterDrawerRef.current;
-    const anchorOffsetTop = drawerEl ? drawerEl.offsetTop + drawerEl.offsetHeight : 0;
+    const anchorOffsetTop =
+      sessionListScrollTop > 0 && drawerEl ? drawerEl.offsetTop + drawerEl.offsetHeight : 0;
     const rawRelativeScrollTop = Math.max(0, sessionListScrollTop - anchorOffsetTop);
     const maxScrollTop = Math.max(0, totalHeight - sessionListViewportHeight);
     const clampedScrollTop = Math.min(rawRelativeScrollTop, maxScrollTop);
+    const activeOverscan =
+      sessionRowMeasureVersion === 0 && isRealBrowserViewport
+        ? 0
+        : SESSION_VIRTUAL_OVERSCAN;
+
+    if (uniformHeight) {
+      const rowH = SESSION_VIRTUAL_DEFAULT_ROW_HEIGHT;
+      const firstVisible = Math.min(count - 1, Math.max(0, Math.floor(clampedScrollTop / rowH)));
+      const viewportBottom = clampedScrollTop + sessionListViewportHeight;
+      const lastVisible = Math.min(
+        count - 1,
+        Math.max(firstVisible, Math.floor(Math.max(0, viewportBottom - 1) / rowH)),
+      );
+      const startIndex = Math.max(0, firstVisible - activeOverscan);
+      const endIndex = Math.min(count, lastVisible + 1 + activeOverscan);
+      const topSpacerHeight = startIndex * rowH;
+      const bottomSpacerHeight = Math.max(0, (count - endIndex) * rowH);
+      return {
+        virtualized: true,
+        renderedSessions: filteredSessions.slice(startIndex, endIndex),
+        startIndex,
+        endIndex,
+        topSpacerHeight,
+        bottomSpacerHeight,
+        totalHeight,
+      };
+    }
 
     let low = 0;
     let high = count - 1;
@@ -4339,8 +4682,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       lastVisible += 1;
     }
 
-    const startIndex = Math.max(0, firstVisible - SESSION_VIRTUAL_OVERSCAN);
-    const endIndex = Math.min(count, lastVisible + 1 + SESSION_VIRTUAL_OVERSCAN);
+    const startIndex = Math.max(0, firstVisible - activeOverscan);
+    const endIndex = Math.min(count, lastVisible + 1 + activeOverscan);
     const topSpacerHeight = offsets[startIndex] ?? 0;
     const endOffset = endIndex < count ? offsets[endIndex]! : totalHeight;
     const bottomSpacerHeight = Math.max(0, totalHeight - endOffset);
@@ -4354,12 +4697,15 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       bottomSpacerHeight,
       totalHeight,
     };
-  }, [filteredSessions, sessionListScrollTop, sessionListViewportHeight, sessionVirtualLayout]);
+  }, [filteredSessions, sessionListScrollTop, sessionListViewportHeight, sessionRowMeasureVersion, sessionVirtualLayout]);
 
   const renderedSessions = sessionVirtualWindow.renderedSessions;
 
   const selectedVisibleSessionIds = useMemo(
-    () => filteredSessions.map((session) => session.session_id).filter((sessionId) => selectedSessionIds.has(sessionId)),
+    () =>
+      selectedSessionIds.size === 0
+        ? []
+        : filteredSessions.map((session) => session.session_id).filter((sessionId) => selectedSessionIds.has(sessionId)),
     [filteredSessions, selectedSessionIds],
   );
 
@@ -4372,15 +4718,32 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   );
   const selectedFastMode = useMemo(() => sessionFastMode(selectedSession), [selectedSession]);
   const voiceRecovery = useMutationRecovery(activeSpace?.space_id ?? '', csrfToken);
-  const voiceActions = useVoiceActions({
-    spaceId: activeSpace?.space_id ?? '', sessionId: selectedSession?.session_id ?? null,
-    userId: user?.id ?? null, csrfToken,
-    onSpoken: (text) => { setNotice(text); speakVoiceAssistantReply(text); },
-    onCommitted: () => { void Promise.allSettled([
-      loadInboxDelta(sessionArchiveView), loadPermissionDelta(),
-      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
-    ]); },
+  const [voiceActionsBusy, setVoiceActionsBusy] = useState(false);
+  const voiceRequestPreviewRef = useRef<((utterance: string) => Promise<void>) | null>(null);
+  const handleVoiceSpokenRef = useRef((spoken: string) => {
+    setNotice(spoken);
+    speakVoiceAssistantReply(spoken);
   });
+  handleVoiceSpokenRef.current = (spoken: string) => {
+    setNotice(spoken);
+    speakVoiceAssistantReply(spoken);
+  };
+  const handleVoiceCommittedRef = useRef(() => {
+    void Promise.allSettled([
+      loadInboxDelta(sessionArchiveView),
+      loadPermissionDelta(),
+      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
+    ]);
+  });
+  handleVoiceCommittedRef.current = () => {
+    void Promise.allSettled([
+      loadInboxDelta(sessionArchiveView),
+      loadPermissionDelta(),
+      ...(selectedSession ? [loadSessionDelta(selectedSession.session_id)] : []),
+    ]);
+  };
+  const stableVoiceSpoken = useCallback((spoken: string) => handleVoiceSpokenRef.current(spoken), []);
+  const stableVoiceCommitted = useCallback(() => handleVoiceCommittedRef.current(), []);
   const voiceRecoveredRevision = useRef(0);
   useEffect(() => {
     if (voiceRecovery.confirmedRevision === voiceRecoveredRevision.current) return;
@@ -4450,9 +4813,33 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     [permissions],
   );
   const runtimeCockpit = useMemo(
-    () => projectRuntimeCockpit(sessions, workers, pendingPermissions, tasks),
-    [pendingPermissions, sessions, tasks, workers],
+    () => (appMode === 'cockpit' ? projectRuntimeCockpit(sessions, workers, pendingPermissions, tasks) : null),
+    [appMode, pendingPermissions, sessions, tasks, workers],
   );
+  const cockpitAttentionCount = useMemo(() => {
+    if (runtimeCockpit) return runtimeCockpit.counts.attention;
+    if (!postPaintRailHydrated && appMode === 'session' && sessions.length > 200) {
+      return 0;
+    }
+    const pendingPermSessionIds =
+      pendingPermissions.length > 0
+        ? new Set(pendingPermissions.map((p) => p.session_id))
+        : null;
+    let count = 0;
+    for (let i = 0; i < sessions.length; i += 1) {
+      const s = sessions[i]!;
+      if (s.archived_at) continue;
+      if (
+        pendingPermSessionIds?.has(s.session_id) ||
+        s.status === 'needs_reply' ||
+        s.execution_status === 'waiting_input' ||
+        (s.attention_status === 'unseen' && s.attention_reason !== 'completion')
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [pendingPermissions, runtimeCockpit, sessions]);
   const firstPendingPermission = pendingPermissions[0];
   const visiblePendingPermission =
     pendingPermissions.find((permission) => !dismissedPermissionToastIds.has(permission.permission_id)) ?? null;
@@ -4565,7 +4952,12 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }, [readNotificationIds, serverNotifications]);
   const unreadNotificationCount = notificationItems.filter((item) => !effectiveReadNotificationIds.has(item.id)).length;
   const compactTimeline = useMemo(
-    () => usefulTimelineItems(sortTimelineItemsByCreatedAt(selectedTimelineWithJobs)),
+    () =>
+      usefulTimelineItems(
+        isStrictlyOrderedTimeline(selectedTimelineWithJobs)
+          ? selectedTimelineWithJobs
+          : sortTimelineItemsByCreatedAt(selectedTimelineWithJobs),
+      ),
     [selectedTimelineWithJobs],
   );
   const displayTimeline = useMemo(() => dedupeTimelineItemsForDisplay(compactTimeline), [compactTimeline]);
@@ -4585,10 +4977,56 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       .map((id) => ({ id, label: timelineFilterLabel(locale, id), count: counts[id] }))
       .filter((filter) => filter.id === 'all' || filter.id === 'focus' || filter.count > 0);
   }, [displayTimeline, locale]);
+  const [fullTimelineSessionId, setFullTimelineSessionId] = useState<string | null>(null);
   const visibleTimeline = useMemo(
     () => displayTimeline.filter((item) => timelineMatchesFilter(item, timelineFilter)),
     [displayTimeline, timelineFilter],
   );
+  const renderedVisibleTimeline = useMemo(() => {
+    if (
+      !isRealBrowserViewport ||
+      !selectedSession ||
+      visibleTimeline.length <= 4 ||
+      fullTimelineSessionId === selectedSession.session_id
+    ) {
+      return visibleTimeline;
+    }
+    return visibleTimeline.slice(-4);
+  }, [fullTimelineSessionId, isRealBrowserViewport, selectedSession, visibleTimeline]);
+
+  useEffect(() => {
+    if (
+      !isRealBrowserViewport ||
+      !selectedSession ||
+      visibleTimeline.length <= 4 ||
+      fullTimelineSessionId === selectedSession.session_id ||
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      return undefined;
+    }
+    const targetSid = selectedSession.session_id;
+    let timerId: number | null = null;
+    const raf = window.requestAnimationFrame(() => {
+      timerId = window.setTimeout(() => {
+        const tr = transcriptRef.current;
+        if (tr) {
+          preserveTranscriptScrollRef.current = {
+            sessionId: targetSid,
+            scrollHeight: tr.scrollHeight,
+            scrollTop: tr.scrollTop,
+          };
+        }
+        startTransition(() => {
+          setFullTimelineSessionId(targetSid);
+        });
+      }, 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [fullTimelineSessionId, isRealBrowserViewport, selectedSession?.session_id, visibleTimeline.length]);
   const latestVisibleTimelineKey = useMemo(() => {
     const latest = visibleTimeline[visibleTimeline.length - 1];
     if (!latest) return 'empty';
@@ -4662,6 +5100,26 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       return;
     }
 
+    if (
+      isRealBrowserViewport &&
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
+      const hasContent = visibleTimeline.length > 0 || selectedPermissions.length > 0;
+      const raf = window.requestAnimationFrame(() => {
+        const tr = transcriptRef.current;
+        if (!tr) return;
+        if (shouldScrollTranscriptToBottomRef.current) {
+          tr.scrollTop = tr.scrollHeight;
+          if (hasContent) {
+            shouldScrollTranscriptToBottomRef.current = false;
+          }
+        }
+        updateScrollToBottomState();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
     if (shouldScrollTranscriptToBottomRef.current) {
       transcript.scrollTop = transcript.scrollHeight;
       if (visibleTimeline.length > 0 || selectedPermissions.length > 0) {
@@ -4680,8 +5138,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }, [filteredSessions, sessions]);
 
   useEffect(() => {
-    const visibleIds = new Set(filteredSessions.map((session) => session.session_id));
     setSelectedSessionIds((current) => {
+      if (current.size === 0) return current;
+      const visibleIds = new Set(filteredSessions.map((session) => session.session_id));
       const next = new Set(Array.from(current).filter((sessionId) => visibleIds.has(sessionId)));
       return next.size === current.size ? current : next;
     });
@@ -5045,10 +5504,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           : current,
       );
       sessionAfterSeqRef.current[sessionId] = payload.next_after_seq ?? Math.max(0, ...merged.map((item) => Number(item.seq) || 0));
+      const explicitTlCursor = extractExplicitNextAfterCursor(payload);
       sessionAfterCursorRef.current[sessionId] =
-        payload.next_after_cursor || timelineCursorForItems(payload.items) || (options.replace ? '' : timelineCursorForItems(merged));
+        explicitTlCursor !== undefined
+          ? explicitTlCursor
+          : timelineCursorForItems(payload.items) || (options.replace ? '' : timelineCursorForItems(merged));
       if (options.replace) {
         delete selectedTimelineDigestRef.current[sessionId];
+        delete sealedTimelineDigestBySessionRef.current[sessionId];
       }
       if (keepPinnedToBottom) {
         window.setTimeout(() => scrollTranscriptToBottom('auto'), 0);
@@ -5087,6 +5550,20 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setSettings(payload);
       return payload;
     }
+  }
+
+  async function loadSettingsWithProvenance(): Promise<{
+    payload: AgentHubSettings;
+    provenance: AuthProvenanceEcho | null;
+    isSyntheticFallback: boolean;
+  }> {
+    const payload = await loadSettings();
+    const isReal = hasExplicitApiResponseProvenance(payload);
+    return {
+      payload,
+      provenance: isReal ? getApiResponseProvenance(payload) : null,
+      isSyntheticFallback: !isReal,
+    };
   }
 
   function mergeSessionList(current: AgentSession[], incoming: AgentSession[], removedSessionIds: string[]) {
@@ -5228,6 +5705,12 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       Boolean(options.forceFullAclSync) ||
       Boolean(options.fullScan) ||
       forceFullAclOnNextSyncRef.current;
+    const pendingBuilder = pendingWarmAuthSetBuilderRef.current[scopeKey];
+    if (pendingBuilder) {
+      delete pendingWarmAuthSetBuilderRef.current[scopeKey];
+      provenAuthorizedByScopeRef.current[scopeKey] ??= pendingBuilder();
+      checkedAuthorizedByScopeRef.current[scopeKey] ??= pendingBuilder();
+    }
     const existingProvenSet = provenAuthorizedByScopeRef.current[scopeKey];
     const callerProvenAclToken =
       !isColdOrResync && aclTokenByScopeRef.current[scopeKey] && existingProvenSet
@@ -5842,13 +6325,167 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     });
   }
 
+  async function sealSessionTimelineViaSync(
+    sessionId: string,
+    options: {
+      sourceOwner?: SourceOwnerV2 | null;
+      countAsFreshRefillWrite?: boolean;
+    } = {},
+  ): Promise<SessionSyncPayload | null> {
+    const owner = options.sourceOwner ?? activeSourceOwnerRef.current;
+    if (options.countAsFreshRefillWrite) {
+      bumpCacheMetric('timelineBackfillRequests');
+    }
+    const payload = await apiGet<SessionSyncPayload>(
+      `/api/sync/session/${encodeURIComponent(sessionId)}?after_seq=0&limit=200`,
+    );
+    const keepPinnedToBottom =
+      selectedIdRef.current === sessionId &&
+      (transcriptPinnedToBottomRef.current || transcriptNearBottom());
+    setSessions((current) => {
+      const next = mergeSessionList(current, [payload.session], []);
+      sessionsRef.current = next;
+      return next;
+    });
+    setJobs((current) => replaceSessionJobs(current, sessionId, payload.jobs));
+    const replacedItems = mergeServerTimeline(sessionId, [], payload.items);
+    if (keepPinnedToBottom) {
+      shouldScrollTranscriptToBottomRef.current = true;
+    }
+    setTimelineBySession((current) => {
+      const next = { ...current, [sessionId]: replacedItems };
+      timelineBySessionRef.current = next;
+      return next;
+    });
+    setTimelineHasOlder((current) => ({
+      ...current,
+      [sessionId]: Boolean(payload.has_more),
+    }));
+    const explicitCursor = extractExplicitNextAfterCursor(payload);
+    sessionAfterSeqRef.current[sessionId] = payload.next_after_seq;
+    sessionAfterCursorRef.current[sessionId] =
+      explicitCursor !== undefined ? explicitCursor : timelineCursorForItems(payload.items);
+    if (isTd2DigestString(payload.timeline_digest)) {
+      selectedTimelineDigestRef.current[sessionId] = payload.timeline_digest;
+    } else {
+      delete selectedTimelineDigestRef.current[sessionId];
+    }
+    sessionDeltaSyncedAtRef.current[sessionId] = {
+      at: Date.now(),
+      summaryKey: sessionSummarySignature(payload.session),
+    };
+
+    if (owner && cachePolicyRef.current === 'allowed') {
+      const persisted = await persistTimelineInScope({
+        sourceOwner: owner,
+        sessionId,
+        parentSessionId: payload.session.parent_session_id ?? null,
+        rawItems: payload.items,
+        isSingleFullSessionSync: true,
+        hasMore: Boolean(payload.has_more),
+        timelineDigest: payload.timeline_digest,
+        nextAfterSeq: payload.next_after_seq,
+        nextAfterCursor: explicitCursor ?? '',
+        countAsFreshRefillWrite: options.countAsFreshRefillWrite,
+      });
+      owner.reqStartManifestRev = Math.max(owner.reqStartManifestRev, persisted.manifestRev);
+      if (persisted.sealedComplete && isTd2DigestString(payload.timeline_digest)) {
+        sealedTimelineDigestBySessionRef.current[sessionId] = payload.timeline_digest;
+      } else {
+        delete sealedTimelineDigestBySessionRef.current[sessionId];
+      }
+    }
+    if (keepPinnedToBottom) {
+      window.setTimeout(() => scrollTranscriptToBottom('auto'), 0);
+    }
+    return payload;
+  }
+
   async function loadSessionDelta(sessionId: string) {
     let afterSeq = sessionAfterSeqRef.current[sessionId] ?? 0;
-    let cursor = sessionAfterCursorRef.current[sessionId] || timelineCursorForItems(timelineBySessionRef.current[sessionId] ?? []);
+    const storedCursor = sessionAfterCursorRef.current[sessionId];
+    let cursor =
+      storedCursor !== undefined
+        ? storedCursor
+        : timelineCursorForItems(timelineBySessionRef.current[sessionId] ?? []);
     let payload: SessionSyncPayload | null = null;
     let items: AgentTimelineItem[] = [];
     let jobs: Job[] = [];
     const maxPages = 5;
+
+    const sealedDigest = sealedTimelineDigestBySessionRef.current[sessionId];
+    if (
+      cachePolicyRef.current === 'allowed' &&
+      activeSourceOwnerRef.current &&
+      isTd2DigestString(sealedDigest)
+    ) {
+      const params = new URLSearchParams();
+      if (cursor) params.set('cursor', cursor);
+      if (afterSeq > 0) params.set('after_seq', String(afterSeq));
+      const firstPage = await apiGet<SessionSyncPayload>(
+        `/api/sync/session/${encodeURIComponent(sessionId)}?${params.toString()}`,
+      );
+      const decision = evaluateOnlineSessionDeltaAgainstSealedCache({
+        storedTimelineDigest: sealedDigest,
+        currentMemoryItems: timelineBySessionRef.current[sessionId] ?? [],
+        deltaResponse: firstPage,
+      });
+      if (decision.branch === 'O1_reseed_replace') {
+        const owner = activeSourceOwnerRef.current;
+        if (owner) {
+          const delRes = await deleteSingleTimelineFromScopeTx({ sourceOwner: owner, sessionId });
+          owner.reqStartManifestRev = Math.max(owner.reqStartManifestRev, delRes.manifestRev);
+        }
+        delete sealedTimelineDigestBySessionRef.current[sessionId];
+        const reseeded = await sealSessionTimelineViaSync(sessionId);
+        if (reseeded) return reseeded;
+      } else if (decision.branch === 'O2_zero_change_keep_sealed') {
+        const explicitC = extractExplicitNextAfterCursor(firstPage);
+        sessionAfterSeqRef.current[sessionId] = firstPage.next_after_seq;
+        if (explicitC !== undefined) {
+          sessionAfterCursorRef.current[sessionId] = explicitC;
+        }
+        setSessions((current) => {
+          const next = mergeSessionList(current, [firstPage.session], []);
+          sessionsRef.current = next;
+          return next;
+        });
+        setJobs((current) => replaceSessionJobs(current, sessionId, firstPage.jobs));
+        sessionDeltaSyncedAtRef.current[sessionId] = {
+          at: Date.now(),
+          summaryKey: sessionSummarySignature(firstPage.session),
+        };
+        return firstPage;
+      } else {
+        const explicitC = extractExplicitNextAfterCursor(firstPage);
+        sessionAfterSeqRef.current[sessionId] = firstPage.next_after_seq;
+        if (explicitC !== undefined) {
+          sessionAfterCursorRef.current[sessionId] = explicitC;
+        }
+        setSessions((current) => {
+          const next = mergeSessionList(current, [firstPage.session], []);
+          sessionsRef.current = next;
+          return next;
+        });
+        setJobs((current) => replaceSessionJobs(current, sessionId, firstPage.jobs));
+        setTimelineBySession((current) => {
+          const next = {
+            ...current,
+            [sessionId]: mergeServerTimeline(sessionId, [], decision.dedupedMemoryItems),
+          };
+          timelineBySessionRef.current = next;
+          return next;
+        });
+        sessionDeltaSyncedAtRef.current[sessionId] = {
+          at: Date.now(),
+          summaryKey: sessionSummarySignature(firstPage.session),
+        };
+        return {
+          ...firstPage,
+          items: decision.dedupedMemoryItems,
+        };
+      }
+    }
 
     for (let page = 0; page < maxPages; page += 1) {
       const params = new URLSearchParams();
@@ -5858,7 +6495,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       payload = pagePayload;
       items = [...items, ...pagePayload.items];
       jobs = pagePayload.jobs;
-      const nextCursor = pagePayload.next_after_cursor ?? cursor;
+      const explicitNextCursor = extractExplicitNextAfterCursor(pagePayload);
+      const nextCursor = explicitNextCursor !== undefined ? explicitNextCursor : cursor;
       const nextAfterSeq = pagePayload.next_after_seq;
       const canContinueWithCursor = Boolean(cursor) && Boolean(nextCursor) && nextCursor !== cursor;
       const canContinueWithSeq = !cursor && nextAfterSeq > afterSeq;
@@ -5895,7 +6533,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       }
     }
     sessionAfterSeqRef.current[sessionId] = afterSeq;
-    sessionAfterCursorRef.current[sessionId] = cursor || sessionAfterCursorRef.current[sessionId] || '';
+    const explicitFinal = extractExplicitNextAfterCursor(payload);
+    sessionAfterCursorRef.current[sessionId] =
+      explicitFinal !== undefined
+        ? explicitFinal
+        : cursor || sessionAfterCursorRef.current[sessionId] || '';
     sessionDeltaSyncedAtRef.current[sessionId] = {
       at: Date.now(),
       summaryKey: sessionSummarySignature(payload.session),
@@ -5905,7 +6547,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       items,
       jobs,
       next_after_seq: afterSeq,
-      next_after_cursor: cursor,
+      next_after_cursor: sessionAfterCursorRef.current[sessionId],
       has_more: payload.has_more,
     };
   }
@@ -6105,7 +6747,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (nextSelectedId) {
       sessionAfterSeqRef.current[nextSelectedId] =
         timelinePayload.next_after_seq ?? Math.max(0, ...timelinePayload.items.map((item) => Number(item.seq) || 0));
-      sessionAfterCursorRef.current[nextSelectedId] = timelinePayload.next_after_cursor || timelineCursorForItems(timelinePayload.items);
+      const explicitColdCursor = extractExplicitNextAfterCursor(timelinePayload);
+      sessionAfterCursorRef.current[nextSelectedId] =
+        explicitColdCursor !== undefined
+          ? explicitColdCursor
+          : timelineCursorForItems(timelinePayload.items);
       if (keepPinnedToBottom) {
         shouldScrollTranscriptToBottomRef.current = true;
       }
@@ -6144,7 +6790,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(APP_MODE_STORAGE_KEY, appMode);
+      if (localStorage.getItem(APP_MODE_STORAGE_KEY) !== appMode) {
+        localStorage.setItem(APP_MODE_STORAGE_KEY, appMode);
+      }
     } catch {
       // Ignore storage failures in constrained webviews.
     }
@@ -6313,6 +6961,1300 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     };
   }, [loadState]);
 
+  async function refreshSecondaryEndpointsOnly(nextUser: User | null) {
+    const [
+      workerPayload,
+      jobPayload,
+      schedulePayload,
+      providerPayload,
+      permissionPayload,
+      notificationPayload,
+      secretItems,
+    ] = await Promise.all([
+      apiGet<{ items: Worker[] }>('/api/workers'),
+      apiGet<{ items: Job[] }>('/api/jobs'),
+      apiGet<{ items: Schedule[] }>('/api/schedules'),
+      apiGet<{ items: ProviderSnapshot[] }>('/api/providers'),
+      apiGet<{ items: AgentPermission[] }>('/api/permissions'),
+      loadNotificationLedger(),
+      loadSecretItems(nextUser),
+      loadTasks().catch((error) => {
+        if (String((error as Error)?.message) !== '404') throw error;
+      }),
+    ]);
+    setWorkers(workerPayload.items);
+    setJobs(jobPayload.items);
+    setSchedules(schedulePayload.items);
+    setProviders(providerPayload.items);
+    setPermissions(permissionPayload.items);
+    setSecrets(secretItems);
+    permissionCursorRef.current = permissionCursorForItems(permissionPayload.items);
+    if (notificationPayload === null) {
+      alertNewPendingPermissions(permissionPayload.items);
+    }
+    setLastSyncedAt(new Date().toISOString());
+  }
+
+  async function drainExplicitColdFourEmptyInboxView(
+    archived: boolean,
+    options: { limit?: number; countDualViewScan?: boolean } = {},
+  ): Promise<{
+    ok: boolean;
+    unsupportedPersistent: boolean;
+    status: number;
+    items: AgentSession[];
+    finalCursor: string;
+    aclToken: string;
+    authorizedIds: string[];
+    page0StreamCursor: string;
+    lastPage: InboxSyncPayload | null;
+    pagesFetched: number;
+  }> {
+    const byId = new Map<string, AgentSession>();
+    let curCursor = '';
+    let page0StreamCursor = '';
+    let finalAclToken = '';
+    let finalAuthorizedIds: string[] = [];
+    let lastPage: InboxSyncPayload | null = null;
+    let pagesFetched = 0;
+    const winOverrideLimit =
+      typeof window !== 'undefined'
+        ? (window as Window & { __AGENTHUB_INBOX_SYNC_PAGE_LIMIT__?: unknown })
+            .__AGENTHUB_INBOX_SYNC_PAGE_LIMIT__
+        : undefined;
+    const effectiveLimit =
+      typeof options.limit === 'number'
+        ? options.limit
+        : typeof winOverrideLimit === 'number' && Number.isFinite(winOverrideLimit) && winOverrideLimit > 0
+          ? winOverrideLimit
+          : undefined;
+
+    for (let pageIdx = 0; pageIdx < 200; pageIdx += 1) {
+      if (options.countDualViewScan) {
+        bumpCacheMetric('dualViewScanRequests');
+      }
+      pagesFetched += 1;
+      const reqUrl = buildInboxSyncUrl({
+        archived,
+        cursor: curCursor,
+        updated_after: '',
+        session_after: '',
+        known_acl_token: '',
+        suppressLegacyCursorParams: true,
+        ...(typeof effectiveLimit === 'number' ? { limit: effectiveLimit } : {}),
+      });
+      let page: InboxSyncPayload;
+      try {
+        page = await apiGet<InboxSyncPayload>(reqUrl);
+      } catch (err) {
+        const st = err instanceof AgentHubApiError ? err.status : 0;
+        const code = err instanceof AgentHubApiError ? err.code : null;
+        if ((st === 400 || st === 404 || st === 405 || st === 501) && code !== 'RESOURCE_ACCESS_DENIED') {
+          return {
+            ok: false,
+            unsupportedPersistent: st === 404 || st === 405 || st === 501,
+            status: st,
+            items: [],
+            finalCursor: '',
+            aclToken: '',
+            authorizedIds: [],
+            page0StreamCursor: '',
+            lastPage: null,
+            pagesFetched,
+          };
+        }
+        throw err;
+      }
+      lastPage = page;
+      if (
+        typeof page.has_more !== 'boolean' ||
+        typeof page.authorized_session_ids_omitted !== 'boolean' ||
+        !hasValidExpandedAuthSet(page)
+      ) {
+        return {
+          ok: false,
+          unsupportedPersistent: false,
+          status: 200,
+          items: [],
+          finalCursor: '',
+          aclToken: '',
+          authorizedIds: [],
+          page0StreamCursor: '',
+          lastPage: page,
+          pagesFetched,
+        };
+      }
+      if (pageIdx === 0 && typeof page.stream_cursor === 'string') {
+        page0StreamCursor = page.stream_cursor;
+      }
+      if (Array.isArray(page.removed_session_ids)) {
+        for (const remId of page.removed_session_ids) byId.delete(remId);
+      }
+      const rawItems = Array.isArray(page.items) ? page.items : [];
+      for (const it of rawItems) {
+        byId.set(it.session_id, it);
+      }
+      const authSet = new Set(page.authorized_session_ids);
+      for (const existingId of Array.from(byId.keys())) {
+        if (!authSet.has(existingId)) byId.delete(existingId);
+      }
+      finalAuthorizedIds = page.authorized_session_ids;
+      finalAclToken = typeof page.acl_token === 'string' ? page.acl_token : '';
+
+      if (!page.has_more) {
+        curCursor = typeof page.cursor === 'string' ? page.cursor : curCursor;
+        break;
+      }
+      if (
+        !isValidParsedInboxCursor(page.cursor) ||
+        (curCursor !== '' &&
+          (page.cursor === curCursor || compareCacheInboxCursors(page.cursor, curCursor) <= 0))
+      ) {
+        return {
+          ok: false,
+          unsupportedPersistent: false,
+          status: 200,
+          items: [],
+          finalCursor: '',
+          aclToken: '',
+          authorizedIds: [],
+          page0StreamCursor: '',
+          lastPage: page,
+          pagesFetched,
+        };
+      }
+      curCursor = page.cursor;
+    }
+
+    const sorted = sortSessionsCanonicalDesc(byId.values());
+    const effectiveCursor = curCursor || inboxCursorForSessions(sorted);
+    return {
+      ok: true,
+      unsupportedPersistent: false,
+      status: 200,
+      items: sorted,
+      finalCursor: effectiveCursor,
+      aclToken: finalAclToken,
+      authorizedIds: finalAuthorizedIds,
+      page0StreamCursor,
+      lastPage,
+      pagesFetched,
+    };
+  }
+
+  async function seedColdScopeInBackground(params: {
+    sourceOwner: SourceOwnerV2;
+    archiveView: SessionArchiveView;
+    continuityToken: string;
+    selectedSessionId: string | null;
+    scopePrefix: string;
+  }): Promise<void> {
+    const task = (async () => {
+      const archived = params.archiveView === 'archived';
+      const scopeKey = getInboxScopeKey(params.archiveView, params.scopePrefix);
+      const scan = await drainExplicitColdFourEmptyInboxView(archived);
+      if (!scan.ok) {
+        if (scan.unsupportedPersistent) {
+          inboxUnsupportedByScopeRef.current[scopeKey] = true;
+        }
+        return;
+      }
+      if (isAclTokenString(scan.aclToken)) {
+        const persisted = await persistInboxCheckpointInScope({
+          sourceOwner: params.sourceOwner,
+          archivedView: archived,
+          paginationComplete: true,
+          inboxCursor: scan.finalCursor,
+          aclToken: scan.aclToken,
+          continuityToken: params.continuityToken,
+          rawSessions: scan.items,
+          expandedRegrantPage: scan.lastPage ?? undefined,
+          allowRawServerFastMode: true,
+        });
+        params.sourceOwner.reqStartManifestRev = Math.max(
+          params.sourceOwner.reqStartManifestRev,
+          persisted.manifestRev,
+        );
+        aclTokenByScopeRef.current[scopeKey] = scan.aclToken;
+        provenAuthorizedByScopeRef.current[scopeKey] = new Set(scan.authorizedIds);
+        checkedAuthorizedByScopeRef.current[scopeKey] = new Set(scan.authorizedIds);
+        inboxCursorByScopeRef.current[scopeKey] = scan.finalCursor;
+        inboxBootstrappedByScopeRef.current[scopeKey] = true;
+      }
+      if (syncScopePrefixRef.current === params.scopePrefix) {
+        if (scan.page0StreamCursor) {
+          streamAnchorCursorRef.current = scan.page0StreamCursor;
+          setStreamAnchorCursor(scan.page0StreamCursor);
+        }
+        streamBaselineSeededPrefixRef.current = params.scopePrefix;
+        setStreamBaselineReady(true);
+      }
+      const sid = params.selectedSessionId ?? selectedIdRef.current;
+      if (sid && cachePolicyRef.current === 'allowed') {
+        await sealSessionTimelineViaSync(sid, { sourceOwner: params.sourceOwner });
+      }
+    })();
+    coldCacheSeedInFlightRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (coldCacheSeedInFlightRef.current === task) {
+        coldCacheSeedInFlightRef.current = null;
+      }
+    }
+  }
+
+  async function runWarmCacheEntryFlow(params: {
+    cand: CandidateSnapshotV2;
+    checkpoint: CachedInboxCheckpointV2;
+    sourceOwner: SourceOwnerV2;
+    archiveView: SessionArchiveView;
+    continuityToken: string;
+    scopedUser: User;
+    csrf: string;
+    scopePrefix: string;
+    prefetchedPage0Promise?: Promise<InboxSyncPayload> | null;
+    commitDeferredIdentityAndSettings?: () => void;
+  }): Promise<boolean> {
+    const { cand, checkpoint, sourceOwner, archiveView, continuityToken, scopedUser, csrf, scopePrefix } =
+      params;
+    const archived = archiveView === 'archived';
+    const scopeKey = getInboxScopeKey(archiveView, scopePrefix);
+    const reader = getOrCreateCacheReader();
+
+    const triggerBranchC1Fallback = async (unsupportedPersistent: boolean) => {
+      globalProtectedCacheStore.hideSynchronously();
+      await purgeScopeCheckpointsAndTimelinesTx({ sourceOwner });
+      if (unsupportedPersistent) {
+        inboxUnsupportedByScopeRef.current[scopeKey] = true;
+      }
+      streamAnchorCursorRef.current = '';
+      setStreamAnchorCursor('');
+      setStreamBaselineReady(false);
+      params.commitDeferredIdentityAndSettings?.();
+      await fallbackListSessionsForInbox(archiveView, scopeKey, scopePrefix);
+      const sel = selectedIdRef.current;
+      if (sel) {
+        await loadTimelineForSession(sel, { force: true, replace: true });
+      }
+      setCsrfToken(csrf);
+      setLoadState('ready');
+      void refreshSecondaryEndpointsOnly(scopedUser).catch(() => undefined);
+      return true;
+    };
+
+    const triggerBranchC2Compat = async () => {
+      globalProtectedCacheStore.hideSynchronously();
+      await purgeScopeCheckpointsAndTimelinesTx({ sourceOwner });
+      const compat = await drainExplicitColdFourEmptyInboxView(archived);
+      if (!compat.ok) {
+        return triggerBranchC1Fallback(compat.unsupportedPersistent);
+      }
+      params.commitDeferredIdentityAndSettings?.();
+      const nextSelected = selectDeterministicSessionId(compat.items, selectedIdRef.current);
+      sessionsRef.current = compat.items;
+      setSessions(compat.items);
+      selectedIdRef.current = nextSelected;
+      setSelectedId(nextSelected);
+      timelineBySessionRef.current = {};
+      setTimelineBySession({});
+      if (compat.page0StreamCursor) {
+        streamAnchorCursorRef.current = compat.page0StreamCursor;
+        setStreamAnchorCursor(compat.page0StreamCursor);
+        streamBaselineSeededPrefixRef.current = scopePrefix;
+        setStreamBaselineReady(true);
+      } else {
+        streamAnchorCursorRef.current = '';
+        setStreamAnchorCursor('');
+        setStreamBaselineReady(false);
+      }
+      if (nextSelected) {
+        await loadTimelineForSession(nextSelected, { force: true, replace: true });
+      }
+      setCsrfToken(csrf);
+      setLoadState('ready');
+      void refreshSecondaryEndpointsOnly(scopedUser).catch(() => undefined);
+      return true;
+    };
+
+    const triggerBranchBTokenChange = async (firstPageAuthIds: readonly string[]) => {
+      globalProtectedCacheStore.hideSynchronously();
+      const qRes = await transitionScopeToBranchBQuarantineTx({
+        sourceOwner,
+        authorizedSessionIdsOnFirstPage: firstPageAuthIds,
+      });
+      sourceOwner.reqStartManifestRev = Math.max(sourceOwner.reqStartManifestRev, qRes.manifestRev);
+
+      const [activeScan, archivedScan] = await Promise.all([
+        drainExplicitColdFourEmptyInboxView(false, { countDualViewScan: true }),
+        drainExplicitColdFourEmptyInboxView(true, { countDualViewScan: true }),
+      ]);
+      if (!activeScan.ok || !archivedScan.ok) {
+        return triggerBranchC1Fallback(
+          activeScan.unsupportedPersistent || archivedScan.unsupportedPersistent,
+        );
+      }
+      if (!isAclTokenString(activeScan.aclToken) || !isAclTokenString(archivedScan.aclToken)) {
+        return triggerBranchC2Compat();
+      }
+
+      const unionAuthSet = new Set([
+        ...activeScan.authorizedIds,
+        ...archivedScan.authorizedIds,
+      ]);
+      const validatedSessionIds: string[] = [];
+      for (const [sid, qMeta] of Object.entries(qRes.quarantinedBySessionId)) {
+        if (!unionAuthSet.has(sid)) continue;
+        bumpCacheMetric('perSessionValidationRequests');
+        const valParams = new URLSearchParams();
+        if (qMeta.storedValidationCursor) valParams.set('cursor', qMeta.storedValidationCursor);
+        if (qMeta.storedMaxSeq > 0) valParams.set('after_seq', String(qMeta.storedMaxSeq));
+        const valRes = await apiGet<SessionSyncPayload>(
+          `/api/sync/session/${encodeURIComponent(sid)}?${valParams.toString()}`,
+        );
+        if (
+          evaluateQuarantineSurvivorValidation({
+            storedTimelineDigest: qMeta.storedTimelineDigest,
+            validationResponse: valRes,
+          })
+        ) {
+          validatedSessionIds.push(sid);
+        }
+      }
+
+      const postSettings = await apiGet<AgentHubSettings>('/api/settings');
+      const postCont = extractContinuityTokenFromSettings(postSettings);
+      if (continuityToken && postCont !== continuityToken) {
+        await purgeScopeCheckpointsAndTimelinesTx({ sourceOwner });
+        return false;
+      }
+      bumpCacheMetric('limit1ProbeRequests');
+      const probePage = await apiGet<InboxSyncPayload>(
+        buildInboxSyncUrl({
+          archived,
+          cursor: '',
+          updated_after: '',
+          session_after: '',
+          known_acl_token: '',
+          limit: 1,
+          suppressLegacyCursorParams: true,
+        }),
+      );
+      const expectedViewToken = archived ? archivedScan.aclToken : activeScan.aclToken;
+      if (!isAclTokenString(probePage.acl_token) || probePage.acl_token !== expectedViewToken) {
+        await purgeScopeCheckpointsAndTimelinesTx({ sourceOwner });
+        return false;
+      }
+
+      const prom = await promoteValidatedQuarantineSurvivorsTx({
+        sourceOwner,
+        validatedSessionIds,
+        continuityToken: postCont || continuityToken,
+      });
+      sourceOwner.reqStartManifestRev = Math.max(sourceOwner.reqStartManifestRev, prom.manifestRev);
+
+      const actPersisted = await persistInboxCheckpointInScope({
+        sourceOwner,
+        archivedView: false,
+        paginationComplete: true,
+        inboxCursor: activeScan.finalCursor,
+        aclToken: activeScan.aclToken,
+        continuityToken: postCont || continuityToken,
+        rawSessions: activeScan.items,
+        expandedRegrantPage: activeScan.lastPage ?? undefined,
+        allowRawServerFastMode: true,
+      });
+      sourceOwner.reqStartManifestRev = Math.max(
+        sourceOwner.reqStartManifestRev,
+        actPersisted.manifestRev,
+      );
+      const arcPersisted = await persistInboxCheckpointInScope({
+        sourceOwner,
+        archivedView: true,
+        paginationComplete: true,
+        inboxCursor: archivedScan.finalCursor,
+        aclToken: archivedScan.aclToken,
+        continuityToken: postCont || continuityToken,
+        rawSessions: archivedScan.items,
+        expandedRegrantPage: archivedScan.lastPage ?? undefined,
+        allowRawServerFastMode: true,
+      });
+      sourceOwner.reqStartManifestRev = Math.max(
+        sourceOwner.reqStartManifestRev,
+        arcPersisted.manifestRev,
+      );
+
+      const rehydrated = await hydrateCandidateSnapshotFromScope({
+        normalizedOrigin: sourceOwner.normalizedOrigin,
+        userId: sourceOwner.userId,
+        spaceId: sourceOwner.spaceId,
+      });
+      const finalItems = (
+        archived ? arcPersisted.effectiveItems : actPersisted.effectiveItems
+      ) as unknown as AgentSession[];
+      const nextSelected = selectDeterministicSessionId(finalItems, selectedIdRef.current);
+      const hydratedTls = rehydrated.candidate?.timelinesBySessionId ?? {};
+      const nextTimelineMap: Record<string, AgentTimelineItem[]> = {};
+      const nextHasOlderMap: Record<string, boolean> = {};
+      for (const [sid, tlRec] of Object.entries(hydratedTls)) {
+        nextTimelineMap[sid] = tlRec.items as unknown as AgentTimelineItem[];
+        nextHasOlderMap[sid] = tlRec.hasOlder;
+        if (tlRec.sealedComplete && isTd2DigestString(tlRec.storedTimelineDigest)) {
+          sealedTimelineDigestBySessionRef.current[sid] = tlRec.storedTimelineDigest;
+          selectedTimelineDigestRef.current[sid] = tlRec.storedTimelineDigest;
+          sessionAfterSeqRef.current[sid] = tlRec.storedMaxSeq;
+          sessionAfterCursorRef.current[sid] = tlRec.storedValidationCursor;
+        }
+      }
+
+      const viewScan = archived ? archivedScan : activeScan;
+      aclTokenByScopeRef.current[scopeKey] = viewScan.aclToken;
+      provenAuthorizedByScopeRef.current[scopeKey] = new Set(viewScan.authorizedIds);
+      checkedAuthorizedByScopeRef.current[scopeKey] = new Set(viewScan.authorizedIds);
+      inboxCursorByScopeRef.current[scopeKey] = viewScan.finalCursor;
+      inboxBootstrappedByScopeRef.current[scopeKey] = true;
+
+      if (rehydrated.candidate) {
+        reader.setTarget(sourceOwner.spaceId, sourceOwner.scopeHash);
+        await runV0ToV2CandidateReveal({
+          reader,
+          candSnap: rehydrated.candidate,
+          policyProvider: () => cachePolicyRef.current,
+          publishWithFlushSync: () => {
+            params.commitDeferredIdentityAndSettings?.();
+            sessionsRef.current = finalItems;
+            setSessions(finalItems);
+            selectedIdRef.current = nextSelected;
+            setSelectedId(nextSelected);
+            timelineBySessionRef.current = nextTimelineMap;
+            setTimelineBySession(nextTimelineMap);
+            setTimelineHasOlder(nextHasOlderMap);
+            if (viewScan.page0StreamCursor) {
+              streamAnchorCursorRef.current = viewScan.page0StreamCursor;
+              setStreamAnchorCursor(viewScan.page0StreamCursor);
+              streamBaselineSeededPrefixRef.current = scopePrefix;
+              setStreamBaselineReady(true);
+            }
+            globalProtectedCacheStore.publish({
+              visible: true,
+              spaceId: sourceOwner.spaceId,
+              scopeHash: sourceOwner.scopeHash,
+              sessions: finalItems,
+              selectedSessionId: nextSelected,
+              timelineBySession: nextTimelineMap,
+              timelineHasOlder: nextHasOlderMap,
+            });
+            setCsrfToken(csrf);
+            setLoadState('ready');
+          },
+        });
+      }
+      if (nextSelected && !(nextSelected in nextTimelineMap)) {
+        void sealSessionTimelineViaSync(nextSelected, {
+          sourceOwner,
+          countAsFreshRefillWrite: true,
+        }).catch(() => undefined);
+      }
+      void refreshSecondaryEndpointsOnly(scopedUser).catch(() => undefined);
+      return true;
+    };
+
+    const warmUrl = buildInboxSyncUrl({
+      archived,
+      cursor: checkpoint.inboxCursor,
+      known_acl_token: checkpoint.aclToken,
+      suppressLegacyCursorParams: true,
+    });
+
+    let page0: InboxSyncPayload;
+    try {
+      page0 = params.prefetchedPage0Promise
+        ? await params.prefetchedPage0Promise
+        : await apiGet<InboxSyncPayload>(warmUrl);
+    } catch (err) {
+      const st = err instanceof AgentHubApiError ? err.status : 0;
+      const code = err instanceof AgentHubApiError ? err.code : null;
+      if ((st === 400 || st === 404 || st === 405 || st === 501) && code !== 'RESOURCE_ACCESS_DENIED') {
+        return triggerBranchC1Fallback(st === 404 || st === 405 || st === 501);
+      }
+      globalProtectedCacheStore.hideSynchronously();
+      throw err;
+    }
+
+    if (
+      typeof page0.has_more !== 'boolean' ||
+      typeof page0.authorized_session_ids_omitted !== 'boolean'
+    ) {
+      return triggerBranchC1Fallback(false);
+    }
+
+    if (!isAclTokenString(page0.acl_token)) {
+      return triggerBranchC2Compat();
+    }
+
+    const page0ValidOmitted = isTerminalOmittedAuthSet(page0);
+    const page0ValidExpanded = hasValidExpandedAuthSet(page0);
+    if (!page0ValidOmitted && !page0ValidExpanded) {
+      return triggerBranchC1Fallback(false);
+    }
+
+    if (page0.acl_token !== checkpoint.aclToken) {
+      const firstPageAuth =
+        page0ValidExpanded && Array.isArray(page0.authorized_session_ids)
+          ? page0.authorized_session_ids
+          : checkpoint.items.map((s) => s.session_id);
+      return triggerBranchBTokenChange(firstPageAuth);
+    }
+
+    const page0StreamCursor =
+      typeof page0.stream_cursor === 'string' ? page0.stream_cursor : '';
+    let curCursor = checkpoint.inboxCursor;
+    let mutatedCheckpoint =
+      (page0.items?.length ?? 0) > 0 ||
+      (page0.removed_session_ids?.length ?? 0) > 0 ||
+      page0ValidExpanded;
+
+    let byId: Map<string, AgentSession> | null = null;
+    const ensureById = (): Map<string, AgentSession> => {
+      if (!byId) {
+        byId = new Map<string, AgentSession>(
+          (checkpoint.items as unknown as AgentSession[]).map((s) => [s.session_id, s]),
+        );
+      }
+      return byId;
+    };
+
+    const applyBranchAPage = (p: InboxSyncPayload) => {
+      const m = ensureById();
+      if (Array.isArray(p.removed_session_ids)) {
+        for (const rem of p.removed_session_ids) m.delete(rem);
+      }
+      if (Array.isArray(p.items)) {
+        for (const item of p.items) {
+          const existing = m.get(item.session_id);
+          m.set(item.session_id, existing ? mergeRevisionedSession(existing, item) : item);
+        }
+      }
+      if (hasValidExpandedAuthSet(p)) {
+        const authSet = new Set(p.authorized_session_ids);
+        for (const id of Array.from(m.keys())) {
+          if (!authSet.has(id)) m.delete(id);
+        }
+      }
+    };
+
+    if (mutatedCheckpoint || page0.has_more) {
+      applyBranchAPage(page0);
+    }
+
+    if (page0.has_more) {
+      if (
+        !isValidParsedInboxCursor(page0.cursor) ||
+        page0.cursor === curCursor ||
+        compareCacheInboxCursors(page0.cursor, curCursor) <= 0
+      ) {
+        return triggerBranchC1Fallback(false);
+      }
+      curCursor = page0.cursor;
+      for (let contIdx = 0; contIdx < 200; contIdx += 1) {
+        let contPage: InboxSyncPayload;
+        try {
+          contPage = await apiGet<InboxSyncPayload>(
+            buildInboxSyncUrl({
+              archived,
+              cursor: curCursor,
+              known_acl_token: '',
+              suppressLegacyCursorParams: true,
+            }),
+          );
+        } catch (err) {
+          await persistInboxCheckpointInScope({
+            sourceOwner,
+            archivedView: archived,
+            paginationComplete: true,
+            inboxCursor: checkpoint.inboxCursor,
+            aclToken: checkpoint.aclToken,
+            continuityToken,
+            rawSessions: Array.from(ensureById().values()),
+            allowRawServerFastMode: true,
+          }).catch(() => undefined);
+          globalProtectedCacheStore.hideSynchronously();
+          throw err;
+        }
+        if (
+          typeof contPage.has_more !== 'boolean' ||
+          typeof contPage.authorized_session_ids_omitted !== 'boolean'
+        ) {
+          return triggerBranchC1Fallback(false);
+        }
+        if (!isAclTokenString(contPage.acl_token)) {
+          return triggerBranchC2Compat();
+        }
+        if (!hasValidExpandedAuthSet(contPage)) {
+          return triggerBranchC1Fallback(false);
+        }
+        if (contPage.acl_token !== checkpoint.aclToken) {
+          return triggerBranchBTokenChange(contPage.authorized_session_ids);
+        }
+        applyBranchAPage(contPage);
+        mutatedCheckpoint = true;
+        if (!contPage.has_more) {
+          if (
+            isValidParsedInboxCursor(contPage.cursor) &&
+            compareCacheInboxCursors(contPage.cursor, curCursor) > 0
+          ) {
+            curCursor = contPage.cursor;
+          }
+          break;
+        }
+        if (
+          !isValidParsedInboxCursor(contPage.cursor) ||
+          contPage.cursor === curCursor ||
+          compareCacheInboxCursors(contPage.cursor, curCursor) <= 0
+        ) {
+          return triggerBranchC1Fallback(false);
+        }
+        curCursor = contPage.cursor;
+      }
+    } else if (
+      isValidParsedInboxCursor(page0.cursor) &&
+      compareCacheInboxCursors(page0.cursor, curCursor) > 0
+    ) {
+      curCursor = page0.cursor;
+      mutatedCheckpoint = true;
+    }
+
+    const finalSessions: AgentSession[] = mutatedCheckpoint
+      ? sortSessionsCanonicalDesc(ensureById().values())
+      : (checkpoint.items as unknown as AgentSession[]);
+    const nextSelectedId = selectDeterministicSessionId(finalSessions, selectedIdRef.current);
+
+    if (mutatedCheckpoint && finalSessions.length > 0) {
+      const saved = await persistInboxCheckpointInScope({
+        sourceOwner,
+        archivedView: archived,
+        paginationComplete: true,
+        inboxCursor: curCursor,
+        aclToken: checkpoint.aclToken,
+        continuityToken,
+        rawSessions: finalSessions,
+        allowRawServerFastMode: true,
+      });
+      sourceOwner.reqStartManifestRev = Math.max(sourceOwner.reqStartManifestRev, saved.manifestRev);
+      cand.provenance.manifestRev = saved.manifestRev;
+    } else if (mutatedCheckpoint && finalSessions.length === 0) {
+      const cleared = await persistInboxCheckpointInScope({
+        sourceOwner,
+        archivedView: archived,
+        paginationComplete: true,
+        inboxCursor: '',
+        aclToken: checkpoint.aclToken,
+        continuityToken,
+        rawSessions: [],
+        allowRawServerFastMode: true,
+      });
+      sourceOwner.reqStartManifestRev = Math.max(sourceOwner.reqStartManifestRev, cleared.manifestRev);
+      cand.provenance.manifestRev = cleared.manifestRev;
+    }
+
+    const nextTimelineMap: Record<string, AgentTimelineItem[]> = {};
+    const nextHasOlderMap: Record<string, boolean> = {};
+    const lazyIds = !mutatedCheckpoint ? getLazySessionIdsLookup(finalSessions) : undefined;
+    let eagerSurvivingIds: Set<string> | null = null;
+    if (!lazyIds) {
+      const prebuiltIds = !mutatedCheckpoint ? getPrecomputedSessionIdsSet(finalSessions) : undefined;
+      if (prebuiltIds) {
+        eagerSurvivingIds = prebuiltIds;
+      } else {
+        eagerSurvivingIds = new Set<string>();
+        for (let i = 0; i < finalSessions.length; i += 1) {
+          eagerSurvivingIds.add(finalSessions[i]!.session_id);
+        }
+      }
+    }
+    for (const [sid, tlRec] of Object.entries(cand.timelinesBySessionId)) {
+      if (lazyIds ? !lazyIds.has(sid) : !eagerSurvivingIds!.has(sid)) continue;
+      nextTimelineMap[sid] = tlRec.items as unknown as AgentTimelineItem[];
+      nextHasOlderMap[sid] = tlRec.hasOlder;
+      if (tlRec.sealedComplete && isTd2DigestString(tlRec.storedTimelineDigest)) {
+        sealedTimelineDigestBySessionRef.current[sid] = tlRec.storedTimelineDigest;
+        selectedTimelineDigestRef.current[sid] = tlRec.storedTimelineDigest;
+        sessionAfterSeqRef.current[sid] = tlRec.storedMaxSeq;
+        sessionAfterCursorRef.current[sid] = tlRec.storedValidationCursor;
+      } else {
+        sessionAfterSeqRef.current[sid] = tlRec.storedMaxSeq;
+        sessionAfterCursorRef.current[sid] = timelineCursorForItems(
+          tlRec.items as unknown as AgentTimelineItem[],
+        );
+      }
+    }
+
+    aclTokenByScopeRef.current[scopeKey] = checkpoint.aclToken;
+    if (lazyIds) {
+      delete provenAuthorizedByScopeRef.current[scopeKey];
+      delete checkedAuthorizedByScopeRef.current[scopeKey];
+      pendingWarmAuthSetBuilderRef.current[scopeKey] = () => lazyIds.toSet();
+    } else if (eagerSurvivingIds) {
+      delete pendingWarmAuthSetBuilderRef.current[scopeKey];
+      provenAuthorizedByScopeRef.current[scopeKey] = eagerSurvivingIds;
+      checkedAuthorizedByScopeRef.current[scopeKey] = new Set(eagerSurvivingIds);
+    }
+    inboxCursorByScopeRef.current[scopeKey] = curCursor;
+    inboxBootstrappedByScopeRef.current[scopeKey] = true;
+
+    reader.setTarget(sourceOwner.spaceId, sourceOwner.scopeHash);
+    const revealRes = await runV0ToV2CandidateReveal({
+      reader,
+      candSnap: cand,
+      policyProvider: () => cachePolicyRef.current,
+      publishWithFlushSync: () => {
+        params.commitDeferredIdentityAndSettings?.();
+        const nextSelectedObj =
+          (nextSelectedId ? finalSessions.find((s) => s.session_id === nextSelectedId) : undefined) ??
+          finalSessions[0];
+        sessionsRef.current = finalSessions;
+        setSessions(finalSessions);
+        selectedIdRef.current = nextSelectedId;
+        setSelectedId(nextSelectedId);
+        hydratedDraftSessionIdRef.current = nextSelectedObj?.session_id ?? null;
+        setTitleDraft(nextSelectedObj ? sessionTitle(nextSelectedObj) : '');
+        setControlsDraft(controlsFromSession(nextSelectedObj));
+        setIsTitleDirty(false);
+        controlsDirtyRef.current = false;
+        setIsControlsDirty(false);
+        timelineBySessionRef.current = nextTimelineMap;
+        setTimelineBySession(nextTimelineMap);
+        setTimelineHasOlder(nextHasOlderMap);
+        const initialTlLen = nextSelectedObj
+          ? (nextTimelineMap[nextSelectedObj.session_id]?.length ?? 0)
+          : 0;
+        if (isRealBrowserViewport && initialTlLen > 8) {
+          setIsTranscriptScrolled(true);
+          setShowScrollToBottom(false);
+        }
+        if (page0StreamCursor) {
+          streamAnchorCursorRef.current = page0StreamCursor;
+          setStreamAnchorCursor(page0StreamCursor);
+          streamBaselineSeededPrefixRef.current = scopePrefix;
+          setStreamBaselineReady(true);
+        }
+        globalProtectedCacheStore.publish({
+          visible: true,
+          spaceId: sourceOwner.spaceId,
+          scopeHash: sourceOwner.scopeHash,
+          sessions: finalSessions,
+          selectedSessionId: nextSelectedId,
+          timelineBySession: nextTimelineMap,
+          timelineHasOlder: nextHasOlderMap,
+        });
+        setCsrfToken(csrf);
+        setLoadState('ready');
+      },
+    });
+
+    if (!revealRes.revealed) {
+      return false;
+    }
+
+    const selectedDeltaUpdated =
+      Boolean(nextSelectedId) &&
+      Array.isArray(page0.items) &&
+      page0.items.some((s) => s.session_id === nextSelectedId);
+    if (nextSelectedId && (!(nextSelectedId in nextTimelineMap) || selectedDeltaUpdated)) {
+      void sealSessionTimelineViaSync(nextSelectedId, { sourceOwner }).catch(() => undefined);
+    }
+
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        if (!reader.isMounted) return;
+        const pendingBuilder = pendingWarmAuthSetBuilderRef.current[scopeKey];
+        if (pendingBuilder) {
+          delete pendingWarmAuthSetBuilderRef.current[scopeKey];
+          provenAuthorizedByScopeRef.current[scopeKey] ??= pendingBuilder();
+          checkedAuthorizedByScopeRef.current[scopeKey] ??= pendingBuilder();
+        }
+        void refreshSecondaryEndpointsOnly(scopedUser).catch(() => undefined);
+      });
+    } else {
+      const pendingBuilder = pendingWarmAuthSetBuilderRef.current[scopeKey];
+      if (pendingBuilder) {
+        delete pendingWarmAuthSetBuilderRef.current[scopeKey];
+        provenAuthorizedByScopeRef.current[scopeKey] ??= pendingBuilder();
+        checkedAuthorizedByScopeRef.current[scopeKey] ??= pendingBuilder();
+      }
+      void refreshSecondaryEndpointsOnly(scopedUser).catch(() => undefined);
+    }
+    return true;
+  }
+
+  async function executeSpaceEntryWithCachePolicy(params: {
+    authPayload: AuthPayload;
+    authProvenance: AuthProvenanceEcho | null;
+    reconciledMeta: CacheMetaV2 | null;
+    scopedUser: User;
+    archiveView: SessionArchiveView;
+    isStillActive: () => boolean;
+    prestartedProbePromise?: Promise<boolean> | null;
+    prestartedSettingsPromise?: ReturnType<typeof loadSettingsWithProvenance> | null;
+    precomputedScopeIdsPromise?: Promise<PrecomputedWarmScopeIdsV2 | null> | null;
+    commitDeferredIdentity?: (settingsPayload?: AgentHubSettings | null) => void;
+  }): Promise<boolean> {
+    const { authPayload, authProvenance, reconciledMeta, scopedUser, archiveView, isStillActive } =
+      params;
+    const spaceId = authPayload.space?.space_id ?? null;
+    const userId = scopedUser.id ?? '';
+    const normOrigin = normalizeOriginString();
+    const targetScopePrefix = `${typeof window !== 'undefined' ? window.location.origin : ''}|${userId}|${spaceId ?? ''}`;
+
+    if (
+      !spaceId ||
+      !userId ||
+      !hasWebLocksSupport() ||
+      !reconciledMeta ||
+      !authProvenance?.headersValid ||
+      authProvenance.credentialSelected !== 'cookie' ||
+      authProvenance.authenticatedActorMode !== 'cookie' ||
+      !isHex64String(authPayload.session_tag ?? authPayload.issued_session_tag)
+    ) {
+      cachePolicyRef.current = 'memory_noop';
+      activeSourceOwnerRef.current = null;
+      params.commitDeferredIdentity?.();
+      const settingsRes = await loadSettingsWithProvenance();
+      if (!isStillActive()) return true;
+      if (
+        !hasWebLocksSupport() &&
+        (window.__AGENTHUB_REQUIRE_WEB_LOCKS_FOR_COOKIE__ === true ||
+          settingsRes.payload.features?.require_web_locks_for_cookie === true) &&
+        authProvenance?.credentialSelected === 'cookie'
+      ) {
+        setAuthError(
+          pickLocale(
+            locale,
+            '当前浏览器环境缺少 Web Locks 支持，无法安全启用此工作区。',
+            'Web Locks support is required for cookie sessions in this workspace.',
+          ),
+        );
+        setLoadState('login');
+        return true;
+      }
+      if (
+        !hadStoredAppModeRef.current &&
+        authPayload.space &&
+        settingsRes.payload.features?.work_graph_v2_api_enabled
+      ) {
+        setAppMode('workbench');
+      }
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    if (isLocalAdminCacheDisabled()) {
+      cachePolicyRef.current = 'local_admin_disable';
+      activeSourceOwnerRef.current = null;
+      params.commitDeferredIdentity?.();
+      await runFiveStepRetireWriter({
+        cause: { kind: 'local_admin_disable' },
+        waitTimeoutMs: 250,
+      }).catch(() => undefined);
+      const loadedSettings = await loadSettings();
+      if (!isStillActive()) return true;
+      if (
+        !hadStoredAppModeRef.current &&
+        authPayload.space &&
+        loadedSettings.features?.work_graph_v2_api_enabled
+      ) {
+        setAppMode('workbench');
+      }
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    const webPolicyBinding = captureWebPolicyBinding(reconciledMeta, normOrigin, userId);
+    const latch = new PolicyAttemptLatch();
+    const expectedTag = reconciledMeta.boundSessionTag;
+
+    const probePromise =
+      params.prestartedProbePromise ??
+      runReservedTwoLegProbe().then(
+        () => true,
+        () => false,
+      );
+    const settingsPromise = params.prestartedSettingsPromise ?? loadSettingsWithProvenance();
+
+    let policyTimedOut = false;
+    const timeoutRace = new Promise<'timeout'>((resolve) => {
+      window.setTimeout(() => resolve('timeout'), POLICY_TIMEOUT_MS);
+    });
+
+    const firstDone = await Promise.race([
+      Promise.all([settingsPromise, probePromise]).then(([s, p]) => ({ kind: 'done' as const, s, p })),
+      timeoutRace.then(() => ({ kind: 'timeout' as const })),
+    ]);
+
+    if (firstDone.kind === 'timeout') {
+      policyTimedOut = true;
+      cachePolicyRef.current = latch.latchTimeout();
+      activeSourceOwnerRef.current = null;
+      params.commitDeferredIdentity?.();
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    const { s: settingsRes, p: probeOk } = firstDone;
+    if (!isStillActive()) return true;
+
+    const decision = probeOk
+      ? latch.resolveFromResponse({
+          localAdminDisabled: isLocalAdminCacheDisabled(),
+          httpStatus: settingsRes.provenance?.status ?? null,
+          provenance: settingsRes.provenance,
+          expectedSessionTag: expectedTag,
+          payload: settingsRes.payload,
+          isClientSyntheticFallback: settingsRes.isSyntheticFallback,
+          bindingMatches: !policyTimedOut,
+        })
+      : 'memory_noop';
+
+    cachePolicyRef.current = decision;
+    const continuityToken = extractContinuityTokenFromSettings(settingsRes.payload);
+    activeContinuityTokenRef.current = continuityToken;
+
+    const commitAllDeferred = () => {
+      params.commitDeferredIdentity?.(
+        settingsRes.isSyntheticFallback ? null : settingsRes.payload,
+      );
+      if (
+        !hadStoredAppModeRef.current &&
+        authPayload.space &&
+        settingsRes.payload.features?.work_graph_v2_api_enabled
+      ) {
+        setAppMode('workbench');
+      }
+    };
+
+    if (decision === 'local_admin_disable') {
+      activeSourceOwnerRef.current = null;
+      commitAllDeferred();
+      await runFiveStepRetireWriter({
+        cause: { kind: 'local_admin_disable' },
+        waitTimeoutMs: 250,
+      }).catch(() => undefined);
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    if (decision === 'remote_policy_disable') {
+      activeSourceOwnerRef.current = null;
+      commitAllDeferred();
+      await runFiveStepRetireWriter({
+        cause: { kind: 'remote_policy_disable', webPolicyBinding },
+        waitTimeoutMs: 250,
+      }).catch(() => undefined);
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    if (decision !== 'allowed') {
+      activeSourceOwnerRef.current = null;
+      commitAllDeferred();
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    let effectiveWebPolicyBinding = webPolicyBinding;
+    if (hasPendingLocalRetireKeys()) {
+      const recRes = await runAcyclicRetireRecovery({ waitTimeoutMs: 250 });
+      if (recRes.latestMeta) {
+        effectiveWebPolicyBinding = captureWebPolicyBinding(recRes.latestMeta, normOrigin, userId);
+      }
+    }
+
+    const reader = getOrCreateCacheReader();
+    const aliveLockPromise = reader.ensureAliveSharedLock();
+    const precomputedIds = params.precomputedScopeIdsPromise
+      ? await params.precomputedScopeIdsPromise
+      : null;
+    const [krInstall] = await Promise.all([
+      installPreparedKeyringTx({
+        webPolicyBinding: effectiveWebPolicyBinding,
+        warmPrefetchScope: {
+          normalizedOrigin: normOrigin,
+          userId,
+          spaceId,
+          precomputedIds,
+        },
+      }),
+      aliveLockPromise,
+    ]);
+    if (!krInstall.installed || !krInstall.keyring) {
+      cachePolicyRef.current = 'memory_noop';
+      activeSourceOwnerRef.current = null;
+      commitAllDeferred();
+      await loadData(authPayload.csrf_token, scopedUser, archiveView);
+      return false;
+    }
+
+    const canonicalScope = buildCanonicalScope(normOrigin, userId, spaceId);
+    const scopeHash =
+      krInstall.prefetchedScope?.scopeHash ??
+      (precomputedIds &&
+      precomputedIds.keyId === krInstall.keyring.keyId &&
+      precomputedIds.installedGen === krInstall.keyring.installedGen &&
+      precomputedIds.normalizedOrigin === normOrigin &&
+      precomputedIds.userId === userId &&
+      precomputedIds.spaceId === spaceId
+        ? precomputedIds.scopeHash
+        : await deriveScopeHash(krInstall.keyring.hmacKey, canonicalScope));
+    reader.setTarget(spaceId, scopeHash);
+
+    const isArchivedTarget = archiveView === 'archived';
+    let prefetchedWarmInboxPromise: Promise<InboxSyncPayload> | null = null;
+    const maybeStartEarlyWarmInbox = (
+      inboxCursor: string,
+      aclToken: string,
+      savedAtMs: number,
+      man: ScopeManifestV2,
+    ) => {
+      if (prefetchedWarmInboxPromise) return;
+      const prevC = man.continuityToken ?? '';
+      if (prevC !== continuityToken && (prevC !== '' || continuityToken !== '')) return;
+      if (!Number.isFinite(savedAtMs) || Date.now() - savedAtMs > 7 * 24 * 60 * 60 * 1000) return;
+      if (!isValidParsedInboxCursor(inboxCursor) || !isAclTokenString(aclToken)) return;
+      const warmUrlEarly = buildInboxSyncUrl({
+        archived: isArchivedTarget,
+        cursor: inboxCursor,
+        known_acl_token: aclToken,
+        suppressLegacyCursorParams: true,
+      });
+      prefetchedWarmInboxPromise = apiGet<InboxSyncPayload>(warmUrlEarly);
+      // Prevent unhandled rejection if later aborted/unused before await
+      prefetchedWarmInboxPromise.catch(() => undefined);
+    };
+
+    if (krInstall.prefetchedScope?.manifest) {
+      const preMan = krInstall.prefetchedScope.manifest;
+      const preRefId = isArchivedTarget
+        ? preMan.archivedCheckpointRecordId
+        : preMan.activeCheckpointRecordId;
+      const preHdr = isArchivedTarget
+        ? preMan.archivedCheckpointHeader
+        : preMan.activeCheckpointHeader;
+      if (preRefId && preHdr) {
+        maybeStartEarlyWarmInbox(preHdr.inboxCursor, preHdr.aclToken, preHdr.savedAtMs, preMan);
+      }
+    }
+
+    const hydrated = await hydrateCandidateSnapshotFromScope({
+      normalizedOrigin: normOrigin,
+      userId,
+      spaceId,
+      installedKeyringHint: {
+        meta: krInstall.meta,
+        keyring: krInstall.keyring,
+        scopeHash,
+        prefetchedManifest: krInstall.prefetchedScope,
+      },
+      onManifestReady: (man) => {
+        const refId = isArchivedTarget ? man.archivedCheckpointRecordId : man.activeCheckpointRecordId;
+        const hdr = isArchivedTarget ? man.archivedCheckpointHeader : man.activeCheckpointHeader;
+        if (!refId || !hdr) return;
+        maybeStartEarlyWarmInbox(hdr.inboxCursor, hdr.aclToken, hdr.savedAtMs, man);
+      },
+      onCheckpointReady: (cp, isArc, man) => {
+        if (isArc !== isArchivedTarget || !cp || prefetchedWarmInboxPromise) return;
+        if (!checkWarmCheckpointPrerequisites({ checkpoint: cp, expectedArchivedView: isArc })) return;
+        maybeStartEarlyWarmInbox(cp.inboxCursor, cp.aclToken, cp.savedAtMs, man);
+      },
+    });
+
+    const sourceOwner = captureSourceOwner({
+      meta: krInstall.meta,
+      normalizedOrigin: normOrigin,
+      userId,
+      spaceId,
+      scopeHash,
+      currentScopeManifestRev: hydrated.manifest?.manifestRev,
+    });
+    activeSourceOwnerRef.current = sourceOwner;
+
+    if (hydrated.status === 'ok' && hydrated.candidate && sourceOwner) {
+      const prevCont = hydrated.manifest?.continuityToken ?? '';
+      if (hydrated.manifest && prevCont !== continuityToken && (prevCont !== '' || continuityToken !== '')) {
+        await purgeScopeCheckpointsAndTimelinesTx({ sourceOwner, newContinuityToken: continuityToken });
+        sourceOwner.startScopeEpoch += 1;
+        sourceOwner.reqStartManifestRev = 0;
+      } else {
+        const candidateCp =
+          archiveView === 'archived'
+            ? hydrated.candidate.archivedCheckpoint
+            : hydrated.candidate.activeCheckpoint;
+        if (
+          candidateCp &&
+          checkWarmCheckpointPrerequisites({
+            checkpoint: candidateCp,
+            expectedArchivedView: archiveView === 'archived',
+          })
+        ) {
+          const warmSucceeded = await runWarmCacheEntryFlow({
+            cand: hydrated.candidate,
+            checkpoint: candidateCp,
+            sourceOwner,
+            archiveView,
+            continuityToken,
+            scopedUser,
+            csrf: authPayload.csrf_token,
+            scopePrefix: targetScopePrefix,
+            prefetchedPage0Promise: prefetchedWarmInboxPromise,
+            commitDeferredIdentityAndSettings: commitAllDeferred,
+          });
+          if (warmSucceeded) return true;
+        }
+      }
+    }
+
+    commitAllDeferred();
+    await loadData(authPayload.csrf_token, scopedUser, archiveView);
+    if (!isStillActive()) return true;
+    setLoadState('ready');
+    if (sourceOwner && hydrated.status !== 'corrupt_scope_isolated') {
+      void seedColdScopeInBackground({
+        sourceOwner,
+        archiveView,
+        continuityToken,
+        selectedSessionId: selectedIdRef.current,
+        scopePrefix: targetScopePrefix,
+      }).catch(() => undefined);
+    }
+    return true;
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const hideAndAck = () => {
+      globalProtectedCacheStore.hideSynchronously();
+      if (cacheReaderRef.current) {
+        void cacheReaderRef.current.hideAndAckPendingOps();
+      }
+    };
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        bc = new BroadcastChannel(BC_CTRL_CHANNEL);
+        bc.onmessage = (ev: MessageEvent) => {
+          const t = (ev?.data as { type?: string } | null)?.type;
+          if (
+            t === 'retire-erased' ||
+            t === 'scope-evict' ||
+            t === 'foreground-space-changed'
+          ) {
+            hideAndAck();
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+    const onStorage = (ev: StorageEvent) => {
+      const k = ev.key ?? '';
+      if (
+        k === LS_LOCAL_SIGN_OUT_V2 ||
+        k.startsWith(LS_RETIRE_OP_PREFIX) ||
+        k.startsWith(LS_EVICT_OP_PREFIX) ||
+        k.startsWith(LS_SCOPE_EVICT_WAIT_PREFIX)
+      ) {
+        hideAndAck();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    const unsubProvenance = subscribeApiResponseProvenance((obs) => {
+      if (hasWebLocksSupport()) return;
+      if (obs.path === '/api/auth/logout') return;
+      if (getSharedSignedOutSettlement() !== null) {
+        void reconcileCrossDocumentSignedOutObservation({
+          dispatchSettlementId: obs.provenance.dispatchSettlementId,
+          provenance: obs.provenance,
+          onHideProtectedShell: () => {
+            globalProtectedCacheStore.hideSynchronously();
+          },
+        });
+      }
+    });
+
+    const unsubCookieRecovery = subscribeCookieErrorRecovery((ev) => {
+      if (!hasWebLocksSupport()) return;
+      globalProtectedCacheStore.hideSynchronously();
+      if (ev.classification.tier === 'tier4_account_loss') {
+        void runFiveStepRetireWriter({
+          cause: {
+            kind: 'logout_or_401',
+            targetSessionTag: ev.classification.inboundCookieTag,
+            dispatchLoginEpochBound: ev.provenance?.dispatchContext?.dispatchLoginEpochBound,
+          },
+          waitTimeoutMs: 250,
+        }).catch(() => undefined);
+      } else if (ev.classification.tier === 'tier2_space_loss') {
+        const owner = activeSourceOwnerRef.current;
+        if (owner) {
+          void retireSingleScopeOnAccessLossTx({
+            normalizedOrigin: owner.normalizedOrigin,
+            userId: owner.userId,
+            spaceId: owner.spaceId,
+          }).catch(() => undefined);
+        }
+      } else if (
+        ev.classification.tier === 'tier3_resource_loss' &&
+        ev.classification.resourceKind === 'session' &&
+        ev.classification.sessionId
+      ) {
+        const owner = activeSourceOwnerRef.current;
+        if (owner) {
+          void runScopedSessionEvictionWriter({
+            sourceOwner: owner,
+            rootSessionId: ev.classification.sessionId,
+            reason: ev.classification.isPrivacyDeleted ? 'privacy_delete' : 'acl_revoke',
+            revocationProofKind: ev.classification.isPrivacyDeleted
+              ? null
+              : 'concrete_error_no_token',
+            revokedTokenDigest: null,
+            policyState: cachePolicyRef.current,
+            waitTimeoutMs: 250,
+          }).catch(() => undefined);
+        }
+      }
+    });
+
+    const unsubPrivacyHandler = registerActivePrivacyDeletionHandler(async ({ spaceId, userId, sessionId }) => {
+      globalProtectedCacheStore.hideSynchronously();
+      delete sealedTimelineDigestBySessionRef.current[sessionId];
+      const owner = activeSourceOwnerRef.current;
+      if (owner && owner.spaceId === spaceId && owner.userId === userId) {
+        await runScopedSessionEvictionWriter({
+          sourceOwner: owner,
+          rootSessionId: sessionId,
+          reason: 'privacy_delete',
+          revocationProofKind: null,
+          revokedTokenDigest: null,
+          policyState: cachePolicyRef.current,
+          waitTimeoutMs: 250,
+        });
+      }
+    });
+
+    return () => {
+      bc?.close();
+      window.removeEventListener('storage', onStorage);
+      unsubProvenance();
+      unsubCookieRecovery();
+      unsubPrivacyHandler();
+      if (cacheReaderRef.current) {
+        const r = cacheReaderRef.current;
+        cacheReaderRef.current = null;
+        void r.dispose();
+      }
+    };
+  }, []);
+
   useEffect(() => {
     let active = true;
     const signedOut = localSignOutReason();
@@ -6328,28 +8270,268 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setLoadState('login');
       return;
     }
-    apiGet<AuthPayload>('/api/auth/me')
-      .then(async (payload) => {
-        if (!active) return;
-        const requestedSpace = getStoredSpaceId();
-        if (requestedSpace && payload.space?.space_id !== requestedSpace) throw new Error('SPACE_MISMATCH');
-        setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
-        setAuthenticatedUser(payload.user.id ?? null);
-        const scopedUser = userForSpace(payload);
-        setUser(scopedUser);
-        setActiveSpace(payload.space ?? null);
-        setAvailableSpaces(payload.spaces);
-        setCsrfToken(payload.csrf_token);
-        if (payload.space === null) {
+    (async (): Promise<boolean> => {
+      let earlyProbePromise: Promise<boolean> | null = null;
+      let bootWarmSpaceHint: string | null = null;
+      let bootEarlyRawSettingsPromise: Promise<{
+        ok: boolean;
+        payload: AgentHubSettings | null;
+        provenance: AuthProvenanceEcho | null;
+      }> | null = null;
+      if (hasWebLocksSupport()) {
+        const idbSignOut = await readAnySurvivingSignOutWitness();
+        if (!active) return true;
+        if (idbSignOut) {
           stopNativeNotificationService();
-          setLoadState('spaces');
-          return;
+          if (idbSignOut.state !== 'complete') {
+            setAuthError(
+              pickLocale(
+                locale,
+                '此页面已退出登录，但服务器会话未能确认撤销。请重新登录后重试退出。',
+                'This page is signed out, but server session revocation could not be confirmed. Sign in again to retry signing out.',
+              ),
+            );
+          }
+          setLoadState('login');
+          return true;
         }
-        const loadedSettings = await loadSettings();
-        if (active && !hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
-          setAppMode('workbench');
+        if (isLocalAdminCacheDisabled()) {
+          await runFiveStepRetireWriter({
+            cause: { kind: 'local_admin_disable' },
+            waitTimeoutMs: 200,
+          }).catch(() => undefined);
+        } else {
+          bootWarmSpaceHint = peekWarmSpaceHintForEarlySettings(getStoredSpaceId());
+          if (bootWarmSpaceHint) {
+            const targetHint = bootWarmSpaceHint;
+            bootEarlyRawSettingsPromise = (async () => {
+              try {
+                const res = await globalThis.fetch('/api/settings', {
+                  method: 'GET',
+                  credentials: 'include',
+                  cache: 'no-store',
+                  headers: { 'X-Space-Id': targetHint },
+                });
+                const prov = parseAuthProvenanceHeaders(
+                  res,
+                  peekCurrentSignedOutSettlementId(),
+                  null,
+                );
+                if (!res.ok) return { ok: false, payload: null, provenance: prov };
+                const body = (await res.json()) as AgentHubSettings;
+                return { ok: true, payload: body, provenance: prov };
+              } catch {
+                return { ok: false, payload: null, provenance: null };
+              }
+            })();
+          }
+          earlyProbePromise = runReservedTwoLegProbe().then(
+            () => true,
+            () => false,
+          );
+          await Promise.all([
+            runAcyclicRetireRecovery({ waitTimeoutMs: 200 }).catch(() => undefined),
+            Promise.race([
+              earlyProbePromise,
+              new Promise<void>((r) => window.setTimeout(r, 300)),
+            ]),
+          ]);
         }
-        await loadData(payload.csrf_token, scopedUser);
+      }
+
+      const fetchAndReconcileMe = async (): Promise<{
+        payload: AuthPayload;
+        prov: AuthProvenanceEcho | null;
+        meta: CacheMetaV2 | null;
+        prestartedSettingsPromise: ReturnType<typeof loadSettingsWithProvenance> | null;
+        precomputedScopeIdsPromise: Promise<PrecomputedWarmScopeIdsV2 | null> | null;
+      }> => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const dispatchCtx = hasWebLocksSupport()
+            ? await healMirrorsAndCaptureDispatch({ requestedSpaceId: getStoredSpaceId() })
+            : undefined;
+          const specSpaceHint =
+            dispatchCtx?.hasBoundSession && !isLocalAdminCacheDisabled()
+              ? (getStoredSpaceId() ?? dispatchCtx.hintActiveSpaceId ?? null)
+              : null;
+          const earlyRawSettingsPromise =
+            attempt === 0 &&
+            bootEarlyRawSettingsPromise &&
+            specSpaceHint &&
+            bootWarmSpaceHint === specSpaceHint
+              ? bootEarlyRawSettingsPromise
+              : specSpaceHint
+                ? (async (): Promise<{
+                    ok: boolean;
+                    payload: AgentHubSettings | null;
+                    provenance: AuthProvenanceEcho | null;
+                  }> => {
+                    try {
+                      const res = await globalThis.fetch('/api/settings', {
+                        method: 'GET',
+                        credentials: 'include',
+                        cache: 'no-store',
+                        headers: { 'X-Space-Id': specSpaceHint },
+                      });
+                      const prov = parseAuthProvenanceHeaders(
+                        res,
+                        dispatchCtx?.dispatchSettlementId ?? peekCurrentSignedOutSettlementId(),
+                        dispatchCtx ?? null,
+                      );
+                      if (!res.ok) return { ok: false, payload: null, provenance: prov };
+                      const body = (await res.json()) as AgentHubSettings;
+                      return { ok: true, payload: body, provenance: prov };
+                    } catch {
+                      return { ok: false, payload: null, provenance: null };
+                    }
+                  })()
+                : null;
+          let payload: AuthPayload;
+          if (hasWebLocksSupport()) {
+            const locked = await runCooperativeAuthTransport({
+              onLockTimeoutLatchMemoryNoop: () => {
+                cachePolicyRef.current = 'memory_noop';
+              },
+              executeInsideLock: () =>
+                apiGet<AuthPayload>('/api/auth/me', { dispatchContext: dispatchCtx }),
+            });
+            if (!locked.ok) {
+              const direct = await apiGet<AuthPayload>('/api/auth/me');
+              return {
+                payload: direct,
+                prov: getApiResponseProvenance(direct),
+                meta: null,
+                prestartedSettingsPromise: null,
+                precomputedScopeIdsPromise: null,
+              };
+            }
+            payload = locked.value;
+          } else {
+            payload = await apiGet<AuthPayload>('/api/auth/me');
+          }
+          const prov = getApiResponseProvenance(payload);
+          const requestedSpace = getStoredSpaceId();
+          if (requestedSpace && payload.space?.space_id !== requestedSpace) {
+            throw new Error('SPACE_MISMATCH');
+          }
+          if (
+            hasWebLocksSupport() &&
+            dispatchCtx &&
+            prov?.headersValid &&
+            prov.credentialSelected === 'cookie' &&
+            prov.authenticatedActorMode === 'cookie' &&
+            isHex64String(payload.session_tag) &&
+            payload.session_tag === prov.inboundCookieTag
+          ) {
+            let specSettings: ReturnType<typeof loadSettingsWithProvenance> | null = null;
+            if (payload.space?.space_id && !isLocalAdminCacheDisabled()) {
+              setAuthenticatedSpace(payload.space.space_id, false);
+              if (earlyRawSettingsPromise && specSpaceHint === payload.space.space_id) {
+                specSettings = earlyRawSettingsPromise.then((raw) => {
+                  if (raw.ok && raw.payload) {
+                    return {
+                      payload: raw.payload,
+                      provenance: raw.provenance,
+                      isSyntheticFallback: false,
+                    };
+                  }
+                  return loadSettingsWithProvenance();
+                });
+              } else {
+                specSettings = loadSettingsWithProvenance();
+              }
+              specSettings.catch(() => undefined);
+            }
+            const rec = await runTMeReconcileTx({
+              activeSessionTag: payload.session_tag,
+              userId: payload.user.id ?? '',
+              normalizedOrigin: normalizeOriginString(),
+              resolvedSpaceId: payload.space?.space_id ?? null,
+              reqTransitionFloor: dispatchCtx.reqTransitionFloor,
+              reqScopeRev: dispatchCtx.reqScopeRev,
+            });
+            if (rec.status === 'rejected_retired_tag') {
+              setAuthenticatedSpace(requestedSpace, false);
+              throw new Error('SESSION_TAG_RETIRED');
+            }
+            if (rec.status === 'retry_fresh_me' && attempt === 0) {
+              setAuthenticatedSpace(requestedSpace, false);
+              continue;
+            }
+            if (rec.status === 'accepted') {
+              boundSessionTagRef.current = payload.session_tag;
+              return {
+                payload,
+                prov,
+                meta: rec.meta,
+                prestartedSettingsPromise: specSettings,
+                precomputedScopeIdsPromise: dispatchCtx.precomputedScopeIdsPromise ?? null,
+              };
+            }
+            setAuthenticatedSpace(requestedSpace, false);
+          }
+          return {
+            payload,
+            prov,
+            meta: null,
+            prestartedSettingsPromise: null,
+            precomputedScopeIdsPromise: null,
+          };
+        }
+        throw new Error('AUTH_ME_RECONCILE_EXHAUSTED');
+      };
+
+      const { payload, prov, meta, prestartedSettingsPromise, precomputedScopeIdsPromise } =
+        await fetchAndReconcileMe();
+      if (!active) return true;
+      setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+      setAuthenticatedUser(payload.user.id ?? null);
+      const scopedUser = userForSpace(payload);
+      let identityCommitted = false;
+      let settingsCommitted = false;
+      const commitDeferredIdentity = (settingsPayload?: AgentHubSettings | null) => {
+        if (!identityCommitted) {
+          identityCommitted = true;
+          setUser(scopedUser);
+          setActiveSpace(payload.space ?? null);
+          setAvailableSpaces(payload.spaces);
+          setCsrfToken(payload.csrf_token);
+        }
+        if (settingsPayload && !settingsCommitted) {
+          settingsCommitted = true;
+          setSettings(settingsPayload);
+          adoptAccountTheme(settingsPayload.preferences.theme_mode);
+          setLocale(settingsPayload.preferences.locale);
+          setVoiceInputMode(settingsPayload.preferences.voice_mode);
+          setWorkerInstallDraft((current) => ({
+            ...current,
+            max_concurrent_jobs: settingsPayload.worker_runtime_defaults.max_concurrent_jobs,
+            job_poll_interval_seconds: settingsPayload.worker_runtime_defaults.job_poll_interval_seconds,
+            heartbeat_interval_seconds: settingsPayload.worker_runtime_defaults.heartbeat_interval_seconds,
+          }));
+        }
+      };
+      if (payload.space === null) {
+        commitDeferredIdentity();
+        stopNativeNotificationService();
+        setLoadState('spaces');
+        return true;
+      }
+      return executeSpaceEntryWithCachePolicy({
+        authPayload: payload,
+        authProvenance: prov,
+        reconciledMeta: meta,
+        scopedUser,
+        archiveView: sessionArchiveViewRef.current,
+        isStillActive: () => active,
+        prestartedProbePromise: earlyProbePromise,
+        prestartedSettingsPromise,
+        precomputedScopeIdsPromise,
+        commitDeferredIdentity,
+      });
+    })()
+      .then((alreadyHandledFinalState) => {
+        if (alreadyHandledFinalState) return;
         if (active) setLoadState('ready');
       })
       .catch(() => {
@@ -6483,7 +8665,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }, [csrfToken, loadState, serverNotifications]);
 
   useEffect(() => {
-    if (loadState !== 'ready') return;
+    if (loadState !== 'ready' || !postPaintRailHydrated) return;
     void loadEvents().catch(() => undefined);
   }, [loadState]);
 
@@ -6697,6 +8879,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     checkedAuthorizedByScopeRef.current = {};
     aclTokenByScopeRef.current = {};
     provenAuthorizedByScopeRef.current = {};
+    pendingWarmAuthSetBuilderRef.current = {};
     inboxBootstrappedByScopeRef.current = {};
     inboxUnsupportedByScopeRef.current = {};
     forceFullAclOnNextSyncRef.current = false;
@@ -6726,6 +8909,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const spaceStream = useSpaceEventStream({
     enabled:
       loadState === 'ready' &&
+      postPaintRailHydrated &&
       Boolean(user?.id) &&
       Boolean(activeSpace?.space_id) &&
       streamBaselineReady &&
@@ -6748,6 +8932,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   useEffect(() => {
     if (
       loadState !== 'ready' ||
+      !postPaintRailHydrated ||
       !user?.id ||
       !activeSpace?.space_id ||
       streamBaselineReady ||
@@ -6757,6 +8942,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       return undefined;
     }
     let cancelled = false;
+    if (coldCacheSeedInFlightRef.current) {
+      return () => {
+        cancelled = true;
+      };
+    }
     void loadInboxDelta(sessionArchiveViewRef.current, { forceFullAclSync: true }).catch(() => {
       if (!cancelled) {
         // Even if initial inbox sync fails transiently, keep 15s HTTP fallback polling active.
@@ -6765,9 +8955,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, [activeSpace?.space_id, authSessionEpoch, loadState, spaceStream.permanentlyRevoked, streamBaselineReady, user?.id]);
+  }, [activeSpace?.space_id, authSessionEpoch, loadState, postPaintRailHydrated, spaceStream.permanentlyRevoked, streamBaselineReady, user?.id]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loadState !== 'ready' || spaceStream.permanentlyRevoked) return undefined;
     let stopped = false;
 
@@ -6829,12 +9019,42 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     clearActiveSpace();
     setAuthenticatedUser(null);
     try {
-      const payload = await apiPost<AuthPayload>('/api/auth/login', {
+      const loginBody = {
         email: String(form.get('email')),
         password: String(form.get('password')),
-      });
+      };
+      let payload: AuthPayload;
+      if (hasWebLocksSupport()) {
+        const locked = await runCooperativeAuthTransport({
+          onLockTimeoutLatchMemoryNoop: () => {
+            cachePolicyRef.current = 'memory_noop';
+          },
+          executeInsideLock: () => apiPost<AuthPayload>('/api/auth/login', loginBody),
+        });
+        payload = locked.ok ? locked.value : await apiPost<AuthPayload>('/api/auth/login', loginBody);
+      } else {
+        payload = await apiPost<AuthPayload>('/api/auth/login', loginBody);
+      }
+      const loginProv = getApiResponseProvenance(payload);
       flushNativeCookies();
       clearLocalSignOut();
+      let issuedMeta: Awaited<ReturnType<typeof runTIssueTx>> | null = null;
+      if (hasWebLocksSupport() && isHex64String(payload.issued_session_tag)) {
+        boundSessionTagRef.current = payload.issued_session_tag;
+        issuedMeta = await runTIssueTx({
+          issuedSessionTag: payload.issued_session_tag,
+          userId: payload.user.id ?? '',
+          normalizedOrigin: normalizeOriginString(),
+          spaceId: payload.space?.space_id ?? null,
+        });
+      } else if (!hasWebLocksSupport() && isHex64String(payload.issued_session_tag)) {
+        await runLocklessAuthenticatedClaimFlow({
+          sendAuthMutation: async () => ({
+            result: payload,
+            issuedSessionTag: payload.issued_session_tag!,
+          }),
+        }).catch(() => undefined);
+      }
       setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
       setAuthenticatedUser(payload.user.id ?? null);
       setAuthSessionEpoch((epoch) => epoch + 1);
@@ -6848,12 +9068,32 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         setLoadState('spaces');
         return;
       }
-      const loadedSettings = await loadSettings();
-      if (!hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
-        setAppMode('workbench');
+      if (issuedMeta && isHex64String(payload.issued_session_tag)) {
+        const handled = await executeSpaceEntryWithCachePolicy({
+          authPayload: { ...payload, session_tag: payload.issued_session_tag },
+          authProvenance: loginProv?.headersValid
+            ? {
+                ...loginProv,
+                credentialSelected: 'cookie',
+                authenticatedActorMode: 'cookie',
+                inboundCookieTag: payload.issued_session_tag,
+                headersValid: true,
+              }
+            : null,
+          reconciledMeta: issuedMeta,
+          scopedUser,
+          archiveView: sessionArchiveViewRef.current,
+          isStillActive: () => true,
+        });
+        if (!handled) setLoadState('ready');
+      } else {
+        const loadedSettings = await loadSettings();
+        if (!hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
+          setAppMode('workbench');
+        }
+        await loadData(payload.csrf_token, scopedUser);
+        setLoadState('ready');
       }
-      await loadData(payload.csrf_token, scopedUser);
-      setLoadState('ready');
     } catch {
       setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your email and password and try again.'));
     } finally {
@@ -6975,6 +9215,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
 
   async function handleLogout() {
+    globalProtectedCacheStore.hideSynchronously();
+    if (cacheReaderRef.current) {
+      void cacheReaderRef.current.hideAndAckPendingOps();
+    }
     if (user?.id) clearPrivacyRecoveryForUser(user.id);
     if (user?.id) clearAssistantRecovery(user.id);
     clearAgentHubSessionStorage();
@@ -6985,11 +9229,58 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     setLoadState('loading');
     let revokeFailed = false;
     try {
-      await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
+      if (hasWebLocksSupport()) {
+        await runCooperativeAuthTransport({
+          isLogout: true,
+          executeInsideLock: () => apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken),
+        });
+      } else {
+        const logoutRes = await apiPost<{ ok: boolean }>('/api/auth/logout', {}, csrfToken);
+        const logoutProv = getApiResponseProvenance(logoutRes);
+        if (logoutProv?.headersValid) {
+          const settled = await runCompensatingSignOutSettlement({
+            onHideProtectedShell: () => globalProtectedCacheStore.hideSynchronously(),
+          });
+          if (settled.outcome !== 'settled_signed_out') {
+            revokeFailed = true;
+          }
+        }
+      }
     } catch {
-      revokeFailed = true;
+      if (!hasWebLocksSupport()) {
+        const errProv = getApiResponseProvenance();
+        if (errProv?.headersValid) {
+          const settled = await runCompensatingSignOutSettlement({
+            onHideProtectedShell: () => globalProtectedCacheStore.hideSynchronously(),
+          });
+          revokeFailed = settled.outcome !== 'settled_signed_out';
+        } else {
+          revokeFailed = true;
+        }
+      } else {
+        revokeFailed = true;
+      }
     } finally {
-      rememberLocalSignOut(revokeFailed ? 'failed' : 'complete');
+      const witnessState = revokeFailed ? 'failed' : 'complete';
+      rememberLocalSignOut(witnessState);
+      if (hasWebLocksSupport()) {
+        const targetTag = boundSessionTagRef.current;
+        boundSessionTagRef.current = null;
+        activeSourceOwnerRef.current = null;
+        await runFiveStepRetireWriter({
+          cause: {
+            kind: 'logout_or_401',
+            targetSessionTag: targetTag,
+            signedOutWitness: {
+              state: witnessState,
+              settlementId: null,
+              settledInboundCookieTag: 'none',
+              updatedAtMs: Date.now(),
+            },
+          },
+          waitTimeoutMs: 250,
+        }).catch(() => undefined);
+      }
       clearActiveSpace();
       setActiveSpace(null);
       setAvailableSpaces(undefined);
@@ -7019,9 +9310,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       inboxUnsupportedByScopeRef.current = {};
       forceFullAclOnNextSyncRef.current = false;
       streamAnchorCursorRef.current = '';
+      streamBaselineSeededPrefixRef.current = '';
       setStreamAnchorCursor('');
       setStreamBaselineReady(false);
       sessionDeltaSyncedAtRef.current = {};
+      sealedTimelineDigestBySessionRef.current = {};
       setTimelineBySession({});
       pendingOptimisticTimelineRef.current = {};
       selectedIdRef.current = null;
@@ -7568,6 +9861,12 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       (!targetSession || !sessionSummaryOutrunsTimeline(targetSession, loadedTimeline));
     const skipForceReload = hasFreshDelta || alreadySelectedAndSynced;
 
+    if (cachePolicyRef.current === 'allowed' && activeSourceOwnerRef.current && !skipForceReload) {
+      void sealSessionTimelineViaSync(sessionId).catch(() =>
+        setNotice('会话详情同步失败，稍后会自动重试'),
+      );
+      return;
+    }
     void loadTimelineForSession(sessionId, { force: !skipForceReload }).catch(() =>
       setNotice('会话详情同步失败，稍后会自动重试'),
     );
@@ -7737,7 +10036,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       setNotice('请先选择一个会话');
       return;
     }
-    await voiceActions.requestPreview(utterance);
+    await voiceRequestPreviewRef.current?.(utterance);
   }
 
   async function waitForSessionJobCompletion(sessionId: string, jobId: string, options?: { attempts?: number; delayMs?: number }) {
@@ -8747,7 +11046,18 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           <div className="brand-row">AgentHub</div>
           <h1>{pickLocale(locale, '开始使用空间', 'Start with a space')}</h1>
           {window.AgentHubAndroid ? <p>{pickLocale(locale, '请在浏览器中创建空间或打开邀请链接。', 'Create a space or open your invitation in a browser.')}</p> : (
-            <SpaceSwitcher emptyState currentSpace={null} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={selectSpaceAndReload} />
+            <SpaceSwitcher emptyState currentSpace={null} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
+              globalProtectedCacheStore.hideSynchronously();
+              cacheReaderRef.current?.setTarget(spaceId, null);
+              if (hasWebLocksSupport()) {
+                void switchActiveSpaceTx({
+                  nextSpaceId: spaceId,
+                  readerId: cacheReaderRef.current?.readerId ?? null,
+                }).finally(() => selectSpaceAndReload(spaceId));
+              } else {
+                selectSpaceAndReload(spaceId);
+              }
+            }} />
           )}
           <button type="button" onClick={handleLogout}>{text.logout}</button>
         </section>
@@ -8895,6 +11205,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const workOsAvailable = Boolean(
     settings.features?.work_graph_v2_api_enabled && activeSpace?.space_id,
   );
+  const deferDesktopMobileChrome =
+    !postPaintRailHydrated &&
+    typeof window !== 'undefined' &&
+    window.innerWidth > 960;
 
   return (
     <main className={`app-shell mode-${appMode} theme-${themeMode} ${workOsAvailable ? 'work-os-enabled' : ''} text-ink bg-paper`}>
@@ -8951,12 +11265,24 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         linkedSessionTitle={remoteAssistTarget.linkedSessionTitle}
         onClose={() => setRemoteAssistTarget(null)}
       /></Suspense> : null}
-      <VoiceActionPreviewDialog voice={voiceActions} locale={locale} />
+      {postPaintRailHydrated ? (
+        <VoiceActionsHost
+          spaceId={activeSpace?.space_id ?? ''}
+          sessionId={selectedSession?.session_id ?? null}
+          userId={user?.id ?? null}
+          csrfToken={csrfToken}
+          locale={locale}
+          onBusyChange={setVoiceActionsBusy}
+          requestPreviewRef={voiceRequestPreviewRef}
+          onSpoken={stableVoiceSpoken}
+          onCommitted={stableVoiceCommitted}
+        />
+      ) : null}
       {voiceRecovery.pending && !(appMode === 'workbench' && workOsAvailable) ? <div className="voice-action-backdrop"><div className="voice-action-dialog" role="dialog" aria-modal="true" aria-label={pickLocale(locale, '确认上次操作结果', 'Confirm the previous operation')}><MutationRecoveryNotice recovery={voiceRecovery} locale={locale} /></div></div> : null}
       <WorkspaceNavigation disabled={workOsBusy}
         onTeam={settings.features?.organization_enabled && user?.id && activeSpace ? () => setOrganizationOpen(true) : undefined}
         onAssistant={activeSpace && user?.id ? () => openAssistant() : undefined}
-        mode={appMode} utility={mobilePane} locale={locale} attention={runtimeCockpit.counts.attention} online={onlineWorkers} total={workers.length} preference={themePreference} brandMark={<AgentHubBrandMark size={25} />}
+        mode={appMode} utility={mobilePane} locale={locale} attention={cockpitAttentionCount} online={onlineWorkers} total={workers.length} preference={themePreference} brandMark={<AgentHubBrandMark size={25} />}
         onMode={(mode) => { if (workOsBusyRef.current) return; setAppMode(mode); if (mode === 'session') navigateMobilePane('sessions'); }}
         onUtility={(pane) => { if (workOsBusyRef.current) return; setAppMode('session'); navigateMobilePane(pane); }}
         onAppearance={(mode) => void handleThemeModeChange(mode)} />
@@ -8975,16 +11301,37 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           <AgentHubBrandMark size={22} />
           <span>AgentHub</span>
 
-          {!window.AgentHubAndroid ? <SpaceSwitcher currentSpace={activeSpace} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
-            if (workOsBusyRef.current) {
-              setNotice(pickLocale(locale, '请先确认当前工作操作的结果，再切换空间。', 'Confirm the current Work action before switching spaces.', '請先確認目前工作操作的結果，再切換空間。'));
-              return;
-            }
-            stopNativeNotificationService();
-            selectSpaceAndReload(spaceId);
-          }} /> : null}
+          {!window.AgentHubAndroid ? (
+            !postPaintRailHydrated && activeSpace ? (
+              <div className="space-switcher">
+                <button type="button" className="space-switcher-trigger" disabled>
+                  <span>{activeSpace.name}</span>
+                </button>
+              </div>
+            ) : (
+              <SpaceSwitcher currentSpace={activeSpace} initialSpaces={availableSpaces} csrfToken={csrfToken} locale={locale} onSelect={(spaceId) => {
+                if (workOsBusyRef.current) {
+                  setNotice(pickLocale(locale, '请先确认当前工作操作的结果，再切换空间。', 'Confirm the current Work action before switching spaces.', '請先確認目前工作操作的結果，再切換空間。'));
+                  return;
+                }
+                stopNativeNotificationService();
+                globalProtectedCacheStore.hideSynchronously();
+                cacheReaderRef.current?.setTarget(spaceId, null);
+                if (hasWebLocksSupport()) {
+                  void switchActiveSpaceTx({
+                    nextSpaceId: spaceId,
+                    readerId: cacheReaderRef.current?.readerId ?? null,
+                  }).finally(() => selectSpaceAndReload(spaceId));
+                } else {
+                  selectSpaceAndReload(spaceId);
+                }
+              }} />
+            )
+          ) : null}
         </div>
 
+        {!deferDesktopMobileChrome ? (
+          <>
         <div className="mobile-worker-signal">
           <span className="status-dot status-good" />
           {t(locale, 'workerSignal', { online: onlineWorkers, total: workers.length })}
@@ -9063,14 +11410,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               </button>
               {user?.id && activeSpace ? <>
                 {settings.features?.organization_enabled ? <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setOrganizationOpen(true); setMobileModeMenuOpen(false); }}><UsersRound size={19} /><span><strong>{pickLocale(locale, '组织', 'Organization')}</strong><small>{pickLocale(locale, '共同目标、职责与交付', 'Shared objectives, responsibilities and delivery')}</small></span></button> : null}
-                <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => openAssistant()}><Bot size={19} /><span><strong>{pickLocale(locale, '管家', 'Assistant')}</strong><small>{pickLocale(locale, '找任务、读文章、跟进结果', 'Find tasks, read articles and follow results')}</small></span></button>
+                <button type="button" role="menuitem" disabled={workOsBusy || voiceActionsBusy} onClick={() => openAssistant()}><Bot size={19} /><span><strong>{pickLocale(locale, '管家', 'Assistant')}</strong><small>{pickLocale(locale, '找任务、读文章、跟进结果', 'Find tasks, read articles and follow results')}</small></span></button>
                 <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setExternalConnectionsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Shield size={19} /><span><strong>{pickLocale(locale, '外部连接', 'External connections', '外部連線')}</strong><small>{pickLocale(locale, '管理应用与项目授权', 'Manage applications and project consent', '管理應用與項目授權')}</small></span>
                 </button>
                 <button type="button" role="menuitem" disabled={workOsBusy} onClick={() => { setOpenAgentModalOpen(true); setMobileModeMenuOpen(false); }}>
                   <Plug size={19} /><span><strong>{pickLocale(locale, '开放 Agent 接入', 'Open Agent Connectors', '開放 Agent 接入')}</strong><small>{pickLocale(locale, '接入 HTTP 网关、CLI 插件与推送流', 'Connect HTTP gateways, CLI adapters & ingest stream', '接入 HTTP 閘道、CLI 外掛與推送流')}</small></span>
                 </button>
-                <button type="button" role="menuitem" disabled={workOsBusy || voiceActions.busy} onClick={() => { setPrivacySettingsOpen(true); setMobileModeMenuOpen(false); }}>
+                <button type="button" role="menuitem" disabled={workOsBusy || voiceActionsBusy} onClick={() => { setPrivacySettingsOpen(true); setMobileModeMenuOpen(false); }}>
                   <Lock size={19} /><span><strong>{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}</strong><small>{pickLocale(locale, '会话历史使用与服务器内容', 'Session history use and server content', '會話歷史使用與伺服器內容')}</small></span>
                 </button>
                 {canOperate(user) ? (
@@ -9086,9 +11433,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             </div>
           ) : null}
         </div>
+          </>
+        ) : null}
         <div className="topbar-actions">
           {settings.features?.organization_enabled && user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy} aria-label={pickLocale(locale, '打开组织', 'Open organization')} title={pickLocale(locale, '组织', 'Organization')} onClick={() => setOrganizationOpen(true)}><UsersRound size={19} /></button> : null}
-          {user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy} aria-label={pickLocale(locale, '打开管家', 'Open assistant')} title={pickLocale(locale, '管家', 'Assistant')} onClick={() => openAssistant()}><Bot size={19} /></button> : null}
+          {user?.id && activeSpace ? <button className="icon-button" type="button" disabled={workOsBusy || voiceActionsBusy} aria-label={pickLocale(locale, '打开管家', 'Open assistant')} title={pickLocale(locale, '管家', 'Assistant')} onClick={() => openAssistant()}><Bot size={19} /></button> : null}
           <button
             className="icon-button desktop-workspace-action"
             type="button"
@@ -9178,7 +11527,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           <button className="icon-button" type="button" disabled={workOsBusy || !user?.id || !activeSpace} onClick={() => setExternalConnectionsOpen(true)}>
             <Shield size={17} />{pickLocale(locale, '外部连接', 'External connections', '外部連線')}
           </button>
-          <button className="icon-button" type="button" disabled={workOsBusy || voiceActions.busy || !user?.id || !activeSpace} onClick={() => setPrivacySettingsOpen(true)}>
+          <button className="icon-button" type="button" disabled={workOsBusy || voiceActionsBusy || !user?.id || !activeSpace} onClick={() => setPrivacySettingsOpen(true)}>
             <Lock size={17} />{pickLocale(locale, '隐私设置', 'Privacy settings', '隱私設定')}
           </button>
           <button className="icon-button" type="button" onClick={handleLogout}>
@@ -9234,7 +11583,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         </div>
       )}
 
-      {appMode === 'cockpit' ? (
+      {appMode === 'cockpit' && runtimeCockpit ? (
         <RuntimeCockpit
           projection={runtimeCockpit}
           locale={locale}
@@ -9283,7 +11632,12 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         )
       ) : (
       <section className={`workspace mobile-pane-${mobilePane}`}>
-        <aside className="session-list" aria-label={text.mobileSessions} ref={sessionListRef} onScroll={handleSessionListScroll}>
+        <aside
+          className="session-list"
+          aria-label={text.mobileSessions}
+          ref={sessionListRef}
+          onScroll={handleSessionListScroll}
+        >
           <div className="section-heading">
             <h1>
               {sessionArchiveView === 'archived' ? text.archivedSessions : text.sessionInbox}
@@ -9341,6 +11695,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             className={`session-filter-drawer ${sessionFiltersOpen ? 'is-open' : ''}`}
             data-open={sessionFiltersOpen}
           >
+            {sessionFiltersOpen || postPaintRailHydrated ? (
+              <>
             <div className="session-hierarchy-filter" role="group" aria-label={pickLocale(locale, '会话层级筛选', 'Session hierarchy', '會話層級篩選')}>
               {([
                 ['primary', pickLocale(locale, '主会话', 'Primary', '主會話')],
@@ -9412,6 +11768,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 )}
               </div>
             )}
+              </>
+            ) : null}
           </div>
           {filteredSessions.length === 0 && (
             <p className="empty">{sessionArchiveView === 'archived' ? t(locale, 'noArchivedSessions') : t(locale, 'noSessions')}</p>
@@ -9497,7 +11855,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                     </span>
                   </span>
                 </button>
-                {canOperate(user) && (
+                {canOperate(user) && (postPaintRailHydrated || revealedSessionActionId === session.session_id) && (
                   <button
                     type="button"
                     className="session-row-quick-action"
@@ -9891,15 +12249,26 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                   </button>
                 )}
 
-                {visibleTimeline.length > 0 ? (
-                  visibleTimeline.map((message) => {
+                {renderedVisibleTimeline.length > 0 ? (
+                  renderedVisibleTimeline.map((message, messageIdx) => {
                     const requestQuestions = requestUserInputTimelineQuestions(message);
                     const requestPermission = matchingRequestUserInputPermission(selectedPermissions, requestQuestions);
                     const attachments = timelineItemAttachments(message);
+                    const isOffscreenOlder = messageIdx < renderedVisibleTimeline.length - 16;
                     return (
-                      <article className={`message-line item-${message.item_type}`} key={`${message.seq}-${message.item_type}`}>
+                      <article
+                        className={`message-line item-${message.item_type}`}
+                        key={`${message.seq}-${message.item_type}`}
+                        style={isOffscreenOlder ? OFFSCREEN_TIMELINE_ARTICLE_STYLE : undefined}
+                      >
                         <div className="message-avatar">
-                          {message.item_type === 'user_message' ? <Users size={15} /> : message.item_type === 'tool_call' ? <Activity size={15} /> : <TerminalSquare size={15} />}
+                          {message.item_type === 'user_message' ? (
+                            <svg aria-hidden="true" width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>
+                          ) : message.item_type === 'tool_call' ? (
+                            <svg aria-hidden="true" width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></svg>
+                          ) : (
+                            <svg aria-hidden="true" width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="m7 11 2-2-2-2" /><path d="M11 13h4" /><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /></svg>
+                          )}
                         </div>
                         <div>
                           <strong>
@@ -9922,13 +12291,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                                   ? failureSummary(message.text)
                                   : compactText(message.tool_name || message.text, 90) || '工具调用'}
                               </summary>
-                              <TimelineText text={message.text} onOpenWorkspaceFile={stableOpenWorkspaceFileLink} />
+                              <TimelineText text={message.text} deferActions={!postPaintRailHydrated} onOpenWorkspaceFile={stableOpenWorkspaceFileLink} />
                             </details>
                           ) : (
                             <>
                               <TimelineText
                                 text={message.text}
                                 allowRenderPreview={message.item_type === 'assistant_message'}
+                                deferActions={!postPaintRailHydrated}
                                 onOpenWorkspaceFile={stableOpenWorkspaceFileLink}
                                 messageSeq={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? message.seq : undefined}
                                 onReadMessage={message.item_type === 'assistant_message' && message.text && message.seq > 0 ? stableReadMessageWithAssistant : undefined}
@@ -9970,40 +12340,54 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 </button>
               )}
 
-              <ReplyComposer
-                ref={replyComposerRef}
-                sessionId={selectedSession.session_id}
-                selectedSession={selectedSession}
-                selectedProvider={selectedProvider}
-                activeSpaceId={activeSpace?.space_id ?? null}
-                latestCommandJobId={latestCommandJob?.job_id ?? null}
-                locale={locale}
-                csrfToken={csrfToken}
-                voiceLanguage={settings.preferences.voice_language || 'zh-CN'}
-                voiceInputMode={voiceInputMode}
-                onVoiceInputModeChange={setVoiceInputMode}
-                voiceInteractionMode={voiceInteractionMode}
-                onVoiceInteractionModeChange={setVoiceInteractionMode}
-                quickReplies={quickReplies}
-                replyMode={replyMode}
-                onReplyModeChange={setReplyMode}
-                replyModeLabelFn={replyModeLabel}
-                selectedFastModeState={selectedFastMode.state}
-                fastModeHintText={fastModeHint(locale, selectedFastMode)}
-                replyModeHintText={replyModeHint(replyMode, selectedSession, selectedProvider, locale)}
-                isFastModePending={isFastModePending}
-                onToggleFastMode={stableToggleFastMode}
-                canReply={canReply}
-                isSubagentLocked={isSubagentLocked}
-                replyBlockedReason={replyBlockedReason}
-                parentVisibleNotice={parentVisibleNotice}
-                parentNoticeSeq={noticeSeq}
-                onOpenStartSession={stableOpenStartSession}
-                onOpenForkSession={stableOpenForkSession}
-                onAttachmentsChange={handleComposerAttachmentsChange}
-                onSubmitVoiceAssistantTurn={stableSubmitVoiceAssistantTurn}
-                onSubmitReply={stableSubmitComposerReply}
-              />
+              {!postPaintRailHydrated ? (
+                <form className="reply-box is-compact" onSubmit={(event) => event.preventDefault()}>
+                  <label className="reply-title" htmlFor="reply">{pickLocale(locale, '回复当前会话', 'Reply to this session')}</label>
+                  <textarea
+                    id="reply"
+                    aria-label={pickLocale(locale, '回复当前会话', 'Reply to this session')}
+                    defaultValue=""
+                    rows={2}
+                    placeholder="输入你的消息..."
+                    disabled={!canReply || isSubagentLocked}
+                  />
+                </form>
+              ) : (
+                <ReplyComposer
+                  ref={replyComposerRef}
+                  sessionId={selectedSession.session_id}
+                  selectedSession={selectedSession}
+                  selectedProvider={selectedProvider}
+                  activeSpaceId={activeSpace?.space_id ?? null}
+                  latestCommandJobId={latestCommandJob?.job_id ?? null}
+                  locale={locale}
+                  csrfToken={csrfToken}
+                  voiceLanguage={settings.preferences.voice_language || 'zh-CN'}
+                  voiceInputMode={voiceInputMode}
+                  onVoiceInputModeChange={setVoiceInputMode}
+                  voiceInteractionMode={voiceInteractionMode}
+                  onVoiceInteractionModeChange={setVoiceInteractionMode}
+                  quickReplies={quickReplies}
+                  replyMode={replyMode}
+                  onReplyModeChange={setReplyMode}
+                  replyModeLabelFn={replyModeLabel}
+                  selectedFastModeState={selectedFastMode.state}
+                  fastModeHintText={fastModeHint(locale, selectedFastMode)}
+                  replyModeHintText={replyModeHint(replyMode, selectedSession, selectedProvider, locale)}
+                  isFastModePending={isFastModePending}
+                  onToggleFastMode={stableToggleFastMode}
+                  canReply={canReply}
+                  isSubagentLocked={isSubagentLocked}
+                  replyBlockedReason={replyBlockedReason}
+                  parentVisibleNotice={parentVisibleNotice}
+                  parentNoticeSeq={noticeSeq}
+                  onOpenStartSession={stableOpenStartSession}
+                  onOpenForkSession={stableOpenForkSession}
+                  onAttachmentsChange={handleComposerAttachmentsChange}
+                  onSubmitVoiceAssistantTurn={stableSubmitVoiceAssistantTurn}
+                  onSubmitReply={stableSubmitComposerReply}
+                />
+              )}
             </>
           ) : (
             <div className="empty-detail">Select a session.</div>
@@ -10043,6 +12427,19 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               <Folder size={16} />
             </button>
           </div>
+          {selectedSession && !postPaintRailHydrated ? (
+            <section className="inspector-overview" aria-label={pickLocale(locale, '当前会话概览', 'Current session overview')}>
+              <span className={`state-pill ${statusClass(selectedSession.status)}`}>
+                {statusLabel(selectedSession.status, locale)}
+              </span>
+              <div>
+                <strong>{agentOpsTaskHeadline(selectedSession)}</strong>
+                <p>{agentOpsTaskSummary(selectedSession)}</p>
+              </div>
+            </section>
+          ) : null}
+          {postPaintRailHydrated ? (
+            <>
           <Panel title={text.preferences} icon={<Smartphone size={16} />} defaultOpen={false}>
             <PreferencesEditor
               themePreference={themePreference}
@@ -10658,6 +13055,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               {pickLocale(locale, '邀请用户', 'Invite User')}
             </button>
           )}
+            </>
+          ) : null}
         </aside>
 
         {mobilePane === 'files' && (
@@ -10943,7 +13342,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         />
       )}
 
-      {appMode === 'session' ? (
+      {appMode === 'session' && !deferDesktopMobileChrome ? (
         <nav className="mobile-nav" aria-label="Mobile navigation">
           <button type="button" className={mobilePane === 'sessions' ? 'selected' : ''} onClick={showSessionList}>
             <MessageCircle size={18} />
@@ -10982,6 +13381,43 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       )}
     </main>
   );
+}
+
+function VoiceActionsHost({
+  spaceId,
+  sessionId,
+  userId,
+  csrfToken,
+  locale,
+  onBusyChange,
+  requestPreviewRef,
+  onSpoken,
+  onCommitted,
+}: {
+  spaceId: string;
+  sessionId: string | null;
+  userId: string | null;
+  csrfToken: string;
+  locale: LocaleCode;
+  onBusyChange: (busy: boolean) => void;
+  requestPreviewRef: { current: ((utterance: string) => Promise<void>) | null };
+  onSpoken: (text: string) => void;
+  onCommitted: () => void;
+}) {
+  const voice = useVoiceActions({
+    spaceId,
+    sessionId,
+    userId,
+    csrfToken,
+    onSpoken,
+    onCommitted,
+  });
+  requestPreviewRef.current = voice.requestPreview;
+  useEffect(() => {
+    onBusyChange(voice.busy);
+    return () => onBusyChange(false);
+  }, [onBusyChange, voice.busy]);
+  return <VoiceActionPreviewDialog voice={voice} locale={locale} />;
 }
 
 function NotificationInbox({
@@ -12859,6 +15295,27 @@ function Panel({
   defaultOpen?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(defaultOpen);
+  const [bodyMounted, setBodyMounted] = useState(
+    () => defaultOpen || !detectIsRealBrowserViewport(),
+  );
+  useEffect(() => {
+    if (bodyMounted) return undefined;
+    if (isOpen) {
+      setBodyMounted(true);
+      return undefined;
+    }
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      setBodyMounted(true);
+      return undefined;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      startTransition(() => {
+        setBodyMounted(true);
+      });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [bodyMounted, isOpen]);
+  children = isOpen || bodyMounted ? children : null;
 
   return (
     <section className={`rail-panel ${isOpen ? 'is-open' : ''}`}>
@@ -12866,7 +15323,10 @@ function Panel({
         type="button"
         className="rail-panel-summary"
         aria-expanded={isOpen}
-        onClick={() => setIsOpen((open) => !open)}
+        onClick={() => {
+          setBodyMounted(true);
+          setIsOpen((open) => !open);
+        }}
       >
         <span>
           {icon}

@@ -8,7 +8,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_event
-from app.core.deps import CSRF_COOKIE, SESSION_COOKIE, SESSION_MAX_AGE_SECONDS, Actor, DbSession, require_account_user, require_min_role, require_space_user, require_user
+from app.core.deps import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    SESSION_MAX_AGE_SECONDS,
+    Actor,
+    DbSession,
+    compute_session_cookie_tag,
+    require_account_user,
+    require_min_role,
+    require_space_user,
+    require_user,
+)
 from app.core.json import dumps_json, loads_json
 from app.core.push_devices import disable_push_device
 from app.core.security import constant_time_equal, dummy_verify_password, generate_token, hash_password, hash_token, verify_password
@@ -45,9 +56,10 @@ def _space_payload(db: Session, user: User, space_id: str | None = None) -> dict
     return actor_space_payload(actor)
 
 
-def _issue_session(request: Request, response: Response, db: Session, user: User) -> str:
+def _issue_session(request: Request, response: Response, db: Session, user: User) -> tuple[str, str]:
     session_token = generate_token("ahs")
     csrf_token = generate_token("csrf")
+    issued_session_tag = compute_session_cookie_tag(session_token)
     db.add(
         SessionToken(
             user_id=user.id,
@@ -85,7 +97,7 @@ def _issue_session(request: Request, response: Response, db: Session, user: User
         max_age=SESSION_MAX_AGE_SECONDS,
         path="/",
     )
-    return csrf_token
+    return csrf_token, issued_session_tag
 
 
 def _normalize_email(value: object) -> str:
@@ -142,8 +154,13 @@ def bootstrap_owner(payload: BootstrapIn, request: Request, response: Response, 
         source_id=user.id,
         event_type="auth.bootstrap_owner",
     )
-    csrf_token = _issue_session(request, response, db, user)
-    return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
+    csrf_token, issued_session_tag = _issue_session(request, response, db, user)
+    return {
+        "user": user_out(user),
+        "csrf_token": csrf_token,
+        "issued_session_tag": issued_session_tag,
+        "space": _space_payload(db, user),
+    }
 
 
 @router.post("/api/auth/login")
@@ -175,8 +192,13 @@ def login(payload: LoginIn, request: Request, response: Response, db: DbSession)
         )
         db.commit()
         raise HTTPException(status_code=401, detail={"message": "Invalid credentials", "code": "BAD_CREDENTIALS"})
-    csrf_token = _issue_session(request, response, db, user)
-    return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
+    csrf_token, issued_session_tag = _issue_session(request, response, db, user)
+    return {
+        "user": user_out(user),
+        "csrf_token": csrf_token,
+        "issued_session_tag": issued_session_tag,
+        "space": _space_payload(db, user),
+    }
 
 
 @router.post("/api/auth/logout")
@@ -227,7 +249,18 @@ def me(request: Request, response: Response, actor: Actor = Depends(require_user
     response.headers["Cache-Control"] = "no-store"
     assert actor.user is not None
     csrf_token = request.cookies.get(CSRF_COOKIE, "")
-    return {"user": user_out(actor.user), "csrf_token": csrf_token, "space": actor_space_payload(actor)}
+    raw_session_cookie = request.cookies.get(SESSION_COOKIE) or ""
+    session_tag = (
+        compute_session_cookie_tag(raw_session_cookie)
+        if actor.auth_mode == "cookie" and raw_session_cookie
+        else None
+    )
+    return {
+        "user": user_out(actor.user),
+        "csrf_token": csrf_token,
+        "session_tag": session_tag,
+        "space": actor_space_payload(actor),
+    }
 
 
 @router.post("/api/invites")
@@ -325,8 +358,13 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
         source_id=invite.id,
         event_type="invite.accept",
     )
-    csrf_token = _issue_session(request, response, db, user)
-    return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user, event_space_id)}
+    csrf_token, issued_session_tag = _issue_session(request, response, db, user)
+    return {
+        "user": user_out(user),
+        "csrf_token": csrf_token,
+        "issued_session_tag": issued_session_tag,
+        "space": _space_payload(db, user, event_space_id),
+    }
 
 
 @router.post("/api/spaces/{space_id}/activate")

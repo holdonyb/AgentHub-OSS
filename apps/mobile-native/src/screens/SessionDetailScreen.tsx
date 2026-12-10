@@ -34,6 +34,18 @@ import type {
   NativeTimelineItem,
 } from '../api/mobileApi';
 import { useAsyncResource } from '../state/asyncResource';
+import {
+  getDefaultMobileReadonlyCache,
+  isTd2DigestString,
+  ProtectedRegion,
+  ProtectedSubtreeBoundary,
+  ProtectedTextInput,
+  ProtectedTextLeaf,
+  recordCachedDetailMountFirstRaf,
+  useProtectedFenceSnapshot,
+  type MobileProtectedSnapshotStore,
+  type ReaderPointerTarget,
+} from '../storage/readonlySessionCache';
 import { ResourceErrorBanner, ResourceState } from '../ui/ResourceState';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { backendLabel } from './backendPresentation';
@@ -295,7 +307,7 @@ interface TimelineItemRowProps {
   onToggleToolExpand(key: string): void;
   onCopyText(text: string): void;
   onOpenReader(item: NativeTimelineItem): void;
-  onOpenToolReader(output: string): void;
+  onOpenToolReader(item: NativeTimelineItem): void;
 }
 
 const TimelineItemRow = memo(function TimelineItemRow({
@@ -337,21 +349,51 @@ const TimelineItemRow = memo(function TimelineItemRow({
         <Text style={styles.timelineRole}>{timelineLabel(item)}</Text>
         <Text style={styles.timelineTime}>{timelineTime(item.created_at)}</Text>
       </View>
-      {isTool ? (
-        <View style={styles.toolCard}>
-          <Text style={styles.toolName}>{item.tool_name || 'tool_call'}</Text>
-          <Text numberOfLines={toolExpanded ? undefined : 2} selectable style={styles.timelineText}>{toolSummary(item)}</Text>
-          {toolExpanded && output ? (
-            <Text selectable style={styles.toolOutput}>{output}</Text>
-          ) : null}
-        </View>
-      ) : supportsMarkdown ? (
-        <RichMarkdown onLinkPress={onOpenMarkdownLink} value={inlineMarkdown || '暂无内容'} />
-      ) : (
-        <Text numberOfLines={canExpandInline && !expanded ? 6 : undefined} selectable style={styles.timelineText}>
-          {text || '暂无内容'}
-        </Text>
-      )}
+      <ProtectedRegion surfaceId="S2">
+        {isTool ? (
+          <View style={styles.toolCard}>
+            <ProtectedTextLeaf
+              leafKey={`${key}:tool-name`}
+              style={styles.toolName}
+              surfaceId="S2"
+              value={item.tool_name || 'tool_call'}
+            />
+            <ProtectedTextLeaf
+              leafKey={`${key}:tool-summary`}
+              numberOfLines={toolExpanded ? undefined : 2}
+              selectable
+              style={styles.timelineText}
+              surfaceId="S2"
+              value={toolSummary(item)}
+            />
+            {toolExpanded && output ? (
+              <ProtectedTextLeaf
+                leafKey={`${key}:tool-output`}
+                selectable
+                style={styles.toolOutput}
+                surfaceId="S2"
+                value={output}
+              />
+            ) : null}
+          </View>
+        ) : supportsMarkdown ? (
+          <RichMarkdown
+            onLinkPress={onOpenMarkdownLink}
+            protectedLeafPrefix={`${key}:md`}
+            protectedSurfaceId="S2"
+            value={inlineMarkdown || '暂无内容'}
+          />
+        ) : (
+          <ProtectedTextLeaf
+            leafKey={`${key}:text`}
+            numberOfLines={canExpandInline && !expanded ? 6 : undefined}
+            selectable
+            style={styles.timelineText}
+            surfaceId="S2"
+            value={text || '暂无内容'}
+          />
+        )}
+      </ProtectedRegion>
       {persistedAttachments.length > 0 ? (
         <View accessibilityLabel={`附件 ${persistedAttachments.length}`} style={styles.persistedAttachmentGroup}>
           <Text style={styles.persistedAttachmentTitle}>附件 {persistedAttachments.length}</Text>
@@ -415,7 +457,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
           <Pressable
             accessibilityLabel="全文阅读工具输出"
             accessibilityRole="button"
-            onPress={() => onOpenToolReader(output)}
+            onPress={() => onOpenToolReader(item)}
             style={({ pressed }) => [styles.readerButton, pressed && styles.pressed]}
           >
             <Ionicons color={colors.accent} name="expand-outline" size={15} />
@@ -712,6 +754,9 @@ export function SessionDetailScreen({
   onRequestError,
   focusedPermissionId = null,
   onFocusedPermissionHandled,
+  initialCachedTimeline = null,
+  initialCachedHasOlder = null,
+  protectedStore,
 }: {
   api: SessionDetailApi;
   session: NativeSessionSummary;
@@ -727,6 +772,9 @@ export function SessionDetailScreen({
   onRequestError?(error: unknown): void;
   focusedPermissionId?: string | null;
   onFocusedPermissionHandled?(permissionId: string): void;
+  initialCachedTimeline?: NativeTimelineItem[] | null;
+  initialCachedHasOlder?: boolean | null;
+  protectedStore?: MobileProtectedSnapshotStore;
 }) {
   const styles = useStyles();
   const colors = useThemeColors();
@@ -750,11 +798,15 @@ export function SessionDetailScreen({
   const [replyMode, setReplyMode] = useState<'direct' | 'plan'>('direct');
   const [composerOptionsOpen, setComposerOptionsOpen] = useState(false);
   const [attachmentPickerVisible, setAttachmentPickerVisible] = useState(false);
-  const [readerContent, setReaderContent] = useState<{ title: string; text: string; markdown: boolean } | null>(null);
+  const [readerTarget, setReaderTarget] = useState<ReaderPointerTarget | null>(null);
   const [readerTab, setReaderTab] = useState<'text' | 'markdown'>('text');
   const [expandedItems, setExpandedItems] = useState<Set<string>>(() => new Set());
   const [expandedToolItems, setExpandedToolItems] = useState<Set<string>>(() => new Set());
   const [actionSheetVisible, setActionSheetVisible] = useState(false);
+  const [actionModalBinding, setActionModalBinding] = useState<{
+    targetSessionId: string;
+    openedAtFenceEpoch: number;
+  } | null>(null);
   const [sessionAction, setSessionAction] = useState<SessionActionKind>(null);
   const [sessionActionTitle, setSessionActionTitle] = useState('');
   const [sessionActionPrompt, setSessionActionPrompt] = useState('');
@@ -793,9 +845,40 @@ export function SessionDetailScreen({
       api.listPermissions(session.session_id, 'pending'),
       api.listJobs(session.session_id),
     ]);
+    const sorted = sortedTimeline(timelinePayload.items);
+    const cache = getDefaultMobileReadonlyCache();
+    const syncFn = (api as Partial<MobileApi>).getSessionSync;
+    if (cache.getMode() === 'ready' && typeof syncFn === 'function' && !timelinePayload.has_more) {
+      void cache
+        .captureCurrentPolicyBindingReadOnly()
+        .then(async (binding) => {
+          if (!binding) return;
+          const syncPayload = await syncFn.call(api, session.session_id, {
+            afterSeq: 0,
+            afterCursor: '',
+            limit: 200,
+          });
+          if (
+            syncPayload &&
+            syncPayload.has_more === false &&
+            isTd2DigestString(syncPayload.timeline_digest)
+          ) {
+            await cache.writeTimeline(binding, {
+              sessionId: session.session_id,
+              rawItems: syncPayload.items,
+              fromFullSessionSyncSnapshot: true,
+              responseHasMore: false,
+              timelineDigest: syncPayload.timeline_digest,
+              nextAfterSeq: syncPayload.next_after_seq ?? 0,
+              nextAfterCursor: syncPayload.next_after_cursor ?? '',
+            });
+          }
+        })
+        .catch(() => undefined);
+    }
     return {
       session: sessionPayload.session,
-      timeline: sortedTimeline(timelinePayload.items),
+      timeline: sorted,
       timelineHasMore: timelinePayload.has_more,
       permissions: permissionPayload.items.filter((permission) => permission.status === 'pending'),
       jobs: jobsPayload.items.filter((job) => job.target_session_id === session.session_id),
@@ -805,38 +888,118 @@ export function SessionDetailScreen({
     onError: onRequestError,
     resetKey: session.session_id,
   });
+  const fenceSnapshot = useProtectedFenceSnapshot(protectedStore);
+  const isSessionAuthorizedByStore =
+    !protectedStore || !fenceSnapshot.evictedSessionIds.has(session.session_id);
+  const storeSessionSummary = protectedStore
+    ? (fenceSnapshot.provenSessions.find((s) => s.session_id === session.session_id) ?? null)
+    : null;
   const data = resource.data;
-  const currentSession = sessionOverride ?? data?.session ?? session;
-  const isSubagentSession = currentSession.session_role === 'subagent';
+  const currentSession = isSessionAuthorizedByStore
+    ? (sessionOverride ?? data?.session ?? storeSessionSummary ?? session)
+    : null;
+
+  const effectiveActionModalOpen =
+    actionSheetVisible &&
+    actionModalBinding !== null &&
+    currentSession !== null &&
+    currentSession.session_id === actionModalBinding.targetSessionId &&
+    fenceSnapshot.fenceEpoch === actionModalBinding.openedAtFenceEpoch;
+
+  if (actionSheetVisible && !effectiveActionModalOpen) {
+    setActionSheetVisible(false);
+    setActionModalBinding(null);
+    setSessionAction(null);
+    setSessionActionTitle('');
+    setSessionActionPrompt('');
+    setSessionActionError(null);
+  }
+
+  const isSubagentSession = Boolean(currentSession?.session_role === 'subagent');
   const isSubagentLocked = isSubagentSession && !subagentOverrideUnlocked;
-  const replyDisabledReason = !canOperate
-    ? '当前账户只有查看权限'
-    : currentSession.archived_at
-      ? '会话已归档，恢复后才能回复'
-      : currentSession.status === 'terminated'
-        ? '会话已结束，不能继续发送消息'
-        : isSubagentLocked
-          ? '只读观察子代理模式；点击上方「直接介入子代理」或返回主会话统筹'
-          : null;
+  const replyDisabledReason = !currentSession
+    ? '当前会话不可访问'
+    : !canOperate
+      ? '当前账户只有查看权限'
+      : currentSession.archived_at
+        ? '会话已归档，恢复后才能回复'
+        : currentSession.status === 'terminated'
+          ? '会话已结束，不能继续发送消息'
+          : isSubagentLocked
+            ? '只读观察子代理模式；点击上方「直接介入子代理」或返回主会话统筹'
+            : null;
   const replyDisabled = Boolean(replyDisabledReason);
   const recoveredJob = data?.jobs.find((job) => job.kind === 'session_input') ?? null;
   const currentJob = sentJob
     ? data?.jobs.find((job) => job.job_id === sentJob.job_id) ?? sentJob
     : recoveredJob;
   const sendState = sendStateText(currentJob, sending, sendError);
+  const snapshotBaseTimeline =
+    protectedStore && isSessionAuthorizedByStore
+      ? fenceSnapshot.timelinesBySessionId[session.session_id]
+      : undefined;
+  const snapshotOlderTimeline =
+    protectedStore && isSessionAuthorizedByStore
+      ? fenceSnapshot.olderTimelinesBySessionId[session.session_id]
+      : undefined;
+  const effectiveBaseTimeline = !isSessionAuthorizedByStore
+    ? []
+    : (data?.timeline ?? snapshotBaseTimeline ?? initialCachedTimeline ?? null);
+  const effectiveOlderItems = !isSessionAuthorizedByStore
+    ? []
+    : (olderTimeline.length > 0 ? olderTimeline : (snapshotOlderTimeline ?? []));
+
   const timelineItems = useMemo(() => {
+    if (!isSessionAuthorizedByStore) return [];
     const byKey = new Map<string, NativeTimelineItem>();
-    for (const item of [...olderTimeline, ...(data?.timeline ?? [])]) {
+    for (const item of [...effectiveOlderItems, ...(effectiveBaseTimeline ?? [])]) {
       byKey.set(`${item.session_id}:${item.seq}`, item);
     }
     return sortedTimeline([...byKey.values()]);
-  }, [data?.timeline, olderTimeline]);
+  }, [effectiveBaseTimeline, effectiveOlderItems, isSessionAuthorizedByStore]);
+
+  const readerContent = useMemo(() => {
+    if (!readerTarget || !isSessionAuthorizedByStore || currentSession?.session_id !== readerTarget.sessionId) {
+      return null;
+    }
+    const found = timelineItems.find((x) => x.seq === readerTarget.itemSeq);
+    if (!found) return null;
+    const derivedText =
+      readerTarget.kind === 'tool_output' ? toolOutput(found) : (found.text || '');
+    if (!derivedText) return null;
+    return {
+      title: readerTarget.titleLabel,
+      text: derivedText,
+      markdown: readerTarget.markdown,
+    };
+  }, [currentSession?.session_id, isSessionAuthorizedByStore, readerTarget, timelineItems]);
+
+  if (readerTarget !== null && readerContent === null) {
+    setReaderTarget(null);
+  }
+
+  const cachedMountRecordedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const hasCachedSeed =
+      (snapshotBaseTimeline !== undefined && snapshotBaseTimeline.length > 0) ||
+      (initialCachedTimeline !== null && initialCachedTimeline.length > 0);
+    if (
+      isSessionAuthorizedByStore &&
+      hasCachedSeed &&
+      cachedMountRecordedRef.current !== session.session_id
+    ) {
+      cachedMountRecordedRef.current = session.session_id;
+      recordCachedDetailMountFirstRaf();
+    }
+  }, [initialCachedTimeline, isSessionAuthorizedByStore, session.session_id, snapshotBaseTimeline]);
+
   const normalizedMessageQuery = messageQuery.trim().toLowerCase();
   const visibleTimelineItems = useMemo(() => {
     if (!normalizedMessageQuery) return timelineItems;
     return timelineItems.filter((item) => timelineSearchContent(item).includes(normalizedMessageQuery));
   }, [normalizedMessageQuery, timelineItems]);
-  const hasOlderTimeline = olderHasMore ?? data?.timelineHasMore ?? false;
+  const hasOlderTimeline =
+    olderHasMore ?? data?.timelineHasMore ?? initialCachedHasOlder ?? false;
   const visiblePermissions = useMemo(() => {
     const pending = (data?.permissions ?? []).filter(
       (permission) => !resolvedPermissionIds.has(permission.permission_id),
@@ -855,11 +1018,12 @@ export function SessionDetailScreen({
     setOlderError(null);
     setResolvedPermissionIds(new Set());
     setReplyMode('direct');
-    setReaderContent(null);
+    setReaderTarget(null);
     setAttachmentPickerVisible(false);
     setExpandedItems(new Set());
     setExpandedToolItems(new Set());
     setActionSheetVisible(false);
+    setActionModalBinding(null);
     setSessionAction(null);
     setSessionActionError(null);
     setControlsDraft(controlsDraftFromSession(session));
@@ -901,7 +1065,9 @@ export function SessionDetailScreen({
   }, [data, sentJob]);
 
   useEffect(() => {
-    setControlsDraft(controlsDraftFromSession(currentSession));
+    if (currentSession) {
+      setControlsDraft(controlsDraftFromSession(currentSession));
+    }
   }, [currentSession]);
 
   useEffect(() => {
@@ -913,6 +1079,7 @@ export function SessionDetailScreen({
   }, [onBack]);
 
   useEffect(() => {
+    if (!currentSession) return;
     const active = ['queued', 'running'].includes(currentSession.status) ||
       (currentJob ? ['queued', 'running'].includes(currentJob.status) : false);
     let previousState = AppState.currentState;
@@ -930,7 +1097,7 @@ export function SessionDetailScreen({
       clearInterval(timer);
       subscription?.remove?.();
     };
-  }, [currentJob?.status, currentSession.status, resource.reloadSilently]);
+  }, [currentJob?.status, currentSession, resource.reloadSilently]);
 
   useEffect(() => {
     if (timelineItems.length === 0) return;
@@ -1218,12 +1385,25 @@ export function SessionDetailScreen({
 
   function openReader(item: NativeTimelineItem) {
     const text = item.text || '';
-    setReaderContent({ title: '全文阅读', text, markdown: isMarkdownText(text) });
-    setReaderTab(isMarkdownText(text) ? 'markdown' : 'text');
+    const md = isMarkdownText(text);
+    setReaderTarget({
+      kind: 'timeline_item',
+      sessionId: session.session_id,
+      itemSeq: item.seq,
+      markdown: md,
+      titleLabel: '全文阅读',
+    });
+    setReaderTab(md ? 'markdown' : 'text');
   }
 
-  function openToolReader(output: string) {
-    setReaderContent({ title: '工具输出', text: output, markdown: false });
+  function openToolReader(item: NativeTimelineItem) {
+    setReaderTarget({
+      kind: 'tool_output',
+      sessionId: session.session_id,
+      itemSeq: item.seq,
+      markdown: false,
+      titleLabel: '工具输出',
+    });
     setReaderTab('text');
   }
 
@@ -1238,6 +1418,13 @@ export function SessionDetailScreen({
   }
 
   function openSessionAction(action: SessionActionKind) {
+    if (!currentSession) return;
+    setActionModalBinding((prev) =>
+      prev ?? {
+        targetSessionId: currentSession.session_id,
+        openedAtFenceEpoch: fenceSnapshot.fenceEpoch,
+      },
+    );
     setSessionAction(action);
     setSessionActionTitle(action === 'rename' ? currentSession.title : '');
     setSessionActionPrompt('');
@@ -1247,11 +1434,15 @@ export function SessionDetailScreen({
   function closeSessionActions() {
     if (sessionActionBusy || controlsBusy) return;
     setActionSheetVisible(false);
+    setActionModalBinding(null);
     setSessionAction(null);
+    setSessionActionTitle('');
+    setSessionActionPrompt('');
     setSessionActionError(null);
   }
 
   async function loadProviderSnapshot() {
+    if (!currentSession) return;
     setProviderLoading(true);
     setControlsError(null);
     try {
@@ -1269,7 +1460,7 @@ export function SessionDetailScreen({
   }
 
   async function saveControls() {
-    if (controlsBusy) return;
+    if (controlsBusy || !currentSession) return;
     setControlsBusy(true);
     setControlsError(null);
     try {
@@ -1424,8 +1615,8 @@ export function SessionDetailScreen({
   const stableOpenReader = useCallback((item: NativeTimelineItem) => {
     openReaderRef.current(item);
   }, []);
-  const stableOpenToolReader = useCallback((output: string) => {
-    openToolReaderRef.current(output);
+  const stableOpenToolReader = useCallback((item: NativeTimelineItem) => {
+    openToolReaderRef.current(item);
   }, []);
   const toggleExpandItem = useCallback((key: string) => {
     setExpandedItems((current) => {
@@ -1479,7 +1670,7 @@ export function SessionDetailScreen({
     ],
   );
 
-  const detailHeader = data ? (
+  const detailHeader = (data || effectiveBaseTimeline !== null) && currentSession ? (
     <View style={styles.detailHeaderContent}>
       {resource.error ? (
         <ResourceErrorBanner
@@ -1715,7 +1906,16 @@ export function SessionDetailScreen({
     </View>
   ) : null;
 
+  if (!currentSession) {
+    return null;
+  }
+
+  const showInitialBlockingLoader =
+    (resource.loading && effectiveBaseTimeline === null) ||
+    (resource.error !== null && data === null && effectiveBaseTimeline === null);
+
   return (
+    <ProtectedSubtreeBoundary>
     <SafeAreaView accessibilityLabel="会话详情安全区域" edges={['top']} style={styles.safeArea}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -1733,7 +1933,15 @@ export function SessionDetailScreen({
           </Pressable>
           <View style={styles.headerCopy}>
             <Text style={styles.eyebrow}>会话详情</Text>
-            <Text numberOfLines={1} style={styles.headerTitle}>{currentSession.title}</Text>
+            <ProtectedRegion surfaceId="S2">
+              <ProtectedTextLeaf
+                leafKey={`hdr-title:${currentSession.session_id}`}
+                numberOfLines={1}
+                style={styles.headerTitle}
+                surfaceId="S2"
+                value={currentSession.title}
+              />
+            </ProtectedRegion>
           </View>
           {canOperate ? (
             <Pressable
@@ -1742,6 +1950,10 @@ export function SessionDetailScreen({
               onPress={() => {
                 setSessionAction(null);
                 setSessionActionError(null);
+                setActionModalBinding({
+                  targetSessionId: currentSession.session_id,
+                  openedAtFenceEpoch: fenceSnapshot.fenceEpoch,
+                });
                 void loadProviderSnapshot();
                 setActionSheetVisible(true);
               }}
@@ -1765,7 +1977,7 @@ export function SessionDetailScreen({
           </Pressable>
         </View>
 
-        {resource.loading || (resource.error !== null && data === null) ? (
+        {showInitialBlockingLoader ? (
           <ResourceState
             empty={false}
             emptyText="暂无消息"
@@ -2066,8 +2278,9 @@ export function SessionDetailScreen({
           animationType="slide"
           onRequestClose={closeSessionActions}
           transparent
-          visible={actionSheetVisible}
+          visible={effectiveActionModalOpen}
         >
+          {effectiveActionModalOpen ? (
           <View style={styles.sessionActionBackdrop}>
             <SafeAreaView edges={['bottom']} style={styles.sessionActionSheet}>
               <View style={styles.sessionActionHeader}>
@@ -2206,26 +2419,36 @@ export function SessionDetailScreen({
                   {sessionAction === 'rename' ? (
                     <>
                       <Text style={styles.sessionActionHint}>只修改列表显示名称，不会改变底层 runtime session。</Text>
-                      <TextInput
-                        accessibilityLabel="会话名称"
-                        onChangeText={setSessionActionTitle}
-                        placeholder="会话名称"
-                        placeholderTextColor={colors.muted}
-                        style={styles.sessionActionInput}
-                        value={sessionActionTitle}
-                      />
+                      <ProtectedRegion surfaceId="S2-ActionModal">
+                        <ProtectedTextInput
+                          accessibilityLabel="会话名称"
+                          leafKey="rename-title-input"
+                          onChangeText={setSessionActionTitle}
+                          placeholder="会话名称"
+                          placeholderTextColor={colors.muted}
+                          sessionId={currentSession.session_id}
+                          style={styles.sessionActionInput}
+                          surfaceId="S2-ActionModal"
+                          value={sessionActionTitle}
+                        />
+                      </ProtectedRegion>
                     </>
                   ) : sessionAction === 'fork' || sessionAction === 'btw' ? (
                     <>
                       <Text style={styles.sessionActionHint}>{sessionAction === 'fork' ? '基于当前会话上下文创建新的分支会话。' : '基于当前上下文做一次旁路提问，不会向原会话写入消息。'}</Text>
-                      <TextInput
-                        accessibilityLabel={sessionAction === 'fork' ? 'Fork 标题' : 'BTW 标题'}
-                        onChangeText={setSessionActionTitle}
-                        placeholder="标题（可选）"
-                        placeholderTextColor={colors.muted}
-                        style={styles.sessionActionInput}
-                        value={sessionActionTitle}
-                      />
+                      <ProtectedRegion surfaceId="S2-ActionModal">
+                        <ProtectedTextInput
+                          accessibilityLabel={sessionAction === 'fork' ? 'Fork 标题' : 'BTW 标题'}
+                          leafKey="rename-title-input"
+                          onChangeText={setSessionActionTitle}
+                          placeholder="标题（可选）"
+                          placeholderTextColor={colors.muted}
+                          sessionId={currentSession.session_id}
+                          style={styles.sessionActionInput}
+                          surfaceId="S2-ActionModal"
+                          value={sessionActionTitle}
+                        />
+                      </ProtectedRegion>
                       <TextInput
                         accessibilityLabel={sessionAction === 'fork' ? 'Fork 提示词' : 'BTW 提示词'}
                         multiline
@@ -2268,22 +2491,24 @@ export function SessionDetailScreen({
               )}
             </SafeAreaView>
           </View>
+          ) : null}
         </Modal>
         <Modal
           animationType="slide"
-          onRequestClose={() => setReaderContent(null)}
+          onRequestClose={() => setReaderTarget(null)}
           transparent
           visible={Boolean(readerContent)}
         >
+          {readerContent ? (
           <View style={styles.readerBackdrop}>
             <View style={styles.readerSheet}>
               <View style={styles.readerHeader}>
-                <Text style={styles.readerTitle}>{readerContent?.title || '全文阅读'}</Text>
+                <Text style={styles.readerTitle}>{readerContent.title || '全文阅读'}</Text>
                 <View style={styles.readerHeaderActions}>
                   <Pressable
                     accessibilityLabel="复制阅读内容"
                     accessibilityRole="button"
-                    onPress={() => void copyTimelineText(readerContent?.text || '')}
+                    onPress={() => void copyTimelineText(readerContent.text)}
                     style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                   >
                     <Ionicons color={colors.text} name="copy-outline" size={19} />
@@ -2291,7 +2516,7 @@ export function SessionDetailScreen({
                   <Pressable
                     accessibilityLabel="关闭全文阅读"
                     accessibilityRole="button"
-                    onPress={() => setReaderContent(null)}
+                    onPress={() => setReaderTarget(null)}
                     style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                   >
                     <Ionicons color={colors.text} name="close" size={20} />
@@ -2311,7 +2536,7 @@ export function SessionDetailScreen({
                 >
                   <Text style={[styles.readerTabText, readerTab === 'text' && styles.readerTabTextSelected]}>原文</Text>
                 </Pressable>
-                {readerContent?.markdown ? (
+                {readerContent.markdown ? (
                   <Pressable
                     accessibilityLabel="Markdown"
                     accessibilityRole="button"
@@ -2327,17 +2552,32 @@ export function SessionDetailScreen({
                 ) : null}
               </View>
               <ScrollView contentContainerStyle={styles.readerScroll}>
-                {readerTab === 'markdown' && readerContent?.markdown ? (
-                  <RichMarkdown onLinkPress={(url) => void openMarkdownLink(url)} value={readerContent.text} />
-                ) : (
-                  <Text selectable style={styles.readerBody}>{readerContent?.text || ''}</Text>
-                )}
+                <ProtectedRegion surfaceId="S2-Modal">
+                  {readerTab === 'markdown' && readerContent.markdown ? (
+                    <RichMarkdown
+                      onLinkPress={(url) => void openMarkdownLink(url)}
+                      protectedLeafPrefix={`reader:${session.session_id}:${readerTarget?.itemSeq ?? 0}`}
+                      protectedSurfaceId="S2-Modal"
+                      value={readerContent.text}
+                    />
+                  ) : (
+                    <ProtectedTextLeaf
+                      leafKey={`reader-raw:${session.session_id}:${readerTarget?.itemSeq ?? 0}`}
+                      selectable
+                      style={styles.readerBody}
+                      surfaceId="S2-Modal"
+                      value={readerContent.text}
+                    />
+                  )}
+                </ProtectedRegion>
               </ScrollView>
             </View>
           </View>
+          ) : null}
         </Modal>
       </KeyboardAvoidingView>
     </SafeAreaView>
+    </ProtectedSubtreeBoundary>
   );
 }
 
