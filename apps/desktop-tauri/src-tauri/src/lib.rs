@@ -764,6 +764,7 @@ fn attach_window_lifecycle_listeners(
 fn build_setup_window_once(
     app: &AppHandle<Wry>,
     seq: u64,
+    attempt: u32,
     initial_about_blank: bool,
 ) -> Result<WebviewWindow<Wry>, String> {
     let label = format!("setup-ep-{seq}");
@@ -775,7 +776,9 @@ fn build_setup_window_once(
             return Err(format!("Injected window creation failure for {label}"));
         }
         let url = guard.designated_setup_url.clone();
-        let data_dir = guard.user_data_dir.join(format!("wv-setup-{seq}"));
+        let data_dir = guard
+            .user_data_dir
+            .join(format!("wv-setup-{seq}-p{}-a{attempt}", std::process::id()));
         guard.windows.insert(
             label.clone(),
             EpochWindowState {
@@ -984,6 +987,7 @@ fn spawn_setup_url_observer(app: AppHandle<Wry>, label: String, designated_setup
 fn build_console_window_once(
     app: &AppHandle<Wry>,
     seq: u64,
+    attempt: u32,
     origin: &str,
     view: ConsoleView,
 ) -> Result<WebviewWindow<Wry>, String> {
@@ -1022,7 +1026,15 @@ fn build_console_window_once(
             guard.inject_window_build_failures_remaining -= 1;
             return Err(format!("Injected window creation failure for {label}"));
         }
-        let data_dir = guard.user_data_dir.join(format!("wv-console-{seq}"));
+        let data_dir = if attempt <= 1 {
+            guard
+                .user_data_dir
+                .join(format!("wv-console-{seq}-p{}", std::process::id()))
+        } else {
+            guard
+                .user_data_dir
+                .join(format!("wv-console-{seq}-p{}-a{attempt}", std::process::id()))
+        };
         guard.windows.insert(
             label.clone(),
             EpochWindowState {
@@ -1230,7 +1242,7 @@ pub async fn build_setup_window_with_recovery(
         guard.loopback_setup_port
     })?;
 
-    let first_attempt = run_build_setup_on_main(app, seq, initial_about_blank).await;
+    let first_attempt = run_build_setup_on_main(app, seq, 1, initial_about_blank).await;
     match first_attempt {
         Ok(win) => Ok(win),
         Err(_first_err) => {
@@ -1244,7 +1256,7 @@ pub async fn build_setup_window_with_recovery(
             if !still_winner {
                 return Err("Superseded during window build retry".to_string());
             }
-            match run_build_setup_on_main(app, seq, initial_about_blank).await {
+            match run_build_setup_on_main(app, seq, 2, initial_about_blank).await {
                 Ok(win) => Ok(win),
                 Err(second_err) => {
                     escalate_restart_or_bounded_exit(
@@ -1268,7 +1280,7 @@ pub async fn build_console_window_with_recovery(
     transition_kind: &str,
 ) -> Result<WebviewWindow<Wry>, String> {
     register_console_capability_for_seq(app, seq, origin)?;
-    let first_attempt = run_build_console_on_main(app, seq, origin, view).await;
+    let first_attempt = run_build_console_on_main(app, seq, 1, origin, view).await;
     match first_attempt {
         Ok(win) => Ok(win),
         Err(_first_err) => {
@@ -1281,7 +1293,7 @@ pub async fn build_console_window_with_recovery(
             if !still_winner {
                 return Err("Superseded during console window build retry".to_string());
             }
-            match run_build_console_on_main(app, seq, origin, view).await {
+            match run_build_console_on_main(app, seq, 2, origin, view).await {
                 Ok(win) => Ok(win),
                 Err(second_err) => {
                     escalate_restart_or_bounded_exit(
@@ -1300,6 +1312,7 @@ pub async fn build_console_window_with_recovery(
 async fn run_build_setup_on_main(
     app: &AppHandle<Wry>,
     seq: u64,
+    attempt: u32,
     initial_about_blank: bool,
 ) -> Result<WebviewWindow<Wry>, String> {
     // Per `tauri-runtime-wry` (`Context::create_window`), `WebviewWindowBuilder::build()`
@@ -1307,7 +1320,7 @@ async fn run_build_setup_on_main(
     // so it must be invoked from a background thread rather than `run_on_main_thread`.
     let app_clone = app.clone();
     tokio::task::spawn_blocking(move || {
-        build_setup_window_once(&app_clone, seq, initial_about_blank)
+        build_setup_window_once(&app_clone, seq, attempt, initial_about_blank)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1316,13 +1329,14 @@ async fn run_build_setup_on_main(
 async fn run_build_console_on_main(
     app: &AppHandle<Wry>,
     seq: u64,
+    attempt: u32,
     origin: &str,
     view: ConsoleView,
 ) -> Result<WebviewWindow<Wry>, String> {
     let app_clone = app.clone();
     let origin_owned = origin.to_string();
     tokio::task::spawn_blocking(move || {
-        build_console_window_once(&app_clone, seq, &origin_owned, view)
+        build_console_window_once(&app_clone, seq, attempt, &origin_owned, view)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3021,6 +3035,12 @@ pub fn run() {
             let boot_handle = handle.clone();
             let scenario_clone = selftest_scenario.clone();
             tauri::async_runtime::spawn(async move {
+                // Allow event loop Ready turn to finish pumping initial OS events before first CreateWindow
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = boot_handle.show();
+                }
                 if let Some(origin) = startup_console {
                     match build_console_window_with_recovery(
                         &boot_handle,

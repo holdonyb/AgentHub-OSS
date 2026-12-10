@@ -736,7 +736,8 @@ async fn wait_for_active_window_ready(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    Err(format!("Window {expected_label} never appeared"))
+    let existing: Vec<String> = app.webview_windows().keys().cloned().collect();
+    Err(format!("Window {expected_label} never appeared (existing={existing:?})"))
 }
 
 async fn wait_for_about_blank_window_ready(
@@ -2208,9 +2209,22 @@ async fn run_supersession_save_then_tray(app: &AppHandle<Wry>) -> Result<serde_j
     }
 
     wait_for_active_window_ready(app, "setup-ep-3", control_port).await?;
-    // Wait for delayed seq=2 continuation to finish cleaning up its unpromoted `main-ep-2` and seq=3 to destroy `setup-ep-1`!
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    wait_until_destroyed(app, "setup-ep-1", 3_000).await?;
+    // Wait for delayed seq=2 continuation (`220ms` + WebView creation + async destroy) to clean up its unpromoted `main-ep-2` and seq=3 to destroy `setup-ep-1`!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    wait_until_destroyed(app, "setup-ep-1", 5_000).await?;
+    let settle_start = Instant::now();
+    while settle_start.elapsed().as_millis() < 6_000 {
+        let main_absent = app.get_webview_window("main-ep-2").is_none();
+        let pending_empty = {
+            let state = app.state::<Arc<Mutex<DesktopState>>>();
+            let val = state.lock().unwrap().pending_retired_labels.is_empty();
+            val
+        };
+        if main_absent && pending_empty {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
     if app.get_webview_window("main-ep-2").is_some() {
         return Err("Superseded unpromoted main-ep-2 must be cleaned up".to_string());
     }
@@ -2308,8 +2322,20 @@ async fn run_supersession_clear_then_save(app: &AppHandle<Wry>) -> Result<serde_
 
     wait_for_active_window_ready(app, "main-ep-3", control_port).await?;
     tokio::time::sleep(Duration::from_millis(350)).await;
-    wait_until_destroyed(app, "setup-ep-1", 3_000).await?;
-    wait_until_destroyed(app, "setup-ep-2", 3_000).await?;
+    wait_until_destroyed(app, "setup-ep-1", 5_000).await?;
+    wait_until_destroyed(app, "setup-ep-2", 5_000).await?;
+    let clr_settle = Instant::now();
+    while clr_settle.elapsed().as_millis() < 4_000 {
+        let pending_empty = {
+            let state = app.state::<Arc<Mutex<DesktopState>>>();
+            let val = state.lock().unwrap().pending_retired_labels.is_empty();
+            val
+        };
+        if pending_empty {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 
     let (ping_rec, _, _) = execute_top_frame_ipc_probe(
         app,

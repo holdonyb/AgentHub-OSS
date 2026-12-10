@@ -354,10 +354,26 @@ function installOrExtractReleaseArtifact({ installerPath, fallbackBinaryPath, wo
     });
     try {
       execFileSync('cp', ['-R', path.join(mountDir, 'AgentHub.app'), path.join(installDir, 'AgentHub.app')]);
+      const copiedBundle = path.join(installDir, 'AgentHub.app');
       try {
-        execFileSync('xattr', ['-cr', path.join(installDir, 'AgentHub.app')], { stdio: 'ignore' });
+        execFileSync('xattr', ['-cr', copiedBundle], { stdio: 'ignore' });
       } catch {
         // ignore if xattr unavailable
+      }
+      try {
+        // Ad-hoc sign the copied .app bundle so macOS LaunchServices (`/usr/bin/open -n -g` during `AppHandle::restart`) accepts it on macOS 26
+        execFileSync('codesign', ['--force', '--deep', '--sign', '-', copiedBundle], { stdio: 'ignore' });
+      } catch {
+        // ignore if codesign unavailable
+      }
+      try {
+        execFileSync(
+          '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister',
+          ['-f', copiedBundle],
+          { stdio: 'ignore' },
+        );
+      } catch {
+        // ignore if lsregister unavailable
       }
     } finally {
       try {
@@ -487,6 +503,9 @@ async function runScenarioProcess({
           const parsed = JSON.parse(content);
           const finalPid = parsed.newPid ?? parsed.currentPid ?? parsed.pid ?? child.pid;
           await waitForPidExit(finalPid, 4_000);
+          if (process.platform === 'win32') {
+            await sleep(200);
+          }
           if (parsed.status === 'error' && stderrText.trim()) {
             parsed.stderr = stderrText.trim();
           }
@@ -499,8 +518,17 @@ async function runScenarioProcess({
     await sleep(60);
   }
 
+  let diag = '';
+  try {
+    const files = readdirSync(userDataDir);
+    const prePath = path.join(userDataDir, 'selftest-pre-restart.json');
+    const preJson = existsSync(prePath) ? readFileSync(prePath, 'utf8').trim() : 'absent';
+    diag = ` userDataFiles=${JSON.stringify(files)} preRestart=${preJson}`;
+  } catch {
+    // ignore
+  }
   killPidForce(child.pid);
-  throw new Error(`Scenario ${scenario} timed out after ${timeoutMs}ms. stderr=${stderrText}`);
+  throw new Error(`Scenario ${scenario} timed out after ${timeoutMs}ms. stderr=${stderrText}${diag}`);
 }
 
 async function startPersistentMockServer() {
