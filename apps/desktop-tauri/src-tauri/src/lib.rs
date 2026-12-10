@@ -776,9 +776,15 @@ fn build_setup_window_once(
             return Err(format!("Injected window creation failure for {label}"));
         }
         let url = guard.designated_setup_url.clone();
-        let data_dir = guard
-            .user_data_dir
-            .join(format!("wv-setup-{seq}-p{}-a{attempt}", std::process::id()));
+        let data_dir = if attempt <= 1 {
+            guard
+                .user_data_dir
+                .join(format!("wv-setup-p{}", std::process::id()))
+        } else {
+            guard
+                .user_data_dir
+                .join(format!("wv-setup-p{}-a{attempt}", std::process::id()))
+        };
         guard.windows.insert(
             label.clone(),
             EpochWindowState {
@@ -1342,6 +1348,18 @@ async fn run_build_console_on_main(
     .map_err(|e| e.to_string())?
 }
 
+async fn flush_main_event_loop_fence(app: &AppHandle<Wry>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if app
+        .run_on_main_thread(move || {
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+    }
+}
+
 async fn wait_bounded_physical_destroy(
     app: &AppHandle<Wry>,
     label: &str,
@@ -1434,9 +1452,10 @@ pub async fn run_retirement_cleanup_for_seq(
             continue;
         }
 
-        // Stage C1: initial close() + 200ms bounded wait
+        // Stage C1: initial close() + main-thread dequeue fence + 200ms bounded wait
         if let Some(win) = app.get_webview_window(&label) {
             let _ = win.close();
+            flush_main_event_loop_fence(app).await;
         }
         let (c1_destroyed, c1_elapsed) = wait_bounded_physical_destroy(app, &label, 200).await;
         if !check_still_winning_seq(app, my_seq) {
@@ -1523,6 +1542,7 @@ pub async fn run_retirement_cleanup_for_seq(
                     }
                     _ => {
                         let _ = win.destroy();
+                        flush_main_event_loop_fence(app).await;
                     }
                 }
             }

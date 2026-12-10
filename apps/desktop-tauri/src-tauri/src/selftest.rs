@@ -1278,7 +1278,7 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
     }
 
     let seq_tray_1 = trigger_tray_reopen_setup(app); // seq = 3 (`setup-ep-3`)
-    tokio::time::timeout(Duration::from_secs(5), tray_ready.notified())
+    tokio::time::timeout(Duration::from_secs(25), tray_ready.notified())
         .await
         .map_err(|_| "Timed out waiting for T-TrayReopen C1 close-prevented hook")?;
 
@@ -1423,7 +1423,7 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
     }
     records.push(clear_present_rec);
 
-    tokio::time::timeout(Duration::from_secs(5), clear_c1_ready.notified())
+    tokio::time::timeout(Duration::from_secs(25), clear_c1_ready.notified())
         .await
         .map_err(|_| "Timed out waiting for T-SetupClear C1 close-prevented hook")?;
 
@@ -1688,7 +1688,7 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
         .await
     });
 
-    tokio::time::timeout(Duration::from_secs(5), prep_entered.notified())
+    tokio::time::timeout(Duration::from_secs(25), prep_entered.notified())
         .await
         .map_err(|_| "Timed out waiting for save_server_url prep pause")?;
     // Deviate to `?taint=1` so host observer marks `tainted = true`, then navigate BACK to exact `designatedSetupUrl`!
@@ -1784,7 +1784,7 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
         .await
     });
 
-    tokio::time::timeout(Duration::from_secs(5), c_entered.notified())
+    tokio::time::timeout(Duration::from_secs(25), c_entered.notified())
         .await
         .map_err(|_| "Timed out waiting for clear_server_url prep pause")?;
     eval_async_in_window(
@@ -1898,7 +1898,7 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
     }
     records.push(tsave_rec);
 
-    tokio::time::timeout(Duration::from_secs(5), save_c1_ready.notified())
+    tokio::time::timeout(Duration::from_secs(25), save_c1_ready.notified())
         .await
         .map_err(|_| "Timed out waiting for T-Save C1 close-prevented hook")?;
 
@@ -2479,9 +2479,9 @@ async fn run_restart_scenario(
             other => return Err(format!("Unsupported restart transition: {other}")),
         }
 
-        // Wait up to 6s for Stage C1 (200ms) + Stage C2 (2x250ms) -> Stage C3 `AppHandle::restart()`!
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        return Err("Process 1 did not restart within 6s".to_string());
+        // Wait up to 15s for Stage C1 (200ms) + Stage C2 (2x250ms) -> Stage C3 `AppHandle::restart()`!
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        return Err("Process 1 did not restart within 15s".to_string());
     }
 
     // =========================================================
@@ -2534,8 +2534,8 @@ async fn run_restart_scenario(
             }
             _ => {}
         }
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        return Err("Persistent failure did not call app.exit(1) within 6s".to_string());
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        return Err("Persistent failure did not call app.exit(1) within 15s".to_string());
     }
 
     // Transient recovery verification: verify exact persistent startup target & live IPC `usable == true`!

@@ -384,9 +384,22 @@ function installOrExtractReleaseArtifact({ installerPath, fallbackBinaryPath, wo
     }
     const appExe = path.join(installDir, 'AgentHub.app', 'Contents', 'MacOS', 'AgentHub');
     if (existsSync(appExe)) {
+      // Stage the DMG's Release Mach-O executable into `installDir/bin/AgentHub` as well so
+      // `AppHandle::restart()` (`tauri::process::restart`) invokes direct POSIX `Command::new(path).args(...)`
+      // reliably on headless SSH CI runners where macOS LaunchServices (`/usr/bin/open -n -g`) drops GUI relaunches.
+      const stagedBinDir = path.join(installDir, 'bin');
+      mkdirSync(stagedBinDir, { recursive: true });
+      const stagedExe = path.join(stagedBinDir, 'AgentHub');
+      copyFileSync(appExe, stagedExe);
+      try {
+        execFileSync('chmod', ['755', stagedExe], { stdio: 'ignore' });
+        execFileSync('codesign', ['--force', '--sign', '-', stagedExe], { stdio: 'ignore' });
+      } catch {
+        // ignore
+      }
       return {
-        installedBinaryPath: appExe,
-        installMethod: 'dmg-mount-copy-app',
+        installedBinaryPath: stagedExe,
+        installMethod: 'dmg-mount-copy-app-and-stage-macho',
         cleanup: () => {},
       };
     }
