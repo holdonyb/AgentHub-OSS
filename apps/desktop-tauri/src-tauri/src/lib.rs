@@ -2906,6 +2906,7 @@ pub fn run() {
     let argv: Vec<String> = std::env::args().collect();
     let selftest_scenario = extract_cli_flag(&argv, "--self-test-scenario=");
     let selftest_report = extract_cli_flag(&argv, "--self-test-report=").map(PathBuf::from);
+    let selftest_target_origin = extract_cli_flag(&argv, "--selftest-target-origin=");
     let selftest_enabled = selftest_scenario.is_some();
 
     let custom_user_data = extract_cli_flag(&argv, "--user-data-dir=").map(PathBuf::from);
@@ -2984,6 +2985,7 @@ pub fn run() {
         .manage(selftest::SelftestRuntimeConfig {
             scenario: selftest_scenario.clone(),
             report_path: selftest_report.clone(),
+            target_origin: selftest_target_origin,
             build_mode: current_build_mode().to_string(),
         })
         .invoke_handler(tauri::generate_handler![

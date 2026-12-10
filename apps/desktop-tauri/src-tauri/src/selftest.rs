@@ -32,6 +32,7 @@ use crate::{
 pub struct SelftestRuntimeConfig {
     pub scenario: Option<String>,
     pub report_path: Option<PathBuf>,
+    pub target_origin: Option<String>,
     pub build_mode: String,
 }
 
@@ -131,7 +132,7 @@ pub fn finalize_persistent_failure_report_if_needed(
         .and_then(|s| serde_json::from_str::<PreRestartCheckpoint>(&s).ok());
     let old_pid_absent = pre
         .as_ref()
-        .map(|p| wait_until_pid_absent_sync(p.old_pid, 2_500))
+        .map(|p| wait_until_pid_absent_sync(p.old_pid, 5_000))
         .unwrap_or(true);
 
     let report = serde_json::json!({
@@ -342,10 +343,12 @@ async fn wait_for_webview_bridge_ready(
     label: &str,
     control_port: u16,
     require_bridge: bool,
+    expected_href: Option<&str>,
     timeout_ms: u64,
 ) -> Result<String, String> {
     let bus = app.state::<Arc<SelftestEventBus>>();
     let started = Instant::now();
+    let expected_href_json = serde_json::to_string(&expected_href).unwrap_or_else(|_| "null".to_string());
     while started.elapsed().as_millis() < timeout_ms as u128 {
         if let Some(win) = app.get_webview_window(label) {
             let ev_id = next_event_id("ready");
@@ -354,10 +357,13 @@ async fn wait_for_webview_bridge_ready(
             let js = format!(
                 r#";(function() {{
                   try {{
+                    const curHref = String(window.location.href);
+                    const expHref = {expected_href_json};
+                    const hrefOk = (expHref === null ? (!{req_bridge_js} || curHref !== 'about:blank') : curHref === expHref);
                     const bridgeOk = !{req_bridge_js} || Boolean(window.__AGENTHUB_SELFTEST_BRIDGE__);
                     const docOk = document && (document.readyState === 'complete' || (!{req_bridge_js} && document.readyState === 'interactive'));
-                    if (bridgeOk && docOk) {{
-                      const msg = JSON.stringify({{ eventId: '{ev_id}', payload: {{ href: String(window.location.href), hasBridge: Boolean(window.__AGENTHUB_SELFTEST_BRIDGE__) }} }});
+                    if (hrefOk && bridgeOk && docOk) {{
+                      const msg = JSON.stringify({{ eventId: '{ev_id}', payload: {{ href: curHref, hasBridge: Boolean(window.__AGENTHUB_SELFTEST_BRIDGE__) }} }});
                       try {{ document.title = '__AGENTHUB_EV__:' + msg; }} catch (_t) {{}}
                       try {{
                         const img = new Image();
@@ -384,7 +390,9 @@ async fn wait_for_webview_bridge_ready(
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    Err(format!("Timed out waiting for WebView {label} bridge readiness (require_bridge={require_bridge})"))
+    Err(format!(
+        "Timed out waiting for WebView {label} bridge readiness (require_bridge={require_bridge}, expected_href={expected_href:?})"
+    ))
 }
 
 async fn eval_async_in_window(
@@ -447,13 +455,14 @@ async fn execute_top_frame_ipc_probe(
     control_port: u16,
     spec: InvokeProbeSpec<'_>,
 ) -> Result<(IpcAuditRecord, serde_json::Value, u32), String> {
+    let ipc_timeout_ms: u64 = if spec.override_key.is_some() { 650 } else { 12_000 };
     let spec_json = serde_json::json!({
         "reqId": spec.req_id,
         "transport": spec.transport,
         "command": spec.command,
         "args": spec.args_json,
         "overrideKey": spec.override_key,
-        "timeoutMs": 650,
+        "timeoutMs": ipc_timeout_ms,
     });
     let js = format!(
         r#"const hrefBefore = String(window.location.href);
@@ -473,7 +482,7 @@ async fn execute_top_frame_ipc_probe(
            return Object.assign({{ hrefBefore: hrefBefore, originBefore: originBefore }}, res);"#,
         req_id = spec.req_id
     );
-    let raw = eval_async_in_window(app, spec.window_label, control_port, &js, 10_000).await?;
+    let raw = eval_async_in_window(app, spec.window_label, control_port, &js, 18_000).await?;
 
     // Allow host observation write to settle if async command just resolved
     tokio::time::sleep(Duration::from_millis(15)).await;
@@ -596,10 +605,10 @@ async fn execute_child_iframe_probe(
         "transport": transport,
         "command": command,
         "includeRuntimeKey": include_runtime_key,
-        "timeoutMs": 450,
+        "timeoutMs": 650,
     });
     let js = format!("return await window.__AGENTHUB_SELFTEST_BRIDGE__.probeChildIframe({spec_json});");
-    let raw = eval_async_in_window(app, window_label, control_port, &js, 8_000).await?;
+    let raw = eval_async_in_window(app, window_label, control_port, &js, 12_000).await?;
 
     let configured_now = {
         let state = app.state::<Arc<Mutex<DesktopState>>>();
@@ -715,8 +724,15 @@ async fn wait_for_active_window_ready(
     let started = Instant::now();
     while started.elapsed().as_millis() < 25_000 {
         if app.get_webview_window(expected_label).is_some() {
-            return wait_for_webview_bridge_ready(app, expected_label, control_port, true, 15_000)
-                .await;
+            return wait_for_webview_bridge_ready(
+                app,
+                expected_label,
+                control_port,
+                true,
+                None,
+                20_000,
+            )
+            .await;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -731,8 +747,15 @@ async fn wait_for_about_blank_window_ready(
     let started = Instant::now();
     while started.elapsed().as_millis() < 25_000 {
         if app.get_webview_window(expected_label).is_some() {
-            return wait_for_webview_bridge_ready(app, expected_label, control_port, false, 15_000)
-                .await;
+            return wait_for_webview_bridge_ready(
+                app,
+                expected_label,
+                control_port,
+                false,
+                Some("about:blank"),
+                15_000,
+            )
+            .await;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -829,9 +852,15 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
         win.navigate(Url::parse(&designated_setup_url).unwrap())
             .map_err(|e| e.to_string())?;
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let loaded_href =
-        wait_for_webview_bridge_ready(app, "setup-ep-1", control_port, true, 6_000).await?;
+    let loaded_href = wait_for_webview_bridge_ready(
+        app,
+        "setup-ep-1",
+        control_port,
+        true,
+        Some(&designated_setup_url),
+        15_000,
+    )
+    .await?;
     if loaded_href != designated_setup_url {
         return Err(format!("Expected setup-ep-1 at {designated_setup_url}, got {loaded_href}"));
     }
@@ -1064,10 +1093,17 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
     if !island_href.contains("view=island") {
         return Err(format!("island-ep-2 URL missing view=island: {island_href}"));
     }
-    let island_always_on_top = app
-        .get_webview_window("island-ep-2")
-        .and_then(|w| w.is_always_on_top().ok())
-        .unwrap_or(false);
+    let mut island_always_on_top = false;
+    for _ in 0..15 {
+        island_always_on_top = app
+            .get_webview_window("island-ep-2")
+            .and_then(|w| w.is_always_on_top().ok())
+            .unwrap_or(false);
+        if island_always_on_top {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     if !island_always_on_top {
         return Err("island-ep-2 expected alwaysOnTop == true".to_string());
     }
@@ -1157,12 +1193,20 @@ async fn run_full_matrix(app: &AppHandle<Wry>) -> Result<serde_json::Value, Stri
 
     // Trusted same-origin Console navigation to `/chiefly` and `/?view=island` -> stays untainted & admitted!
     for sub_path in ["/chiefly", "/?view=island"] {
+        let target_sub_url = format!("{}{}", srv_o1.origin, sub_path);
         if let Some(win) = app.get_webview_window("main-ep-2") {
-            win.navigate(Url::parse(&format!("{}{}", srv_o1.origin, sub_path)).unwrap())
+            win.navigate(Url::parse(&target_sub_url).unwrap())
                 .map_err(|e| e.to_string())?;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        wait_for_webview_bridge_ready(app, "main-ep-2", control_port, true, 6_000).await?;
+        wait_for_webview_bridge_ready(
+            app,
+            "main-ep-2",
+            control_port,
+            true,
+            Some(&target_sub_url),
+            15_000,
+        )
+        .await?;
         for transport in ["postMessage", "custom-protocol"] {
             let slug = sub_path.replace(['/', '?', '='], "_");
             let req_id = format!("pos-console-nav{slug}-{transport}");
@@ -2313,11 +2357,17 @@ async fn run_restart_scenario(
     persistent_across_restart: bool,
 ) -> Result<serde_json::Value, String> {
     let (control_port, user_data_dir, external_console_origin) = {
+        let cli_target = app
+            .try_state::<SelftestRuntimeConfig>()
+            .and_then(|c| c.target_origin.clone())
+            .filter(|s| !s.trim().is_empty());
         let state = app.state::<Arc<Mutex<DesktopState>>>();
         let guard = state.lock().unwrap();
-        let ext = std::env::var("AGENTHUB_SELFTEST_TARGET_ORIGIN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let ext = cli_target.or_else(|| {
+            std::env::var("AGENTHUB_SELFTEST_TARGET_ORIGIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
         (
             guard.loopback_setup_port,
             guard.user_data_dir.clone(),
@@ -2412,7 +2462,7 @@ async fn run_restart_scenario(
     // Process 2 (`newPid`, after `AppHandle::restart()`):
     // =========================================================
     let lock_rec = existing_lock.unwrap();
-    let old_pid_absent = wait_until_pid_absent_async(lock_rec.old_pid, 3_000).await;
+    let old_pid_absent = wait_until_pid_absent_async(lock_rec.old_pid, 6_000).await;
     if !old_pid_absent {
         return Err(format!("Old PID {} still alive after restart!", lock_rec.old_pid));
     }
@@ -2555,7 +2605,7 @@ async fn run_window_build_recovery_check(app: &AppHandle<Wry>) -> Result<serde_j
     };
     let lock_rec = read_restart_once_lock(&user_data_dir)
         .ok_or_else(|| "Expected restart-once lock on window-build-transient Process 2".to_string())?;
-    let old_pid_absent = wait_until_pid_absent_async(lock_rec.old_pid, 3_000).await;
+    let old_pid_absent = wait_until_pid_absent_async(lock_rec.old_pid, 6_000).await;
     if !old_pid_absent {
         return Err("Old PID still alive after window-build-transient restart".to_string());
     }

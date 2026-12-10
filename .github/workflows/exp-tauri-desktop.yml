@@ -43,7 +43,8 @@ jobs:
             librsvg2-dev \
             patchelf \
             xvfb \
-            xauth
+            xauth \
+            openbox
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -84,12 +85,33 @@ jobs:
       - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Linux Xvfb)
         if: runner.os == 'Linux'
         working-directory: apps/desktop-tauri
-        run: xvfb-run -a node scripts/verify-release-runtime.mjs --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+        run: xvfb-run -a bash -c 'openbox >/dev/null 2>&1 & sleep 0.6; node scripts/verify-release-runtime.mjs --output "release/tauri-${{ matrix.platform_label }}-receipt.json"'
 
-      - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Windows / macOS)
-        if: runner.os != 'Linux'
+      - name: Download physical Electron v1.4.1 baseline installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'AgentHub-1.4.1-x64.exe'
+          curl.exe -fSL --retry 3 -o $dest 'https://github.com/holdonyb/AgentHub-OSS/releases/download/v1.4.1/AgentHub-1.4.1-x64.exe'
+
+      - name: Download physical Electron v1.4.1 baseline installer (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/AgentHub-1.4.1-macos-arm64.dmg" 'https://github.com/holdonyb/AgentHub-OSS/releases/download/v1.4.1/AgentHub-1.4.1-macos-arm64.dmg'
+
+      - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (Windows)
+        if: runner.os == 'Windows'
         working-directory: apps/desktop-tauri
-        run: node scripts/verify-release-runtime.mjs --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+        shell: pwsh
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP 'AgentHub-1.4.1-x64.exe'
+          node scripts/verify-release-runtime.mjs --baseline-installer $baseline --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
+
+      - name: Verify installed Release runtime, 14-field IPC matrix, lifecycle, and /__shell_ready (macOS)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop-tauri
+        run: |
+          node scripts/verify-release-runtime.mjs --baseline-installer "$RUNNER_TEMP/AgentHub-1.4.1-macos-arm64.dmg" --output "release/tauri-${{ matrix.platform_label }}-receipt.json"
 
       - name: Upload Gate G3-5 verification receipt
         uses: actions/upload-artifact@v4

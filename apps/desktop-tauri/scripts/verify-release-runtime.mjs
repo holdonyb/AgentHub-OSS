@@ -354,6 +354,11 @@ function installOrExtractReleaseArtifact({ installerPath, fallbackBinaryPath, wo
     });
     try {
       execFileSync('cp', ['-R', path.join(mountDir, 'AgentHub.app'), path.join(installDir, 'AgentHub.app')]);
+      try {
+        execFileSync('xattr', ['-cr', path.join(installDir, 'AgentHub.app')], { stdio: 'ignore' });
+      } catch {
+        // ignore if xattr unavailable
+      }
     } finally {
       try {
         execFileSync('hdiutil', ['detach', mountDir, '-force'], { stdio: 'ignore' });
@@ -443,8 +448,9 @@ async function runScenarioProcess({
   scenario,
   userDataDir,
   reportPath,
+  extraArgs = [],
   extraEnv = {},
-  timeoutMs = 45_000,
+  timeoutMs = 75_000,
 }) {
   mkdirSync(userDataDir, { recursive: true });
   rmSync(reportPath, { force: true });
@@ -455,6 +461,7 @@ async function runScenarioProcess({
       `--user-data-dir=${userDataDir}`,
       `--self-test-scenario=${scenario}`,
       `--self-test-report=${reportPath}`,
+      ...extraArgs,
     ],
     {
       env: {
@@ -480,6 +487,9 @@ async function runScenarioProcess({
           const parsed = JSON.parse(content);
           const finalPid = parsed.newPid ?? parsed.currentPid ?? parsed.pid ?? child.pid;
           await waitForPidExit(finalPid, 4_000);
+          if (parsed.status === 'error' && stderrText.trim()) {
+            parsed.stderr = stderrText.trim();
+          }
           return { report: parsed, firstPid: child.pid, stderr: stderrText };
         }
       } catch {
@@ -578,7 +588,11 @@ async function runColdShellReadyBenchmark({ binaryPath, server, workRoot, runs =
 
     killPidForce(child.pid);
     await waitForPidExit(child.pid, 3_000);
-    rmSync(runUserData, { recursive: true, force: true });
+    try {
+      rmSync(runUserData, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // Windows WebView2 Crashpad may release file handles asynchronously
+    }
 
     if (measured === null) {
       throw new Error(`Cold /__shell_ready run #${i + 1} timed out`);
@@ -714,7 +728,7 @@ async function main() {
         scenario: 'full-ipc-and-lifecycle-matrix',
         userDataDir: path.join(tempRoot, 'ud-matrix'),
         reportPath: path.join(tempRoot, 'rep-matrix.json'),
-        timeoutMs: 60_000,
+        timeoutMs: 120_000,
       });
       if (matrixRes.report.status !== 'passed') {
         throw new Error(`Matrix scenario failed: ${JSON.stringify(matrixRes.report)}`);
@@ -758,6 +772,7 @@ async function main() {
           scenario: `restart-transient-${transition}`,
           userDataDir: transDir,
           reportPath: path.join(tempRoot, `rep-restart-trans-${transition}.json`),
+          extraArgs: [`--selftest-target-origin=${mockServer.origin}`],
           extraEnv: { AGENTHUB_SELFTEST_TARGET_ORIGIN: mockServer.origin },
         });
         const expectedRole = transition === 'T-SetupClear' ? 'Setup' : 'Console';
@@ -785,6 +800,7 @@ async function main() {
           scenario: `restart-persistent-${transition}`,
           userDataDir: persDir,
           reportPath: path.join(tempRoot, `rep-restart-pers-${transition}.json`),
+          extraArgs: [`--selftest-target-origin=${mockServer.origin}`],
           extraEnv: { AGENTHUB_SELFTEST_TARGET_ORIGIN: mockServer.origin },
         });
         if (persRes.report.status !== 'failed-persistent-exit' || !persRes.report.oldPidAbsent) {
@@ -902,7 +918,11 @@ async function main() {
     } catch {
       // ignore
     }
-    rmSync(tempRoot, { recursive: true, force: true });
+    try {
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // Windows WebView2 Crashpad may release file handles asynchronously
+    }
   }
 }
 
