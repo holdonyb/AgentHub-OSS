@@ -10,7 +10,7 @@
     "prebuild": "expo prebuild --clean",
     "build:android:debug": "node scripts/build-android-debug.mjs",
     "build:android:release": "node scripts/build-android-release.mjs",
-    "build:ios:simulator": "node scripts/build-ios-simulator.mjs",
+    "build:ios:simulator": "node scripts/build-ios-simulator.mjs && node scripts/run-ios-simulator-ci.mjs",
     "test": "node scripts/run-node-tests.mjs && jest --runInBand",
     "typecheck": "tsc --noEmit"
   },
@@ -27,6 +27,7 @@
     "expo-build-properties": "~57.0.3",
     "expo-clipboard": "^57.0.1",
     "expo-constants": "~57.0.3",
+    "expo-crypto": "~57.0.4",
     "expo-document-picker": "~57.0.1",
     "expo-file-system": "~57.0.0",
     "expo-font": "~57.0.0",

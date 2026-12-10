@@ -13,6 +13,7 @@ from app.core.resource_access import (
 import asyncio
 import hashlib
 import hmac
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -26,7 +27,7 @@ from sqlalchemy.orm import load_only
 from app.core.config import Settings
 from app.core.deps import Actor, DbSession, get_db, require_min_role, verify_viewer_in_snapshot
 from app.core.job_blobs import has_job_blobs_schema, resolve_job_bodies_batch
-from app.core.json import dumps_json
+from app.core.json import dumps_json, loads_json
 from app.core.space_changelog import (
     BoundedEventStreamResponse,
     DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
@@ -52,7 +53,15 @@ from app.models import (
     utcnow,
 )
 from app.schemas import InboxSyncOut, PermissionSyncOut, SessionSyncOut, SyncStatusOut
-from app.services import job_out, permission_out, session_out, session_summary_out, timeline_item_out
+from app.services import (
+    job_out,
+    permission_out,
+    sanitize_text,
+    session_out,
+    session_summary_out,
+    strip_ansi,
+    timeline_item_out,
+)
 
 router = APIRouter()
 EPOCH_UTC = datetime.fromtimestamp(0, tz=timezone.utc)
@@ -261,7 +270,10 @@ def _timeline_rows(db: DbSession, space_id: str | None, session_id: str | None) 
             AgentTimeline.item_type,
             AgentTimeline.role,
             AgentTimeline.status,
-            func.length(AgentTimeline.text),
+            AgentTimeline.tool_call_id,
+            AgentTimeline.tool_name,
+            AgentTimeline.text,
+            AgentTimeline.payload_json,
             AgentTimeline.created_at,
             AgentTimeline.updated_at,
         )
@@ -271,8 +283,34 @@ def _timeline_rows(db: DbSession, space_id: str | None, session_id: str | None) 
     )
 
 
+def _canonical_timeline_digest_from_rows(timeline_rows: list[tuple[Any, ...]]) -> str:
+    canonical_rows = [
+        [
+            row[0],
+            int(row[1]),
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+            strip_ansi(row[7] or ""),
+            {} if (not row[8] or row[8] == "{}") else sanitize_text(loads_json(row[8], {})),
+            _iso(row[9]),
+            _iso(row[10]),
+        ]
+        for row in timeline_rows
+    ]
+    serialized = json.dumps(
+        canonical_rows,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "td2_" + hashlib.sha256(serialized.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def _timeline_digest_for_session(db: DbSession, space_id: str | None, session_id: str | None) -> str:
-    return _digest_rows(_timeline_rows(db, space_id, session_id))
+    return _canonical_timeline_digest_from_rows(_timeline_rows(db, space_id, session_id))
 
 
 def _cursor_datetime(value: datetime | None) -> datetime:
@@ -570,7 +608,7 @@ def get_sync_status(
         schedules_digest=_digest_rows(schedule_rows),
         providers_digest=_digest_rows(provider_rows),
         permissions_digest=_digest_rows(permission_rows),
-        selected_timeline_digest=_digest_rows(timeline_rows),
+        selected_timeline_digest=_canonical_timeline_digest_from_rows(timeline_rows),
         generated_at=_latest_timestamp(
             *session_rows,
             *worker_rows,
@@ -737,6 +775,23 @@ def get_inbox_sync(
             and not has_more
         )
 
+    if omitted and not items and not removed_session_ids:
+        return JSONResponse(
+            content={
+                "archived": archived,
+                "cursor": next_cursor,
+                "has_more": False,
+                "items": [],
+                "removed_session_ids": [],
+                "authorized_session_ids": None,
+                "acl_token": acl_token,
+                "authorized_session_ids_omitted": True,
+                "stream_cursor": stream_cursor,
+                "next_session_after": next_session_after,
+            },
+            headers={"Cache-Control": "no-store"},
+        )  # type: ignore[return-value]
+
     return InboxSyncOut(
         archived=archived,
         cursor=next_cursor,
@@ -754,161 +809,170 @@ def get_inbox_sync(
 @router.get("/api/sync/session/{session_id}", response_model=SessionSyncOut)
 def get_session_sync(
     session_id: str,
-    db: DbSession,
+    request: Request,
     response: Response,
     cursor: str = Query(default=""),
     after_seq: int = Query(default=0, ge=0),
     limit: int = Query(default=200, ge=1, le=1000),
-    actor: Actor = Depends(require_min_role("viewer")),
 ) -> SessionSyncOut:
     response.headers["Cache-Control"] = "no-store"
-    session = require_session_access(db, actor, session_id)
-    legacy_updated_since = session.last_activity_at or session.updated_at
-    base_tl_query = _timeline_delta_query(
-        db,
-        actor.space_id,
-        session_id,
-        cursor=cursor,
-        after_seq=after_seq,
-        legacy_updated_since=legacy_updated_since,
-    )
-    if after_seq > 0 and not cursor:
-        timeline_rows: list[AgentTimeline] = []
-        chunk_size = max(limit + 8, 32)
-        offset = 0
-        while len(timeline_rows) < limit + 1:
-            batch = base_tl_query.offset(offset).limit(chunk_size).all()
-            if not batch:
-                break
-            for row in batch:
-                if _include_legacy_after_seq_row(
-                    row,
-                    after_seq=after_seq,
-                    legacy_updated_since=legacy_updated_since,
-                ):
-                    timeline_rows.append(row)
-                    if len(timeline_rows) >= limit + 1:
-                        break
-            if len(batch) < chunk_size:
-                break
-            offset += chunk_size
-    else:
-        timeline_rows = base_tl_query.limit(limit + 1).all()
+    session_factory = request.app.state.SessionLocal
+    get_db_override = request.app.dependency_overrides.get(get_db)
 
-    has_more = len(timeline_rows) > limit
-    timeline_rows = _append_persisted_reordered_summary_rows(
-        db,
-        session,
-        timeline_rows,
-        after_seq=after_seq,
-        cursor=cursor,
-        has_more=has_more,
-    )
-    has_more = len(timeline_rows) > limit
-    page_rows = timeline_rows[:limit]
-    has_session_jobs = (
-        db.query(Job.id)
-        .filter(Job.space_id == actor.space_id, Job.target_session_id == session_id)
-        .limit(1)
-        .first()
-        is not None
-    )
-    if has_session_jobs:
-        authorized_job_ids = [
-            row[0]
-            for row in filter_jobs_query(
-                db,
-                actor,
-                db.query(Job.job_id),
-                _session_ids={session_id},
-                target_session_id=session_id,
-                limit=20,
-                order_by=(Job.updated_at.desc(), Job.created_at.desc()),
-            ).all()
-        ]
-        if authorized_job_ids:
-            if has_job_blobs_schema(db):
-                job_rows = (
-                    db.query(*JOB_SYNC_COLUMNS, Job.body_pruned_at, Job.cold_mask)
-                    .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
-                    .order_by(Job.updated_at.desc(), Job.created_at.desc())
-                    .limit(20)
-                    .all()
-                )
-                hydrated_job_bodies = resolve_job_bodies_batch(db, list(job_rows))
+    with open_readonly_snapshot_session(
+        session_factory=session_factory,
+        get_db_override=get_db_override,
+    ) as db:
+        now_utc = utcnow()
+        actor = verify_viewer_in_snapshot(request, db, now=now_utc)
+        session = require_session_access(db, actor, session_id)
+        legacy_updated_since = session.last_activity_at or session.updated_at
+        base_tl_query = _timeline_delta_query(
+            db,
+            actor.space_id,
+            session_id,
+            cursor=cursor,
+            after_seq=after_seq,
+            legacy_updated_since=legacy_updated_since,
+        )
+        if after_seq > 0 and not cursor:
+            timeline_rows: list[AgentTimeline] = []
+            chunk_size = max(limit + 8, 32)
+            offset = 0
+            while len(timeline_rows) < limit + 1:
+                batch = base_tl_query.offset(offset).limit(chunk_size).all()
+                if not batch:
+                    break
+                for row in batch:
+                    if _include_legacy_after_seq_row(
+                        row,
+                        after_seq=after_seq,
+                        legacy_updated_since=legacy_updated_since,
+                    ):
+                        timeline_rows.append(row)
+                        if len(timeline_rows) >= limit + 1:
+                            break
+                if len(batch) < chunk_size:
+                    break
+                offset += chunk_size
+        else:
+            timeline_rows = base_tl_query.limit(limit + 1).all()
+
+        has_more = len(timeline_rows) > limit
+        timeline_rows = _append_persisted_reordered_summary_rows(
+            db,
+            session,
+            timeline_rows,
+            after_seq=after_seq,
+            cursor=cursor,
+            has_more=has_more,
+        )
+        has_more = len(timeline_rows) > limit
+        page_rows = timeline_rows[:limit]
+        has_session_jobs = (
+            db.query(Job.id)
+            .filter(Job.space_id == actor.space_id, Job.target_session_id == session_id)
+            .limit(1)
+            .first()
+            is not None
+        )
+        if has_session_jobs:
+            authorized_job_ids = [
+                row[0]
+                for row in filter_jobs_query(
+                    db,
+                    actor,
+                    db.query(Job.job_id),
+                    _session_ids={session_id},
+                    target_session_id=session_id,
+                    limit=20,
+                    order_by=(Job.updated_at.desc(), Job.created_at.desc()),
+                ).all()
+            ]
+            if authorized_job_ids:
+                if has_job_blobs_schema(db):
+                    job_rows = (
+                        db.query(*JOB_SYNC_COLUMNS, Job.body_pruned_at, Job.cold_mask)
+                        .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
+                        .order_by(Job.updated_at.desc(), Job.created_at.desc())
+                        .limit(20)
+                        .all()
+                    )
+                    hydrated_job_bodies = resolve_job_bodies_batch(db, list(job_rows))
+                else:
+                    job_rows = (
+                        db.query(*JOB_SYNC_COLUMNS)
+                        .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
+                        .order_by(Job.updated_at.desc(), Job.created_at.desc())
+                        .limit(20)
+                        .all()
+                    )
+                    hydrated_job_bodies = {}
             else:
-                job_rows = (
-                    db.query(*JOB_SYNC_COLUMNS)
-                    .filter(Job.space_id == actor.space_id, Job.job_id.in_(authorized_job_ids))
-                    .order_by(Job.updated_at.desc(), Job.created_at.desc())
-                    .limit(20)
-                    .all()
-                )
+                job_rows = []
                 hydrated_job_bodies = {}
         else:
             job_rows = []
             hydrated_job_bodies = {}
-    else:
-        job_rows = []
-        hydrated_job_bodies = {}
-    next_after_seq = after_seq
-    if page_rows:
-        next_after_seq = max([after_seq, *(row.seq for row in page_rows)])
-    next_after_cursor = cursor
-    if cursor:
+        next_after_seq = after_seq
         if page_rows:
-            cursor_tail = page_rows[-1]
-            next_after_cursor = _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
-    elif page_rows:
-        if not has_more:
-            next_after_cursor = _max_session_timeline_cursor(
-                db,
-                actor.space_id,
-                session_id,
-                page_rows,
-            )
-        else:
-            cursor_tail = max(page_rows, key=lambda row: (_cursor_datetime(row.updated_at), row.seq))
-            tail_key = (_cursor_datetime(cursor_tail.updated_at), cursor_tail.seq)
-            lookahead = timeline_rows[limit]
-            lookahead_key = (_cursor_datetime(lookahead.updated_at), lookahead.seq)
-            safe_to_switch = lookahead_key > tail_key
-            if safe_to_switch and lookahead.seq > next_after_seq:
-                earliest_remaining = (
-                    db.query(AgentTimeline.updated_at, AgentTimeline.seq)
-                    .filter(
-                        AgentTimeline.space_id == actor.space_id,
-                        AgentTimeline.session_id == session_id,
-                        AgentTimeline.seq > next_after_seq,
-                    )
-                    .order_by(AgentTimeline.updated_at.asc(), AgentTimeline.seq.asc())
-                    .first()
+            next_after_seq = max([after_seq, *(row.seq for row in page_rows)])
+        next_after_cursor = cursor
+        if cursor:
+            if page_rows:
+                cursor_tail = page_rows[-1]
+                next_after_cursor = _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
+        elif page_rows:
+            if not has_more:
+                next_after_cursor = _max_session_timeline_cursor(
+                    db,
+                    actor.space_id,
+                    session_id,
+                    page_rows,
                 )
-                if earliest_remaining is not None:
-                    rem_key = (_cursor_datetime(earliest_remaining[0]), int(earliest_remaining[1]))
-                    if rem_key <= tail_key:
-                        safe_to_switch = False
-            next_after_cursor = (
-                _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
-                if safe_to_switch
-                else ""
-            )
-    return SessionSyncOut(
-        session=session_out(session),
-        items=[timeline_item_out(item) for item in page_rows],
-        jobs=[
-            job_out(
-                job,
-                reader_id=actor.actor_id,
-                resolved_body=hydrated_job_bodies.get(job.job_id),
-            )
-            for job in job_rows
-        ],
-        next_after_seq=next_after_seq,
-        next_after_cursor=next_after_cursor,
-        has_more=has_more,
-        timeline_digest=_timeline_digest_for_session(db, actor.space_id, session_id),
-    )
+            else:
+                cursor_tail = max(page_rows, key=lambda row: (_cursor_datetime(row.updated_at), row.seq))
+                tail_key = (_cursor_datetime(cursor_tail.updated_at), cursor_tail.seq)
+                lookahead = timeline_rows[limit]
+                lookahead_key = (_cursor_datetime(lookahead.updated_at), lookahead.seq)
+                safe_to_switch = lookahead_key > tail_key
+                if safe_to_switch and lookahead.seq > next_after_seq:
+                    earliest_remaining = (
+                        db.query(AgentTimeline.updated_at, AgentTimeline.seq)
+                        .filter(
+                            AgentTimeline.space_id == actor.space_id,
+                            AgentTimeline.session_id == session_id,
+                            AgentTimeline.seq > next_after_seq,
+                        )
+                        .order_by(AgentTimeline.updated_at.asc(), AgentTimeline.seq.asc())
+                        .first()
+                    )
+                    if earliest_remaining is not None:
+                        rem_key = (_cursor_datetime(earliest_remaining[0]), int(earliest_remaining[1]))
+                        if rem_key <= tail_key:
+                            safe_to_switch = False
+                next_after_cursor = (
+                    _encode_timeline_cursor(cursor_tail.updated_at, cursor_tail.seq)
+                    if safe_to_switch
+                    else ""
+                )
+        result = SessionSyncOut(
+            session=session_out(session),
+            items=[timeline_item_out(item) for item in page_rows],
+            jobs=[
+                job_out(
+                    job,
+                    reader_id=actor.actor_id,
+                    resolved_body=hydrated_job_bodies.get(job.job_id),
+                )
+                for job in job_rows
+            ],
+            next_after_seq=next_after_seq,
+            next_after_cursor=next_after_cursor,
+            has_more=has_more,
+            timeline_digest=_timeline_digest_for_session(db, actor.space_id, session_id),
+        )
+    return result
 
 
 @router.get("/api/sync/permissions", response_model=PermissionSyncOut)

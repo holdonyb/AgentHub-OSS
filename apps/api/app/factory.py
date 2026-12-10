@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.core.config import Settings
 from app.core.database import create_db_engine, create_session_local, init_database
+from app.core.deps import AUTH_PROVENANCE_HEADERS, compute_auth_provenance_raw_headers
 from app.core.file_transfer_cleanup import FileTransferCleanupWorker
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.push_dispatcher import PushDispatchWorker
@@ -209,6 +210,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "X-AgentHub-Runtime-Lease",
             "MCP-Protocol-Version",
         ],
+        expose_headers=list(AUTH_PROVENANCE_HEADERS),
     )
 
     from starlette.middleware.base import BaseHTTPMiddleware
@@ -375,15 +377,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    _provenance_lower = frozenset(h.lower().encode("latin-1") for h in AUTH_PROVENANCE_HEADERS)
+
     class _BoundaryWithUnbufferedSseMiddleware:
         def __init__(self, app) -> None:
             self.app = app
             self.base_http = BaseHTTPMiddleware(app, dispatch=enforce_runtime_fabric_boundary)
 
         async def __call__(self, scope, receive, send) -> None:
-            if scope.get("type") == "http" and scope.get("path") == "/api/sync/stream":
-                state = scope.setdefault("state", {})
+            if scope.get("type") != "http":
+                await self.base_http(scope, receive, send)
+                return
 
+            state = scope.setdefault("state", {})
+            path = scope.get("path") or ""
+            is_api_http = path == "/api" or path.startswith("/api/")
+
+            def _inject_provenance(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+                if not is_api_http:
+                    return raw_headers
+                cleaned = [(k, v) for (k, v) in raw_headers if k.lower() not in _provenance_lower]
+                cleaned.extend(compute_auth_provenance_raw_headers(scope))
+                return cleaned
+
+            if path == "/api/sync/stream":
                 async def _send_with_no_store(message):
                     if message.get("type") == "http.response.start":
                         status = int(message.get("status", 200))
@@ -404,12 +421,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             (k, v) for (k, v) in raw_headers if k.lower() not in strip_headers
                         ]
                         raw_headers.append((b"cache-control", b"no-store"))
+                        raw_headers = _inject_provenance(raw_headers)
                         message = {**message, "headers": raw_headers}
                     await send(message)
 
                 await self.app(scope, receive, _send_with_no_store)
                 return
-            await self.base_http(scope, receive, send)
+
+            async def _send_with_provenance(message):
+                if is_api_http and message.get("type") == "http.response.start":
+                    raw_headers = _inject_provenance(list(message.get("headers") or []))
+                    message = {**message, "headers": raw_headers}
+                await send(message)
+
+            await self.base_http(scope, receive, _send_with_provenance)
 
     app.add_middleware(_BoundaryWithUnbufferedSseMiddleware)
 

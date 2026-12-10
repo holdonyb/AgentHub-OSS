@@ -3,6 +3,13 @@ import { AgentHubApiError } from '@agenthub/client-core';
 import App from './App';
 import { createMobileApi } from './api/mobileApi';
 import { bootstrapSession } from './auth/bootstrapSession';
+import {
+  clearSharedScopedSettingsCache,
+  createInMemoryStorageDrivers,
+  getSharedScopedSettings,
+  isOriginAuthTransportLocked,
+  resetDefaultMobileReadonlyCacheForTesting,
+} from './storage/readonlySessionCache';
 
 jest.mock('./api/mobileApi', () => ({ createMobileApi: jest.fn() }));
 jest.mock('./auth/bootstrapSession', () => ({ bootstrapSession: jest.fn() }));
@@ -164,5 +171,77 @@ describe('native account boundary', () => {
     expect(clearRecentFiles).toHaveBeenCalledTimes(1);
     expect(clearNativeNotificationState).toHaveBeenCalledTimes(1);
     expect(clearPushDeviceId).toHaveBeenCalledTimes(1);
+  });
+
+  it('claims originAuthTransportMap reservation lock BEFORE currentPushDeviceId lookup during logout and shares 6-field getSettings across consumers', async () => {
+    const mem = createInMemoryStorageDrivers();
+    const cache = resetDefaultMobileReadonlyCacheForTesting(mem.drivers);
+    clearSharedScopedSettingsCache();
+    await cache.bootPrePolicyZeroDecrypt();
+    await cache.activateScopeAndCaptureBinding({
+      origin: 'https://agenthub.example.com',
+      userId: 'user-1',
+      spaceId: 'space-a',
+    });
+
+    const { currentPushDeviceId } = jest.requireMock('./notifications/pushRegistration') as {
+      currentPushDeviceId: jest.Mock;
+    };
+    let lockHeldDuringPushLookup = false;
+    currentPushDeviceId.mockImplementationOnce(async () => {
+      lockHeldDuringPushLookup = isOriginAuthTransportLocked('https://agenthub.example.com');
+      return 'device-1';
+    });
+
+    const getSettings = jest.fn(async () => ({
+      features: { readonly_local_cache_disabled: false, organization_enabled: true },
+      preferences: {
+        locale: 'zh-CN' as const,
+        theme_mode: 'dark' as const,
+        voice_mode: 'streaming' as const,
+        voice_language: 'zh-CN',
+        quick_replies: ['继续'],
+      },
+      worker_runtime_defaults: {
+        max_concurrent_jobs: 2,
+        job_poll_interval_seconds: 5,
+        heartbeat_interval_seconds: 15,
+      },
+      options: { cache_continuity_token: 'cont_app_1' },
+      limits: {},
+    }));
+    const logout = jest.fn(async () => ({ ok: true }));
+    const mockApi = { getSettings, logout } as unknown as ReturnType<typeof createMobileApi>;
+    jest.mocked(createMobileApi).mockReturnValue(mockApi);
+
+    const { loadAndApplyThemePreference } = jest.requireMock('./ui/themePreference') as {
+      loadAndApplyThemePreference: jest.Mock;
+    };
+    loadAndApplyThemePreference.mockImplementationOnce(async (loader: () => Promise<string>) => {
+      await loader();
+      return true;
+    });
+
+    const renderer = await renderMain();
+    // Simulate SessionsScreen and MainTabs ProfileScreen concurrently requesting shared settings on 'main' entry
+    const [sRes, pRes] = await Promise.all([
+      getSharedScopedSettings({ api: mockApi, cache }),
+      getSharedScopedSettings({ api: mockApi, cache }),
+    ]);
+    expect(sRes.admitted).toBe(true);
+    expect(pRes.admitted).toBe(true);
+    expect(getSettings).toHaveBeenCalledTimes(1);
+
+    // Manual refresh in ProfileScreen bypasses shared cache and issues an independent getSettings()
+    await getSharedScopedSettings({ api: mockApi, cache, forceRefresh: true });
+    expect(getSettings).toHaveBeenCalledTimes(2);
+
+    const onLogout = renderer.root.findByProps({ testID: 'private-tabs' }).props
+      .onLogout as () => Promise<void>;
+    await act(async () => {
+      await onLogout();
+    });
+    expect(lockHeldDuringPushLookup).toBe(true);
+    expect(logout).toHaveBeenCalledWith('csrf', 'device-1');
   });
 });
