@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -703,7 +704,9 @@ async function main() {
   const installerPath = args.installer ?? defaults.installer;
   const fallbackBinaryPath = args.binary ?? defaults.binary;
 
-  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'agenthub-tauri-g35-'));
+  // Canonicalize tempRoot via `realpathSync` so on macOS `/var/folders/...` -> `/private/var/folders/...`
+  // contains zero path symlinks (required by `tauri_utils::platform::current_exe()` during `AppHandle::restart()`).
+  const tempRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'agenthub-tauri-g35-')));
   let installCleanup = () => {};
 
   try {
