@@ -108,6 +108,13 @@ http://localhost:8080
 
 5. Create the first owner with `AGENTHUB_BOOTSTRAP_TOKEN`.
 
+The default SQLite volume is intended for one small AgentHub server. It keeps
+the first install configuration-free and is suitable for a small team. When
+concurrent writes, retention, or horizontal replicas become important, set
+`AGENTHUB_DATABASE_URL` in `.env` to a managed PostgreSQL URL and keep the
+same compose stack. File transfers still remain on the persistent volume until
+an object-storage backend is introduced.
+
 ## Common variants
 
 ### Tailscale / private URL

@@ -11,7 +11,7 @@ services:
       - path: ../.env
         required: false
     environment:
-      AGENTHUB_DATABASE_URL: sqlite+pysqlite:////var/lib/agenthub/agenthub.db
+      AGENTHUB_DATABASE_URL: ${AGENTHUB_DATABASE_URL:-sqlite+pysqlite:////var/lib/agenthub/agenthub.db}
       AGENTHUB_ENVIRONMENT: ${AGENTHUB_ENVIRONMENT:-production}
       AGENTHUB_PUBLIC_BASE_URL: ${AGENTHUB_PUBLIC_BASE_URL:-http://localhost:8080}
       AGENTHUB_COOKIE_SECURE: ${AGENTHUB_COOKIE_SECURE:-false}

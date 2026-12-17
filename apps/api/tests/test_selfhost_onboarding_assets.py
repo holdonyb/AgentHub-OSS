@@ -438,7 +438,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "cap_add: [CHOWN, NET_BIND_SERVICE, SETGID, SETUID]" in docker_compose
     assert "docker/Dockerfile.api" in docker_compose
     assert "docker/Dockerfile.web" in docker_compose
-    assert "AGENTHUB_DATABASE_URL: sqlite+pysqlite:////var/lib/agenthub/agenthub.db" in docker_compose
+    assert "AGENTHUB_DATABASE_URL: ${AGENTHUB_DATABASE_URL:-sqlite+pysqlite:////var/lib/agenthub/agenthub.db}" in docker_compose
 
     assert "FROM python:" in docker_api
     assert "uvicorn" in docker_api
