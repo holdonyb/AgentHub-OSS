@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 install_root="/opt/agenthub"
+project_name="agenthub"
 source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 public_base_url=""
 domain=""
@@ -22,6 +23,7 @@ safe to re-run. Existing .env and Docker volumes are preserved.
 Options:
   --source-root PATH       Source checkout or extracted release directory
   --install-root PATH      Durable install directory, default /opt/agenthub
+  --project-name NAME      Isolate Compose network/volumes, default agenthub
   --domain DOMAIN          Public DNS name. Enables Caddy HTTPS with --public
   --public-base-url URL    External URL, default http://localhost:8080 or https://DOMAIN
   --admin-email EMAIL      Recorded for the operator; DNS/ACME still need to be ready
@@ -129,7 +131,7 @@ compose() {
   # Relative paths in the checked-in compose file are anchored at the
   # compose-file directory. Do not override that with --project-directory:
   # its `context: ..` would otherwise resolve to the parent of install_root.
-  (cd "$install_root" && docker compose --env-file "$install_root/.env" -f deploy/docker-compose.selfhost.yml "${profile_args[@]}" "$@")
+  (cd "$install_root" && docker compose -p "$project_name" --env-file "$install_root/.env" -f deploy/docker-compose.selfhost.yml "${profile_args[@]}" "$@")
 }
 
 wait_for_health() {
@@ -147,6 +149,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --source-root) require_value "$1" "${2:-}"; source_root="$2"; shift 2 ;;
     --install-root) require_value "$1" "${2:-}"; install_root="$2"; shift 2 ;;
+    --project-name) require_value "$1" "${2:-}"; project_name="$2"; shift 2 ;;
     --domain) require_value "$1" "${2:-}"; domain="$2"; shift 2 ;;
     --public-base-url) require_value "$1" "${2:-}"; public_base_url="$2"; shift 2 ;;
     --admin-email) require_value "$1" "${2:-}"; admin_email="$2"; shift 2 ;;
@@ -161,6 +164,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -d "$source_root" ]] || fail "Source root does not exist: $source_root"
+[[ "$project_name" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "--project-name must contain only lowercase letters, numbers, hyphens, or underscores"
 [[ "$enable_public" != "1" || -n "$domain" ]] || fail "--public requires --domain"
 [[ "$enable_public" != "1" || -z "$public_base_url" || "$public_base_url" == https://* ]] || fail "--public requires an https public base URL"
 install_packages

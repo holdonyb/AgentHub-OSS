@@ -1,5 +1,6 @@
 param(
-    [string]$InstallRoot = "$env:ProgramData\AgentHub",
+    [string]$InstallRoot = "$env:USERPROFILE\AgentHub",
+    [string]$ProjectName = "agenthub",
     [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$PublicBaseUrl = "",
     [string]$Domain = "",
@@ -44,6 +45,9 @@ Require-Command "docker"
 docker compose version | Out-Null
 if (-not (Test-Path -LiteralPath $SourceRoot)) {
     throw "SourceRoot does not exist: $SourceRoot"
+}
+if ($ProjectName -notmatch '^[a-z0-9][a-z0-9_-]*$') {
+    throw "ProjectName must contain only lowercase letters, numbers, hyphens, or underscores."
 }
 if ($Public -and [string]::IsNullOrWhiteSpace($Domain)) {
     throw "-Public requires -Domain"
@@ -98,7 +102,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($effectiveUrl)) {
         $effectiveUrl = if ($Domain) { "https://$Domain" } else { "http://localhost:$HttpPort" }
     }
-    $composeArgs = @("compose", "--env-file", $envPath, "-f", "deploy/docker-compose.selfhost.yml")
+    $composeArgs = @("compose", "-p", $ProjectName, "--env-file", $envPath, "-f", "deploy/docker-compose.selfhost.yml")
     if ($Public) { $composeArgs += "--profile"; $composeArgs += "public" }
     $composeArgs += "up"; $composeArgs += "-d"
     if (-not $SkipBuild) { $composeArgs += "--build" }

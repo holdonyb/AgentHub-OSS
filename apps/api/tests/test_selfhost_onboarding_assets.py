@@ -464,11 +464,14 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "AGENTHUB_SECRET_ENCRYPTION_KEY" in docker_installer
     assert "--profile public" in docker_installer
     assert "-z \"$public_base_url\"" in docker_installer
+    assert 'docker compose -p "$project_name"' in docker_installer
     assert "install-docker-selfhost.sh" in docker_bootstrap
     assert "/downloads/workers/worker-bundles-manifest.json" in docker_check
     assert "Preserve unrelated files" in docker_installer
+    assert "project_name" in docker_installer
     assert "docker compose" in docker_windows
     assert "RandomNumberGenerator" in docker_windows
+    assert '"-p", $ProjectName' in docker_windows
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow

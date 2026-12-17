@@ -76,6 +76,10 @@ curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash -s -- \
 The downloaded bootstrap pins the source ref to `main` by default. Set
 `AGENTHUB_SOURCE_REF` when testing a release branch.
 
+Each installation uses the Compose project name `agenthub` by default. When
+several isolated teams share one Docker host, give each installation a unique
+`--project-name` so its network and named volumes cannot collide.
+
 ## Manual quick start
 
 1. Create `.env` from `.env.example`.
@@ -150,7 +154,7 @@ volume. Before an update, create a portable archive from the running volume:
 
 ```bash
 docker run --rm \
-  -v deploy_agenthub-data:/data:ro \
+  -v agenthub_agenthub-data:/data:ro \
   -v "$PWD/backups:/backup" \
   alpine:3.20 tar -czf /backup/agenthub-$(date -u +%Y%m%dT%H%M%SZ).tgz -C /data .
 ```

@@ -53,7 +53,7 @@ Choose one server install mode first, then copy the matching command:
 | Mode | Best for | Default entry | First command |
 | --- | --- | --- | --- |
 | **Local mode** | One main machine, fast private setup | `http://localhost:43073` | `npm run local:dev` |
-| **Docker mode** | Existing Docker host, less host-native setup | `http://localhost:8080` | `curl -fsSL https://myagenthub.dev/install-docker.sh | bash` |
+| **Docker mode** | Existing Docker host, less host-native setup | `http://localhost:8080` | `curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash` |
 | **VM mode** | Always-on HTTPS entry | `https://agenthub.example.com` | `curl -fsSL https://myagenthub.dev/install.sh | bash` |
 
 Full guides:

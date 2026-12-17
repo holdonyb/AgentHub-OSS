@@ -53,7 +53,7 @@ AgentHub 不是托管 SaaS，也不是任意远程 shell。agent 继续运行在
 | 模式 | 适合谁 | 默认入口 | 第一步 |
 | --- | --- | --- | --- |
 | **本机模式** | 只有一台主力电脑，先把自己的 agent 跑起来 | `http://localhost:43073` | `npm run local:dev` |
-| **Docker 模式** | 已有 Docker，希望少碰 Python/Node 运维细节 | `http://localhost:8080` | `curl -fsSL https://myagenthub.dev/install-docker.sh | bash` |
+| **Docker 模式** | 已有 Docker，希望少碰 Python/Node 运维细节 | `http://localhost:8080` | `curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash` |
 | **VM 模式** | 需要长期在线、HTTPS 和公网入口 | `https://agenthub.example.com` | `curl -fsSL https://myagenthub.dev/install.sh | bash` |
 
 完整对比见：
