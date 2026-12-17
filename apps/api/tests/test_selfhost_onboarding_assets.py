@@ -376,6 +376,8 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "--render-only" in install_script
     assert "AGENTHUB_SELFHOST_SYSTEMD_DIR" in install_script
     assert "AGENTHUB_SELFHOST_NGINX_CONF_DIR" in install_script
+    assert "setup_22.x" in install_script
+    assert "Node.js 22" in install_script
 
     assert "Usage: check-selfhost.sh" in check_sh
     assert "/healthz" in check_sh
