@@ -48,6 +48,9 @@ function PlanDialog({ detail, spaceId, locale, csrfToken, writable, accessUnavai
   const checkingAccess = useRef(false);
   const pending = useRef<Envelope | null>(null);
   const nextKey = useRef(2);
+  const automatic = detail.task.acceptance_criteria.some((c) => c.verification_contract === 'automated_command');
+  const [parallel, setParallel] = useState(false);
+  const stepLimit = automatic ? 31 : 32;
   const [steps, setSteps] = useState<DraftStep[]>(() => [{
     key: 'step-1', kind: 'implement', title: detail.task.title,
     objective_markdown: detail.task.brief_markdown, capabilities: '', authority_ceiling: 'read_workspace',
@@ -122,11 +125,18 @@ function PlanDialog({ detail, spaceId, locale, csrfToken, writable, accessUnavai
           key: step.key, kind: step.kind, title: step.title.trim(), objective_markdown: step.objective_markdown.trim(),
           authority_ceiling: step.authority_ceiling,
           required_capabilities: [...new Set(step.capabilities.split(/[,，]/).map((value) => value.trim()).filter(Boolean))],
-          depends_on: index ? [steps[index - 1].key] : [],
+          depends_on: index && !parallel ? [steps[index - 1].key] : [],
         }));
         if (planned.some((step) => !step.title || !step.objective_markdown)) {
           setError(t('请为每个步骤填写标题和目标。', 'Add a title and objective for every step.', '請為每個步驟填寫標題和目標。'));
           return;
+        }
+        if (automatic) {
+          planned.push({ key: 'automatic-verification', kind: 'test',
+            title: t('自动验证', 'Automatic verification', '自動驗證'),
+            objective_markdown: t('按任务版本检查已提交的改动。', 'Check the committed changes against the task revision.', '按任務版本檢查已提交的改動。'),
+            authority_ceiling: 'read_workspace', required_capabilities: [],
+            depends_on: parallel ? steps.map((s) => s.key) : [steps[steps.length - 1].key] });
         }
         const body: WorkExecutionPlanCreateV2 = { mutation_id: mutationId(), expected_task_version: detail.task.version, steps: planned };
         if (planned.length > 32 || planned.some((step) => byteLength(step.title) > 240
@@ -248,21 +258,27 @@ function PlanDialog({ detail, spaceId, locale, csrfToken, writable, accessUnavai
             <strong>{step.title}</strong><span>{kindLabel(step.kind)}</span><p>{step.objective_markdown}</p>
             {detail.dependencies.filter((edge) => edge.dependent_step_id === step.step_id).map((edge) => <small key={edge.step_dependency_id}>{t('等待完成：', 'After: ', '等待完成：')}{detail.steps.find((item) => item.step_id === edge.prerequisite_step_id)?.title ?? t('前置步骤', 'Prerequisite step', '前置步驟')}</small>)}
           </li>)}</ol>{!detail.steps.length ? <p role="status">{t('这份计划没有可执行步骤，请重新载入检查。', 'This plan has no executable steps. Reload to check its state.', '這份計畫沒有可執行步驟，請重新載入檢查。')}</p> : null}</> : null}
-        {newPlan ? <><p className="execution-plan-help">{t('步骤按顺序执行，每一步等待前一步完成。', 'Steps run in order. Each waits for the previous step to finish.', '步驟依序執行，每一步等待前一步完成。')}</p>
+        {newPlan ? <>{automatic ? <>
+          <p className="execution-plan-help">{t('最后会自动追加只读验证。执行人需先提交改动，再由验证节点检查候选版本。', 'A read-only verification step runs last. Commit changes before the verifier checks the candidate.', '最後會自動附加唯讀驗證。執行人需先提交改動，再由驗證節點檢查候選版本。')}</p>
+          {steps.length > 1 ? <label className="execution-plan-parallel">
+            <input type="checkbox" checked={parallel} disabled={editDisabled} onChange={(event) => setParallel(event.target.checked)} />
+            {t('这些步骤彼此独立，允许在独立目录并行执行。验证前需汇总提交。', 'Run independent steps in separate workspaces. Combine commits before verification.', '這些步驟彼此獨立，允許在獨立目錄並行執行。驗證前需彙總提交。')}
+          </label> : null}
+        </> : <p className="execution-plan-help">{t('步骤按顺序执行，每一步等待前一步完成。', 'Steps run in order. Each waits for the previous step.', '步驟依序執行，每一步等待前一步完成。')}</p>}
           {steps.map((step, index) => <fieldset key={step.key} disabled={editDisabled}>
             <legend>{t(`步骤 ${index + 1}`, `Step ${index + 1}`, `步驟 ${index + 1}`)}</legend>
             <div className="execution-plan-row"><label>{t('标题', 'Title', '標題')}<input ref={index === 0 ? firstInput : undefined} value={step.title} maxLength={240} onChange={(event) => updateStep(step.key, { title: event.target.value })} /></label>
-              <label>{t('类型', 'Type', '類型')}<select value={step.kind} onChange={(event) => updateStep(step.key, { kind: event.target.value as DraftStep['kind'] })}>{(['plan', 'research', 'implement', 'test', 'review'] as const).map((kind) => <option key={kind} value={kind}>{kindLabel(kind)}</option>)}</select></label></div>
+              <label>{t('类型', 'Type', '類型')}<select value={step.kind} onChange={(event) => updateStep(step.key, { kind: event.target.value as DraftStep['kind'] })}>{(['plan', 'research', 'implement', 'test', 'review'] as const).filter((kind) => !automatic || kind !== 'test').map((kind) => <option key={kind} value={kind}>{kindLabel(kind)}</option>)}</select></label></div>
             <label>{t('目标', 'Objective', '目標')}<textarea rows={3} value={step.objective_markdown} maxLength={64 * 1024} onChange={(event) => updateStep(step.key, { objective_markdown: event.target.value })} /></label>
             <div className="execution-plan-row"><label>{t('工作区权限', 'Workspace access', '工作區權限')}<select value={step.authority_ceiling} onChange={(event) => updateStep(step.key, { authority_ceiling: event.target.value as DraftStep['authority_ceiling'] })}>
               <option value="read_workspace">{t('只读', 'Read only', '唯讀')}</option><option value="write_workspace">{t('允许修改工作区', 'Allow workspace changes', '允許修改工作區')}</option>
             </select></label><label>{t('所需能力（可选）', 'Required capabilities (optional)', '所需能力（選填）')}<input value={step.capabilities} maxLength={16 * 1024} placeholder={t('用逗号分隔', 'Separate with commas', '以逗號分隔')} onChange={(event) => updateStep(step.key, { capabilities: event.target.value })} /></label></div>
             {steps.length > 1 ? <button type="button" className="execution-plan-remove" onClick={() => { if (!editDisabled) setSteps((current) => current.filter((item) => item.key !== step.key)); }} aria-label={t(`移除步骤 ${index + 1}`, `Remove step ${index + 1}`, `移除步驟 ${index + 1}`)}>{t('移除步骤', 'Remove step', '移除步驟')}</button> : null}
           </fieldset>)}
-          <button type="button" className="execution-plan-add" disabled={editDisabled || steps.length >= 32} onClick={() => {
-            if (editDisabled || steps.length >= 32) return;
+          <button type="button" className="execution-plan-add" disabled={editDisabled || steps.length >= stepLimit} onClick={() => {
+            if (editDisabled || steps.length >= stepLimit) return;
             const key = `step-${nextKey.current++}`;
-            setSteps((current) => [...current, { key, kind: 'test', title: '', objective_markdown: '', authority_ceiling: 'read_workspace', capabilities: '' }]);
+            setSteps((current) => [...current, { key, kind: automatic ? 'implement' : 'test', title: '', objective_markdown: '', authority_ceiling: 'read_workspace', capabilities: '' }]);
           }}><Plus aria-hidden="true" />{t('添加步骤', 'Add step', '新增步驟')}</button></> : null}
         {!writable ? <p role="status">{t('当前无法修改执行计划。', 'Execution plans are read only right now.', '目前無法修改執行計畫。')}</p> : null}
         {error ? <p role="alert" className="execution-plan-error">{error}</p> : null}

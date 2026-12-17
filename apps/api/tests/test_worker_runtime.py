@@ -125,6 +125,7 @@ def test_completion_errors_without_exact_terminal_receipt_remain_errors(kind, st
 
 
 def test_worker_runtime_heartbeats_and_publishes_discovered_sessions(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTHUB_TRUSTED_VERIFICATION_ROOTS", raising=False)
     monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: True)
     client = FakeClient()
     runtime = WorkerRuntime(
@@ -150,7 +151,7 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions(monkeypatch
             "status": "online",
             "reachable_backends": ["codex"],
             "workspace_roots": ["E:/work"],
-            "capabilities": {"codex": True, "claude": False, "assistant_inference_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True},
+            "capabilities": {"codex": True, "claude": False, "assistant_inference_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_verification_v1": True, "work_execution_project_tests_v1": False, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True},
             "active_job_ids": [],
         }
     ]
@@ -162,6 +163,7 @@ def test_worker_runtime_heartbeats_and_publishes_discovered_sessions(monkeypatch
 def test_worker_advertises_runtime_events_flat_capability_and_requires_server_opt_in(
     tmp_path: Path, monkeypatch,
 ) -> None:
+    monkeypatch.delenv("AGENTHUB_TRUSTED_VERIFICATION_ROOTS", raising=False)
     monkeypatch.setattr(runtime_module, "strict_process_supported", lambda: True)
     client = FakeClient(
         heartbeat_worker={"worker_id": "test-worker"},
@@ -177,7 +179,7 @@ def test_worker_advertises_runtime_events_flat_capability_and_requires_server_op
 
     runtime.heartbeat_once()
 
-    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "assistant_inference_v1": True, "runtime_events_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True}
+    assert client.heartbeats[-1]["capabilities"] == {"codex": True, "assistant_inference_v1": True, "runtime_events_v1": True, "work_execution_workspace_controls_v1": True, "work_execution_cancellation_v1": True, "work_execution_verification_v1": True, "work_execution_project_tests_v1": False, "work_execution_lease_watchdog_v1": True, "work_execution_preparation_v1": True, "work_execution_process_containment_v1": True}
     assert client.heartbeats[-1]["reachable_backends"] == ["codex"]
     assert runtime.runtime_fabric_enabled is False
     runtime.shutdown()

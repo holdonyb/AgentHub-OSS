@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -14,6 +15,7 @@ from app.core.orchestration import (
     AssignmentExplanation,
     AssignmentRequest,
     explain_assignment,
+    select_role_model,
 )
 from app.core.work_graph import canonical_sha256
 from app.models import (
@@ -34,10 +36,50 @@ from app.models import (
 PROJECT_CAPABILITIES = frozenset(
     {"work.create", "work.dispatch", "work.review", "agent.use", "project.manage"}
 )
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$")
+MODEL_ROLES = frozenset({"planner", "implementer", "verifier", "reviewer"})
 
 
 class AgentPoolServiceError(ValueError):
     """Stable, tenant-nondisclosing Agent Pool failure."""
+
+
+def normalize_model_policy(value: object | None) -> dict[str, object]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise AgentPoolServiceError("AGENT_PROFILE_MODEL_POLICY_INVALID")
+    default_model = value.get("default_model")
+    if default_model is not None and (
+        not isinstance(default_model, str)
+        or not MODEL_ID_RE.fullmatch(default_model.strip())
+    ):
+        raise AgentPoolServiceError("AGENT_PROFILE_MODEL_POLICY_INVALID")
+    role_models = value.get("role_models", {})
+    if not isinstance(role_models, dict) or not set(role_models).issubset(MODEL_ROLES):
+        raise AgentPoolServiceError("AGENT_PROFILE_MODEL_POLICY_INVALID")
+    normalized_roles: dict[str, str] = {}
+    for role, model in role_models.items():
+        if not isinstance(model, str) or not MODEL_ID_RE.fullmatch(model.strip()):
+            raise AgentPoolServiceError("AGENT_PROFILE_MODEL_POLICY_INVALID")
+        normalized_roles[str(role)] = model.strip()
+    fallbacks = value.get("fallback_models", [])
+    if not isinstance(fallbacks, list) or len(fallbacks) > 16:
+        raise AgentPoolServiceError("AGENT_PROFILE_MODEL_POLICY_INVALID")
+    normalized_fallbacks: list[str] = []
+    for model in fallbacks:
+        if not isinstance(model, str) or not MODEL_ID_RE.fullmatch(model.strip()):
+            raise AgentPoolServiceError("AGENT_PROFILE_MODEL_POLICY_INVALID")
+        normalized_fallbacks.append(model.strip())
+    return {
+        "default_model": default_model.strip() if isinstance(default_model, str) else None,
+        "role_models": normalized_roles,
+        "fallback_models": normalized_fallbacks,
+    }
+
+
+def resolve_profile_model(profile: AgentProfile, role: str) -> str | None:
+    return select_role_model(loads_json(profile.model_policy_json, {}), role)
 
 
 def _utc_naive(value: datetime | None) -> datetime | None:
@@ -57,6 +99,7 @@ def _profile_payload(profile: AgentProfile) -> dict[str, object]:
         "worker_selector": loads_json(profile.worker_selector_json, {}),
         "capabilities": loads_json(profile.capabilities_json, []),
         "allowed_roles": loads_json(profile.allowed_roles_json, []),
+        "model_policy": loads_json(profile.model_policy_json, {}),
         "max_concurrency": profile.max_concurrency,
         "cost_priority": profile.cost_priority,
         "status": profile.status,
@@ -178,6 +221,7 @@ class AgentPoolService:
         max_concurrency: int,
         cost_priority: int,
         status: str,
+        model_policy: dict[str, object] | None = None,
         can_manage_space_profiles: bool,
     ) -> dict[str, object]:
         request = {
@@ -192,6 +236,7 @@ class AgentPoolService:
             "max_concurrency": max_concurrency,
             "cost_priority": cost_priority,
             "status": status,
+            **({"model_policy": model_policy} if model_policy is not None else {}),
         }
         replay = self._load_replay(
             space_id, actor_id, mutation_id, "create_agent_profile", request
@@ -202,6 +247,7 @@ class AgentPoolService:
             raise AgentPoolServiceError("AGENT_PROFILE_STALE_VERSION")
         if owner_type == "space" and not can_manage_space_profiles:
             raise AgentPoolServiceError("AGENT_PROFILE_MANAGE_FORBIDDEN")
+        normalized_model_policy = normalize_model_policy(model_policy)
         profile = AgentProfile(
             profile_id=new_id("apf"),
             space_id=space_id,
@@ -212,6 +258,7 @@ class AgentPoolService:
             worker_selector_json=dumps_json(worker_selector),
             capabilities_json=dumps_json(sorted(set(capabilities))),
             allowed_roles_json=dumps_json(sorted(set(allowed_roles))),
+            model_policy_json=dumps_json(normalized_model_policy),
             max_concurrency=max_concurrency,
             cost_priority=cost_priority,
             status=status,
@@ -255,6 +302,7 @@ class AgentPoolService:
         expected_version: int,
         display_name: str,
         status: str,
+        model_policy: dict[str, object] | None = None,
         can_manage_space_profiles: bool,
     ) -> dict[str, object]:
         request = {
@@ -263,6 +311,7 @@ class AgentPoolService:
             "expected_version": expected_version,
             "display_name": display_name,
             "status": status,
+            **({"model_policy": model_policy} if model_policy is not None else {}),
         }
         replay = self._load_replay(
             space_id, actor_id, mutation_id, "update_agent_profile", request
@@ -278,6 +327,8 @@ class AgentPoolService:
             raise AgentPoolServiceError("AGENT_PROFILE_STALE_VERSION")
         profile.display_name = display_name
         profile.status = status
+        if model_policy is not None:
+            profile.model_policy_json = dumps_json(normalize_model_policy(model_policy))
         profile.version += 1
         profile.updated_at = utcnow()
         self.db.flush()
@@ -743,6 +794,7 @@ class AgentPoolService:
                     active_assignments=int(active_counts.get(profile.profile_id, 0)),
                     authorization_scope=authorization_scope,
                     cost_priority=profile.cost_priority,
+                    model_policy=normalize_model_policy(loads_json(profile.model_policy_json, {})),
                 )
             )
         return explain_assignment(
@@ -854,6 +906,7 @@ def assignment_payload(explanation: AssignmentExplanation) -> dict[str, object]:
         "schema": "orchestration.assignment-explanation.v1",
         "selected_profile_id": explanation.selected_profile_id,
         "selected_worker_id": explanation.selected_worker_id,
+        "selected_model": explanation.selected_model,
         "candidates": [asdict(item) for item in explanation.candidates],
     }
 
@@ -863,4 +916,6 @@ __all__ = [
     "AgentPoolServiceError",
     "PROJECT_CAPABILITIES",
     "assignment_payload",
+    "normalize_model_policy",
+    "resolve_profile_model",
 ]

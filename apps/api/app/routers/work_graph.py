@@ -12,6 +12,7 @@ from sqlalchemy import and_, case, or_
 
 from app.core.deps import Actor, DbSession, require_min_role, require_worker
 from app.core.work_graph import WorkGraphLimits
+from app.work_execution_observation import execution_observations
 from app.models import (
     AgentArtifact,
     AgentTask,
@@ -376,6 +377,7 @@ def create_work_task(
             CreateWorkTaskCommand(
                 payload.mutation_id, payload.project_id, payload.expected_version,
                 payload.title, payload.brief_markdown, tuple(payload.acceptance_criteria),
+                payload.verification_contract,
             ),
         )
         db.commit()
@@ -507,12 +509,34 @@ def get_project_graph(
     }
 
 
+@router.get("/tasks/{task_head_id}/merge-check")
+def get_merge_check(
+    task_head_id: str,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    actor: Actor = Depends(require_min_role("viewer")),
+):
+    from app.workspace_verification import approved_merge_manifest
+
+    _require_api(request)
+    require_work_resource_access(db, actor, "task", task_head_id, "work.review")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return approved_merge_manifest(db, actor.space_id, task_head_id)
+    except WorkGraphServiceError as error:
+        _raise_domain_error(error)
+    except (KeyError, TypeError, ValueError, RecursionError) as error:
+        raise HTTPException(status_code=409, detail={"code": "WORK_GRAPH_REVIEW_TARGET_STALE"}) from error
+
+
 @router.get("/tasks/{task_head_id}")
 def get_task_detail(
     task_head_id: str,
     request: Request,
     db: DbSession,
     actor: Actor = Depends(require_min_role("viewer")),
+    run_id: str | None = None,
 ):
     _require_api(request)
     require_work_resource_access(db, actor, "task", task_head_id, "project.read")
@@ -529,21 +553,21 @@ def get_task_detail(
             status_code=404,
             detail={"message": "Work task not found", "code": "WORK_GRAPH_TASK_NOT_FOUND"},
         )
-    revision = (
-        db.query(WorkTaskRevision)
-        .filter(
-            WorkTaskRevision.space_id == actor.space_id,
-            WorkTaskRevision.task_revision_id == head.current_task_revision_id,
-        )
-        .one()
-    )
     runs = (
         db.query(WorkRun)
         .filter(WorkRun.space_id == actor.space_id, WorkRun.task_head_id == head.task_head_id)
         .order_by(WorkRun.revision.desc())
         .all()
     )
-    current_run = next((run for run in runs if run.run_id == head.current_run_id), None)
+    selected_id = run_id if run_id is not None else head.current_run_id
+    current_run = next((run for run in runs if run.run_id == selected_id), None)
+    historical = run_id is not None and run_id != head.current_run_id
+    if run_id is not None and not current_run:
+        raise HTTPException(status_code=404, detail={"code": "WORK_GRAPH_RUN_NOT_FOUND"})
+    revision_id = current_run.task_revision_id if historical else head.current_task_revision_id
+    revision = db.query(WorkTaskRevision).filter_by(
+        space_id=actor.space_id, task_head_id=head.task_head_id, task_revision_id=revision_id,
+    ).one()
     steps = [] if current_run is None else (
         db.query(WorkStep)
         .filter(WorkStep.space_id == actor.space_id, WorkStep.run_id == current_run.run_id)
@@ -572,6 +596,7 @@ def get_task_detail(
         )
         .all()
     )
+    observed = execution_observations(db, actor, current_run, executions)
     checkpoints = [] if current_run is None else (
         db.query(WorkCheckpoint)
         .filter(
@@ -653,6 +678,9 @@ def get_task_detail(
                     "decision": latest.decision,
                     "sequence": latest.sequence,
                     "reason_classification": latest.reason_classification,
+                    **({"verifier_actor_class": latest.verifier_actor_class,
+                        "verifier_actor_id": latest.verifier_actor_id}
+                       if latest.verifier_actor_class == "server" else {}),
                 })
         decisions = {
             verification["criterion_key"]: verification["decision"]
@@ -671,6 +699,7 @@ def get_task_detail(
             verification_state = "unverified"
         evidence_items.append({
             "artifact_evidence_id": item.artifact_evidence_id,
+            "execution_link_id": item.execution_link_id,
             "artifact_id": item.artifact_id,
             "step_id": item.step_id,
             "title": artifact.title if artifact is not None else "",
@@ -691,6 +720,8 @@ def get_task_detail(
         .order_by(WorkReviewDecision.created_at.asc())
         .all()
     )
+    if run_id is not None:
+        reviews = [review for review in reviews if review.run_id == run_id]
     proposal = next((
         review for review in reviews
         if review.review_decision_id == head.latest_review_decision_id
@@ -710,6 +741,7 @@ def get_task_detail(
     }
     return {
         "schema": "work-graph.task-detail.v2",
+        "observed_run_id": current_run.run_id if current_run else None,
         "task": {
             "task_head_id": head.task_head_id, "task_id": head.task_id,
             "project_id": head.project_id, "version": head.version,
@@ -724,6 +756,7 @@ def get_task_detail(
             "brief_markdown": revision.canonical_brief_markdown,
             "acceptance_criteria": json.loads(revision.acceptance_criteria_json),
             "criterion_digest": revision.criterion_digest,
+            "task_revision_id": revision.task_revision_id, "task_revision_digest": revision.envelope_sha256,
         },
         "runs": [
             {
@@ -758,7 +791,7 @@ def get_task_detail(
                 "attempt_number": execution.attempt_number,
                 "execution_id": execution.execution_id,
                 "job_id": execution.job_id,
-                "session_id": execution.session_id,
+                **observed[execution.execution_link_id],
                 "runtime_id": execution.runtime_id,
                 "runtime_generation": execution.runtime_generation,
                 "linked_at": execution.linked_at,
@@ -792,20 +825,21 @@ def get_task_detail(
         "evidence": evidence_items,
         "current_proposal": current_proposal,
         "completion_submission_available": bool(
-            current_run is not None and current_run.state == "active"
+            not historical and current_run is not None and current_run.state == "active"
             and head.lifecycle_state == "active"
             and head.review_state in {"not_requested", "changes_requested"}
             and steps and all(step.execution_state == "succeeded" for step in steps)
         ),
         "reviews": [
             {
-                "review_decision_id": review.review_decision_id,
+                "review_decision_id": review.review_decision_id, "run_id": review.run_id,
                 "proposal_id": review.proposal_id, "decision": review.decision,
                 "task_version": review.task_version,
                 "run_revision": review.run_revision,
                 "artifact_set_digest": review.artifact_set_digest,
                 "note_markdown": review.note_markdown,
                 "reviewer_actor_class": review.reviewer_actor_class,
+                "reviewer_actor_id": review.reviewer_actor_id,
                 "created_at": review.created_at,
             }
             for review in reviews

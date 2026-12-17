@@ -58,6 +58,7 @@ CONVERSATION_TIMELINE_TYPES = {"user_message", "assistant_message", "reasoning"}
 CONVERSATION_MESSAGE_ROLES = {"user", "assistant"}
 WORKSPACE_SCOPED_JOB_KINDS = frozenset(
     {
+        "workspace_verify",
         "session_start",
         "session_fork",
         "session_input",
@@ -71,6 +72,7 @@ WORKSPACE_SCOPED_JOB_KINDS = frozenset(
 )
 REQUIRED_ROOT_WORKSPACE_JOB_KINDS = frozenset(
     {
+        "workspace_verify",
         "session_start",
         "session_fork",
         "workspace_snapshot_prepare",
@@ -87,6 +89,8 @@ WORKER_SYSTEM_CAPABILITY_KEYS = frozenset(
         "assistant_inference_only_v1",
         "work_execution_workspace_controls_v1",
         "work_execution_cancellation_v1",
+        "work_execution_verification_v1",
+        "work_execution_project_tests_v1",
         "work_execution_lease_watchdog_v1",
         "work_execution_preparation_v1",
         "work_execution_process_containment_v1",
@@ -695,7 +699,7 @@ class WorkerRuntime:
     def _register_work_cancellation_locked(self, job: dict[str, Any], *, request_started: float | None = None) -> None:
         payload = job.get("payload")
         envelope = payload.get("work_execution") if isinstance(payload, dict) else None
-        if job.get("kind") == "session_input" and isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+        if job.get("kind") in {"session_input", "workspace_verify"} and isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
             self._work_cancellations[str(job["job_id"])] = WorkLeaseWatchdog(
                 job, request_started=time.monotonic() if request_started is None else request_started,
             )
@@ -1000,6 +1004,9 @@ class WorkerRuntime:
             containment = strict_process_supported()
             advertised_capabilities["work_execution_workspace_controls_v1"] = containment
             advertised_capabilities["work_execution_cancellation_v1"] = containment
+            from agenthub_worker.workspace_verification import trusted_roots
+            advertised_capabilities["work_execution_verification_v1"] = containment
+            advertised_capabilities["work_execution_project_tests_v1"] = containment and bool(trusted_roots())
             advertised_capabilities["work_execution_lease_watchdog_v1"] = containment
             advertised_capabilities["work_execution_preparation_v1"] = containment
             advertised_capabilities["work_execution_process_containment_v1"] = containment

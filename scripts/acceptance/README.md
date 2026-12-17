@@ -11,6 +11,17 @@ browser, API and build workloads serially on a constrained development host.
 & ./.venv/Scripts/python.exe -u scripts/acceptance/real-agent-acceptance.py --provider claude --run-real-cli
 ```
 
+Add `--verify` to either command to schedule a third, model-free step for
+`git_diff` and `sensitive_paths` in the same Run. It checks the Worker signature,
+server-issued timeout, two automatic decisions, three artifacts, review and
+the approved merge manifest. The fixture intentionally makes no commit.
+Separate writer tests cover a changed HEAD and a moved main branch.
+Use `--model <id>` to select an available model explicitly and check the
+planner role on both claims and both execution records. No model is used
+for the automatic Git checks. The optional `--ignore-codex-config` starts a
+fresh read-only trial without user configuration on compatible Codex CLIs.
+This flag still uses the existing login. It is scoped to the harness process.
+
 The CLI defaults to PATH lookup. Use `--codex-exe` or `--claude-exe` to pin an
 installed binary. `--codex-home` defaults to the current user's `~/.codex` and is
 set only in this harness child process. The CLI reads its existing credentials;

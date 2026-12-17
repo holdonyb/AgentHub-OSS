@@ -119,7 +119,7 @@ export function useRunOrchestration({ spaceId, run, csrfToken, enabled, writable
   };
   const dispatch = async () => {
     if (!control || !run) throw new Error('RUN_CONTROL_MISSING');
-    return mutate('dispatch', { expected_run_version: run.version, expected_control_version: control.version, max_steps: 8, lease_ttl_seconds: 300 });
+    return mutate('dispatch', { expected_run_version: run.version, expected_control_version: control.version, max_steps: 2, lease_ttl_seconds: 300 });
   };
   const updateBudget = async (maxAttempts: number, maxCostUnits: number) => {
     if (!control) throw new Error('RUN_CONTROL_MISSING');

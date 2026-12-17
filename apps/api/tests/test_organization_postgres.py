@@ -1,7 +1,7 @@
 """PostgreSQL concurrency, constraint, and migration verification for organization layer.
 
 Skipped automatically unless AGENTHUB_TEST_POSTGRES_URL is set to an isolated
-PostgreSQL test database URL (never a production database).
+PostgreSQL test server with permission to create disposable databases.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect
 
 from app.core.database import create_db_engine, reset_database
 from app.core.resource_access import grant_project_creator
@@ -32,9 +32,8 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture()
-def pg_team(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    assert POSTGRES_URL is not None
-    monkeypatch.setenv("AGENTHUB_DATABASE_URL", POSTGRES_URL)
+def pg_team(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_postgres_url: str):
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", isolated_postgres_url)
     monkeypatch.setenv("AGENTHUB_BOOTSTRAP_TOKEN", "bootstrap-test-token")
     monkeypatch.setenv("AGENTHUB_WORKER_REGISTRATION_TOKEN", "worker-register-test-token")
     monkeypatch.setenv("AGENTHUB_COOKIE_SECURE", "false")
@@ -127,14 +126,11 @@ def test_postgres_concurrent_objective_edit_and_decision_supersede(pg_team):
         assert db.query(OrganizationRevision).filter_by(entity_id=goal_id).count() == 4
 
 
-def test_postgres_alembic_organization_upgrade_and_downgrade(monkeypatch: pytest.MonkeyPatch):
-    assert POSTGRES_URL is not None
-    monkeypatch.setenv("AGENTHUB_DATABASE_URL", POSTGRES_URL)
+def test_postgres_alembic_organization_upgrade_and_downgrade(monkeypatch: pytest.MonkeyPatch, isolated_postgres_url: str):
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", isolated_postgres_url)
     config = Config(str(ROOT / "apps/api/alembic.ini"))
-    engine = create_db_engine(POSTGRES_URL)
+    engine = create_db_engine(isolated_postgres_url)
     try:
-        with engine.begin() as conn:
-            conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
         command.upgrade(config, "head")
         assert "organization_mandates" in inspect(engine).get_table_names()
         command.downgrade(config, "0027_shared_skills")

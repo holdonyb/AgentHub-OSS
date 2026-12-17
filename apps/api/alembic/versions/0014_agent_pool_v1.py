@@ -89,8 +89,13 @@ def _adopt_existing_schema() -> bool:
             )
             for index in inspector.get_indexes(table_name)
         }
+        expected_columns = _COLUMNS[table_name]
+        # A later additive policy column may already exist when a compatibility
+        # bootstrap replays this migration against a database at a newer head.
+        if table_name == "agent_profiles" and "model_policy_json" in columns:
+            expected_columns = expected_columns | {"model_policy_json"}
         if (
-            columns != _COLUMNS[table_name]
+            columns != expected_columns
             or checks != _CHECKS[table_name]
             or indexes != _INDEXES[table_name]
         ):

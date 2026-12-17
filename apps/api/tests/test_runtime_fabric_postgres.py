@@ -42,23 +42,23 @@ API_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, isolated_postgres_url: str,
 ) -> None:
-    engine = create_db_engine(POSTGRES_URL)
+    engine = create_db_engine(isolated_postgres_url)
     metadata = isolated_schema_metadata()
     metadata.drop_all(engine)
     metadata.create_all(engine)
     # The test stamps a pre-Workspace-Graph revision, so keep the bootstrap
     # schema internally consistent before exercising the forward migration.
     drop_tables_after_work_graph_baseline(engine)
-    monkeypatch.setenv("AGENTHUB_DATABASE_URL", POSTGRES_URL)
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", isolated_postgres_url)
     config = Config(str(API_ROOT / "alembic.ini"))
     try:
         command.stamp(config, "0008_file_transfers")
         command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0031_phase2_changelog_and_job_blobs"
+                "0032_verification_and_model_policy"
             )
     finally:
         metadata.drop_all(engine)
@@ -68,8 +68,8 @@ def test_postgres_adopts_exact_orm_bootstrap_with_immutable_0009_shape(
 
 
 @pytest.fixture()
-def postgres_sessions():
-    engine = create_db_engine(POSTGRES_URL)
+def postgres_sessions(isolated_postgres_url: str):
+    engine = create_db_engine(isolated_postgres_url)
     metadata = isolated_schema_metadata()
     metadata.drop_all(engine)
     metadata.create_all(engine)

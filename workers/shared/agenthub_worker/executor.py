@@ -1549,6 +1549,15 @@ def build_backend_command(
     if effective_backend == "codex":
         args = _codex_base_args(workspace_root, controls)
         args.extend(["exec", "resume", "--skip-git-repo-check"])
+        # Only the local operator may opt a dedicated Worker out of personal
+        # Codex configuration. Keep normal sessions and other providers intact.
+        envelope = payload.get("work_execution")
+        if isinstance(envelope, dict) and envelope.get("enforce_workspace_controls") is True:
+            args.append("--json")
+            if os.getenv("AGENTHUB_WORK_CODEX_IGNORE_USER_CONFIG", "").strip().lower() in {"true", "1"}:
+                # Resume may otherwise restore saved defaults over global flags.
+                args.extend(["--ignore-user-config", "-c", 'approval_policy="never"',
+                             "-c", "sandbox_mode=" + json.dumps(controls["sandbox_mode"])])
         if output_file:
             args.extend(["--output-last-message", output_file])
         for path in attachment_paths or []:
@@ -2705,6 +2714,20 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
             pass
 
 
+def _codex_capacity_event(line: bytes) -> bool:
+    # Only trust a top-level CLI transport event. Tool output and model messages
+    # may quote the same text and must never trigger a retry or stop the task.
+    if len(line) > 16384 or b"capacity" not in line.lower():
+        return False
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(event, dict) and event.get("type") == "error"
+            and isinstance(event.get("message"), str)
+            and "selected model is at capacity" in event["message"].casefold())
+
+
 def _run_backend_command(
     args: list[str],
     cwd: str,
@@ -2742,6 +2765,8 @@ def _run_backend_command(
         completed, stdout_truncated = run_strict_process(
             run_args, cwd=strict_cwd,
             env=child_env,
+            **({"reject_provider_capacity": _codex_capacity_event}
+               if args[0] == "codex" and "--json" in args else {}),
             timeout_seconds=timeout_seconds, cancellation_event=cancellation_event,
         )
         stdout, stderr = completed.stdout, completed.stderr
@@ -3785,6 +3810,14 @@ def execute_job(
         if client is None:
             raise ValueError("Work preparation requires an authenticated worker client")
         return execute_work_preparation(job, client, registered_workspace_roots)
+    if kind == "workspace_verify":
+        from agenthub_worker.workspace_verification import execute_workspace_verification
+
+        return execute_workspace_verification(
+            job, client=client, worker_id=worker_id,
+            registered_workspace_roots=registered_workspace_roots,
+            cancellation_event=cancellation_event,
+        )
     if kind in {"session_start", "session_fork"}:
         return _execute_session_start(
             job,
@@ -3878,12 +3911,21 @@ def execute_job(
                 }
             else:
                 raise ValueError("Work workspace controls are unsupported for this provider")
+            if "model" in controls:
+                if not isinstance(controls["model"], str):
+                    raise ValueError("Invalid model identifier")
+                expected_controls["model"] = _validate_model_id(controls["model"])
             if controls != expected_controls:
                 raise ValueError("Work runtime controls do not match the leased authority")
             # Native owner bridges and pre-existing interactive sessions can carry
             # different permissions. Strict Work jobs use a fresh controlled CLI.
             workspace = _strict_work_workspace(job, registered_workspace_roots)
-            return _execute_session_input_cli(
+            writer = envelope.get("commit_required")
+            if writer:
+                from agenthub_worker.workspace_verification import authenticate_claim, observe_commit
+                authenticate_claim(job, client, worker_id, cancellation_event)
+                before = observe_commit(workspace, writer, cancellation_event)
+            result = _execute_session_input_cli(
                 job,
                 payload,
                 {},
@@ -3891,6 +3933,10 @@ def execute_job(
                 strict_workspace=workspace,
                 registered_workspace_roots=registered_workspace_roots,
             )
+            if writer:
+                head = observe_commit(workspace, writer, cancellation_event, previous=before)
+                return json.dumps({"head": head, "report": result}, ensure_ascii=False)
+            return result
         _ensure_registered_workspace_root(_effective_workspace_root(job, payload), registered_workspace_roots)
         _validate_extra_workspace_dirs(_controls(job), registered_workspace_roots)
         raw_session_id = str(job.get("target_session_id") or "").strip()

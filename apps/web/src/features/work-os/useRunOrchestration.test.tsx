@@ -172,7 +172,7 @@ describe('useRunOrchestration', () => {
         mutation_id: expect.stringMatching(/^web-run-dispatch-/),
         expected_run_version: 3,
         expected_control_version: 1,
-        max_steps: 8,
+        max_steps: 2,
         lease_ttl_seconds: 300,
       }),
       'csrf-1',

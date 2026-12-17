@@ -65,6 +65,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
   const proposalReplaceable = Boolean(proposal?.is_current === false && run?.state === 'active'
     && proposal.run_id === run.run_id && detail.task.review_state === 'pending');
   const criteria = buildCriterionEvidence(detail).map((criterion) => {
+    if (criterion.automatic) return criterion;
     const decisions = criterion.evidence.map((evidence) => latestVerification(evidence, criterion.key)?.decision);
     return { ...criterion, state: decisions.includes('rejected') ? 'rejected'
       : decisions.includes('criterion_verified') ? 'verified'
@@ -80,7 +81,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
   const contentReady = Boolean(content && evidence && content.artifact_evidence_id === evidence.artifact_evidence_id
     && content.artifact_id === evidence.artifact_id && content.sha256 === evidence.sha256
     && content.task_head_id === detail.task.task_head_id && content.run_id === run?.run_id);
-  const canVerify = Boolean(verificationOpen && contentReady && criterion
+  const canVerify = Boolean(verificationOpen && contentReady && criterion && !criterion.automatic
     && evidence?.criterion_keys.includes(criterion.key) && evidence.verification_state !== 'unverified'
     && (!verification || verification.artifact_verification_id));
   const allVerified = criteria.length > 0 && criteria.every((item) => item.state === 'verified');
@@ -293,7 +294,7 @@ function DeliveryPanel({ detail, spaceId, locale, csrfToken, writable = false, o
       {writable && !verificationOpen ? <p className="work-delivery__hint">{proposalCurrent
         ? t('此轮核验记录已锁定。如需修改交付，请在下方请求修改。', 'Verification for this delivery is locked. Use Request changes below if the delivery needs revision.', '此輪核驗紀錄已鎖定。如需修改交付，請在下方請求修改。')
         : t('此轮核验记录为只读。', 'Verification for this Run is read-only.', '此輪核驗紀錄為唯讀。')}</p> : null}
-      {verificationOpen ? <div className="work-delivery__verification">
+      {criterion?.automatic ? <p className="work-delivery__hint">{t('此条件由自动检查判定，重新运行可更新结果。', 'This criterion is decided by the automatic check. Rerun to update the result.', '此條件由自動檢查判定，重新執行可更新結果。')} · {criterion.automatic}</p> : verificationOpen ? <div className="work-delivery__verification">
         <label htmlFor={`${id}-verification-note`}>{t('核验备注', 'Verification note', '核驗備註')}</label>
         <input id={`${id}-verification-note`} value={verificationNote} disabled={locked} maxLength={120}
           onChange={(event) => setVerificationNotes((notes) => ({ ...notes, [noteKey]: event.target.value }))} />

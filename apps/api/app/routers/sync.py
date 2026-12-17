@@ -91,6 +91,7 @@ SESSION_SYNC_LOAD_ONLY = (
     AgentSession.archived_at,
     AgentSession.updated_at,
 )
+_SESSION_SYNC_OPTIONS = load_only(*SESSION_SYNC_LOAD_ONLY)
 TIMELINE_SYNC_COLUMNS = (
     AgentTimeline.id,
     AgentTimeline.space_id,
@@ -493,7 +494,7 @@ def _session_delta_query(
 ):
     query = (
         db.query(AgentSession)
-        .options(load_only(*SESSION_SYNC_LOAD_ONLY))
+        .options(_SESSION_SYNC_OPTIONS)
         .filter(AgentSession.space_id == space_id)
     )
     if cursor:

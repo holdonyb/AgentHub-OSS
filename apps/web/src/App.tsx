@@ -9265,6 +9265,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               requestedTaskHeadId={assistantWorkTarget}
               onTaskRequestOpened={() => setAssistantWorkTarget(null)}
               onOpenSessions={() => setAppMode('session')}
+              onOpenSession={(sessionId) => { setAppMode('session'); openSession(sessionId, 'thread'); }}
             />
           </Suspense>
         ) : (

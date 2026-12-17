@@ -549,6 +549,7 @@ def _ensure_compatible_columns(engine: Engine) -> None:
     if "agent_sessions" not in table_names:
         return
     space_columns = {
+        "agent_profiles": {"model_policy_json": "TEXT NOT NULL DEFAULT '{}'"},
         "workers": {
             "space_id": "VARCHAR(64)",
             "connection_mode": "VARCHAR(32) NOT NULL DEFAULT 'private'",

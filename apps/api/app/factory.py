@@ -89,6 +89,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     bg_engine = create_db_engine(db_url) if use_separate_bg_engine else None
     BgSessionLocal = create_session_local(bg_engine) if bg_engine is not None else SessionLocal
+    # The scheduler has its own SQLite engine. Both request and background
+    # sessions must use this application's lease policy, including overrides.
+    SessionLocal.configure(info={"agenthub_settings": settings})
+    if BgSessionLocal is not SessionLocal:
+        BgSessionLocal.configure(info={"agenthub_settings": settings})
     push_dispatcher = PushDispatchWorker(BgSessionLocal, settings) if settings.expo_push_enabled else None
     file_transfer_cleanup = FileTransferCleanupWorker(
         BgSessionLocal,

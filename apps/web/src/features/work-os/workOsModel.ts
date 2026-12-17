@@ -14,6 +14,7 @@ export interface CriterionEvidenceView {
   key: string;
   label: string;
   state: CriterionEvidenceState;
+  automatic?: string;
   evidence: WorkArtifactEvidenceV2[];
 }
 
@@ -86,7 +87,12 @@ export function buildCriterionEvidence(detail: WorkTaskDetailV2): CriterionEvide
     return {
       ...normalized,
       evidence,
-      state: criterionState(normalized.key, evidence),
+      ...(criterion.verification_contract === 'automated_command' ? { automatic: String(criterion.check) } : {}),
+      state: criterionState(normalized.key,
+        criterion.verification_contract === 'automated_command'
+          ? evidence.filter((e) => e.content_kind === 'verification'
+            && e.criterion_verifications.some((v) => v.criterion_key === normalized.key && v.verifier_actor_class === 'server')).slice(-1)
+          : evidence),
     };
   });
 }
@@ -179,4 +185,30 @@ export function attentionLabel(item: WorkTaskHeadV2, locale: LocaleCode): string
 
 export function shortHash(value: string): string {
   return value.length > 12 ? value.slice(0, 12) : value;
+}
+
+export function workLabel(value: string | null | undefined, locale: LocaleCode): string {
+  if (!value) return '';
+  const labels: Record<string, [string, string, string]> = {
+    plan: ['计划', 'plan', '計劃'], implement: ['实现', 'implement', '實作'], test: ['验证', 'test', '驗證'],
+    research: ['调研', 'research', '調研'], review: ['审查', 'review', '審查'], release: ['发布', 'release', '發布'],
+    custom: ['自定义', 'custom', '自訂'], planner: ['规划人', 'Planner', '規劃人'], implementer: ['执行人', 'Implementer', '執行人'],
+    reviewer: ['审查人', 'Reviewer', '審查人'], verifier: ['验证人', 'Verifier', '驗證人'],
+    succeeded: ['已完成', 'succeeded', '已完成'], running: ['运行中', 'running', '執行中'], failed: ['失败', 'failed', '失敗'],
+    cancelled: ['已取消', 'cancelled', '已取消'], queued: ['排队中', 'queued', '排隊中'], blocked: ['受阻', 'blocked', '受阻'],
+    not_started: ['尚未开始', 'not started', '尚未開始'], released: ['已释放', 'released', '已釋放'],
+    active: ['有效', 'active', '有效'], expired: ['已过期', 'expired', '已過期'], revoked: ['已撤销', 'revoked', '已撤銷'],
+    read_workspace: ['只读', 'Read only', '唯讀'], write_workspace: ['允许修改', 'Can edit', '允許修改'],
+    scheduler_assignment: ['自动调度', 'Scheduled', '自動調度'], operator_assignment: ['成员指派', 'Assigned', '成員指派'],
+    continuous_dispatch: ['连续调度', 'Continuous', '連續調度'], continuous_retry: ['自动重试', 'Retry', '自動重試'],
+    accept: ['验收通过', 'Accepted', '驗收通過'], accepted: ['已接手', 'Accepted', '已接手'],
+    rejected: ['未接手', 'Declined', '未接手'], reject: ['已拒绝', 'Rejected', '已拒絕'],
+    propose_completion: ['提交验收', 'Submitted', '提交驗收'], request_changes: ['要求修改', 'Changes requested', '要求修改'],
+    git_diff: ['差异格式', 'Diff formatting', '差異格式'], sensitive_paths: ['敏感路径', 'Sensitive paths', '敏感路徑'],
+    python_syntax: ['Python 语法', 'Python syntax', 'Python 語法'], verification: ['验证', 'Verification', '驗證'],
+    report: ['报告', 'Report', '報告'], git_commit: ['提交', 'Commit', '提交'],
+    job_succeeded: ['执行完成', 'Job succeeded', '執行完成'], job_failed: ['执行失败', 'Job failed', '執行失敗'],
+  };
+  const entry = labels[value];
+  return entry ? pickLocale(locale, ...entry) : value.replaceAll('_', ' ');
 }

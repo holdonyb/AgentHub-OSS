@@ -1,5 +1,5 @@
 import { AgentHubApiError, createAgentHubClient, type FetchLike } from '@agenthub/client-core';
-import type { ObjectiveHandoff, ObjectiveHandoffWork } from '@agenthub/protocol';
+import type { ObjectiveHandoff, ObjectiveHandoffWork, WorkTaskDetailV2 } from '@agenthub/protocol';
 
 export interface NativeUser {
   id: string;
@@ -669,6 +669,11 @@ export interface NativeSharedSessionPage {
 export interface MobileApi {
   getTeamOverview(signal?: AbortSignal): Promise<NativeTeamOverview>;
   getTeamObjective(objectiveId: string, signal?: AbortSignal): Promise<NativeTeamObjectiveDetail>;
+  getTeamWork(taskId: string, signal?: AbortSignal, runId?: string): Promise<WorkTaskDetailV2>;
+  decideTeamWork(proposalId: string, payload: {
+    mutation_id: string; expected_task_version: number; expected_run_revision: number;
+    decision: 'accept' | 'reject'; note_markdown: string;
+  }, csrfToken: string): Promise<{ review_state: string }>;
   getTeamEvidence(taskId: string, evidenceId: string, signal?: AbortSignal): Promise<{ content_markdown: string }>;
   getTeamSessions(objectiveId: string, signal?: AbortSignal): Promise<NativeSharedSessions>;
   getTeamSessionPage(objectiveId: string, session: NativeSharedSession, after?: number, signal?: AbortSignal): Promise<NativeSharedSessionPage>;
@@ -930,6 +935,10 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),
     getTeamObjective: (objectiveId, signal) => client.get<NativeTeamObjectiveDetail>(
       `/api/organization/objectives/${encodeURIComponent(objectiveId)}`, { signal }),
+    getTeamWork: (taskId, signal, runId) => client.get<WorkTaskDetailV2>(
+      `/api/work-graph/v2/tasks/${encodeURIComponent(taskId)}` + (runId ? `?run_id=${encodeURIComponent(runId)}` : ''), { signal }),
+    decideTeamWork: (proposalId, payload, csrfToken) => client.post<{ review_state: string }>(
+      `/api/work-graph/v2/reviews/${encodeURIComponent(proposalId)}/decision`, payload, { csrfToken }),
     getTeamEvidence: (taskId, evidenceId, signal) => client.get<{ content_markdown: string }>(
       `/api/work-graph/v2/tasks/${encodeURIComponent(taskId)}/evidence/${encodeURIComponent(evidenceId)}/content`, { signal }),
     getTeamSessions: (objectiveId, signal) => client.get<NativeSharedSessions>(

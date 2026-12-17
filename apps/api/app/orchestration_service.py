@@ -5,11 +5,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.agent_pool_service import AgentPoolService
+from app.agent_pool_service import AgentPoolService, resolve_profile_model
 from app.core.audit import write_event
 from app.core.config import get_settings
 from app.core.job_blobs import (
@@ -32,6 +32,7 @@ from app.core.resource_access import (
 from app.core.session_state import set_session_status
 from app.core.work_capabilities import supports_strict_work
 from app.core.work_graph import (
+    frozen_automated_checks,
     canonical_sha256,
     derive_attention,
     project_legacy_task_status,
@@ -51,6 +52,7 @@ from app.models import (
     WorkExecutionLink,
     WorkMutationReceipt,
     WorkRun,
+    Space,
     WorkRunControl,
     WorkStep,
     WorkStepDependency,
@@ -86,6 +88,53 @@ def _workspace_execution_controls(provider: str, policy: object) -> dict[str, ob
             "permission_mode": "plan" if ceiling == "read_workspace" else "acceptEdits",
         }
     raise OrchestrationServiceError("STEP_LEASE_PROVIDER_CONTROLS_UNSUPPORTED")
+
+
+def _run_checks(db, run):
+    revision = db.get(WorkTaskRevision, run.task_revision_id)
+    if not revision or revision.space_id != run.space_id or revision.criterion_digest != run.criterion_snapshot_digest:
+        raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+    try:
+        checks = frozen_automated_checks(revision, run.criterion_snapshot_digest)
+    except ValueError as error:
+        raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH") from error
+    if checks and (run.task_revision_digest != revision.envelope_sha256 or revision.task_head_id != run.task_head_id):
+        raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+    return checks
+
+
+def _verification_checks(db, run: WorkRun, step: WorkStep) -> dict[str, str]:
+    return _run_checks(db, run) if step.kind == "test" else {}
+
+
+def _records_commit(db, run, step):
+    return loads_json(step.authority_policy_json, {}).get("ceiling") == "write_workspace" and bool(_run_checks(db, run))
+
+
+def _writer_spec(run, binding):
+    return {"revision": run.task_revision_digest, "remote": binding.remote_fingerprint,
+            "base": binding.observed_base_commit, "binding": binding.workspace_binding_id,
+            "binding_version": binding.version}
+
+
+def _supports_checks(worker: Worker | None, checks: dict[str, str]) -> bool:
+    if not checks:
+        return True
+    from agenthub_protocol.verification import CAPABILITY, PROJECT_TESTS, TRUSTED_CAPABILITY
+    caps = loads_json(worker.capabilities_json, {}) if worker else {}
+    return bool(supports_strict_work(worker) and isinstance(caps, dict) and caps.get(CAPABILITY) is True
+                and (not PROJECT_TESTS.intersection(checks.values()) or caps.get(TRUSTED_CAPABILITY) is True))
+
+
+def _verification_spec(db, run, binding, checks):
+    from app.workspace_verification import writer_commits
+    return {
+        "writers": writer_commits(db, run, binding.remote_fingerprint),
+        "checks": checks, "base": binding.observed_base_commit,
+        "remote": binding.remote_fingerprint, "binding": binding.workspace_binding_id,
+        "binding_version": binding.version, "revision": run.task_revision_digest,
+        "criteria": run.criterion_snapshot_digest,
+    }
 
 
 def _worker_supports_workspace_controls(worker: Worker | None) -> bool:
@@ -299,9 +348,11 @@ class WorkRunDispatchDecisionResult:
     lease_id: str | None
     reason_codes: tuple[str, ...]
 
+    selected_model: str | None = None
+
     def payload(self) -> dict[str, object]:
         return {
-            **self.__dict__,
+            **{k: v for k, v in self.__dict__.items() if k != 'selected_model' or v is not None},
             "reason_codes": list(self.reason_codes),
         }
 
@@ -461,6 +512,7 @@ _DEFAULT_STEP_ROLES = {
 class WorkStepLeaseService:
     def __init__(self, db: Session):
         self.db = db
+        self.settings = db.info.get("agenthub_settings") or get_settings()
 
     def get_run_control(
         self, *, space_id: str, run_id: str
@@ -956,7 +1008,7 @@ class WorkStepLeaseService:
 
         self._materialize_expired_run(space_id=space_id, run_id=run_id)
         readiness = self._evaluate_run_readiness(space_id=space_id, run=run)
-        selected_step_ids = readiness.ready_step_ids[: command.max_steps]
+        selected_step_ids = readiness.ready_step_ids[: min(command.max_steps, 4)]
         steps: dict[str, WorkStep] = {}
         if selected_step_ids:
             steps = {
@@ -1462,6 +1514,7 @@ class WorkStepLeaseService:
                         profile.display_name if profile is not None else explained.profile_id
                     ),
                     "provider": explained.provider,
+                    "selected_model": explained.selected_model,
                     "eligible": eligible,
                     "score": explained.score,
                     "worker_id": target_worker_id,
@@ -1519,6 +1572,8 @@ class WorkStepLeaseService:
             return None
         payload = loads_json(resolve_job_payload_json(self.db, job), {})
         if not isinstance(payload, dict) or "work_execution" not in payload:
+            if job.kind == "workspace_verify":
+                raise OrchestrationServiceError("STEP_LEASE_JOB_ENVELOPE_INVALID")
             return None
         envelope = payload.get("work_execution")
         if not isinstance(envelope, dict) or envelope.get("schema") != (
@@ -1550,7 +1605,7 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
         if lease.state != "active" or lease.expires_at <= utcnow():
             raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
-        timeout = payload.get("timeout_seconds", get_settings().default_session_job_timeout_seconds)
+        timeout = payload.get("timeout_seconds", self.settings.default_session_job_timeout_seconds)
         if job.claimed_at is not None and (
             type(timeout) is not int or timeout <= 0
             or job.claimed_at + timedelta(seconds=timeout) <= utcnow()
@@ -1582,7 +1637,7 @@ class WorkStepLeaseService:
         )
         if (
             execution is None
-            or job.kind != "session_input"
+            or job.kind not in {"session_input", "workspace_verify"}
             or job.target_session_id != link.session_id
         ):
             raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
@@ -1650,20 +1705,45 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
         policy = loads_json(step.authority_policy_json, {})
         expected_controls = _workspace_execution_controls(profile.provider, policy)
-        if expected_controls and not _worker_supports_workspace_controls(
-            self.db.query(Worker).filter(
-                Worker.space_id == space_id, Worker.worker_id == worker_id,
-            ).one_or_none()
-        ):
+        worker = self.db.query(Worker).filter_by(space_id=space_id, worker_id=worker_id).one_or_none()
+        if expected_controls and not _worker_supports_workspace_controls(worker):
             raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
+        checks = _verification_checks(self.db, run, step)
+        if bool(checks) != (job.kind == "workspace_verify"):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        keys = {"task_id", "controls", "work_execution", "timeout_seconds"}
+        if checks:
+            bindings = self.db.query(WorkspaceBinding).filter_by(
+                space_id=space_id, project_id=run.project_id, worker_id=worker_id, state="active",
+            ).all()
+            if (not _supports_checks(worker, checks) or lease.role != "verifier"
+                    or not expected_controls or policy.get("ceiling") != "read_workspace"
+                    or envelope.get("require_cancellation") is not True
+                    or len(bindings) != 1 or job.workspace_root != bindings[0].workspace_root
+                    or payload.get("task_id") != run.task_id
+                    or payload.get("verification") != _verification_spec(self.db, run, bindings[0], checks)):
+                raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+            keys.add("verification")
+        else:
+            keys.update({"prompt", "title", "namespace", "start_mode"})
+        if _records_commit(self.db, run, step):
+            binding = self.db.query(WorkspaceBinding).filter_by(
+                space_id=space_id, project_id=run.project_id, worker_id=worker_id, state="active",
+            ).all()
+            if (not _supports_checks(worker, {"criterion-1": "git_diff"}) or len(binding) != 1
+                    or job.workspace_root != binding[0].workspace_root
+                    or envelope.get("commit_required") != _writer_spec(run, binding[0])):
+                raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        elif "commit_required" in envelope:
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
+        model = None if checks else resolve_profile_model(profile, lease.role)
+        if not isinstance(payload.get("controls", {}), dict) or model != (payload.get("controls") or {}).get("model"):
+            raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
         if expected_controls and (
             envelope.get("enforce_workspace_controls") is not True
             or envelope.get("authority_ceiling") != policy.get("ceiling")
-            or payload.get("controls") != expected_controls
-            or set(payload) - {
-                "task_id", "prompt", "title", "controls", "work_execution",
-                "namespace", "start_mode", "timeout_seconds",
-            }
+            or payload.get("controls") != {**expected_controls, **({"model": model} if model else {})}
+            or set(payload) - keys
         ):
             raise OrchestrationServiceError("STEP_LEASE_JOB_MISMATCH")
         if link.link_reason in _CONTINUOUS_LINK_REASONS:
@@ -1708,7 +1788,7 @@ class WorkStepLeaseService:
         lease = self.validate_job_lease(space_id=space_id, worker_id=worker_id, job=job)
         if lease is None or job.status != "running" or job.claimed_at is None:
             raise OrchestrationServiceError("STEP_LEASE_INACTIVE")
-        timeout = payload.get("timeout_seconds", get_settings().default_session_job_timeout_seconds)
+        timeout = payload.get("timeout_seconds", self.settings.default_session_job_timeout_seconds)
         if type(timeout) is not int or timeout <= 0:
             raise OrchestrationServiceError("STEP_LEASE_JOB_TIMED_OUT")
         expiry = min(lease.expires_at, job.claimed_at + timedelta(seconds=timeout))
@@ -1787,7 +1867,7 @@ class WorkStepLeaseService:
         if (
             worker is None or worker.status != "online"
             or worker.last_heartbeat_at is None
-            or worker.last_heartbeat_at <= now - timedelta(seconds=get_settings().heartbeat_offline_seconds)
+            or worker.last_heartbeat_at <= now - timedelta(seconds=self.settings.heartbeat_offline_seconds)
         ):
             return 0
         # Runtime concurrency is capped at 32. Bound untrusted heartbeat work too.
@@ -1822,7 +1902,7 @@ class WorkStepLeaseService:
                 control is not None and control.state == "cancelled"
             ):
                 continue
-            timeout = payload.get("timeout_seconds", get_settings().default_session_job_timeout_seconds)
+            timeout = payload.get("timeout_seconds", self.settings.default_session_job_timeout_seconds)
             if type(timeout) is not int or timeout <= 0:
                 continue
             assert job.claimed_at is not None
@@ -2272,6 +2352,10 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("ORCHESTRATION_RUN_PAUSED")
         if run_control is not None and run_control.state == "cancelled":
             raise OrchestrationServiceError("STEP_LEASE_RUN_NOT_ACTIVE")
+        # Separate worker identities can point at nested directories on the same
+        # machine. Serialize the short admission transaction across those rows,
+        # not the work itself. SQLite already serializes the preceding writes.
+        self.db.query(Space.space_id).filter(Space.space_id == space_id).with_for_update(key_share=True).one()
         if command.attempt_number < 1:
             raise OrchestrationServiceError("STEP_LEASE_ATTEMPT_INVALID")
         existing = (
@@ -2325,6 +2409,7 @@ class WorkStepLeaseService:
         worker = (
             self.db.query(Worker)
             .filter(Worker.space_id == space_id, Worker.worker_id == command.worker_id)
+            .with_for_update()
             .one_or_none()
         )
         runtime = (
@@ -2339,6 +2424,11 @@ class WorkStepLeaseService:
             raise OrchestrationServiceError("STEP_LEASE_RUNTIME_FENCED")
         if worker is None or runtime.owner_worker_id != command.worker_id:
             raise OrchestrationServiceError("STEP_LEASE_WORKER_MISMATCH")
+        checks = _verification_checks(self.db, run, step)
+        if checks and (command.role != "verifier" or not _supports_checks(worker, checks)):
+            raise OrchestrationServiceError("STEP_LEASE_VERIFICATION_UNSUPPORTED")
+        if _records_commit(self.db, run, step) and not _supports_checks(worker, {"criterion-1": "git_diff"}):
+            raise OrchestrationServiceError("STEP_LEASE_VERIFICATION_UNSUPPORTED")
         if execution_controls and not _worker_supports_workspace_controls(worker):
             raise OrchestrationServiceError("STEP_LEASE_WORKER_CONTROLS_UNSUPPORTED")
         if link_reason in _CONTINUOUS_LINK_REASONS and (
@@ -2391,6 +2481,12 @@ class WorkStepLeaseService:
             profile=profile,
             actor_id=actor_id,
         )
+
+        blocker = self._parallel_blocker(run, step)
+        if blocker:
+            raise OrchestrationServiceError("STEP_LEASE_" + blocker.upper())
+        if command.worker_id in self._busy_workers(space_id, run.project_id):
+            raise OrchestrationServiceError("STEP_LEASE_WORKSPACE_BUSY")
 
         previous_epoch = (
             self.db.query(func.max(WorkStepLease.lease_epoch))
@@ -2546,6 +2642,62 @@ class WorkStepLeaseService:
             ),
         )
 
+    def _parallel_blocker(self, run: WorkRun, step: WorkStep) -> str | None:
+        active = self.db.query(WorkStep).join(
+            WorkStepLease, WorkStepLease.step_id == WorkStep.step_id,
+        ).filter(
+            WorkStepLease.space_id == run.space_id, WorkStepLease.run_id == run.run_id,
+            WorkStepLease.state == "active", WorkStepLease.expires_at > utcnow(),
+        ).all()
+        if not active:
+            return None
+        if len(active) >= 4:
+            return "parallel_limit"
+        if (not _run_checks(self.db, run)
+                or any(s.kind not in {"implement", "plan", "research", "review"}
+                       or loads_json(s.authority_policy_json, {}).get("enforce_workspace_controls") is not True
+                       for s in [step, *active])):
+            return "serial_execution_required"
+        return None
+
+    def _busy_workers(self, space_id: str, project_id: str) -> set[str]:
+        # Compare path components on the same host, including distinct worker
+        # identities. A second lease for the same directory must wait.
+        import posixpath
+
+        def path(root, system):
+            value = posixpath.normpath(root.replace("\\", "/")).rstrip("/") + "/"
+            return value.casefold() if system.lower().startswith("win") else value
+
+        active = self.db.query(Worker, Job.workspace_root).join(
+            WorkStepLease, WorkStepLease.worker_id == Worker.worker_id,
+        ).join(WorkExecutionLink, and_(
+            WorkExecutionLink.step_id == WorkStepLease.step_id,
+            WorkExecutionLink.attempt_number == WorkStepLease.attempt_number,
+        )).join(Job, Job.job_id == WorkExecutionLink.job_id).filter(
+            Worker.space_id == space_id, WorkStepLease.space_id == space_id,
+            WorkExecutionLink.space_id == space_id, Job.space_id == space_id,
+            WorkStepLease.state == "active", WorkStepLease.expires_at > utcnow(),
+        ).all()
+        if not active:
+            return set()
+        bindings = self.db.query(Worker, WorkspaceBinding.workspace_root).join(
+            WorkspaceBinding, WorkspaceBinding.worker_id == Worker.worker_id,
+        ).filter(Worker.space_id == space_id, WorkspaceBinding.space_id == space_id,
+                 WorkspaceBinding.project_id == project_id, WorkspaceBinding.state == "active").all()
+        busy = set()
+        for worker, root in bindings:
+            target = path(root or "/", worker.os)
+            for other, current in active:
+                if (worker.worker_id != other.worker_id
+                        and worker.machine_name.strip().casefold() != other.machine_name.strip().casefold()):
+                    continue
+                existing = path(current or "/", worker.os)
+                if not current or not root or target.startswith(existing) or existing.startswith(target):
+                    busy.add(worker.worker_id)
+                    break
+        return busy
+
     def _resolve_automatic_assignment(
         self,
         *,
@@ -2564,6 +2716,10 @@ class WorkStepLeaseService:
             and run_control.reserved_attempts >= run_control.max_attempts
         ):
             return None, ("budget_exhausted",)
+        blocker = self._parallel_blocker(run, step)
+        if blocker:
+            return None, (blocker,)
+        busy_workers = self._busy_workers(space_id, run.project_id)
         reachable_workers = (
             self.db.query(Worker)
             .filter(Worker.space_id == space_id, Worker.status == "online")
@@ -2586,16 +2742,26 @@ class WorkStepLeaseService:
                 continue
             if require_cancellation and (
                 worker.last_heartbeat_at is None
-                or worker.last_heartbeat_at <= utcnow() - timedelta(seconds=get_settings().heartbeat_offline_seconds)
+                or worker.last_heartbeat_at <= utcnow() - timedelta(seconds=self.settings.heartbeat_offline_seconds)
             ):
                 continue
             authorized_worker_ids.add(worker.worker_id)
+        checks = _verification_checks(self.db, run, step)
+        if _records_commit(self.db, run, step):
+            checks = {"criterion-1": "git_diff"}
+        if checks and not any(_supports_checks(w, checks) for w in reachable_workers
+                              if w.worker_id in authorized_worker_ids):
+            return None, ("verification_unsupported",)
         reachable_worker_ids = [
             worker.worker_id for worker in reachable_workers
             if (not strict_controls or _worker_supports_workspace_controls(worker))
             and (not require_cancellation or _worker_supports_cancellation(worker))
             and worker.worker_id in authorized_worker_ids
+            and _supports_checks(worker, checks)
+            and worker.worker_id not in busy_workers
         ]
+        if not reachable_worker_ids and authorized_worker_ids and authorized_worker_ids <= busy_workers:
+            return None, ("workspace_busy",)
         explanation = AgentPoolService(self.db).explain_project_assignment(
             space_id=space_id,
             project_id=run.project_id,
@@ -2613,6 +2779,8 @@ class WorkStepLeaseService:
             .all()
         }
         rejected_reasons: list[str] = ["worker_controls_unsupported"] if unsupported_workers else []
+        if busy_workers & authorized_worker_ids:
+            rejected_reasons.insert(0, "workspace_busy")
         if require_cancellation and any(not _worker_supports_cancellation(worker) for worker in reachable_workers):
             rejected_reasons.append("worker_cancellation_unsupported")
 
@@ -2736,6 +2904,8 @@ class WorkStepLeaseService:
                 "runtime_id": runtime.runtime_id,
                 "runtime_generation": runtime.generation,
             }
+            if explained.selected_model and not (checks and step.kind == "test"):
+                assignment["model"] = explained.selected_model
             if source_lease is not None:
                 handoff = self._accepted_handoff_for_receiver(
                     space_id=space_id,
@@ -2754,6 +2924,8 @@ class WorkStepLeaseService:
             return assignment, ()
         if "budget_cost_exceeded" in rejected_reasons:
             return None, ("budget_exhausted",)
+        if "workspace_busy" in rejected_reasons:
+            return None, tuple(rejected_reasons)
         return None, tuple(["no_eligible_agent", *rejected_reasons])
 
     def _accepted_handoff_for_receiver(
@@ -2861,6 +3033,7 @@ class WorkStepLeaseService:
             selected_runtime_generation=(
                 int(runtime_generation) if runtime_generation is not None else None
             ),
+            selected_model=str(assignment["model"]) if "model" in assignment else None,
             lease_id=lease_id,
             reason_codes=reason_codes,
         )
@@ -2993,17 +3166,35 @@ class WorkStepLeaseService:
         prompt += execution_context(self.db, space_id, run.task_head_id)
         policy = loads_json(step.authority_policy_json, {})
         execution_controls = _workspace_execution_controls(profile.provider, policy)
+        checks = _verification_checks(self.db, run, step)
         if execution_controls:
             execution_envelope.update({
                 "enforce_workspace_controls": True,
                 "authority_ceiling": policy["ceiling"],
             })
-        if link_reason in _CONTINUOUS_LINK_REASONS:
+        if _records_commit(self.db, run, step):
+            execution_envelope["commit_required"] = _writer_spec(run, binding)
+            prompt += ("\nCommit your changes on the assigned local branch and leave the workspace clean. "
+                       "The worker records the Git commit for verification. Do not push or publish.")
+        if checks or link_reason in _CONTINUOUS_LINK_REASONS:
             execution_envelope["require_cancellation"] = True
         from app.organization_runtime import execution_timeout
+        selected_model = None if checks else resolve_profile_model(profile, lease.role)
+        if selected_model:
+            execution_controls = {**execution_controls, "model": selected_model}
+        job_payload = {
+            "task_id": task.task_id, "controls": execution_controls, "work_execution": execution_envelope,
+            "timeout_seconds": execution_timeout(self.db, space_id, run.task_head_id,
+                                                  self.settings.default_session_job_timeout_seconds),
+        }
+        if checks:
+            job_payload["verification"] = _verification_spec(self.db, run, binding, checks)
+        else:
+            job_payload.update(prompt=prompt, title=step.title, namespace=task.namespace or "default",
+                               start_mode="resume")
         job = Job(
             space_id=space_id,
-            kind="session_input",
+            kind="workspace_verify" if checks else "session_input",
             target_session_id=session.session_id,
             worker_id=lease.worker_id,
             backend=profile.provider,
@@ -3017,17 +3208,7 @@ class WorkStepLeaseService:
             self.db,
             job,
             payload_json=json.dumps(
-                {
-                    "task_id": task.task_id,
-                    "prompt": prompt,
-                    "title": step.title,
-                    "controls": execution_controls,
-                    "work_execution": execution_envelope,
-                    "namespace": task.namespace or "default",
-                    "start_mode": "resume",
-                    "timeout_seconds": execution_timeout(self.db, space_id, run.task_head_id,
-                        get_settings().default_session_job_timeout_seconds),
-                },
+                job_payload,
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
@@ -3089,8 +3270,9 @@ class WorkStepLeaseService:
         task.latest_job_id = job.job_id
         task.latest_session_id = session.session_id
         task.updated_at = utcnow()
-        set_session_status(session, "queued", source="orchestration")
-        session.updated_at = utcnow()
+        if not checks:
+            set_session_status(session, "queued", source="orchestration")
+            session.updated_at = utcnow()
         self.db.flush()
         return link
 

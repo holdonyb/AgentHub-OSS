@@ -1,14 +1,23 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, AppState, FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import type { MobileApi, NativeSharedSession, NativeSharedSessionItem, NativeSharedSessionPage, NativeSharedSessions, NativeTeamObjective, NativeTeamOverview, NativeUser } from '../api/mobileApi';
 import { createThemedStyles, useThemeColors } from '../ui/theme';
 import { parseApiDate } from './resourcePresentation';
 
-type TeamApi = Pick<MobileApi, 'getSettings' | 'getTeamOverview' | 'getTeamObjective' | 'getTeamEvidence' | 'getTeamSessions' | 'getTeamSessionPage' | 'acceptTeamAssignment'>;
+type TeamApi = Pick<MobileApi, 'getSettings' | 'getTeamOverview' | 'getTeamObjective' | 'getTeamWork' | 'decideTeamWork' | 'getTeamEvidence' | 'getTeamSessions' | 'getTeamSessionPage' | 'acceptTeamAssignment'>;
 type ErrorHandler = (error: unknown) => void;
 const workLabels: Record<string, string> = {
   not_started: '尚未开始', queued: '排队中', running: '执行中', succeeded: '执行完成',
   failed: '执行失败', blocked: '受阻', cancelled: '已取消', accepted: '已验收',
+  active: '执行中', released: '已释放', expired: '已过期', revoked: '已撤权',
+  read_workspace: '只读', write_workspace: '可写', git_diff: '差异格式', sensitive_paths: '敏感路径',
+  python_syntax: 'Python 语法', unittest: 'Python 单元测试', pytest: 'pytest',
+  npm_test: 'Node 测试', npm_build: 'Node 构建', npm_typecheck: '类型检查',
+  provider_busy: '模型繁忙，请稍后重试',
+  provider_login: '需重新登录', provider_rate_limit: '服务商限流', provider_quota: '服务商额度不足',
+  workspace_changed: '请检查工作区和提交状态', authorization_required: '需重新授权',
+  worker_incompatible: '执行节点不兼容', timeout: '已超时', verification_failed: '检查未通过',
+  accept: '已验收', reject: '拒绝交付', request_changes: '已要求修改', propose_completion: '申请验收',
   pending: '待验收', rejected: '需要返工', not_requested: '尚未验收',
 };
 
@@ -104,7 +113,7 @@ export function TeamScreen({ api, user, csrfToken, onRequestError }: { api: Team
     }
   }
 
-  if (selected && data) return <ObjectiveSessions key={selected.id} api={api} objective={selected} members={data.members}
+  if (selected && data) return <ObjectiveSessions csrfToken={csrfToken} key={selected.id} api={api} objective={selected} members={data.members}
     user={user} accepting={accepting} mutationError={mutationError} onAccept={accept}
     onBack={() => { setMutationError(''); setObjective(null); }} onRequestError={onRequestError} />;
   return <ScrollView contentContainerStyle={styles.content}>
@@ -135,8 +144,8 @@ export function TeamScreen({ api, user, csrfToken, onRequestError }: { api: Team
   </ScrollView>;
 }
 
-function ObjectiveSessions({ api, objective, members, user, accepting, mutationError, onAccept, onBack, onRequestError }: {
-  api: TeamApi; objective: NativeTeamObjective; members: NativeTeamOverview['members']; user: NativeUser;
+function ObjectiveSessions({ csrfToken, api, objective, members, user, accepting, mutationError, onAccept, onBack, onRequestError }: {
+  csrfToken: string; api: TeamApi; objective: NativeTeamObjective; members: NativeTeamOverview['members']; user: NativeUser;
   accepting: boolean; mutationError: string; onAccept(id: string, version: number): Promise<void>;
   onBack(): void; onRequestError?: ErrorHandler;
 }) {
@@ -158,7 +167,7 @@ function ObjectiveSessions({ api, objective, members, user, accepting, mutationE
   const header = <View style={styles.content}>
     <Action title="返回共同目标" onPress={onBack} />
     <Text style={styles.title}>{objective.title}</Text>
-    <ObjectiveHandoff api={api} objectiveId={objective.id} members={members} user={user} accepting={accepting}
+    <ObjectiveHandoff csrfToken={csrfToken} api={api} objectiveId={objective.id} members={members} user={user} accepting={accepting}
       mutationError={mutationError} onAccept={onAccept} onRequestError={onRequestError} />
     <Text selectable style={styles.body}>{objective.description}</Text>
     {objective.criteria.map((criterion, index) => <Text selectable key={index} style={styles.body}>· {criterion}</Text>)}
@@ -184,8 +193,8 @@ function ObjectiveSessions({ api, objective, members, user, accepting, mutationE
   </View> : null} />;
 }
 
-function ObjectiveHandoff({ api, objectiveId, members, user, accepting, mutationError, onAccept, onRequestError }: {
-  api: TeamApi; objectiveId: string; members: NativeTeamOverview['members']; user: NativeUser;
+function ObjectiveHandoff({ csrfToken, api, objectiveId, members, user, accepting, mutationError, onAccept, onRequestError }: {
+  csrfToken: string; api: TeamApi; objectiveId: string; members: NativeTeamOverview['members']; user: NativeUser;
   accepting: boolean; mutationError: string; onAccept(id: string, version: number): Promise<void>;
   onRequestError?: ErrorHandler;
 }) {
@@ -236,6 +245,8 @@ function ObjectiveHandoff({ api, objectiveId, members, user, accepting, mutation
       <Text style={styles.hint}>{[workLabels[item.execution_state], workLabels[item.review_state]].filter(Boolean).join(' · ') || '等待进展'}</Text>
       {item.blocked_reason ? <Text style={styles.hint}>{item.blocked_reason === 'ORGANIZATION_DEPENDENCY_WAIT'
         ? '等待依赖工作完成验收。' : '请检查目标、职责和运行授权。'}</Text> : null}
+      {item.current_run_id && !item.superseded_by ? <TeamWork key={item.current_run_id} api={api} csrfToken={csrfToken}
+        user={user} taskId={item.task_head_id} runId={item.current_run_id} onRequestError={onRequestError} onChanged={resource.refresh} /> : null}
       {item.evidence?.length ? <Text style={styles.hint}>本轮证据</Text> : null}
       {item.evidence?.map((evidence, index) => <View key={evidence.id} style={styles.assignment}>
         <Action title={openEvidence === evidence.id ? '收起证据' : `查看证据 ${index + 1}`}
@@ -243,6 +254,126 @@ function ObjectiveHandoff({ api, objectiveId, members, user, accepting, mutation
         {openEvidence === evidence.id ? <HandoffEvidence api={api} taskId={item.task_head_id} evidenceId={evidence.id} /> : null}
       </View>)}
     </View>)}
+  </View>;
+}
+
+function TeamWork({ api, user, taskId, runId, csrfToken, onRequestError, onChanged }: {
+  api: TeamApi; user: NativeUser; taskId: string; runId: string; csrfToken: string;
+  onRequestError?: ErrorHandler; onChanged(): Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const styles = useStyles();
+  return <View style={styles.assignment}>
+    <Action title={open ? '收起执行详情' : '执行详情与验收'} onPress={() => setOpen(!open)} />
+    {open ? <TeamWorkReview api={api} user={user} taskId={taskId} runId={runId} csrfToken={csrfToken}
+      onRequestError={onRequestError} onChanged={onChanged} /> : null}
+  </View>;
+}
+
+function TeamWorkReview({ api, user, taskId, runId, csrfToken, onRequestError, onChanged }: {
+  api: TeamApi; user: NativeUser; taskId: string; runId: string; csrfToken: string;
+  onRequestError?: ErrorHandler; onChanged(): Promise<void>;
+}) {
+  const styles = useStyles();
+  const [pastRun, setPastRun] = useState('');
+  const load = useCallback((signal: AbortSignal) => api.getTeamWork(taskId, signal, pastRun || undefined), [api, taskId, pastRun]);
+  const { data, error, refresh, busy } = useTeamRead(load, onRequestError);
+  const [confirm, setConfirm] = useState<{ id: string; decision: 'accept' | 'reject' } | null>(null);
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState('');
+  const [evidenceId, setEvidenceId] = useState('');
+  const savingRef = useRef(false);
+  const request = useRef<{ key: string; id: string } | null>(null);
+  function selectRun(id: string) {
+    if (savingRef.current) return;
+    setConfirm(null);
+    setEvidenceId('');
+    setFailure('');
+    setNote('');
+    request.current = null;
+    setPastRun(id);
+  }
+  const back = pastRun ? <Action title="返回当前轮次" onPress={() => selectRun('')} /> : null;
+  if (!data) return error ? <>{back}<Text accessibilityRole="alert" style={styles.error}>执行记录暂不可用。</Text></> : <ActivityIndicator />;
+  if (data.task.task_head_id !== taskId || data.task.current_run_id !== runId ||
+      (data.observed_run_id ?? data.task.current_run_id) !== (pastRun || runId)) {
+    return <>{back}<Text style={styles.hint}>执行版本已变更，请刷新目标。</Text></>;
+  }
+  const proposal = pastRun ? null : data.current_proposal;
+  const reviewable = user.role !== 'viewer' && proposal?.is_current && proposal.run_id === runId
+    && proposal.task_version === data.task.version && data.task.review_state === 'pending'
+    && data.runs.some((run) => run.run_id === runId && run.state === 'active' && run.revision === proposal.run_revision);
+  async function submit() {
+    if (!proposal || !reviewable || busy || savingRef.current || !confirm || confirm.id !== proposal.proposal_id) return;
+    const decision = confirm.decision;
+    const text = note.trim();
+    if (decision === 'reject' && !text) { setFailure('请说明拒绝原因。'); return; }
+    const key = JSON.stringify([confirm.id, decision, text, proposal.task_version, proposal.run_revision]);
+    if (request.current?.key !== key) request.current = { key, id: 'native-review-' + Date.now() + '-' + Math.random().toString(36).slice(2) };
+    savingRef.current = true;
+    setSaving(true);
+    setFailure('');
+    try {
+      await api.decideTeamWork(proposal.proposal_id, {
+        mutation_id: request.current.id, decision, note_markdown: text || '已核对本轮交付证据。',
+        expected_task_version: proposal.task_version, expected_run_revision: proposal.run_revision,
+      }, csrfToken);
+      setConfirm(null);
+      setNote('');
+      await Promise.all([refresh(), onChanged()]);
+    } catch (cause) {
+      setFailure('尚未确认验收结果。请核对当前版本和审批权限后重试。');
+      onRequestError?.(cause);
+      await refresh();
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+  return <View style={styles.assignment}>
+    <Text selectable style={styles.subtitle}>{data.task.title} · {pastRun ? '历史记录 · 只读' : 'v' + data.task.version}</Text>
+    {back}
+    {data.runs.filter((run) => run.run_id !== runId && run.run_id !== pastRun).map((run) =>
+      <Action key={run.run_id} title={'查看第 ' + run.revision + ' 轮'} disabled={saving} onPress={() => selectRun(run.run_id)} />)}
+    {data.task.task_revision_digest ? <Text selectable style={styles.hint}>需求版本 · {data.task.task_revision_digest}</Text> : null}
+    {data.executions.map((attempt) => <View style={styles.assignment} key={attempt.execution_link_id}>
+      <Text style={styles.body}>{data.steps.find((s) => s.step_id === attempt.step_id)?.title} · 第 {attempt.attempt_number} 次 · {workLabels[attempt.job_status ?? ''] ?? '等待状态'}</Text>
+      <Text selectable style={styles.hint}>{[attempt.worker_id, attempt.profile_id, attempt.provider, attempt.selected_model].filter(Boolean).join(' · ')}</Text>
+      {attempt.session_id ? <Text selectable style={styles.hint}>会话 · {attempt.session_id}</Text> : null}
+      {attempt.failure_category ? <Text style={styles.error}>{workLabels[attempt.failure_category] ?? '执行失败'}</Text> : null}
+      {attempt.lease_state ? <Text style={styles.hint}>租约 v{attempt.lease_version} · {workLabels[attempt.lease_state] ?? '等待状态'} · {workLabels[attempt.authority_ceiling ?? '']}</Text> : null}
+      {attempt.grants?.map((grant, index) => <Text key={index} selectable style={styles.hint}>{grant.action} · v{grant.version}</Text>)}
+      {attempt.verification ? <>
+        <Text selectable style={styles.hint}>基准提交 · {attempt.verification.base}</Text>
+        <Text selectable style={styles.body}>候选提交 · {attempt.verification.candidate}</Text>
+        {attempt.verification.results.map((row) => <Text style={styles.hint} key={row.preset}>{workLabels[row.preset] ?? row.preset} · {row.timed_out ? '超时' : row.exit_code === 0 ? '通过' : '未通过'} · {row.duration_ms} ms</Text>)}
+      </> : null}
+    </View>)}
+    {data.evidence.map((item) => <View style={styles.assignment} key={item.artifact_evidence_id}>
+      <Action title={item.title || '查看证据原文'} onPress={() => setEvidenceId(evidenceId === item.artifact_evidence_id ? '' : item.artifact_evidence_id)} />
+      <Text selectable style={styles.hint}>SHA-256 · {item.sha256}</Text>
+      {evidenceId === item.artifact_evidence_id ? <HandoffEvidence api={api} taskId={taskId} evidenceId={evidenceId} /> : null}
+    </View>)}
+    {data.checkpoints?.map((point) => <Text key={point.checkpoint_id} selectable style={styles.body}>检查点 · {point.summary_markdown}</Text>)}
+    {data.handoffs?.map((handoff) => <Text key={handoff.handoff_id} selectable style={styles.hint}>交接 · {handoff.requested_role} · {handoff.receipt_decision === 'accepted' ? '已接手' : handoff.receipt_decision === 'rejected' ? '已拒绝' : '待接手'}</Text>)}
+    {data.reviews?.filter((review) => !review.run_id || review.run_id === (pastRun || runId)).map((review) =>
+      <Text key={review.review_decision_id} selectable style={styles.hint}>{workLabels[review.decision]} · {review.reviewer_actor_id ?? review.reviewer_actor_class} · {review.note_markdown}</Text>)}
+    {proposal && !proposal.is_current ? <Text style={styles.hint}>提案已过期，请重新提交。</Text> : null}
+    {reviewable && proposal ? <>
+      <Text selectable style={styles.body}>{proposal.note_markdown}</Text>
+      <TextInput accessibilityLabel="验收意见" style={styles.body} editable={!saving} maxLength={2000} multiline
+        placeholder="填写验收意见" value={note} onChangeText={setNote} />
+      {confirm?.id === proposal.proposal_id ? <>
+        <Text style={styles.hint}>决定将记录在当前任务版本上。</Text>
+        <Action title={confirm.decision === 'accept' ? '确认验收' : '确认拒绝'} disabled={busy || saving} onPress={() => void submit()} />
+        <Action title="取消决定" disabled={saving} onPress={() => setConfirm(null)} />
+      </> : <>
+        <Action title="验收交付" disabled={busy || saving} onPress={() => setConfirm({ id: proposal.proposal_id, decision: 'accept' })} />
+        <Action title="拒绝交付" disabled={busy || saving} onPress={() => setConfirm({ id: proposal.proposal_id, decision: 'reject' })} />
+      </>}
+    </> : null}
+    {failure ? <Text accessibilityRole="alert" style={styles.error}>{failure}</Text> : null}
   </View>;
 }
 

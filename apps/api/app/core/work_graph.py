@@ -290,3 +290,22 @@ __all__ = [
     "project_run_execution",
     "validate_directed_edge",
 ]
+
+def frozen_automated_checks(revision, expected_digest: str | None = None) -> dict[str, str]:
+    """A v2 revision cannot silently become manual after a corrupted or stale read."""
+    from agenthub_protocol.verification import automated_checks
+
+    try:
+        criteria = json.loads(revision.acceptance_criteria_json)
+        checks = automated_checks(criteria)
+        if revision.criterion_schema_version == 1 and not checks:
+            return {}
+        if (revision.criterion_schema_version != 2 or not checks
+                or canonical_sha256(criteria) != revision.criterion_digest
+                or (expected_digest is not None and revision.criterion_digest != expected_digest)
+                or canonical_sha256({"title": revision.canonical_title, "brief": revision.canonical_brief_markdown,
+                                     "criteria": criteria}) != revision.envelope_sha256):
+            raise ValueError("Frozen acceptance criteria changed")
+        return checks
+    except (AttributeError, TypeError, KeyError, RecursionError, ValueError) as error:
+        raise ValueError("Invalid frozen acceptance criteria") from error

@@ -29,6 +29,19 @@ describe('CreateWorkDialog', () => {
     post.mockReset().mockResolvedValue(created);
   });
 
+  it('sends only explicit checks and resets the choice when a line changes', async () => {
+    const { onCreated } = setup();
+    await fill();
+    fireEvent.click(screen.getByText(/Automatic checks/));
+    fireEvent.change(screen.getByLabelText(/2\. Tests pass/), { target: { value: 'pytest' } });
+    fireEvent.change(screen.getByLabelText('Acceptance criteria'), { target: { value: 'No duplicates\nNo secrets' } });
+    expect(screen.getByLabelText(/2\. No secrets/)).toHaveValue('');
+    fireEvent.change(screen.getByLabelText(/2\. No secrets/), { target: { value: 'sensitive_paths' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Work' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
+    expect(post.mock.calls[0][1]).toMatchObject({ verification_contract: { 'criterion-2': 'sensitive_paths' } });
+  });
+
   it('wraps keyboard focus inside the dialog in both directions', async () => {
     setup();
     await screen.findByRole('option', { name: 'AgentHub' });

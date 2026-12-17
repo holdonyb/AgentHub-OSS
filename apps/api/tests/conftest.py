@@ -128,3 +128,35 @@ def drop_tables_after_work_graph_baseline(engine) -> None:
         for table in reversed(metadata.sorted_tables):
             if table.name not in baseline:
                 connection.execute(text(f'DROP TABLE IF EXISTS "{table.name}"'))
+
+
+@pytest.fixture
+def isolated_postgres_url():
+    """Give each schema-changing test a private database, including non-ORM objects.
+
+    Dropping SQLAlchemy metadata alone leaves the changelog staging table and
+    functions. Those objects change the empty-database Alembic bootstrap path.
+    Never reset the database named by the operator.
+    """
+    import os
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+    from sqlalchemy.engine import make_url
+
+    setting = os.getenv("AGENTHUB_TEST_POSTGRES_URL", "").strip()
+    if not setting:
+        pytest.skip("AGENTHUB_TEST_POSTGRES_URL is required for PostgreSQL integration tests")
+    admin = make_url(setting)
+    if admin.get_backend_name() != "postgresql":
+        raise ValueError("A PostgreSQL test server is required")
+    admin_dsn = admin.set(drivername="postgresql").render_as_string(hide_password=False)
+    name = "agenthub_test_" + uuid4().hex
+    identifier = sql.Identifier(name)
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE DATABASE {} ENCODING 'UTF8' TEMPLATE template0").format(identifier))
+        try:
+            yield admin.set(drivername="postgresql+psycopg", database=name).render_as_string(hide_password=False)
+        finally:
+            conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(identifier))

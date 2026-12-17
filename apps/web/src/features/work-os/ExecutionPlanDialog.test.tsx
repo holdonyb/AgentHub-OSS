@@ -50,6 +50,22 @@ describe('ExecutionPlanDialog', () => {
     post.mockReset().mockResolvedValue(saved);
   });
 
+  it('keeps automatic verification read-only and waits for every independent branch', async () => {
+    const detail = fixture();
+    detail.task.acceptance_criteria[0] = { key: 'criterion-1', text: 'Check diff', verification_contract: 'automated_command', check: 'git_diff' };
+    const { props } = setup({ detail });
+    fireEvent.click(screen.getByRole('button', { name: 'Add step' }));
+    fireEvent.change(screen.getAllByLabelText('Title')[1], { target: { value: 'Review' } });
+    fireEvent.change(screen.getAllByLabelText('Objective')[1], { target: { value: 'Check correctness' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Run independent steps/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save plan' }));
+    await waitFor(() => expect(props.onSaved).toHaveBeenCalledOnce());
+    expect(post.mock.calls[0][1]).toMatchObject({ steps: [
+      { key: 'step-1', depends_on: [] }, { key: 'step-2', depends_on: [] },
+      { kind: 'test', authority_ceiling: 'read_workspace', depends_on: ['step-1', 'step-2'] },
+    ] });
+  });
+
   it('saves a versioned plan with explicit read-only authority and does not start execution', async () => {
     const { props } = setup();
     expect(screen.getByLabelText('Title')).toHaveValue('Fix notifications');

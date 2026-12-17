@@ -264,6 +264,44 @@ describe('WorkOsShell', () => {
     expect(onOpenSessions).toHaveBeenCalledTimes(1);
   });
 
+  it('exposes the complete execution and evidence snapshot in the overview', () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    const openSession = vi.fn();
+    render(<WorkOsShell onOpenSession={openSession} spaceId="space-1" spaceName="Design partners" locale="en-US" />);
+
+    expect(screen.getByRole('heading', { name: 'Execution and evidence transparency' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Sessions and Runtimes/ })).toHaveTextContent('1');
+    fireEvent.click(screen.getByRole('button', { name: 'Session · session-1' }));
+    expect(openSession).toHaveBeenCalledWith('session-1');
+    expect(screen.getByText('Job · job-1')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Evidence and verification/ })).toHaveTextContent('1');
+    expect(within(screen.getByRole('region', { name: 'Execution and evidence transparency' })).getByText('Graph verification')).toBeInTheDocument();
+  });
+
+  it('opens earlier attempts and evidence without swapping the current task actions', async () => {
+    const detail = workDetail();
+    detail.runs.push({ ...detail.runs[0], run_id: 'past', state: 'failed', revision: 1 });
+    mockedUseWorkOs.mockReturnValue(dataState({ detail }));
+    const past = workDetail();
+    past.observed_run_id = 'past';
+    past.executions[0].job_id = 'past-job';
+    vi.mocked(apiGet).mockResolvedValueOnce(past).mockResolvedValueOnce({
+      artifact_evidence_id: past.evidence[0].artifact_evidence_id, sha256: past.evidence[0].sha256,
+      content_markdown: 'Previous evidence contents',
+    });
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" />);
+    const picker = () => screen.getByRole('combobox', { name: /Run history/ });
+    fireEvent.change(picker(), { target: { value: 'past' } });
+    expect(await screen.findByText('Job · past-job')).toBeInTheDocument();
+    expect(apiGet).toHaveBeenCalledWith('/api/work-graph/v2/tasks/work-1?run_id=past',
+      expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }));
+    fireEvent.click(screen.getByText('View source'));
+    expect(await screen.findByText('Previous evidence contents')).toBeInTheDocument();
+    fireEvent.change(picker(), { target: { value: '' } });
+    expect(screen.getByText('Job · job-1')).toBeInTheDocument();
+    expect(screen.queryByText('Previous evidence contents')).not.toBeInTheDocument();
+  });
+
   it('hides private Work content after access loss while preserving the exact pending plan save', async () => {
     const detail = workDetail();
     detail.task.current_run_id = null;
@@ -336,7 +374,7 @@ describe('WorkOsShell', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(post).toHaveBeenCalledTimes(2);
     expect(post.mock.calls[1]).toEqual(originalRequest);
-    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
     expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'my_work', freezeSelection: false });
   });
 

@@ -1,3 +1,16 @@
+# Team Work verification candidate — 2026-12-17
+
+Local integration against main `0edf461`. The existing release metadata is 1.4.1. This candidate has no new public tag or production rollout. See [team verification](docs/WORK_VERIFICATION.md) for controls, upgrade order, preflight and rollback.
+
+- The task revision freezes automatic criteria. A leased Worker validates a clean Git candidate in a temporary copy. The server records per-check evidence, rejects stale or failed delivery, and rechecks grants and commit ancestry before merge. The merge preflight leaves branch updates to a protected merge actor.
+- Agent profiles can select role-specific models. Checked plans can run independent steps with bounded concurrency. Web and native Team share execution evidence and review state. Granting review access does not grant access to an unrelated session, account or local directory.
+- Migration head is `0032_verification_and_model_policy`. PostgreSQL tests that change schema now create disposable databases, avoiding cross-test contamination from the changelog staging table. SQLite bulk timeline hashing compares repeated metadata in the same read snapshot and falls back to full rows on a change.
+- Tested on Windows and an isolated Linux Worker. The Windows to Linux transfer, reconnect, identity, hash and revocation rehearsal passed all nine checks. A real Claude run completed two read-only tasks, automatic checks and scripted approval. Codex reported model capacity during a dependent step. The run stopped without switching identities. Verify a full Codex run when capacity returns.
+- Web passed 608 tests and built. Desktop passed 42 tests. Native passed 341 Jest and five script tests plus type checking. Android approval was exercised on an emulator. The separate arm64 QA package launched on a locked physical device and was removed. The existing production installation was preserved.
+- Keep production grants unchanged. A production rollout needs a reviewed main merge, release version and signed distribution artifacts, plus explicit provisioning of any execution identities. Inference-only Workers remain inference-only. Project scripts require independent local trust. The acceptance protocol is documented in [acceptance scripts](scripts/acceptance/README.md).
+
+---
+
 # Release v1.1.0 Preparation & CI Parity — 2026-12-01
 
 Aligned all release assets, shared design tokens, public-export guardrails, and CI test suites ahead of `main` fast-forward merge and signed `v1.1.0` cross-platform release:

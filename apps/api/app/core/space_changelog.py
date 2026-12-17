@@ -1622,7 +1622,7 @@ def _timeline_row_d32(
 
 
 def _hash_sqlite_timeline_cursor_single_sid(
-    raw_cur: Iterable[tuple[Any, ...]],
+    raw_db: Any,
     *,
     space_id: str,
     sid: str,
@@ -1630,7 +1630,7 @@ def _hash_sqlite_timeline_cursor_single_sid(
     str_cache: dict[str, str],
     ts_cache: dict[Any, str],
 ) -> tuple[int, int, bytes] | None:
-    """Single-pass zero-dict-allocation tight loop for bulk SQLite timeline hashing on a single session."""
+    """Hash one session in sequence order inside the current SQLite snapshot."""
     sp_tok = _cached_str_or_null_json(space_id, str_cache)
     sid_tok = _cached_str_or_null_json(sid, str_cache)
     s_get = str_cache.get
@@ -1638,59 +1638,78 @@ def _hash_sqlite_timeline_cursor_single_sid(
     p_get = payload_cache.get
     enc_str = _json_encode_basestring
     sha256_fn = hashlib.sha256
-    tmpl_cache: dict[tuple[Any, ...], tuple[str, str, str]] = {}
-    tmpl_get = tmpl_cache.get
-    d32_list: list[bytes] = []
-    seq_list: list[int] = []
-    last_seq = -9223372036854775808
-    in_order = True
 
-    for r in raw_cur:
-        # r: (seq, item_type, role, text, tool_call_id, tool_name, status, payload_json, created_at, updated_at)
-        sq = r[0]
-        if sq < last_seq:
-            in_order = False
-        last_seq = sq
-        seq_list.append(sq)
+    def template(values: tuple[Any, ...]) -> tuple[str, str, str]:
+        raw_c, raw_u, raw_it, raw_ro, raw_st, raw_tc, raw_tn, raw_p = values
+        c_tok = "null" if raw_c is None else (t_get(raw_c) or _cached_ts_json_token(raw_c, ts_cache))
+        if raw_u is None:
+            u_tok = "null"
+        elif raw_u == raw_c:
+            u_tok = c_tok
+        else:
+            u_tok = t_get(raw_u) or _cached_ts_json_token(raw_u, ts_cache)
+        it_tok = "null" if raw_it is None else (s_get(raw_it) or _cached_str_or_null_json(raw_it, str_cache))
+        r_tok = "null" if raw_ro is None else (s_get(raw_ro) or _cached_str_or_null_json(raw_ro, str_cache))
+        st_tok = "null" if raw_st is None else (s_get(raw_st) or _cached_str_or_null_json(raw_st, str_cache))
+        tcid_tok = "null" if raw_tc is None else (s_get(raw_tc) or _cached_str_or_null_json(raw_tc, str_cache))
+        tn_tok = "null" if raw_tn is None else (s_get(raw_tn) or _cached_str_or_null_json(raw_tn, str_cache))
+        p_tok = "{}" if (not raw_p or raw_p == "{}") else (p_get(raw_p) or _cached_tl_payload_json_token(raw_p, payload_cache))
 
-        t_key = (r[8], r[9], r[1], r[2], r[6], r[4], r[5], r[7])
-        tmpl = tmpl_get(t_key)
-        if tmpl is None:
-            raw_c, raw_u, raw_it, raw_ro, raw_st, raw_tc, raw_tn, raw_p = t_key
-            c_tok = "null" if raw_c is None else (t_get(raw_c) or _cached_ts_json_token(raw_c, ts_cache))
-            if raw_u is None:
-                u_tok = "null"
-            elif raw_u == raw_c:
-                u_tok = c_tok
-            else:
-                u_tok = t_get(raw_u) or _cached_ts_json_token(raw_u, ts_cache)
-            it_tok = "null" if raw_it is None else (s_get(raw_it) or _cached_str_or_null_json(raw_it, str_cache))
-            r_tok = "null" if raw_ro is None else (s_get(raw_ro) or _cached_str_or_null_json(raw_ro, str_cache))
-            st_tok = "null" if raw_st is None else (s_get(raw_st) or _cached_str_or_null_json(raw_st, str_cache))
-            tcid_tok = "null" if raw_tc is None else (s_get(raw_tc) or _cached_str_or_null_json(raw_tc, str_cache))
-            tn_tok = "null" if raw_tn is None else (s_get(raw_tn) or _cached_str_or_null_json(raw_tn, str_cache))
-            p_tok = "{}" if (not raw_p or raw_p == "{}") else (p_get(raw_p) or _cached_tl_payload_json_token(raw_p, payload_cache))
+        p_str = f'{{"created_at":{c_tok},"item_type":{it_tok},"payload":{p_tok},"role":{r_tok},"seq":'
+        m_str = f',"session_id":{sid_tok},"space_id":{sp_tok},"status":{st_tok},"text":'
+        s_str = f',"tool_call_id":{tcid_tok},"tool_name":{tn_tok},"updated_at":{u_tok}}}'
+        return p_str, m_str, s_str
 
-            p_str = f'{{"created_at":{c_tok},"item_type":{it_tok},"payload":{p_tok},"role":{r_tok},"seq":'
-            m_str = f',"session_id":{sid_tok},"space_id":{sp_tok},"status":{st_tok},"text":'
-            s_str = f',"tool_call_id":{tcid_tok},"tool_name":{tn_tok},"updated_at":{u_tok}}}'
-            tmpl = (p_str, m_str, s_str)
-            if len(tmpl_cache) < 2048:
-                tmpl_cache[t_key] = tmpl
-
-        p_str, m_str, s_str = tmpl
-        raw_txt = strip_ansi(r[3] or "")
-        d32 = sha256_fn(
-            f"{p_str}{sq}{m_str}{enc_str(raw_txt)}{s_str}".encode("utf-8", "surrogatepass")
-        ).digest()
-        d32_list.append(d32)
-
-    if not d32_list:
-        return None
-    if in_order:
-        return len(d32_list), last_seq, b"".join(d32_list)
-    pairs = sorted(zip(seq_list, d32_list), key=lambda x: x[0])
-    return len(pairs), pairs[-1][0], b"".join(d for _s, d in pairs)
+    # All queries share the read-only snapshot. The unique (space, session, seq)
+    # key allows switching to full rows without losing or duplicating a message.
+    columns = "created_at, updated_at, item_type, role, status, tool_call_id, tool_name, payload_json"
+    scope = " FROM agent_timeline WHERE space_id = ? AND session_id = ?"
+    args = (space_id, sid)
+    digests: list[bytes] = []
+    add = digests.append
+    templates: dict[tuple[Any, ...], tuple[str, str, str]] = {}
+    full = "SELECT seq, text, " + columns + scope
+    if raw_db.in_transaction:
+        first = raw_db.execute("SELECT " + columns + scope + " ORDER BY seq LIMIT 1", args).fetchone()
+        if first is None:
+            return None
+        prefix, middle, suffix = template(first)
+        # Compare all fields, including NULLs, without decoding another eight
+        # strings per event in a homogeneous batch. BINARY also covers databases
+        # with a legacy case-insensitive text collation.
+        same = ", ".join(name + " COLLATE BINARY" for name in columns.split(", "))
+        compact = raw_db.execute(
+            "SELECT seq, text, (" + same + ") IS (?,?,?,?,?,?,?,?)" + scope + " ORDER BY seq",
+            (*first, *args),
+        )
+        for seq, body, matches in compact:
+            if not matches:
+                compact.close()
+                break
+            body = body or ""
+            if "[" in body and ("\x1b" in body or "m" in body):
+                body = strip_ansi(body)
+            add(sha256_fn(f"{prefix}{seq}{middle}{enc_str(body)}{suffix}".encode("utf-8", "surrogatepass")).digest())
+        else:
+            return (len(digests), seq, b"".join(digests)) if digests else None
+        templates[first] = (prefix, middle, suffix)
+        rows = raw_db.execute(full + " AND seq >= ? ORDER BY seq", (*args, seq))
+    else:
+        # A one-statement scan keeps a consistent view for callers without
+        # an explicit SQLite snapshot.
+        rows = raw_db.execute(full + " ORDER BY seq", args)
+    for row in rows:
+        seq = row[0]
+        key = row[2:]
+        tokens = templates.get(key)
+        if tokens is None:
+            tokens = template(key)
+            if len(templates) < 2048:
+                templates[key] = tokens
+        prefix, middle, suffix = tokens
+        text_token = enc_str(strip_ansi(row[1] or ""))
+        add(sha256_fn(f"{prefix}{seq}{middle}{text_token}{suffix}".encode("utf-8", "surrogatepass")).digest())
+    return (len(digests), seq, b"".join(digests)) if digests else None
 
 
 def _section_bytes_d32(tag: str, count: int, d32_chunks: Iterable[bytes]) -> bytes:
@@ -3017,12 +3036,7 @@ def _advance_space_digest_snapshot(
                 if conn.dialect.name == "sqlite" and len(b_chunk) == 1 and conn.connection.dbapi_connection is not None:
                     only_sid = b_chunk[0]
                     fast_res = _hash_sqlite_timeline_cursor_single_sid(
-                        conn.connection.dbapi_connection.execute(
-                            "SELECT seq, item_type, role, text, "
-                            "tool_call_id, tool_name, status, payload_json, created_at, updated_at "
-                            "FROM agent_timeline WHERE space_id = ? AND session_id = ? ORDER BY seq ASC",
-                            (space_id, only_sid),
-                        ),
+                        conn.connection.dbapi_connection,
                         space_id=space_id,
                         sid=only_sid,
                         payload_cache=tl_payload_cache,

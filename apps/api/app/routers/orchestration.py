@@ -65,6 +65,29 @@ class WorkerSelectorIn(OrchestrationStrictModel):
         return value
 
 
+class ModelPolicyIn(OrchestrationStrictModel):
+    default_model: str | None = Field(default=None, min_length=1, max_length=160)
+    role_models: dict[str, str] = Field(default_factory=dict, max_length=4)
+    fallback_models: list[str] = Field(default_factory=list, max_length=16)
+
+    @field_validator("role_models")
+    @classmethod
+    def validate_role_models(cls, value: dict[str, str]) -> dict[str, str]:
+        allowed = {"planner", "implementer", "verifier", "reviewer"}
+        if not set(value).issubset(allowed):
+            raise ValueError("model policy contains an unsupported role")
+        return value
+
+    @field_validator("default_model", "fallback_models")
+    @classmethod
+    def validate_model_ids(cls, value):
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            if item is not None and (not isinstance(item, str) or not item.strip() or len(item.encode("utf-8")) > 160):
+                raise ValueError("invalid model identifier")
+        return value
+
+
 class AgentProfileCreateIn(OrchestrationStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     expected_version: Literal[0]
@@ -77,6 +100,7 @@ class AgentProfileCreateIn(OrchestrationStrictModel):
     max_concurrency: int = Field(ge=1, le=100)
     cost_priority: int = Field(ge=0, le=1000)
     status: ProfileStatus
+    model_policy: ModelPolicyIn | None = None
 
     @field_validator("capabilities")
     @classmethod
@@ -93,6 +117,7 @@ class AgentProfileUpdateIn(OrchestrationStrictModel):
     expected_version: int = Field(ge=1)
     display_name: str = Field(min_length=1, max_length=240)
     status: ProfileStatus
+    model_policy: ModelPolicyIn | None = None
 
 
 class AgentGrantCreateIn(OrchestrationStrictModel):
@@ -196,7 +221,7 @@ class WorkRunDispatchIn(OrchestrationStrictModel):
     mutation_id: str = Field(min_length=1, max_length=128)
     expected_run_version: int = Field(ge=1)
     expected_control_version: int = Field(ge=1)
-    max_steps: int = Field(default=8, ge=1, le=32)
+    max_steps: int = Field(default=2, ge=1, le=32)
     lease_ttl_seconds: int = Field(default=300, ge=1, le=86_400)
 
 
@@ -212,6 +237,9 @@ _CONFLICT_CODES = {
     "STEP_LEASE_ATTEMPT_EXISTS",
     "STEP_LEASE_NOT_ACTIVE",
     "STEP_LEASE_CAPACITY_EXHAUSTED",
+    "STEP_LEASE_WORKSPACE_BUSY",
+    "STEP_LEASE_PARALLEL_LIMIT",
+    "STEP_LEASE_SERIAL_EXECUTION_REQUIRED",
     "STEP_LEASE_DEPENDENCIES_NOT_READY",
     "STEP_LEASE_WORKER_UNAVAILABLE",
     "ORCHESTRATION_RUN_CONTROL_EXISTS",
@@ -338,6 +366,7 @@ def create_agent_profile(
             max_concurrency=payload.max_concurrency,
             cost_priority=payload.cost_priority,
             status=payload.status,
+            model_policy=(payload.model_policy.model_dump(mode="json") if payload.model_policy else None),
             can_manage_space_profiles=ROLE_RANK.get(actor.space_role or "", 0)
             >= ROLE_RANK["admin"],
         )
@@ -363,6 +392,7 @@ def update_agent_profile(
             expected_version=payload.expected_version,
             display_name=payload.display_name,
             status=payload.status,
+            model_policy=(payload.model_policy.model_dump(mode="json") if payload.model_policy else None),
             can_manage_space_profiles=ROLE_RANK.get(actor.space_role or "", 0)
             >= ROLE_RANK["admin"],
         )

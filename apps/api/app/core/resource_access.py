@@ -40,12 +40,13 @@ INFERENCE_ONLY_CAPABILITIES = frozenset({"worker.read", "worker.infer", "worker.
 INFERENCE_ONLY_CREATOR_CAPABILITIES = frozenset({"worker.read", "worker.manage"})
 READ_ACTIONS = frozenset({"project.read", "worker.read", "session.read", "file.read", "file.download"})
 SNAPSHOT_JOB_KINDS = frozenset({"workspace_snapshot_prepare", "workspace_snapshot_apply"})
-RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare", "assistant_inference"}) | SNAPSHOT_JOB_KINDS
+RESERVED_JOB_KINDS = frozenset({"work_execute", "workspace_prepare", "workspace_verify", "assistant_inference"}) | SNAPSHOT_JOB_KINDS
 WORKSPACE_ROOT_REQUIRED_JOB_KINDS = frozenset({
     "session_start",
     "session_fork",
     "workspace_snapshot_prepare",
     "workspace_snapshot_apply",
+    "workspace_verify",
 })
 TARGET_SESSION_REQUIRED_JOB_KINDS = frozenset({
     "session_input",

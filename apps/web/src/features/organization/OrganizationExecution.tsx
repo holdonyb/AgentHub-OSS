@@ -33,6 +33,8 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
   const [authority, setAuthority] = useState('read_workspace');
   const [mandateId, setMandateId] = useState('');
   const [brief, setBrief] = useState('');
+  const [checks, setChecks] = useState<Record<string, string>>({});
+  useEffect(() => setChecks({}), [objective.id, objective.version, mandateId]);
   const [attempts, setAttempts] = useState(6);
   const [dependency, setDependency] = useState('');
   const inFlight = useRef(false);
@@ -105,7 +107,29 @@ export function OrganizationExecution({ objective, responsibilities, projects, s
     </details>
     <label>{t('使用哪份运行授权', 'Operating authorization')}<select value={mandateId} onChange={(e) => setMandateId(e.target.value)}><option value="">{t('请选择授权', 'Choose authorization')}</option>{runtime.mandates.filter((m) => m.state === 'active').map((m) => <option key={m.id} value={m.id}>{projects.find((p) => p.project_id === m.project_ids[0])?.name ?? t('项目', 'Project')} · {m.attempts_used}/{m.max_attempts} · {m.authority === 'write_workspace' ? t('可修改', 'Write') : t('只读', 'Read-only')}</option>)}</select></label>
     <label>{t('先完成哪项工作', 'Prerequisite work')}<select value={dependency} onChange={(e) => setDependency(e.target.value)}><option value="">{t('可独立开始', 'Can start independently')}</option>{work.filter((w) => !w.superseded_by).map((w) => <option key={w.task_head_id} value={w.task_head_id}>{w.title ?? t('关联工作', 'Linked work')}</option>)}</select></label><label>{t('本次工作说明', 'Work instructions')}<textarea maxLength={8000} value={brief} onChange={(e) => setBrief(e.target.value)} /></label>
-    <div className="organization-actions">{onDiscuss ? <button disabled={busy || !mandateId} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) onDiscuss({ project_ids: selected.project_ids, authority: selected.authority as AssistantWorkScope['authority'], objective_id: objective.id, mandate_id: selected.id }); }}>{t('交给管家讨论或派工', 'Discuss or delegate with the assistant')}</button> : null}<button disabled={busy || !mandateId || !brief.trim()} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) void send(`/objectives/${objective.id}/dispatch`, { expected_version: objective.version, mandate_id: mandateId, project_id: selected.project_ids[0], title: objective.title, brief, acceptance: objective.criteria, depends_on: work.filter((w) => w.task_head_id === dependency).map((w) => ({ task_head_id: w.task_head_id, version: w.task_version, projection_revision: w.projection_revision, run_id: w.current_run_id })), source_key: 'work:' + objective.id + ':' + brief }, () => setBrief('')); }}>{t('创建并执行工作', 'Create and execute work')}</button>{mandateId ? <button disabled={busy} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) void send(`/mandates/${mandateId}/revoke`, { expected_version: selected.version }, () => setMandateId('')); }}>{t('撤销这份授权', 'Revoke authorization')}</button> : null}</div>
+    {selectedMandate && objective.criteria.length ? <details className="work-checks">
+      <summary>{t('逐项设置验收方式', 'Choose checks for each criterion')}</summary>
+      <p>{t('自动验证需要已授权的验证节点，项目测试还需本机授权。提交后请保持工作区干净。', 'Automatic checks require an authorized verifier. Project tests need local approval. Keep the workspace clean after committing.')}</p>
+      {objective.criteria.map((text, i) => <label key={i}>{text}
+        <select disabled={busy} value={checks['criterion-' + (i + 1)] ?? ''} onChange={(event) => {
+          const value = event.target.value;
+          setChecks((current) => {
+            const next = { ...current };
+            if (value) next['criterion-' + (i + 1)] = value;
+            else delete next['criterion-' + (i + 1)];
+            return next;
+          });
+        }}>
+          <option value="">{t('人工验收', 'Manual review')}</option>
+          <option value="git_diff">{t('Git 差异格式', 'Git diff formatting')}</option>
+          <option value="sensitive_paths">{t('敏感文件路径', 'Sensitive file paths')}</option>
+          <option value="python_syntax">{t('Python 语法', 'Python syntax')}</option>
+          {['pytest', 'unittest', 'npm_test', 'npm_build', 'npm_typecheck'].map((preset) =>
+            <option key={preset} value={preset}>{preset.replace('npm_', 'npm run ')}</option>)}
+        </select>
+      </label>)}
+    </details> : null}
+    <div className="organization-actions">{onDiscuss ? <button disabled={busy || !mandateId} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) onDiscuss({ project_ids: selected.project_ids, authority: selected.authority as AssistantWorkScope['authority'], objective_id: objective.id, mandate_id: selected.id }); }}>{t('交给管家讨论或派工', 'Discuss or delegate with the assistant')}</button> : null}<button disabled={busy || !mandateId || !brief.trim()} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) void send(`/objectives/${objective.id}/dispatch`, { expected_version: objective.version, mandate_id: mandateId, project_id: selected.project_ids[0], title: objective.title, brief, acceptance: objective.criteria, ...(Object.keys(checks).length ? { verification_contract: checks } : {}), depends_on: work.filter((w) => w.task_head_id === dependency).map((w) => ({ task_head_id: w.task_head_id, version: w.task_version, projection_revision: w.projection_revision, run_id: w.current_run_id })), source_key: 'work:' + objective.id + ':' + brief }, () => setBrief('')); }}>{t('创建并执行工作', 'Create and execute work')}</button>{mandateId ? <button disabled={busy} onClick={() => { const selected = runtime.mandates.find((m) => m.id === mandateId); if (selected) void send(`/mandates/${mandateId}/revoke`, { expected_version: selected.version }, () => setMandateId('')); }}>{t('撤销这份授权', 'Revoke authorization')}</button> : null}</div>
     {selectedMandate?.followup ? <AcceptanceFollowup key={mandateId} followup={selectedMandate.followup} mandateAuthority={selectedMandate.authority} active={selectedMandate.state === 'active'} locale={locale} spaceId={spaceId} busy={busy}
       onChange={(value) => void send(`/mandates/${mandateId}/followup`, value)} /> : null}
     {runtime.signals.filter((s) => s.state === 'attention').map((s) => <p role="status" key={s.id}>{s.note === 'execution_needs_reconciliation'

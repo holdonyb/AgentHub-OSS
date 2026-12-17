@@ -38,6 +38,24 @@ def _job(provider="codex", ceiling="write_workspace"):
     }
 
 
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_explicit_role_model_reaches_controlled_cli(monkeypatch, tmp_path, provider):
+    job = _job(provider)
+    job["workspace_root"] = str(tmp_path)
+    job["payload"]["controls"]["model"] = "team-code-v1"
+    calls = []
+    def run(args, cwd, timeout, **kwargs):
+        calls.append(args)
+        return "report"
+    monkeypatch.setattr(executor, "_run_backend_command", run)
+    executor.execute_job(job, registered_workspace_roots=(tmp_path,))
+    assert len(calls) == 1 and "team-code-v1" in calls[0]
+    job["payload"]["controls"]["model"] = "--extra-argument"
+    with pytest.raises(ValueError, match="Invalid model"):
+        executor.execute_job(job, registered_workspace_roots=(tmp_path,))
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("provider,ceiling", [("codex", "read_workspace"), ("codex", "write_workspace"), ("claude", "read_workspace"), ("claude", "write_workspace")])
 def test_controlled_work_uses_cli_with_explicit_authority(monkeypatch, tmp_path, provider, ceiling):
     captured = {}
@@ -273,3 +291,48 @@ def test_background_runtime_excludes_finished_futures_from_renewal():
     finally:
         active.set_result(None)
         runtime.shutdown()
+
+
+def test_personal_codex_config_opt_out_is_local_and_only_for_strict_work(monkeypatch, tmp_path):
+    job = _job("codex", "read_workspace")
+    job["workspace_root"] = str(tmp_path)
+    job["payload"]["controls"]["model"] = "team-reader"
+    flag = "--ignore-user-config"
+    env = "AGENTHUB_WORK_CODEX_IGNORE_USER_CONFIG"
+    monkeypatch.delenv(env, raising=False)
+    assert flag not in executor.build_backend_command(job)
+    monkeypatch.setenv(env, "true")
+    command = executor.build_backend_command(job)
+    assert command.count(flag) == 1 and command.index("resume") < command.index(flag)
+    assert "read-only" in command and "team-reader" in command
+    assert '--json' in command and 'sandbox_mode="read-only"' in command and 'approval_policy="never"' in command
+    del job["payload"]["work_execution"]
+    assert flag not in executor.build_backend_command(job)
+    other = _job("claude", "read_workspace")
+    other["workspace_root"] = str(tmp_path)
+    assert flag not in executor.build_backend_command(other)
+
+
+def test_capacity_event_uses_only_typed_codex_errors():
+    from app.work_execution_observation import _failure
+    from agenthub_worker.executor import _codex_capacity_event
+    event = b'{"type":"error","message":"Reconnecting 1/5 (Selected model is at capacity.)"}'
+    assert _codex_capacity_event(event)
+    for value in [event.replace(b'"error"', b'"item.completed"'), event[1:],
+                  b'{"type":"error","message":"invalid"}', b"Selected model is at capacity"]:
+        assert not _codex_capacity_event(value)
+    assert _failure("failed", "WORK_PROVIDER_AT_CAPACITY") == "provider_busy"
+    assert _failure("failed", "Work Step lease expired before completion") == "timeout"
+    assert _failure("succeeded", "WORK_PROVIDER_AT_CAPACITY") is None
+
+
+def test_busy_model_stops_reconnect_without_forwarding_output(tmp_path):
+    import sys
+    from agenthub_worker.strict_process import run_strict_process, strict_process_supported
+    if not strict_process_supported():
+        pytest.skip("Requires Windows Job Objects or a delegated cgroup")
+    code = ("import time,json;print(json.dumps(dict(type='error',message="
+            "'Reconnecting... Selected model is at capacity. SECRET')) ,flush=True);time.sleep(30)")
+    with pytest.raises(RuntimeError, match="^WORK_PROVIDER_AT_CAPACITY$"):
+        run_strict_process([sys.executable, "-c", code], cwd=str(tmp_path), env=None, timeout_seconds=8,
+                           cancellation_event=None, reject_provider_capacity=executor._codex_capacity_event)

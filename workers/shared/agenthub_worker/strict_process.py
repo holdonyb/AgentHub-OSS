@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 from agenthub_worker.linux_cgroup import (
     CONTAINMENT_FAULTED, LinuxWorkCgroup, LinuxWorkGuardian,
@@ -30,17 +30,27 @@ def strict_process_supported() -> bool:
 
 
 class _BoundedCapture:
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, stop_on_line: Callable[[bytes], bool] | None = None) -> None:
         self.limit = limit
+        self.stop_on_line = stop_on_line
+        self.rejected = threading.Event()
         self.data = bytearray()
         self.truncated = False
 
     def drain(self, stream: BinaryIO) -> None:
         try:
-            while chunk := stream.read(8192):
+            cursor = 0
+            read = getattr(stream, "read1", stream.read)
+            while chunk := read(8192):
                 remaining = max(0, self.limit - len(self.data))
                 self.data.extend(chunk[:remaining])
                 self.truncated = self.truncated or len(chunk) > remaining
+                if self.stop_on_line and remaining and not self.rejected.is_set():
+                    while (end := self.data.find(b"\n", cursor)) != -1:
+                        if self.stop_on_line(bytes(self.data[cursor:end])):
+                            self.rejected.set()
+                            break
+                        cursor = end + 1
         finally:
             stream.close()
 
@@ -130,6 +140,7 @@ def terminate_owned_process_tree(process: subprocess.Popen[bytes]) -> None:
 def run_strict_process(
     args: list[str], *, cwd: str | None, env: dict[str, str] | None,
     timeout_seconds: int, cancellation_event: threading.Event | None,
+    reject_provider_capacity: Callable[[bytes], bool] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], bool]:
     if cancellation_event is not None and cancellation_event.is_set():
         raise WorkExecutionCancelled("Work execution was cancelled before starting")
@@ -170,7 +181,7 @@ def run_strict_process(
     finally:
         if gate_read is not None:
             os.close(gate_read)
-    stdout = _BoundedCapture(MAX_STDOUT_BYTES)
+    stdout = _BoundedCapture(MAX_STDOUT_BYTES, reject_provider_capacity)
     stderr = _BoundedCapture(MAX_STDERR_BYTES)
     readers: list[threading.Thread] = []
     job: _WindowsJob | None = None
@@ -202,6 +213,8 @@ def run_strict_process(
                 raise WorkExecutionCancelled("Work execution was cancelled; owned CLI stopped")
             if process.poll() is not None:
                 break
+            if stdout.rejected.is_set():
+                raise RuntimeError("WORK_PROVIDER_AT_CAPACITY")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError(f"Work CLI timed out after {timeout_seconds} seconds")
@@ -244,4 +257,6 @@ def run_strict_process(
         raise RuntimeError("Work CLI output did not close after process exit")
     if cancellation_event is not None and cancellation_event.is_set():
         raise WorkExecutionCancelled("Work execution was cancelled; report discarded")
+    if process.returncode and stdout.rejected.is_set():
+        raise RuntimeError("WORK_PROVIDER_AT_CAPACITY")
     return subprocess.CompletedProcess(args, process.returncode, stdout.text(), stderr.text()), stdout.truncated

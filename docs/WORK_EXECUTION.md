@@ -114,12 +114,14 @@ a cancelled Hub Job alone is not proof that an offline legacy process has
 stopped. Windows ownership is attached immediately after process creation; this
 is not a claim of atomic OS sandboxing before the first child instruction.
 
-Only a successful, current fenced completion can add its actual terminal report
-as canonical evidence. Output capture is bounded to 1 MiB of stdout and 64 KiB
+A successful, current fenced model attempt can add its terminal report as
+canonical evidence. A signed verification Job records the individual results
+of a completed check, including failures. A rejected check blocks delivery. Output capture is bounded to 1 MiB of stdout and 64 KiB
 of stderr. Cancelled, stale and wrong-scope callbacks cannot add successful
 evidence; placeholder success text is not a report. Hash verification records
-content integrity. Criterion verification, delivery submission and acceptance
-remain separate human actions.
+content integrity. For [automatic criteria](WORK_VERIFICATION.md) the server derives the
+decision from the frozen checks and a validated Worker report. Human-only
+criteria, submitting for review and final acceptance remain separate actions.
 
 ## Release acceptance
 

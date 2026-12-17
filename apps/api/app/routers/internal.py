@@ -7,6 +7,7 @@ from app.core.resource_access import (
     revalidate_schedule_authorization,
 )
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -709,7 +710,9 @@ def claim_job(
         session_role=target_session.session_role if target_session else None,
         subagent_role=target_session.subagent_role if target_session else None,
     )
-    if target_session is not None and isinstance(serialized.get("payload"), dict):
+    private_payload = serialized.get("payload")
+    if (target_session is not None and isinstance(private_payload, dict)
+            and "work_execution" not in private_payload):
         serialized["payload"] = {
             **serialized["payload"],
             "session_role": target_session.session_role,
@@ -718,6 +721,11 @@ def claim_job(
     serialized["work_lease"] = WorkStepLeaseService(db).job_lease_watchdog(
         space_id=job.space_id, worker_id=worker.worker_id, job=job,
     )
+    if job.kind == "workspace_verify" or (isinstance(private_payload, dict)
+            and isinstance(private_payload.get("work_execution"), dict)
+            and private_payload["work_execution"].get("commit_required")):
+        from agenthub_protocol.verification import claim_signature
+        serialized["verification_signature"] = claim_signature(serialized, worker.token_hash)
     db.commit()
     return {"job": serialized}
 
@@ -778,8 +786,33 @@ def complete_job(
             raise HTTPException(status_code=status_code, detail={"code": code,
                 "message": "Workspace preparation was rejected; prepare again after resolving the conflict",
                 "job_id": job_id, "job_terminal_status": "failed"}) from None
-    job.status = "succeeded"
-    update_job_bodies(db, job, result_text=payload.result_text, error_text=None)
+    result_text = payload.result_text
+    passed = True
+    if job.kind == "session_input":
+        envelope = loads_json(resolve_job_payload_json(db, job), {}).get("work_execution")
+        if isinstance(envelope, dict) and envelope.get("commit_required"):
+            from app.workspace_verification import record_commit
+            try:
+                result_text = record_commit(db, job, envelope["commit_required"], result_text or "")
+            except (ValueError, RecursionError) as error:
+                db.rollback()
+                raise HTTPException(status_code=422, detail={
+                    "code": "WORK_WRITER_COMMIT_INVALID", "message": "Missing or invalid writer commit",
+                }) from error
+    if job.kind == "workspace_verify":
+        from app.workspace_verification import finalize_verification_result
+        try:
+            report = finalize_verification_result(db, job, result_text or "")
+        except (ValueError, RecursionError) as error:
+            db.rollback()
+            raise HTTPException(status_code=422, detail={
+                "code": "WORK_VERIFICATION_RESULT_INVALID", "message": "Invalid verification report",
+            }) from error
+        result_text = json.dumps(report, sort_keys=True, separators=(",", ":"))
+        passed = report["passed"]
+    job.status = "succeeded" if passed else "failed"
+    update_job_bodies(db, job, result_text=result_text,
+                      error_text=None if passed else "WORK_VERIFICATION_FAILED")
     now = utcnow()
     job.completed_at = now
     job.updated_at = now
@@ -787,31 +820,31 @@ def complete_job(
         session = db.query(AgentSession).filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id).one_or_none()
         if session:
             preserved_status = session.status
-            _attach_btw_result(db, job, session, payload.result_text or "")
+            _attach_btw_result(db, job, session, result_text or "")
             set_session_status(session, preserved_status, source="job", at=now)
             _touch_session_activity(session, at=now)
     elif job.target_session_id and _job_updates_runtime_metadata(job):
         session = db.query(AgentSession).filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id).one_or_none()
         if session:
-            _update_fast_mode_runtime_metadata(session, job, payload.result_text or "", at=now)
+            _update_fast_mode_runtime_metadata(session, job, result_text or "", at=now)
     elif job.target_session_id and _job_updates_target_session(job):
         session = db.query(AgentSession).filter(AgentSession.space_id == job.space_id, AgentSession.session_id == job.target_session_id).one_or_none()
         if session:
-            _ensure_plan_result_timeline_item(db, job, session, payload.result_text or "")
+            _ensure_plan_result_timeline_item(db, job, session, result_text or "")
             _touch_session_activity(
                 session,
                 at=now,
-                message=payload.result_text or session.last_message,
+                message=result_text or session.last_message,
                 role="assistant",
-                summary=payload.result_text or session.activity_summary,
+                summary=result_text or session.activity_summary,
             )
-            if not _create_plan_choice_permission(db, job, session, payload.result_text or ""):
+            if not _create_plan_choice_permission(db, job, session, result_text or ""):
                 set_session_status(session, "ready", source="job", at=now)
             ensure_session_summary_timeline_row(db, session)
             if (
                 (session.backend or "").strip().lower() == "codex"
                 and session.archived_at is None
-                and re.search(r"</?\s*proposed_plan\b", strip_ansi(payload.result_text or ""), flags=re.IGNORECASE)
+                and re.search(r"</?\s*proposed_plan\b", strip_ansi(result_text or ""), flags=re.IGNORECASE)
             ):
                 ensure_missing_codex_plan_exit_permission_from_session_timeline(
                     db,
@@ -821,9 +854,9 @@ def complete_job(
     project_task_job_lifecycle(
         db,
         job,
-        state="succeeded",
+        state=job.status,
         at=now,
-        detail_text=payload.result_text or "",
+        detail_text=result_text or "",
         work_graph_enabled=request.app.state.settings.work_graph_canonical_projection_enabled,
         work_graph_shadow_enabled=request.app.state.settings.work_graph_shadow_projection_enabled,
     )
@@ -831,7 +864,7 @@ def complete_job(
         space_id=str(worker.space_id),
         worker_id=worker.worker_id,
         job=job,
-        terminal_reason="job_succeeded",
+        terminal_reason=f"job_{job.status}",
     )
     write_event(
         db,
@@ -840,7 +873,7 @@ def complete_job(
         actor_id=worker.worker_id,
         source_type="job",
         source_id=job.job_id,
-        event_type="job.complete",
+        event_type="job.complete" if passed else "job.fail",
     )
     db.commit()
     return {"job": job_out(job)}
