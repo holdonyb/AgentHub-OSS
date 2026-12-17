@@ -32,6 +32,7 @@ def test_selfhost_onboarding_assets_are_present_and_linked() -> None:
         "scripts/install.sh",
         "scripts/install-docker.sh",
         "scripts/install-docker-selfhost.sh",
+        "scripts/install-docker-selfhost.ps1",
         "scripts/install-selfhost-linux.sh",
         "scripts/check-docker-selfhost.sh",
         "scripts/run-local-dev.mjs",
@@ -458,11 +459,15 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     docker_installer = (REPO_ROOT / "scripts" / "install-docker-selfhost.sh").read_text(encoding="utf-8")
     docker_bootstrap = (REPO_ROOT / "scripts" / "install-docker.sh").read_text(encoding="utf-8")
     docker_check = (REPO_ROOT / "scripts" / "check-docker-selfhost.sh").read_text(encoding="utf-8")
+    docker_windows = (REPO_ROOT / "scripts" / "install-docker-selfhost.ps1").read_text(encoding="utf-8")
     assert "docker compose" in docker_installer
     assert "AGENTHUB_SECRET_ENCRYPTION_KEY" in docker_installer
     assert "--profile public" in docker_installer
     assert "install-docker-selfhost.sh" in docker_bootstrap
     assert "/downloads/workers/worker-bundles-manifest.json" in docker_check
+    assert "Preserve unrelated files" in docker_installer
+    assert "docker compose" in docker_windows
+    assert "RandomNumberGenerator" in docker_windows
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow

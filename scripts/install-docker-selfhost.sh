@@ -78,7 +78,10 @@ copy_source_tree() {
   resolved_target="$(cd "$install_root" && pwd -P)"
   if [[ "$source" == "$resolved_target" ]]; then return; fi
   log "copying source to $resolved_target"
-  rsync -a --delete \
+  # Preserve unrelated files in a user-selected install root. Docker volumes
+  # and .env are already excluded, and stale source files are harmless on the
+  # next image build. Never let an installer erase a neighboring application.
+  rsync -a \
     --exclude '.git' --exclude '.env' --exclude '.runtime' \
     --exclude 'node_modules' --exclude 'apps/*/node_modules' \
     --exclude 'apps/web/dist' --exclude 'data' \
