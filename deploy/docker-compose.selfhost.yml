@@ -61,7 +61,7 @@ services:
       - "${AGENTHUB_HTTP_BIND:-127.0.0.1}:${AGENTHUB_HTTP_PORT:-8080}:80"
     read_only: true
     cap_drop: [ALL]
-    cap_add: [CHOWN, NET_BIND_SERVICE]
+    cap_add: [CHOWN, NET_BIND_SERVICE, SETGID, SETUID]
     security_opt:
       - no-new-privileges:true
     tmpfs:

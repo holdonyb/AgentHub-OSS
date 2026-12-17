@@ -126,7 +126,7 @@ compose() {
   # Relative paths in the checked-in compose file are anchored at the
   # compose-file directory. Do not override that with --project-directory:
   # its `context: ..` would otherwise resolve to the parent of install_root.
-  (cd "$install_root" && docker compose -f deploy/docker-compose.selfhost.yml "${profile_args[@]}" "$@")
+  (cd "$install_root" && docker compose --env-file "$install_root/.env" -f deploy/docker-compose.selfhost.yml "${profile_args[@]}" "$@")
 }
 
 wait_for_health() {
