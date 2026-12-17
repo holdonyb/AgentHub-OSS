@@ -5,8 +5,10 @@ WORKDIR /app
 COPY package.json package-lock.json /app/
 COPY apps/web/package.json /app/apps/web/package.json
 COPY apps/mobile/package.json /app/apps/mobile/package.json
+COPY apps/mobile-native/package.json /app/apps/mobile-native/package.json
 COPY apps/desktop/package.json /app/apps/desktop/package.json
 COPY packages/protocol/package.json /app/packages/protocol/package.json
+COPY packages/client-core/package.json /app/packages/client-core/package.json
 COPY packages/worker-cli/package.json /app/packages/worker-cli/package.json
 
 RUN npm ci

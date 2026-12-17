@@ -442,6 +442,8 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "PYTHONPATH=/app/apps/api:/app/packages/protocol" in docker_api
 
     assert "FROM node:" in docker_web
+    assert "apps/mobile-native/package.json" in docker_web
+    assert "packages/client-core/package.json" in docker_web
     assert "FROM nginx:" in docker_web
     assert "build-worker-bundle.py" in docker_web
     assert "npm run web:build" in docker_web
