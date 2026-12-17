@@ -162,7 +162,7 @@ done
 
 [[ -d "$source_root" ]] || fail "Source root does not exist: $source_root"
 [[ "$enable_public" != "1" || -n "$domain" ]] || fail "--public requires --domain"
-[[ "$enable_public" != "1" || "$public_base_url" != http://* ]] || fail "--public requires an https public base URL"
+[[ "$enable_public" != "1" || -z "$public_base_url" || "$public_base_url" == https://* ]] || fail "--public requires an https public base URL"
 install_packages
 command -v docker >/dev/null 2>&1 || fail "Docker is not installed"
 docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is not available"
