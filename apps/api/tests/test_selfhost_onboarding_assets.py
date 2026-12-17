@@ -366,6 +366,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
 
     assert "set -Eeuo pipefail" in wrapper_script
     assert "install-selfhost-linux.sh" in wrapper_script
+    assert "bash \"$source_root/scripts/install-selfhost-linux.sh\"" in wrapper_script
 
     assert "Usage: install-selfhost-linux.sh" in install_script
     assert "--domain" in install_script
@@ -466,6 +467,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "-z \"$public_base_url\"" in docker_installer
     assert 'docker compose -p "$project_name"' in docker_installer
     assert "install-docker-selfhost.sh" in docker_bootstrap
+    assert "bash \"$source_root/scripts/install-docker-selfhost.sh\"" in docker_bootstrap
     assert "/downloads/workers/worker-bundles-manifest.json" in docker_check
     assert "Preserve unrelated files" in docker_installer
     assert "project_name" in docker_installer

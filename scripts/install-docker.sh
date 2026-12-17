@@ -29,4 +29,4 @@ if [[ -z "$source_root" || ! -f "$source_root/scripts/install-docker-selfhost.sh
   printf '%s\n' "Unable to fetch AgentHub source from $archive_url" >&2
   exit 1
 fi
-exec bash "$source_root/scripts/install-docker-selfhost.sh" --source-root "$source_root" "$@"
+bash "$source_root/scripts/install-docker-selfhost.sh" --source-root "$source_root" "$@"
