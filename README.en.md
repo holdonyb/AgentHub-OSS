@@ -53,7 +53,7 @@ Choose one server install mode first, then copy the matching command:
 | Mode | Best for | Default entry | First command |
 | --- | --- | --- | --- |
 | **Local mode** | One main machine, fast private setup | `http://localhost:43073` | `npm run local:dev` |
-| **Docker mode** | Existing Docker host, less host-native setup | `http://localhost:8080` | `docker compose -f deploy/docker-compose.selfhost.yml up -d --build` |
+| **Docker mode** | Existing Docker host, less host-native setup | `http://localhost:8080` | `curl -fsSL https://myagenthub.dev/install-docker.sh | bash` |
 | **VM mode** | Always-on HTTPS entry | `https://agenthub.example.com` | `curl -fsSL https://myagenthub.dev/install.sh | bash` |
 
 Full guides:
@@ -123,8 +123,8 @@ Guide: [Local server mode](docs/LOCAL_SERVER_MODE.md)
 Use this when you want the simplest containerized path and do not want to install Python, Node.js, nginx, or systemd directly on the host.
 
 ```bash
-cp .env.example .env
-docker compose -f deploy/docker-compose.selfhost.yml up -d --build
+curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash -s -- \
+  --install-root /opt/agenthub
 ```
 
 Default entry:
@@ -134,6 +134,13 @@ http://localhost:8080
 ```
 
 Guide: [Docker self-host mode](docs/DOCKER_SELFHOST_MODE.md)
+
+This one-command path installs Docker on Ubuntu/Debian, generates stable
+one-time secrets, starts API/Web, waits for health, and keeps the SQLite data
+volume. If you already have a checkout, run
+`sudo bash scripts/install-docker-selfhost.sh`. To access local files, install
+and authorize a Worker from **Add Worker**. The server never mounts a user's
+home directory by default.
 
 ### Public VM: self-host with HTTPS
 

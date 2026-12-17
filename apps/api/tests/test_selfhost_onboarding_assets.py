@@ -30,7 +30,10 @@ def test_selfhost_onboarding_assets_are_present_and_linked() -> None:
         "scripts/check-worker-package-version.mjs",
         "scripts/install-hooks.ps1",
         "scripts/install.sh",
+        "scripts/install-docker.sh",
+        "scripts/install-docker-selfhost.sh",
         "scripts/install-selfhost-linux.sh",
+        "scripts/check-docker-selfhost.sh",
         "scripts/run-local-dev.mjs",
         "scripts/check-selfhost.sh",
         "scripts/check-selfhost.ps1",
@@ -424,14 +427,19 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "services:" in docker_compose
     assert "api:" in docker_compose
     assert "web:" in docker_compose
-    assert "8080:80" in docker_compose
+    assert "AGENTHUB_HTTP_PORT" in docker_compose
+    assert "AGENTHUB_RUNTIME_FABRIC_ENABLED" in docker_compose
+    assert "AGENTHUB_WORK_GRAPH_V2_CANONICAL_WRITES_ENABLED" in docker_compose
+    assert "caddy:" in docker_compose
+    assert "profiles: [public]" in docker_compose
     assert "docker/Dockerfile.api" in docker_compose
     assert "docker/Dockerfile.web" in docker_compose
-    assert "AGENTHUB_DATABASE_URL=sqlite+pysqlite:////var/lib/agenthub/agenthub.db" in docker_compose
+    assert "AGENTHUB_DATABASE_URL: sqlite+pysqlite:////var/lib/agenthub/agenthub.db" in docker_compose
 
     assert "FROM python:" in docker_api
     assert "uvicorn" in docker_api
     assert "apps/api/requirements.txt" in docker_api
+    assert "PYTHONPATH=/app/apps/api:/app/packages/protocol" in docker_api
 
     assert "FROM node:" in docker_web
     assert "FROM nginx:" in docker_web
@@ -441,6 +449,15 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "location /api/" in docker_nginx
     assert "proxy_pass http://api:8019" in docker_nginx
     assert "try_files $uri /index.html" in docker_nginx
+
+    docker_installer = (REPO_ROOT / "scripts" / "install-docker-selfhost.sh").read_text(encoding="utf-8")
+    docker_bootstrap = (REPO_ROOT / "scripts" / "install-docker.sh").read_text(encoding="utf-8")
+    docker_check = (REPO_ROOT / "scripts" / "check-docker-selfhost.sh").read_text(encoding="utf-8")
+    assert "docker compose" in docker_installer
+    assert "AGENTHUB_SECRET_ENCRYPTION_KEY" in docker_installer
+    assert "--profile public" in docker_installer
+    assert "install-docker-selfhost.sh" in docker_bootstrap
+    assert "/downloads/workers/worker-bundles-manifest.json" in docker_check
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow
@@ -464,13 +481,13 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
 
 def test_selfhost_shell_scripts_parse_with_bash_help() -> None:
     if os.name == "nt" or shutil.which("bash") is None:
-        for script_name in ["install-selfhost-linux.sh", "check-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
+        for script_name in ["install-selfhost-linux.sh", "install-docker-selfhost.sh", "check-selfhost.sh", "check-docker-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
             content = (REPO_ROOT / "scripts" / script_name).read_text(encoding="utf-8")
             assert "set -Eeuo pipefail" in content
             assert "-h|--help" in content
         pytest.skip("bash shell execution is not reliable in this environment")
 
-    for script_name in ["install-selfhost-linux.sh", "check-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
+    for script_name in ["install-selfhost-linux.sh", "install-docker-selfhost.sh", "check-selfhost.sh", "check-docker-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
         result = subprocess.run(
             ["bash", f"scripts/{script_name}", "--help"],
             cwd=REPO_ROOT,

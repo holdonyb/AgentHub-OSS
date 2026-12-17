@@ -69,12 +69,12 @@ npm run local:dev</code></pre>
             </article>
             <article class="card">
               <h3>最短命令</h3>
-              <pre><code>cp .env.example .env
-docker compose -f deploy/docker-compose.selfhost.yml up -d --build</code></pre>
+              <pre><code>curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash -s -- \
+  --install-root /opt/agenthub</code></pre>
             </article>
           </div>
           <p class="mode-links">
-            入口：<code>http://localhost:8080</code> · 指南：
+            入口：<code>http://localhost:8080</code> · 一键脚本：<code>/install-docker.sh</code> · 指南：
             <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/DOCKER_SELFHOST_MODE.md">Docker self-host mode</a>
           </p>
         </section>

@@ -8,6 +8,11 @@ This is the recommended path when:
 - you do not need built-in HTTPS termination inside AgentHub itself
 - you are fine exposing AgentHub through `http://localhost:8080`, a LAN IP, a Tailscale address, or your own reverse proxy
 
+For a small always-on VM, this is also the simplest reproducible control-plane
+package. The API and Web console run in containers and the SQLite data volume
+survives container replacement. A local Worker remains a separate process on
+the machine that owns the files.
+
 This mode is separate from:
 
 - [LOCAL_SERVER_MODE.md](LOCAL_SERVER_MODE.md) for direct host installs
@@ -21,6 +26,9 @@ The official compose stack gives you:
 - one nginx container that serves the built Web console
 - same-origin `/api` proxying
 - downloadable worker bundles at `/downloads/workers/*`
+- feature flags for the Organization, Work Graph, Runtime Fabric, and
+  Orchestration APIs enabled by default
+- a loopback-only Web bind by default, with an optional Caddy public profile
 
 It does not include:
 
@@ -28,9 +36,47 @@ It does not include:
 - public-domain HTTPS termination
 - external database or object storage
 
+It deliberately does not mount a user's home directory into the API. A server
+cannot access local files just because it is running in Docker. The user must
+enroll a Worker and choose explicit workspace roots. This is the boundary that
+keeps a cloud control plane from becoming an unreviewed remote shell.
+
 For public internet access, put Docker mode behind your own reverse proxy or switch to the VM path.
 
-## Quick start
+## One-command quick start
+
+On an Ubuntu/Debian VM with Docker already installed, run from a checkout:
+
+```bash
+sudo bash scripts/install-docker-selfhost.sh \
+  --install-root /opt/agenthub
+```
+
+The installer creates stable secrets once, preserves them on re-runs, starts
+the stack, waits for `/healthz`, and prints where to read the one-time owner
+bootstrap token. To use a public domain with automatic HTTPS, point DNS at the
+VM first and run:
+
+```bash
+sudo bash scripts/install-docker-selfhost.sh \
+  --domain agenthub.example.com \
+  --public-base-url https://agenthub.example.com \
+  --public \
+  --install-root /opt/agenthub
+```
+
+For a fresh VM the installer can install Docker itself. The website publishes
+the standalone entrypoint:
+
+```bash
+curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash -s -- \
+  --install-root /opt/agenthub
+```
+
+The downloaded bootstrap pins the source ref to `main` by default. Set
+`AGENTHUB_SOURCE_REF` when testing a release branch.
+
+## Manual quick start
 
 1. Create `.env` from `.env.example`.
 2. Set at least these values:
@@ -82,6 +128,38 @@ If another proxy terminates HTTPS in front of Docker mode:
 - keep the compose stack on private ports
 - point the proxy at the `web` container
 
+### Built-in Caddy profile
+
+The public profile is useful when this VM is the whole deployment:
+
+```bash
+AGENTHUB_DOMAIN=agenthub.example.com \
+AGENTHUB_PUBLIC_BASE_URL=https://agenthub.example.com \
+docker compose --profile public -f deploy/docker-compose.selfhost.yml up -d --build
+```
+
+Caddy owns ports 80 and 443 and stores its ACME state in named volumes. The
+Web container remains loopback-bound on port 8080 and is reachable by Caddy
+only over the internal Compose network.
+
+## Backup, update, and rollback
+
+The SQLite database and file transfers live in the `agenthub-data` named
+volume. Before an update, create a portable archive from the running volume:
+
+```bash
+docker run --rm \
+  -v deploy_agenthub-data:/data:ro \
+  -v "$PWD/backups:/backup" \
+  alpine:3.20 tar -czf /backup/agenthub-$(date -u +%Y%m%dT%H%M%SZ).tgz -C /data .
+```
+
+Then pull the intended source ref and re-run the installer. Keep the previous
+source directory until `/healthz`, owner login, and one Worker health check
+pass. Roll back by restoring the previous source and running `docker compose
+up -d --build` again. Never delete the named volume during an application
+update.
+
 ## Validation
 
 After `docker compose` is up:
@@ -96,6 +174,12 @@ Then:
 1. log in
 2. add a worker
 3. run one `health_check` or one short session reply
+
+For a repeatable check from the host:
+
+```bash
+bash scripts/check-docker-selfhost.sh --base-url http://127.0.0.1:8080
+```
 
 ## When to use VM mode instead
 
