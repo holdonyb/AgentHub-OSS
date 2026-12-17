@@ -1,3 +1,12 @@
+# One-click small-server Docker candidate — 2026-12-18
+
+The current branch `feat/server-one-click-20261218` contains the first shippable small-server path. It adds Linux and Windows Docker Desktop installers, generated stable secrets, optional Caddy HTTPS, loopback-safe defaults, per-install Compose project isolation, read-only/minimal-privilege API and Web containers, Node 22 alignment, shared protocol import fixes, and configurable PostgreSQL support. Local-file access remains an explicit Worker enrollment with workspace roots. The control plane never mounts a user's home directory by default.
+
+PR #162 is open against `main`. Local onboarding assets passed (`6 passed, 2 skipped`), Docker Compose config passed, and a real temporary GCP `e2-medium` smoke VM built both images, returned `/healthz` 200, served the Web root and Worker manifest, created an owner, logged in after container restart, imported `agenthub_protocol` in the API image, and confirmed API/Web read-only roots plus non-root API. The VM and boot disk were deleted and the smoke resource query returned zero. Existing production GCP instances were not modified.
+
+Remaining rollout boundary: merge after CI, then decide separately whether to deploy the Docker bundle to a dedicated team VM. A managed service still needs domain/DNS, backup policy, PostgreSQL/object storage decisions, provider credentials, and the existing Worker/local-file authorization flow. `PROJECT_STATUS.md` is a handoff record and must not be treated as proof of production rollout.
+
+---
 # Team Work verification candidate — 2026-12-17
 
 Local integration against main `0edf461`. The existing release metadata is 1.4.1. This candidate has no new public tag or production rollout. See [team verification](docs/WORK_VERIFICATION.md) for controls, upgrade order, preflight and rollback.
@@ -762,3 +771,4 @@ and transcript-free Evidence review are release evidence rather than optional po
 - Preserve old API, worker, Web, WebView, React Native, desktop, CLI/MCP, and data
   contracts through capability negotiation and additive migrations.
 - Keep the deployment overlay a thin shell; product code belongs in AgentHub-OSS.
+
