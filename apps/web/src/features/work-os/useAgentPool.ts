@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import type { AgentAuthorityCeiling, AgentGrantV1, AgentProfileStatus, AgentProfileV1,
-  OrchestrationAgentProvider, OrchestrationAgentRole, WorkProjectV2 } from '@agenthub/protocol';
+  AgentModelPolicyV1, OrchestrationAgentProvider, OrchestrationAgentRole, WorkProjectV2 } from '@agenthub/protocol';
 import { apiGet, apiPatch, apiPost } from '../../api';
 
 export interface CreateAgentProfileInput {
@@ -11,6 +11,7 @@ export interface CreateAgentProfileInput {
   workerIds: string[];
   capabilities: string[];
   allowedRoles: OrchestrationAgentRole[];
+  modelPolicy?: AgentModelPolicyV1;
   maxConcurrency: number;
   costPriority: number;
 }
@@ -174,15 +175,17 @@ export function useAgentPool({ spaceId, csrfToken, enabled, writable = true }: O
       expected_version: 0, display_name: input.displayName.trim(), owner_type: input.ownerType,
       provider: input.provider, worker_selector: { worker_ids: unique(input.workerIds) },
       capabilities: unique(input.capabilities), allowed_roles: [...new Set(input.allowedRoles)],
+      model_policy: input.modelPolicy ?? { default_model: null, role_models: {}, fallback_models: [] },
       max_concurrency: input.maxConcurrency, cost_priority: input.costPriority, status: 'paused',
     }, (result) => {
       setProfiles((current) => [...current.filter((item) => item.profile_id !== result.profile_id), result]);
       setGrantsByProfile((current) => ({ ...current, [result.profile_id]: [] }));
     },
   ), [mutate]);
-  const updateProfile = useCallback((profile: AgentProfileV1, update: { displayName: string; status: AgentProfileStatus }) => mutate<AgentProfileV1>(
+  const updateProfile = useCallback((profile: AgentProfileV1, update: { displayName: string; status: AgentProfileStatus; modelPolicy?: AgentModelPolicyV1 }) => mutate<AgentProfileV1>(
     'update', `/api/orchestration/v1/agent-profiles/${encodeURIComponent(profile.profile_id)}`, 'patch',
-    { expected_version: profile.version, display_name: update.displayName.trim(), status: update.status },
+    { expected_version: profile.version, display_name: update.displayName.trim(), status: update.status,
+      ...(update.modelPolicy ? { model_policy: update.modelPolicy } : {}) },
     (result) => setProfiles((current) => current.map((item) => item.profile_id === result.profile_id ? result : item)),
   ), [mutate]);
   const createGrant = useCallback((input: CreateAgentGrantInput) => mutate<AgentGrantV1>(

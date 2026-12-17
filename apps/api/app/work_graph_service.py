@@ -16,11 +16,13 @@ from app.core.work_graph import (
     STEP_KINDS,
     canonical_relation,
     canonical_sha256,
+    frozen_automated_checks,
     derive_attention,
     project_legacy_task_status,
     project_run_execution,
     validate_directed_edge,
 )
+from agenthub_protocol.verification import CONTRACT_KIND, normalize_contract
 from app.models import (
     AgentArtifact,
     AgentTask,
@@ -119,6 +121,13 @@ class WorkGraphServiceError(ValueError):
     """A stable, non-disclosing Work Graph domain failure."""
 
 
+def _required_checks(revision, expected_digest):
+    try:
+        return frozen_automated_checks(revision, expected_digest)
+    except ValueError as error:
+        raise WorkGraphServiceError("WORK_GRAPH_TASK_VERSION_CONFLICT") from error
+
+
 @dataclass(frozen=True)
 class WorkGraphActor:
     space_id: str
@@ -166,6 +175,7 @@ class CreateWorkTaskCommand:
     title: str
     brief_markdown: str
     acceptance_criteria: tuple[str, ...]
+    verification_contract: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         if not _is_bounded_utf8(self.mutation_id, 128):
@@ -184,6 +194,12 @@ class CreateWorkTaskCommand:
                    for item in self.acceptance_criteria)
         ):
             raise WorkGraphServiceError("WORK_GRAPH_INVALID_TASK")
+        if self.verification_contract is not None:
+            try:
+                normalized = normalize_contract(self.verification_contract, len(self.acceptance_criteria))
+            except ValueError as exc:
+                raise WorkGraphServiceError("WORK_GRAPH_INVALID_VERIFICATION_CONTRACT") from exc
+            object.__setattr__(self, "verification_contract", normalized)
         _canonical_json(self.to_canonical_request(), 64 * 1024)
 
     def to_canonical_request(self) -> dict[str, object]:
@@ -192,6 +208,7 @@ class CreateWorkTaskCommand:
             "expected_version": self.expected_version, "title": self.title,
             "brief_markdown": self.brief_markdown,
             "acceptance_criteria": list(self.acceptance_criteria),
+            **({"verification_contract": self.verification_contract} if self.verification_contract else {}),
         }
 
 
@@ -1761,6 +1778,10 @@ class WorkGraphService:
             {"key": f"criterion-{index}", "text": text, "verification_contract": "manual_review"}
             for index, text in enumerate(command.acceptance_criteria, start=1)
         ]
+        for criterion in criteria:
+            preset = (command.verification_contract or {}).get(criterion["key"])
+            if preset:
+                criterion.update(verification_contract=CONTRACT_KIND, check=preset)
         now = utcnow()
         self.db.add(AgentTask(
             task_id=task_id, space_id=actor.space_id, title=command.title,
@@ -1778,7 +1799,7 @@ class WorkGraphService:
             project_id=command.project_id, task_id=task_id, revision_number=1,
             canonical_title=command.title, canonical_brief_markdown=command.brief_markdown,
             acceptance_criteria_json=json.dumps(criteria, ensure_ascii=False, separators=(",", ":")),
-            criterion_schema_version=1, criterion_digest=canonical_sha256(criteria),
+            criterion_schema_version=2 if command.verification_contract else 1, criterion_digest=canonical_sha256(criteria),
             envelope_sha256=canonical_sha256({"title": command.title, "brief": command.brief_markdown, "criteria": criteria}),
             source_classification="created", created_by_actor_class=actor.actor_class,
             created_by_actor_id=actor.actor_id,
@@ -2477,6 +2498,30 @@ class WorkGraphService:
             or revision.criterion_digest != run.criterion_snapshot_digest
         ):
             raise WorkGraphServiceError("WORK_GRAPH_TASK_VERSION_CONFLICT")
+        if _required_checks(revision, run.criterion_snapshot_digest):
+            tests = [step for step in steps if step.kind == "test"]
+            if len(tests) != 1:
+                raise WorkGraphServiceError("WORK_GRAPH_VERIFICATION_STEP_REQUIRED")
+            test = tests[0]
+            policy = json.loads(test.authority_policy_json)
+            if policy.get("ceiling") != "read_workspace" or policy.get("enforce_workspace_controls") is not True:
+                raise WorkGraphServiceError("WORK_GRAPH_VERIFICATION_STEP_INVALID")
+            # Only controlled steps can contribute to an automated run. Every
+            # writer must finish and submit its commit before verification.
+            ancestors = {test.step_id}
+            while True:
+                previous = len(ancestors)
+                ancestors.update(edge.prerequisite_step_id for edge in dependencies
+                                 if edge.dependent_step_id in ancestors)
+                if len(ancestors) == previous:
+                    break
+            for step in steps:
+                other = json.loads(step.authority_policy_json)
+                if (other.get("ceiling") not in {"read_workspace", "write_workspace"}
+                        or other.get("enforce_workspace_controls") is not True):
+                    raise WorkGraphServiceError("WORK_GRAPH_VERIFICATION_STEP_INVALID")
+                if step.step_id not in ancestors and other["ceiling"] == "write_workspace":
+                    raise WorkGraphServiceError("WORK_GRAPH_VERIFICATION_DEPENDENCY_REQUIRED")
         acquired_head = self.db.execute(
             update(WorkTaskHead)
             .where(
@@ -3536,6 +3581,20 @@ class WorkGraphService:
             raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_NOT_FOUND")
         if command.criterion_key not in set(json.loads(evidence.criterion_keys_json)):
             raise WorkGraphServiceError("WORK_GRAPH_CRITERION_NOT_FOUND")
+        revision = self.db.scalar(
+            select(WorkTaskRevision).join(WorkRun, WorkRun.task_revision_id == WorkTaskRevision.task_revision_id)
+            .where(WorkRun.run_id == evidence.run_id, WorkRun.space_id == actor.space_id,
+                   WorkTaskRevision.space_id == actor.space_id)
+        )
+        if revision is None:
+            raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        if command.criterion_key in _required_checks(revision, evidence.criterion_snapshot_digest):
+            link = self.db.get(WorkExecutionLink, evidence.execution_link_id) if evidence.execution_link_id else None
+            job = self.db.scalar(select(Job).where(Job.job_id == link.job_id)) if link and link.job_id else None
+            if (actor.actor_class != "server" or job is None or job.space_id != actor.space_id
+                    or job.kind != "workspace_verify" or job.job_id != actor.actor_id
+                    or job.status != "running" or evidence.content_kind != "verification"):
+                raise WorkGraphServiceError("WORK_GRAPH_AUTOMATED_VERIFICATION_FORBIDDEN")
         latest = self.db.scalar(
             select(WorkArtifactVerification)
             .where(
@@ -4133,7 +4192,7 @@ class WorkGraphService:
 
     def _require_review_snapshot(
         self, head: WorkTaskHead, run: WorkRun, proposal: WorkReviewDecision,
-        evidence: list[WorkArtifactEvidence],
+        evidence: list[WorkArtifactEvidence], *, accepted: bool = False,
     ) -> None:
         revision = self.db.scalar(select(WorkTaskRevision).where(
             WorkTaskRevision.space_id == proposal.space_id,
@@ -4148,7 +4207,7 @@ class WorkGraphService:
             or revision.criterion_digest != run.criterion_snapshot_digest
             or run.criterion_snapshot_digest != proposal.criterion_snapshot_digest
             or run.task_head_id != head.task_head_id
-            or run.state != "active" or head.lifecycle_state != "active"
+            or run.state != ("succeeded" if accepted else "active") or head.lifecycle_state != "active"
         ):
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
         try:
@@ -4156,6 +4215,30 @@ class WorkGraphService:
                 self._require_evidence_content(item)
         except WorkGraphServiceError as error:
             raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE") from error
+
+    def approved_merge_snapshot(self, space_id: str, task_head_id: str):
+        """Revalidate the accepted revision and every reviewed artifact, including manual decisions."""
+        head = self.db.scalar(select(WorkTaskHead).where(
+            WorkTaskHead.space_id == space_id, WorkTaskHead.task_head_id == task_head_id,
+        ))
+        if not head or head.review_state != "accepted" or not head.latest_review_decision_id or not head.current_run_id:
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        decision = self.db.get(WorkReviewDecision, head.latest_review_decision_id)
+        run = self.db.get(WorkRun, head.current_run_id)
+        if (not decision or not run or decision.space_id != space_id or run.space_id != space_id
+                or decision.task_head_id != task_head_id or decision.run_id != run.run_id
+                or decision.decision != "accept" or decision.task_version != head.version
+                or decision.run_revision != run.revision or decision.task_revision_digest != run.task_revision_digest):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        evidence = list(self.db.scalars(select(WorkArtifactEvidence).where(
+            WorkArtifactEvidence.space_id == space_id, WorkArtifactEvidence.run_id == run.run_id,
+        )))
+        if (json.loads(decision.artifact_evidence_ids_json) != sorted(item.artifact_evidence_id for item in evidence)
+                or self._artifact_set_digest(evidence) != decision.artifact_set_digest):
+            raise WorkGraphServiceError("WORK_GRAPH_REVIEW_TARGET_STALE")
+        self._require_review_snapshot(head, run, decision, evidence, accepted=True)
+        self._require_verified_criteria(space_id, run, evidence)
+        return run, decision, evidence
 
     def review_proposal_is_current(
         self, head: WorkTaskHead, run: WorkRun | None,
@@ -4437,6 +4520,7 @@ class WorkGraphService:
         )
         if revision is None:
             raise WorkGraphServiceError("WORK_GRAPH_TASK_NOT_FOUND")
+        automatic = _required_checks(revision, run.criterion_snapshot_digest)
         criteria = json.loads(revision.acceptance_criteria_json)
         required_keys = {
             criterion.get("key") for criterion in criteria if isinstance(criterion, dict)
@@ -4461,6 +4545,17 @@ class WorkGraphService:
                     == run.criterion_snapshot_digest
                     and latest.decision == "criterion_verified"
                 ):
+                    if criterion_key in automatic:
+                        link = self.db.get(WorkExecutionLink, item.execution_link_id) if item.execution_link_id else None
+                        job = self.db.scalar(select(Job).where(Job.job_id == link.job_id)) if link and link.job_id else None
+                        if (not job or job.kind != "workspace_verify" or job.status != "succeeded"
+                                or job.space_id != space_id or link.run_id != run.run_id
+                                or latest.verifier_actor_class != "server" or latest.verifier_actor_id != job.job_id
+                                or item.content_kind != "verification"
+                                or link.attempt_number != self.db.scalar(select(func.max(WorkExecutionLink.attempt_number)).where(
+                                    WorkExecutionLink.space_id == space_id, WorkExecutionLink.step_id == link.step_id,
+                                ))):
+                            continue
                     verified_keys.add(criterion_key)
         if not required_keys.issubset(verified_keys):
             raise WorkGraphServiceError("WORK_GRAPH_ARTIFACT_UNVERIFIED")

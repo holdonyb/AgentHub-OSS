@@ -45,7 +45,8 @@ import { ExecutionEnvironmentsPanel } from './ExecutionEnvironmentsPanel';
 import { MutationRecoveryNotice, useMutationRecovery } from './MutationRecoveryNotice';
 import { ResourceAccessPanel } from './ResourceAccessPanel';
 import { WorkDeliveryPanel } from './WorkDeliveryPanel';
-import { attentionLabel, orderSteps, shortHash } from './workOsModel';
+import { TransparencyPanel } from './TransparencyPanel';
+import { attentionLabel, orderSteps, shortHash, workLabel } from './workOsModel';
 import { useWorkOs } from './useWorkOs';
 import {
   useStepOrchestration,
@@ -67,6 +68,7 @@ interface WorkOsShellProps {
   spaceName: string;
   locale: LocaleCode;
   onOpenSessions?: () => void;
+  onOpenSession?: (sessionId: string) => void;
   compact?: boolean;
   csrfToken?: string;
   orchestrationEnabled?: boolean;
@@ -307,6 +309,10 @@ function WorkQueue({
 }
 
 function assignmentReason(code: string, locale: LocaleCode) {
+  if (code === 'verification_unsupported') return pickLocale(locale, '需要支持所选检查且已授权的验证节点', 'An authorized Worker supporting the selected checks is required', '需要支援所選檢查且已授權的驗證節點');
+  if (code === 'workspace_busy') return pickLocale(locale, '该目录正在使用，等待释放或分配独立工作区', 'Workspace in use. Wait for release or assign a separate workspace.', '該目錄使用中，等待釋放或分配獨立工作區');
+  if (code === 'parallel_limit') return pickLocale(locale, '当前已有四步并行执行', 'Four steps are already running', '目前已有四步並行執行');
+  if (code === 'serial_execution_required') return pickLocale(locale, '等待当前步骤完成', 'Waiting for the active step to finish', '等待目前步驟完成');
   if (code === 'not_authorized') return pickLocale(locale, '未授权用于这项工作', 'Not authorized for this Work', '未授權用於這項工作');
   if (code === 'role_not_allowed') return pickLocale(locale, '不支持所需角色', 'Required role is not allowed', '不支援所需角色');
   if (code === 'capacity_exhausted') return pickLocale(locale, '并发容量已满', 'Concurrency capacity is full', '並行容量已滿');
@@ -517,10 +523,12 @@ function RunControlBar({
 }
 
 function AssignmentControl({
+  detail,
   orchestration,
   locale,
   writable,
 }: {
+  detail: WorkTaskDetailV2;
   orchestration: StepOrchestrationState;
   locale: LocaleCode;
   writable: boolean;
@@ -528,6 +536,7 @@ function AssignmentControl({
   const [candidate, setCandidate] = useState<ReassignmentCandidateV1 | null>(null);
   const active = orchestration.activeLease;
   const preview = orchestration.preview;
+  const activeExecution = detail.executions.find((e) => e.job_id && e.job_id === active?.job_id);
   const currentProfile = preview?.candidates.find((item) => item.profile_id === active?.profile_id);
 
   useEffect(() => setCandidate(null), [active?.lease_id]);
@@ -555,6 +564,7 @@ function AssignmentControl({
         <h4>{currentProfile?.display_name ?? active.profile_id}</h4>
         <dl>
           <div><dt>Agent</dt><dd>{currentProfile?.provider ?? active.profile_id}</dd></div>
+          {activeExecution?.selected_model ? <div><dt>{pickLocale(locale, '模型', 'Model', '模型')}</dt><dd>{activeExecution.selected_model}</dd></div> : null}
           <div><dt>Worker</dt><dd>{active.worker_id}</dd></div>
           <div><dt>Runtime</dt><dd>{active.runtime_id} · g{active.runtime_generation}</dd></div>
           <div><dt>{pickLocale(locale, '尝试', 'Attempt', '嘗試')}</dt><dd>{active.attempt_number}</dd></div>
@@ -579,7 +589,7 @@ function AssignmentControl({
               <div>
                 <span>{item.provider}</span>
                 <strong>{item.display_name}</strong>
-                <small>{item.worker_id ? `${item.worker_id}${item.runtime_generation ? ` · g${item.runtime_generation}` : ''}` : assignmentReason(item.reason_codes[0] ?? 'runtime_unavailable', locale)}</small>
+                <small>{item.worker_id ? `${item.worker_id}${item.runtime_generation ? ` · g${item.runtime_generation}` : ''}${item.selected_model ? ` · ${item.selected_model}` : ''}` : assignmentReason(item.reason_codes[0] ?? 'runtime_unavailable', locale)}</small>
               </div>
               <button type="button" disabled={!item.eligible || !writable} onClick={() => setCandidate(item)}>
                 {item.eligible && writable ? pickLocale(locale, '预览改派', 'Preview', '預覽改派') : item.eligible ? pickLocale(locale, '只读', 'Read only', '唯讀') : pickLocale(locale, '不可用', 'Unavailable', '不可用')}
@@ -640,7 +650,7 @@ function Inspector({ detail, step, locale, orchestration, readiness, showAssignm
   return (
     <aside className="work-os-inspector" aria-label={pickLocale(locale, '步骤检查器', 'Step inspector', '步驟檢查器')}>
       <header>
-        <span>{step.kind}</span>
+        <span>{workLabel(step.kind, locale)}</span>
         <h2>{step.title}</h2>
         <p>{step.objective_markdown}</p>
         {stepReadiness ? (
@@ -653,7 +663,7 @@ function Inspector({ detail, step, locale, orchestration, readiness, showAssignm
       </header>
       {showAssignment ? <section>
         <h3>{pickLocale(locale, '当前分配', 'Assignment', '目前分配')}</h3>
-        <AssignmentControl orchestration={orchestration} locale={locale} writable={assignmentWritable} />
+        <AssignmentControl detail={detail} orchestration={orchestration} locale={locale} writable={assignmentWritable} />
       </section> : null}
       <section>
         <h3>{pickLocale(locale, '执行尝试', 'Attempts', '執行嘗試')} <span>{attempts.length}</span></h3>
@@ -695,7 +705,9 @@ function Inspector({ detail, step, locale, orchestration, readiness, showAssignm
   );
 }
 
-function Overview({ detail, selectedStepId, onSelectStep, locale, readiness }: {
+function Overview({ spaceId, detail, selectedStepId, onSelectStep, locale, readiness, onOpenSession }: {
+  spaceId: string;
+  onOpenSession?: (sessionId: string) => void;
   detail: WorkTaskDetailV2;
   selectedStepId: string | null;
   onSelectStep: (stepId: string) => void;
@@ -718,18 +730,19 @@ function Overview({ detail, selectedStepId, onSelectStep, locale, readiness }: {
             <li key={step.step_id} className={step.step_id === selectedStepId ? 'is-selected' : ''}>
               <button type="button" onClick={() => onSelectStep(step.step_id)}>
                 <span className={`work-os-step-dot tone-${stateTone(step.execution_state)}`} />
-                <span><small>{step.kind}</small><strong>{step.title}</strong></span>
-                <span>{readinessByStep.has(step.step_id) ? readinessLabel(readinessByStep.get(step.step_id)!.status, locale) : step.execution_state.replaceAll('_', ' ')}</span>
+                <span><small>{workLabel(step.kind, locale)}</small><strong>{step.title}</strong></span>
+                <span>{readinessByStep.has(step.step_id) ? readinessLabel(readinessByStep.get(step.step_id)!.status, locale) : workLabel(step.execution_state, locale)}</span>
               </button>
             </li>
           ))}
         </ol>
       </section>
+      <TransparencyPanel key={[spaceId, detail.task.task_head_id, detail.task.current_run_id].join("/")} spaceId={spaceId} detail={detail} locale={locale} onOpenSession={onOpenSession} />
     </div>
   );
 }
 
-export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange, requestedTaskHeadId, onTaskRequestOpened }: WorkOsShellProps) {
+export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpenSession, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange, requestedTaskHeadId, onTaskRequestOpened }: WorkOsShellProps) {
   const mutationRecovery = useMutationRecovery(spaceId, csrfToken);
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [showAgentPool, setShowAgentPool] = useState(false);
@@ -935,7 +948,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, compac
             </div>
             <div className={`work-os-workspace${contractOnly ? ' is-contract-only' : ''}`}>
               <section className="work-os-stage">
-                {view === 'overview' ? contractOnly ? <WorkContractSummary detail={data.detail} locale={locale} /> : <Overview detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
+                {view === 'overview' ? contractOnly ? <WorkContractSummary detail={data.detail} locale={locale} /> : <Overview spaceId={spaceId} onOpenSession={onOpenSession} detail={data.detail} selectedStepId={selectedStepId} onSelectStep={setSelectedStepId} locale={locale} readiness={runOrchestration.readiness} /> : null}
                 {view === 'canvas' ? (
                   <Suspense fallback={<div className="work-os-detail-state"><span>{pickLocale(locale, '正在载入画布…', 'Loading canvas…', '正在載入畫布…')}</span></div>}>
                     <WorkCanvas detail={data.detail} locale={locale} selectedStepId={selectedStepId} previewStepIds={previewStepIds} readyStepIds={runOrchestration.readiness?.ready_step_ids ?? []} onSelectStep={setSelectedStepId} compact={compact} />

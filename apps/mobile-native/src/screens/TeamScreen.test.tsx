@@ -47,6 +47,15 @@ function makeApi() {
         review_state: 'not_requested', objective_version: 1, current_run_id: 'run', superseded_by: null,
         evidence: [{ id: 'report', kind: 'report', captured_at: '2026-11-19T04:00:00' }] }],
     })),
+    getTeamWork: jest.fn(async (_id?: string, _signal?: AbortSignal, old?: string) => ({
+      observed_run_id: old || 'run',
+      task: { task_head_id: 'work', current_run_id: 'run', title: '复验支付失败项', version: 7, review_state: 'pending' },
+      runs: [{ run_id: 'run', revision: 3, state: 'active' }, { run_id: 'old', revision: 2, state: 'failed' }], steps: [], evidence: [],
+      current_proposal: { proposal_id: 'prop-1', task_version: 7, run_id: 'run', run_revision: 3, is_current: true, note_markdown: '请核对交付' },
+      executions: [{ execution_link_id: 'first', attempt_number: 1, job_status: 'succeeded', selected_model: 'team-code',
+        verification: { candidate: 'abc123', results: [{ preset: 'git_diff', timed_out: false, exit_code: 0, duration_ms: 300 }] } }],
+    })),
+    decideTeamWork: jest.fn(async (..._args: unknown[]) => ({ review_state: 'accepted' })),
     getTeamEvidence: jest.fn(async () => ({ content_markdown: '支付回归报告原文' })),
     getTeamSessions: jest.fn(async () => ({ enabled: true, sessions: [session] })),
     getTeamSessionPage: jest.fn(async () => ({ items: [{ seq: 0, item_type: 'tool_call', text: '原文'.repeat(6000), payload: { input: '完整输入', output: '完整输出' } }], has_more: true, next_after: 0 })),
@@ -229,4 +238,40 @@ it('shows empty notice when formal decision has been withdrawn', async () => {
   const renderer = await render(api);
   await press(renderer, '查看目标 共同发布');
   expect(renderedText(renderer)).toContain('当前目标版本尚无正式决定。');
+});
+
+it('requires confirmation on the current proposal and hides approval for viewers', async () => {
+  const api = makeApi();
+  const renderer = await render(api);
+  await press(renderer, '查看目标 共同发布');
+  await press(renderer, '执行详情与验收');
+  expect(renderedText(renderer)).toContain('abc123');
+  expect(renderedText(renderer)).toContain('team-code');
+  await press(renderer, '验收交付');
+  expect(api.decideTeamWork).not.toHaveBeenCalled();
+  await press(renderer, '确认验收');
+  expect(api.decideTeamWork).toHaveBeenCalledWith('prop-1', expect.objectContaining({
+    expected_task_version: 7, expected_run_revision: 3, decision: 'accept', mutation_id: expect.any(String),
+  }), 'csrf');
+  const viewer = await render(makeApi(), 'viewer');
+  await press(viewer, '查看目标 共同发布');
+  await press(viewer, '执行详情与验收');
+  expect(renderedText(viewer)).toContain('差异格式');
+  expect(renderedText(viewer)).not.toContain('验收交付');
+});
+
+it('keeps prior attempts read only and clears a pending confirmation when switching runs', async () => {
+  const api = makeApi();
+  const renderer = await render(api);
+  await press(renderer, '查看目标 共同发布');
+  await press(renderer, '执行详情与验收');
+  await press(renderer, '验收交付');
+  await press(renderer, '查看第 2 轮');
+  expect(api.getTeamWork).toHaveBeenLastCalledWith('work', expect.anything(), 'old');
+  expect(renderedText(renderer)).toContain('历史记录 · 只读');
+  expect(renderedText(renderer)).not.toContain('确认验收');
+  expect(renderedText(renderer)).not.toContain('验收交付');
+  await press(renderer, '返回当前轮次');
+  expect(renderedText(renderer)).toContain('验收交付');
+  expect(api.decideTeamWork).not.toHaveBeenCalled();
 });

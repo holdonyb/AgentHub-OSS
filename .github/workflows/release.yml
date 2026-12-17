@@ -59,7 +59,7 @@ jobs:
       - name: Verify public export
         run: |
           python scripts/audit-public-export.py
-          python -m pytest apps/api/tests -q
+          python -m pytest apps/api/tests workers/shared/tests -q
           npm run web:test
           npm run mobile:test
           npm run mobile:native:test

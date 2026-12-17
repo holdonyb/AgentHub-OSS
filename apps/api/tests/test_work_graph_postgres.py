@@ -41,9 +41,8 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture()
-def postgres_session_factory() -> sessionmaker[Session]:
-    assert POSTGRES_URL is not None
-    engine = create_db_engine(POSTGRES_URL)
+def postgres_session_factory(isolated_postgres_url: str) -> sessionmaker[Session]:
+    engine = create_db_engine(isolated_postgres_url)
     metadata = isolated_schema_metadata()
     metadata.drop_all(engine)
     metadata.create_all(engine)

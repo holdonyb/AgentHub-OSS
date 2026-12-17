@@ -33,6 +33,12 @@
 .agent-pool-roles legend { margin-bottom: 6px; color: var(--ah-muted-strong); font-size: 12px; }
 .agent-pool-roles label, .agent-pool-fields label.agent-pool-confirm { display: flex; align-items: center; min-height: 44px; gap: 8px; }
 .agent-pool-fields label.agent-pool-confirm { grid-column: 1 / -1; }
+.agent-pool-model-policy { grid-column: 1 / -1; display: grid; gap: 10px; padding: 14px; border: 1px solid var(--ah-border); border-radius: 10px; background: color-mix(in srgb, var(--ah-bg-elevated) 72%, transparent); }
+.agent-pool-model-policy h4 { margin: 0; }
+.agent-pool-model-policy p { margin: 0; }
+.agent-pool-model-policy > label { display: grid; }
+.agent-pool-model-policy__roles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.agent-pool-model-policy__roles label { display: grid; gap: 7px; }
 .agent-pool-panel input[type=checkbox] { width: 18px; height: 18px; flex-shrink: 0; accent-color: var(--ah-accent); }
 .agent-pool-grants { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--ah-border); }
 .agent-pool-grants ul { list-style: none; padding: 0; margin: 12px 0; }
@@ -53,6 +59,7 @@
   .agent-pool-card { padding: 17px; }
   .agent-pool-form { padding: 15px; }
   .agent-pool-fields { grid-template-columns: minmax(0, 1fr); }
+  .agent-pool-model-policy__roles { grid-template-columns: minmax(0, 1fr); }
   .agent-pool-fields input:not([type=checkbox]), .agent-pool-fields select, .agent-pool-fields textarea { font-size: 16px; }
   .agent-pool-card dl > div { grid-template-columns: 90px minmax(0, 1fr); }
 }

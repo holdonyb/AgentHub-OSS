@@ -164,7 +164,8 @@ def _attach_terminal_work_evidence(
     ).one()
     criteria = loads_json(revision.acceptance_criteria_json, [])
     criterion_keys = tuple(sorted(
-        {item["key"] for item in criteria if isinstance(item, dict) and item.get("key")},
+        {item["key"] for item in criteria if isinstance(item, dict) and item.get("key")
+         and item.get("verification_contract") != "automated_command"},
         key=lambda value: value.encode("utf-8"),
     ))
     db.flush()
@@ -287,6 +288,9 @@ def project_task_job_lifecycle(
                 runtime_generation=link.runtime_generation,
             ),
         )
+        if job.kind == "workspace_verify":
+            # The validated report already owns the only automated decisions.
+            return True
         artifact = _ensure_terminal_artifact(
             db, job, task, state=state, detail_text=detail_text,
         )

@@ -675,6 +675,7 @@ def test_provider_split_ttl_and_login_logout_invalidation(
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     codex_home = tmp_path / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     codex_home.mkdir(parents=True)
     auth_file = codex_home / "auth.json"
     auth_file.write_text('{"token":"t1"}', encoding="utf-8")

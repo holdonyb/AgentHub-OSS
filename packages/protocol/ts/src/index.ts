@@ -568,6 +568,7 @@ export interface WorkStepV2 {
 }
 
 export interface WorkArtifactEvidenceV2 {
+  execution_link_id?: string | null;
   artifact_evidence_id: string;
   artifact_id: string;
   step_id?: string | null;
@@ -579,6 +580,8 @@ export interface WorkArtifactEvidenceV2 {
   criterion_keys: string[];
   criterion_verifications: Array<{
     artifact_verification_id?: string;
+    verifier_actor_class?: string;
+    verifier_actor_id?: string;
     criterion_key: string;
     decision: 'criterion_verified' | 'rejected';
     sequence: number;
@@ -597,6 +600,8 @@ export interface WorkProjectGraphV2 {
 }
 
 export interface WorkTaskDetailHeadV2 extends WorkTaskHeadV2 {
+  task_revision_id?: string;
+  task_revision_digest?: string;
   latest_review_decision_id?: string | null;
   brief_markdown: string;
   acceptance_criteria: Array<Record<string, unknown>>;
@@ -609,7 +614,35 @@ export interface WorkStepDependencyV2 {
   dependent_step_id: string;
 }
 
+export interface WorkVerificationReport {
+  spec_sha256: string;
+  base: string;
+  candidate: string;
+  passed: boolean;
+  checks: Record<string, string>;
+  verdicts: Record<string, boolean>;
+  results: Array<{ preset: string; exit_code: number; duration_ms: number; timed_out: boolean; output_sha256: string }>;
+}
+
 export interface WorkExecutionLinkSummaryV2 {
+  role?: string;
+  profile_id?: string;
+  worker_id?: string;
+  lease_state?: string;
+  lease_epoch?: number;
+  lease_version?: number;
+  terminal_reason?: string | null;
+  expires_at?: string;
+  job_kind?: string;
+  job_status?: string;
+  provider?: string | null;
+  selected_model?: string | null;
+  authority_ceiling?: string | null;
+  grants?: Array<{ kind: string; action: string; version: number }>;
+  failure_category?: string | null;
+  claimed_at?: string | null;
+  completed_at?: string | null;
+  verification?: WorkVerificationReport | null;
   execution_link_id: string;
   step_id: string;
   attempt_number: number;
@@ -640,7 +673,9 @@ export interface WorkHandoffSummaryV2 {
 }
 
 export interface WorkReviewDecisionV2 {
+  reviewer_actor_id?: string;
   review_decision_id: string;
+  run_id?: string;
   proposal_id: string | null;
   decision: 'propose_completion' | 'request_changes' | 'accept' | 'reject';
   task_version: number;
@@ -652,6 +687,7 @@ export interface WorkReviewDecisionV2 {
 }
 
 export interface WorkTaskDetailV2 {
+  observed_run_id?: string | null;
   schema: 'work-graph.task-detail.v2';
   completion_submission_available?: boolean;
   task: WorkTaskDetailHeadV2;
@@ -691,6 +727,11 @@ export interface WorkEvidenceContentV2 {
 }
 
 export type OrchestrationAgentRole = 'planner' | 'implementer' | 'verifier' | 'reviewer';
+export interface AgentModelPolicyV1 {
+  default_model?: string | null;
+  role_models: Partial<Record<OrchestrationAgentRole, string>>;
+  fallback_models: string[];
+}
 export type AgentProfileStatus = 'ready' | 'paused' | 'offline' | 'disabled';
 export type AgentAuthorityCeiling =
   | 'read_workspace' | 'write_workspace' | 'elevated' | 'external_publish';
@@ -707,6 +748,7 @@ export interface AgentProfileV1 {
   worker_selector: { worker_ids: string[] };
   capabilities: string[];
   allowed_roles: OrchestrationAgentRole[];
+  model_policy?: AgentModelPolicyV1;
   max_concurrency: number;
   cost_priority: number;
   status: AgentProfileStatus;
@@ -745,12 +787,14 @@ export interface AssignmentCandidateExplanationV1 {
   selected_worker_id: string | null;
   authorization_scope: 'space' | 'project' | 'work' | null;
   reason_codes: string[];
+  selected_model?: string | null;
 }
 
 export interface AssignmentExplanationV1 {
   schema: 'orchestration.assignment-explanation.v1';
   selected_profile_id: string | null;
   selected_worker_id: string | null;
+  selected_model?: string | null;
   candidates: AssignmentCandidateExplanationV1[];
 }
 
@@ -792,6 +836,7 @@ export interface ReassignmentCandidateV1 {
   profile_id: string;
   display_name: string;
   provider: OrchestrationAgentProvider;
+  selected_model?: string | null;
   eligible: boolean;
   score: number | null;
   worker_id: string | null;
@@ -865,6 +910,7 @@ export interface WorkRunControlV1 {
 }
 
 export interface WorkRunDispatchDecisionV1 {
+  selected_model?: string | null;
   step_id: string;
   step_version: number;
   role: OrchestrationAgentRole;

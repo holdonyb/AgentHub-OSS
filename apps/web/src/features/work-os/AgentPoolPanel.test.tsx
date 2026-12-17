@@ -49,6 +49,24 @@ describe('AgentPoolPanel', () => {
     expect(screen.queryByRole('form', { name: 'Add Agent' })).not.toBeInTheDocument();
   });
 
+  it('edits an existing role policy and rejects command-like model IDs', async () => {
+    configure([profile]);
+    mockedPatch.mockResolvedValueOnce({ ...profile, version: 2 });
+    render(<AgentPoolPanel {...props} />);
+    const card = await screen.findByRole('article', { name: 'My Codex' });
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit name and status' }));
+    const field = within(card).getByLabelText('Default model');
+    fireEvent.change(field, { target: { value: '--profile bad' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save' }));
+    expect(mockedPatch).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: 'team-default' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mockedPatch).toHaveBeenCalledOnce());
+    expect(mockedPatch.mock.calls[0][1]).toMatchObject({ expected_version: 1, model_policy: {
+      default_model: 'team-default', role_models: {}, fallback_models: [],
+    } });
+  });
+
   it('enables a profile through a versioned edit and describes readiness accurately', async () => {
     configure([profile]);
     mockedPatch.mockResolvedValueOnce({ ...profile, display_name: 'Primary Codex', status: 'ready', version: 2 });

@@ -643,7 +643,7 @@ def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0031_phase2_changelog_and_job_blobs"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0032_verification_and_model_policy"
             assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
     finally:
         engine.dispose()
@@ -722,7 +722,7 @@ def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0031_phase2_changelog_and_job_blobs"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0032_verification_and_model_policy"
     finally:
         engine.dispose()
 
@@ -1228,7 +1228,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0031_phase2_changelog_and_job_blobs"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0032_verification_and_model_policy"
     finally:
         engine.dispose()
 
@@ -1460,9 +1460,9 @@ def test_migration_rejects_unknown_or_incompatible_fingerprint(
 
 @pytest.mark.skipif(not os.getenv("AGENTHUB_TEST_POSTGRES_URL"), reason="AGENTHUB_TEST_POSTGRES_URL is not set")
 def test_postgresql_downgrade_locks_before_final_empty_preflight(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, isolated_postgres_url: str,
 ) -> None:
-    database_url = os.environ["AGENTHUB_TEST_POSTGRES_URL"]
+    database_url = isolated_postgres_url
     engine = create_db_engine(database_url)
     metadata = isolated_schema_metadata()
     config = _alembic_config(database_url, monkeypatch)
@@ -1538,9 +1538,9 @@ def test_postgresql_downgrade_locks_before_final_empty_preflight(
 
 @pytest.mark.skipif(not os.getenv("AGENTHUB_TEST_POSTGRES_URL"), reason="AGENTHUB_TEST_POSTGRES_URL is not set")
 def test_postgresql_real_migration_matrix_requires_opt_in(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, isolated_postgres_url: str,
 ) -> None:
-    database_url = os.environ["AGENTHUB_TEST_POSTGRES_URL"]
+    database_url = isolated_postgres_url
     assert database_url.startswith("postgresql")
     engine = create_db_engine(database_url)
     metadata = isolated_schema_metadata()

@@ -107,6 +107,7 @@ def prepare_owned_workspace(args):
 
 def create_provider_session(args, directory: Path, workspace: Path, owner: dict) -> str:
     from agenthub_worker.strict_process import run_strict_process
+    from agenthub_worker.executor import _codex_capacity_event
     if owner.get("provider_session_id"):
         print("Reusing only the fresh provider session recorded by this harness", flush=True)
         return owner["provider_session_id"]
@@ -114,15 +115,20 @@ def create_provider_session(args, directory: Path, workspace: Path, owner: dict)
     if args.provider == "codex":
         executable = Path(args.codex_exe).resolve()
         arguments = [str(executable), "-C", str(workspace), "--sandbox", "read-only", "--ask-for-approval", "never",
-                     "exec", "--skip-git-repo-check", "--json", "--output-last-message", str(directory / "initial-message.txt"), prompt]
+                     *(["--model", args.model] if args.model else []),
+                     "exec", *(["--ignore-user-config", "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+                               if args.ignore_codex_config else []),
+                     "--skip-git-repo-check", "--json", "--output-last-message", str(directory / "initial-message.txt"), prompt]
     else:
         executable = Path(args.claude_exe or shutil.which("claude") or "missing-claude").resolve()
         # No --resume flag: this must create an entirely new provider conversation.
-        arguments = [str(executable), "-p", "--permission-mode", "plan", "--output-format", "json", prompt]
+        arguments = [str(executable), "-p", "--permission-mode", "plan", "--output-format", "json",
+                     *(["--model", args.model] if args.model else []), prompt]
     if not executable.is_file():
         raise ValueError(f"Provider executable does not exist: {executable}")
     result, truncated = run_strict_process(arguments, cwd=str(workspace), env=dict(os.environ),
-                                         timeout_seconds=args.timeout, cancellation_event=None)
+                                         timeout_seconds=args.timeout, cancellation_event=None,
+                                         reject_provider_capacity=_codex_capacity_event if args.provider == "codex" else None)
     (directory / "initial-cli.stdout").write_text(result.stdout, encoding="utf-8")
     (directory / "initial-cli.stderr").write_text(result.stderr, encoding="utf-8")
     if result.returncode or truncated:
@@ -198,12 +204,20 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
                 if job["target_session_id"] != session_id or job["worker_id"] != worker_id:
                     raise AssertionError("A job escaped the harness session/worker scope")
                 save_json(attempt / f"claim-{job['job_id']}.json", job)
+                if job["kind"] in {"session_input", "workspace_verify"}:
+                    assert job["payload"]["timeout_seconds"] == args.timeout
+                if job["kind"] == "workspace_verify":
+                    assert args.verify and job.get("verification_signature")
+                    assert job["payload"]["work_execution"]["authority_ceiling"] == "read_workspace"
+                    assert not job["payload"]["controls"].get("model")
                 if job["kind"] == "session_input":
                     assert job["work_lease"]["job_id"] == job["job_id"]
                     assert job["payload"]["work_execution"]["require_cancellation"] is True
                     assert job["payload"]["work_execution"]["enforce_workspace_controls"] is True
                     controls = job["payload"]["controls"]
                     assert not controls.get("yolo")
+                    if args.model:
+                        assert controls["model"] == args.model
                     if args.provider == "codex":
                         assert controls.get("sandbox_mode") == "read-only"
                     else:
@@ -284,13 +298,15 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
                     raise RuntimeError("Environment preparation did not become ready")
                 time.sleep(0.25)
             checkpoint("environment_ready", preparation_job_id=prepared["job_id"], project_id=project_id)
+            roles = ["planner", "verifier"] if args.verify else ["planner"]
             profile = request("POST", "/api/orchestration/v1/agent-profiles", {"mutation_id": "acceptance-profile",
                 "expected_version": 0, "display_name": "Isolated read-only " + args.provider, "owner_type": "user",
                 "provider": args.provider, "worker_selector": {"worker_ids": [worker_id]}, "capabilities": ["read"],
-                "allowed_roles": ["planner"], "max_concurrency": 1, "cost_priority": 1, "status": "ready"})
+                "allowed_roles": roles, "max_concurrency": 1, "cost_priority": 1, "status": "ready",
+                **({"model_policy": {"role_models": {"planner": args.model}}} if args.model else {})})
             request("POST", f"/api/orchestration/v1/agent-profiles/{profile['profile_id']}/grants", {
                 "mutation_id": "acceptance-profile-grant", "expected_version": 0, "project_id": project_id,
-                "allowed_roles": ["planner"], "authority_ceiling": "read_workspace"})
+                "allowed_roles": roles, "authority_ceiling": "read_workspace"})
             # Preparation may advance the project's graph version; read it live.
             with app.state.SessionLocal() as db:
                 from app.models import WorkProject
@@ -298,28 +314,36 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
             task = request("POST", "/api/work-graph/v2/tasks", {"mutation_id": "acceptance-task", "project_id": project_id,
                 "expected_version": graph_version, "title": "Read both markers in two dependent steps",
                 "brief_markdown": "Read marker-alpha.txt and marker-beta.txt in this repository. Report both exact strings. Do not edit any file.",
-                "acceptance_criteria": ["Both independent step reports contain both exact marker strings and the repository is unchanged."]})
+                "acceptance_criteria": ["Both independent step reports contain both exact marker strings and the repository is unchanged."]
+                + (["Check the diff format", "Check sensitive paths"] if args.verify else []),
+                **({"verification_contract": {"criterion-2": "git_diff", "criterion-3": "sensitive_paths"}}
+                   if args.verify else {})})
             head_id = task["task_head_id"]
             def step(key, label, dependencies):
                 return {"key": key, "kind": "research", "title": label,
                     "objective_markdown": f"Read marker-alpha.txt and marker-beta.txt from the current workspace using read-only tools. Return {label} followed by the exact full contents of both files. Do not modify files or read outside this repository.",
                     "required_capabilities": ["read"], "authority_ceiling": "read_workspace", "depends_on": dependencies}
+            steps = [step("first", "STEP_ONE", []), step("second", "STEP_TWO", ["first"])]
+            if args.verify:
+                steps.append({"key": "verify", "kind": "test", "title": "Verify commit",
+                              "objective_markdown": "Run the two frozen Git checks on the prepared workspace.",
+                              "required_capabilities": ["read"], "authority_ceiling": "read_workspace",
+                              "depends_on": ["second"]})
             run = request("POST", f"/api/work-graph/v2/tasks/{head_id}/execution-plan", {
-                "mutation_id": "acceptance-plan", "expected_task_version": task["version"],
-                "steps": [step("first", "STEP_ONE", []), step("second", "STEP_TWO", ["first"])]})
+                "mutation_id": "acceptance-plan", "expected_task_version": task["version"], "steps": steps})
             with app.state.SessionLocal() as db:
                 assert db.query(Job).filter_by(kind="session_input").count() == 0
             control = request("POST", f"/api/orchestration/v1/work-runs/{run['run_id']}/start", {
                 "mutation_id": "acceptance-start", "expected_run_version": run["version"], "expected_version": 0,
-                "max_attempts": 2, "max_cost_units": 2000})
+                "max_attempts": len(steps), "max_cost_units": 1000 * len(steps)})
             checkpoint("continuous_run_started", task_head_id=head_id, run_id=run["run_id"], control_id=control["control_id"])
             # No manual dispatch/acquire call: only the real lifespan scheduler
             # can create these jobs, and the actual WorkerRuntime claims them.
-            deadline = time.monotonic() + args.timeout * 2 + 90
+            deadline = time.monotonic() + args.timeout * len(steps) + 90
             previous = None
             while True:
                 with app.state.SessionLocal() as db:
-                    jobs = db.query(Job).filter_by(kind="session_input").order_by(Job.created_at).all()
+                    jobs = db.query(Job).filter(Job.kind.in_(("session_input", "workspace_verify"))).order_by(Job.created_at).all()
                     states = [(job.job_id, job.status) for job in jobs]
                     failures = [job for job in jobs if job.status in {"failed", "cancelled"}]
                     if failures:
@@ -327,26 +351,40 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
                 if states != previous:
                     checkpoint("real_steps_running", jobs=states)
                     previous = states
-                if len(states) == 2 and all(state == "succeeded" for _, state in states):
+                if len(states) == len(steps) and all(state == "succeeded" for _, state in states):
                     break
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Continuous execution exceeded its bounded acceptance timeout")
                 time.sleep(0.25)
             detail = request("GET", f"/api/work-graph/v2/tasks/{head_id}")
             assert detail["current_proposal"] is None
-            assert len(detail["evidence"]) == 2
+            assert len(detail["evidence"]) == len(steps)
+            if args.model:
+                assert [e.get("selected_model") for e in detail["executions"]
+                        if e.get("job_kind") == "session_input"] == [args.model, args.model]
+            if args.verify:
+                checks = [execution["verification"] for execution in detail["executions"] if execution.get("verification")]
+                assert len(checks) == 1 and checks[0]["passed"]
+                assert checks[0]["candidate"] == owner["base_commit"]
+                assert checks[0]["verdicts"] == {"git_diff": True, "sensitive_paths": True}
             markers = [(workspace / filename).read_text(encoding="utf-8").strip() for filename in owner["marker_sha256"]]
             reports = []
             evidence_ids = []
+            manual_ids = []
             for evidence in detail["evidence"]:
-                assert evidence["verification_state"] == "hash_verified"
                 evidence_id = evidence["artifact_evidence_id"]
                 content = request("GET", f"/api/work-graph/v2/tasks/{head_id}/evidence/{evidence_id}/content")
                 report = content["content_markdown"]
                 assert content["sha256"] == hashlib.sha256(report.encode("utf-8")).hexdigest()
+                evidence_ids.append(evidence_id)
+                if evidence["content_kind"] == "verification":
+                    assert args.verify and set(evidence["criterion_keys"]) == {"criterion-2", "criterion-3"}
+                    assert len(evidence["criterion_verifications"]) == 2
+                    continue
+                assert evidence["verification_state"] == "hash_verified"
                 assert all(marker in report for marker in markers), "The real report did not include both file contents"
                 reports.append(report)
-                evidence_ids.append(evidence_id)
+                manual_ids.append(evidence_id)
                 (attempt / f"evidence-{evidence_id}.txt").write_text(report, encoding="utf-8")
             assert any("STEP_ONE" in report for report in reports)
             assert any("STEP_TWO" in report for report in reports)
@@ -358,13 +396,16 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
                 jobs = db.query(Job).filter_by(kind="session_input").order_by(Job.created_at).all()
                 assert len(jobs) == 2 and jobs[0].completed_at <= jobs[1].created_at
                 assert {link.link_reason for link in db.query(WorkExecutionLink)} == {"continuous_dispatch"}
-                assert db.query(WorkArtifactVerification).count() == 0
-                assert db.query(WorkArtifactEvidence).count() == 2
+                assert db.query(WorkArtifactVerification).count() == (2 if args.verify else 0)
+                assert db.query(WorkArtifactEvidence).count() == len(steps)
+                if args.verify:
+                    verifier = db.query(Job).filter_by(kind="workspace_verify").one()
+                    assert jobs[1].completed_at <= verifier.created_at
                 assert db.query(ResourceAccessDelegation).filter_by(resource_type="job").count() >= 3
             checkpoint("independent_evidence_checks_passed", evidence_ids=evidence_ids, repository_clean=True)
-            # Synthetic test operator now acts as the human reviewer. Worker
-            # completion produced hash-verified evidence only; never acceptance.
-            for index, evidence_id in enumerate(evidence_ids):
+            # The synthetic reviewer can assess only the two model reports.
+            # Automatic decisions are produced solely by the verification job.
+            for index, evidence_id in enumerate(manual_ids):
                 request("POST", f"/api/work-graph/v2/evidence/{evidence_id}/verify", {
                     "mutation_id": f"acceptance-verify-{index}", "criterion_key": "criterion-1", "sequence": 1,
                     "decision": "criterion_verified", "reason_classification": "manual_review"})
@@ -380,11 +421,15 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
                 "note_markdown": "Accepted by the isolated test operator after deterministic checks."})
             final = request("GET", f"/api/work-graph/v2/tasks/{head_id}")
             assert final["task"]["review_state"] == "accepted"
+            if args.verify:
+                manifest = request("GET", f"/api/work-graph/v2/tasks/{head_id}/merge-check")
+                assert manifest["candidate"] == owner["base_commit"] and manifest["writers"] == []
             with app.state.SessionLocal() as db:
                 live_control = db.get(WorkRunControl, control["control_id"])
                 assert db.query(Job).filter_by(kind="session_input").count() == 2
                 control_state = live_control.state
             checkpoint("passed", review_state="accepted", control_state=control_state,
+                verified_commit=args.verify, selected_model=args.model,
                 flow="authenticated worker → workspace preparation → immutable runtime → atomic plan → explicit bounded start → continuous scheduler → two dependent real CLI steps with lease watchdog → canonical evidence → independent verification → proposal → acceptance")
             runtime.shutdown()
             runtime = None
@@ -400,6 +445,10 @@ def run_acceptance(args, directory: Path, workspace: Path, owner: dict, session_
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ignore-codex-config", action="store_true",
+                        help="Opt in to Codex --ignore-user-config for this isolated trial only")
+    parser.add_argument("--model", help="Explicit model for the fresh provider session and the planner role")
+    parser.add_argument("--verify", action="store_true", help="Also dispatch two automatic Git checks before approval")
     parser.add_argument("--provider", choices=["codex", "claude"], required=True)
     parser.add_argument("--run-real-cli", action="store_true", help="Explicitly permits three real model turns: new session, then two Work steps")
     parser.add_argument("--codex-exe", default=shutil.which("codex"), help="Codex CLI path; defaults to PATH lookup")
@@ -409,6 +458,14 @@ def main():
     parser.add_argument("--timeout", type=int, default=240)
     parser.add_argument("--resume-acceptance-dir", default=None)
     args = parser.parse_args()
+    if args.ignore_codex_config:
+        if args.provider != "codex" or args.resume_acceptance_dir:
+            parser.error("--ignore-codex-config requires a fresh Codex session")
+        os.environ["AGENTHUB_WORK_CODEX_IGNORE_USER_CONFIG"] = "true"
+    if args.model is not None:
+        from app.agent_pool_service import MODEL_ID_RE
+        if not MODEL_ID_RE.fullmatch(args.model):
+            parser.error("Invalid model ID")
     if not args.run_real_cli:
         parser.error("No model runs without --run-real-cli")
     if not 60 <= args.timeout <= 600:

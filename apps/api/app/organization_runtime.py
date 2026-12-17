@@ -4,7 +4,9 @@ from hashlib import sha256
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field, model_serializer
+from pydantic import Field, model_serializer, model_validator
+from agenthub_protocol.verification import normalize_contract
+from app.core.work_graph import frozen_automated_checks
 from sqlalchemy import func, select, update
 from app.core.config import get_settings
 
@@ -158,8 +160,22 @@ class DispatchIn(Mutation):
     title: str = Field(min_length=1, max_length=160)
     brief: str = Field(min_length=1, max_length=8000)
     acceptance: list[str] = Field(min_length=1, max_length=12)
+    verification_contract: dict[str, str] | None = Field(default=None, min_length=1, max_length=12)
     source_key: str = Field(min_length=1, max_length=120)
     depends_on: list[WorkObservation] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def validate_checks(self):
+        if self.verification_contract is not None:
+            normalize_contract(self.verification_contract, len(self.acceptance))
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, base):
+        value = base(self)
+        if self.verification_contract is None:
+            value.pop("verification_contract", None)
+        return value
 
 
 class DependencyIn(Mutation):
@@ -366,10 +382,19 @@ def create_work(db, actor, payload, settings, *, authority_override=None):
         loads_json(authorization.authorization_json, {}).get("review_profile_ids", []),
         actor_id=actor.actor_id,
     )
+    if payload.verification_contract:
+        reviewers = loads_json(authorization.authorization_json, {}).get("review_profile_ids", [])
+        if not any(
+            profile_id not in reviewers and "verifier" in _effective_project_roles(
+                db, actor.space_id, profile_id, payload.project_id, "read_workspace", actor_id=actor.actor_id,
+            ) for profile_id in loads_json(authorization.profile_ids_json, [])
+        ):
+            fail("ORGANIZATION_VERIFIER_UNAVAILABLE", "请在运行授权中选择有只读验证权限的执行配置。", 422)
     source_key = sha256((actor.actor_id + ":" + objective.id + ":" + payload.source_key).encode()).hexdigest()
     source_digest = sha256(dumps_json({"objective_version": objective.content_version, "mandate_id": authorization.id,
         "mandate_version": authorization.version, "project_id": payload.project_id, "title": payload.title,
         "brief": payload.brief, "acceptance": payload.acceptance,
+        **({"verification_contract": payload.verification_contract} if payload.verification_contract else {}),
         "authority": execution_authority, "depends_on": [item.model_dump() for item in payload.depends_on]}).encode()).hexdigest()
     previous = db.scalar(select(OrganizationWorkLink).where(OrganizationWorkLink.space_id == actor.space_id,
         OrganizationWorkLink.objective_id == objective.id, OrganizationWorkLink.trigger_key == source_key))
@@ -377,7 +402,8 @@ def create_work(db, actor, payload, settings, *, authority_override=None):
         if previous.source_request_sha256 != source_digest:
             fail("ORGANIZATION_SOURCE_CONFLICT", "同一来源已创建不同内容的工作，请检查原交办。")
         return output(previous)
-    check_attempt_budget(db, actor.space_id, authorization, required=3 if execution_authority == "write_workspace" else 2)
+    check_attempt_budget(db, actor.space_id, authorization,
+                         required=3 if execution_authority == "write_workspace" or payload.verification_contract else 2)
     if not (settings.work_graph_v2_api_enabled and settings.work_graph_v2_canonical_writes_enabled
             and settings.orchestration_v1_api_enabled and settings.orchestration_v1_writes_enabled):
         fail("ORGANIZATION_EXECUTION_UNAVAILABLE", "请先启用项目工作与执行编排。", 403)
@@ -388,12 +414,12 @@ def create_work(db, actor, payload, settings, *, authority_override=None):
     project = db.get(WorkProject, payload.project_id, populate_existing=True)
     key = "org-work:" + source_key
     task = graph.create_task(domain_actor, CreateWorkTaskCommand(key, payload.project_id, project.graph_version,
-        payload.title.strip(), payload.brief.strip(), tuple(payload.acceptance)))
+        payload.title.strip(), payload.brief.strip(), tuple(payload.acceptance), payload.verification_contract))
     steps = [WorkExecutionPlanStep("execute", "implement" if execution_authority == "write_workspace" else "research",
         "完成工作", payload.brief, (), execution_authority, ())]
-    if execution_authority == "write_workspace":
+    if execution_authority == "write_workspace" or payload.verification_contract:
         steps.append(WorkExecutionPlanStep("verify", "test", "验证结果", "验证验收条件并保存失败与成功证据。", (),
-            execution_authority, ("execute",)))
+            "read_workspace" if payload.verification_contract else execution_authority, ("execute",)))
     steps.append(WorkExecutionPlanStep("review", "review", "独立审查", "以原始目标和具体版本检查结果；不得自行宣布组织目标达成。",
         (), "read_workspace", (steps[-1].key,)))
     run = graph.create_execution_plan(domain_actor, CreateWorkExecutionPlanCommand(key + ":plan", task.task_head_id,
@@ -774,6 +800,7 @@ def run_organization_tick(app):
                     title=("修复：" + source.canonical_title)[:160], brief=(source.canonical_brief_markdown[:6000]
                         + "\n\n上次工作需要返工。请先读取工作 " + head.task_head_id + " 的失败与审查证据，按原验收条件修复并保留复验结果。"
                         + ("\n成员反馈：" + "\n".join(f.note for f in feedback)[:1500] if feedback else "")),
+                    verification_contract=frozen_automated_checks(source) or None,
                     acceptance=[c["text"] for c in loads_json(source.acceptance_criteria_json, [])], source_key="repair:" + repair_key)
                 created = create_work(db, actor, payload, app.state.settings, authority_override=authority)
                 link.superseded_by = created["id"]

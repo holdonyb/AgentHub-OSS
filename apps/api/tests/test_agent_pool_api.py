@@ -518,6 +518,37 @@ def test_personal_profile_requires_active_scoped_grant_for_assignment(
     assert final.json()["candidates"][0]["reason_codes"] == ["not_authorized"]
 
 
+def test_model_policy_role_default_and_replay(agent_pool_client):
+    from app.agent_pool_service import resolve_profile_model
+    client = agent_pool_client
+    headers = auth_headers(bootstrap_owner(client))
+    path = "/api/orchestration/v1/agent-profiles"
+    creation = _profile_payload(mutation_id="create-role-model", name="Writer", provider="codex")
+    created = client.post(path, headers=headers, json=creation)
+    assert created.status_code == 200, created.text
+    profile = created.json()
+    url = path + "/" + profile["profile_id"]
+    update = {"mutation_id": "edit-role-model", "status": "ready", "display_name": "Writer",
+              "expected_version": 1, "model_policy": {"default_model": "default-code",
+                  "role_models": {"implementer": "team-code"}, "fallback_models": ["local-code"]}}
+    for invalid in [{"role_models": {"implementer": "--args"}}, {"role_models": {"other": "abc"}},
+                    {"default_model": "a b"}, {"fallback_models": ["x"] * 17}, {"custom": "args"}]:
+        denied = client.patch(url, headers=headers, json={**update, "model_policy": invalid})
+        assert denied.status_code == 422, denied.text
+    first = client.patch(url, headers=headers, json=update)
+    assert first.status_code == 200 and first.json()["model_policy"] == update["model_policy"]
+    assert client.patch(url, headers=headers, json=update).json() == first.json()
+    legacy = {**update, "mutation_id": "legacy", "expected_version": 2, "status": "paused"}
+    legacy.pop("model_policy")
+    assert client.patch(url, headers=headers, json=legacy).json()["model_policy"] == update["model_policy"]
+    with client.app.state.SessionLocal() as db:
+        row = db.get(AgentProfile, profile["profile_id"])
+        assert resolve_profile_model(row, "implementer") == "team-code"
+        assert resolve_profile_model(row, "planner") == "default-code"
+        row.model_policy_json = '{"fallback_models":["internal-code"]}'
+        assert resolve_profile_model(row, "planner") == "internal-code"
+
+
 def test_profile_updates_reject_stale_versions(agent_pool_client: TestClient) -> None:
     auth = bootstrap_owner(agent_pool_client)
     headers = auth_headers(auth)

@@ -136,6 +136,8 @@ NON_BACKEND_CAPABILITY_KEYS = frozenset(
         "assistant_inference_only_v1",
         "work_execution_workspace_controls_v1",
         "work_execution_cancellation_v1",
+        "work_execution_verification_v1",
+        "work_execution_project_tests_v1",
         "work_execution_lease_watchdog_v1",
         "work_execution_preparation_v1",
         "work_execution_process_containment_v1",

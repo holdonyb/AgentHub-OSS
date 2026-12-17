@@ -161,6 +161,7 @@ class WorkTaskCreateIn(WorkGraphStrictModel):
     title: str = Field(min_length=1, max_length=240)
     brief_markdown: str = Field(min_length=1, max_length=64 * 1024)
     acceptance_criteria: list[str] = Field(min_length=1, max_length=64)
+    verification_contract: dict[str, str] | None = None
 
 
 class WorkProjectUpdateIn(WorkGraphStrictModel):

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class AssignmentCandidate:
     active_assignments: int
     authorization_scope: str | None
     cost_priority: int
+    model_policy: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class AssignmentCandidateExplanation:
     selected_worker_id: str | None
     authorization_scope: str | None
     reason_codes: tuple[str, ...]
+    selected_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,7 @@ class AssignmentExplanation:
     selected_profile_id: str | None
     selected_worker_id: str | None
     candidates: tuple[AssignmentCandidateExplanation, ...]
+    selected_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,7 @@ def _candidate_explanation(
         reasons.append("worker_unreachable")
 
     selected_worker_id = min(eligible_workers) if eligible_workers else None
+    selected_model = select_role_model(candidate.model_policy, request.role)
     if reasons:
         return AssignmentCandidateExplanation(
             profile_id=candidate.profile_id,
@@ -121,6 +125,7 @@ def _candidate_explanation(
             selected_worker_id=None,
             authorization_scope=candidate.authorization_scope,
             reason_codes=tuple(reasons),
+            selected_model=None,
         )
 
     available_slots = candidate.max_concurrency - candidate.active_assignments
@@ -138,7 +143,18 @@ def _candidate_explanation(
         selected_worker_id=selected_worker_id,
         authorization_scope=candidate.authorization_scope,
         reason_codes=(),
+        selected_model=selected_model,
     )
+
+
+def select_role_model(policy: object, role: str) -> str | None:
+    if not isinstance(policy, dict):
+        return None
+    roles = policy.get("role_models")
+    override = roles.get(role) if isinstance(roles, dict) else None
+    fallbacks = policy.get("fallback_models")
+    first = fallbacks[0] if isinstance(fallbacks, list) and fallbacks else None
+    return next((m for m in (override, policy.get("default_model"), first) if isinstance(m, str) and m), None)
 
 
 def explain_assignment(
@@ -159,6 +175,7 @@ def explain_assignment(
         selected_profile_id=selected.profile_id if selected else None,
         selected_worker_id=selected.selected_worker_id if selected else None,
         candidates=tuple(explained),
+        selected_model=selected.selected_model if selected else None,
     )
 
 

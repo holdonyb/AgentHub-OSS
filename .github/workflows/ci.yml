@@ -46,7 +46,7 @@ jobs:
         run: npm run release:version:check
 
       - name: Run API tests
-        run: python -m pytest apps/api/tests -q
+        run: python -m pytest apps/api/tests workers/shared/tests -q
 
       - name: Run Web tests
         run: npm run web:test

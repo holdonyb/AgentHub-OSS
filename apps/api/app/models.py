@@ -2066,6 +2066,7 @@ class AgentProfile(Base):
     worker_selector_json: Mapped[str] = mapped_column(Text, nullable=False)
     capabilities_json: Mapped[str] = mapped_column(Text, nullable=False)
     allowed_roles_json: Mapped[str] = mapped_column(Text, nullable=False)
+    model_policy_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
     max_concurrency: Mapped[int] = mapped_column(Integer, nullable=False)
     cost_priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)

@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowLeft, Bot, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import type { AgentAuthorityCeiling, AgentGrantV1, AgentProfileStatus, AgentProfileV1,
-  OrchestrationAgentProvider, OrchestrationAgentRole } from '@agenthub/protocol';
+  AgentModelPolicyV1, OrchestrationAgentProvider, OrchestrationAgentRole } from '@agenthub/protocol';
 import { pickLocale, type LocaleCode } from '../../i18n';
 import { backendLabel, CANONICAL_BACKEND_ORDER, NON_BACKEND_CAPABILITY_KEYS } from '../../backends';
 import { useAgentPool, type AgentPoolState } from './useAgentPool';
@@ -67,6 +67,45 @@ function RoleFields({ value, onChange, allowed = roles, t }: {
   </fieldset>;
 }
 
+function modelDraft(policy?: AgentModelPolicyV1) {
+  return { defaultModel: policy?.default_model ?? '', roleModels: policy?.role_models ?? {},
+    fallbackModels: (policy?.fallback_models ?? []).join(', ') };
+}
+
+type ModelDraft = ReturnType<typeof modelDraft>;
+function normalizeModels(draft: ModelDraft, selected: OrchestrationAgentRole[]): AgentModelPolicyV1 | null {
+  const role_models = Object.fromEntries(selected.flatMap((role) => {
+    const value = draft.roleModels[role]?.trim();
+    return value ? [[role, value]] : [];
+  }));
+  const default_model = draft.defaultModel.trim() || null;
+  const fallback_models = splitValues(draft.fallbackModels);
+  const models = [default_model, ...Object.values(role_models), ...fallback_models];
+  if (fallback_models.length > 16 || models.some((m) => m && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(m))) return null;
+  return { default_model, role_models, fallback_models };
+}
+
+const modelError = (t: Translate) => t('请检查模型标识，备用模型最多 16 个。', 'Check the model IDs and use up to 16 fallback models.', '請檢查模型識別碼，備用模型最多 16 個。');
+
+function ModelFields({ draft, update, selected, t }: {
+  draft: ModelDraft; update: (draft: ModelDraft) => void; selected: OrchestrationAgentRole[]; t: Translate;
+}) {
+  return <section className="agent-pool-model-policy" aria-label={t('模型路由', 'Model routing', '模型路由')}>
+    <h4>{t('模型路由（可选）', 'Model routing (optional)', '模型路由（可選）')}</h4>
+    <p>{t('依次选用角色模型、默认模型或第一个备用模型。全部留空时沿用工具默认值。运行失败时不会自动切换账号或模型。',
+       'Uses the role model, the default, then the first fallback. Leave all blank for the provider default. Failures never switch accounts or models.',
+       '依序選用角色模型、預設模型或第一個備用模型。全部留空時沿用工具預設值。執行失敗時不會自動切換帳號或模型。')}</p>
+    <label>{t('默认模型', 'Default model', '預設模型')}<input value={draft.defaultModel} maxLength={160}
+      onChange={(event) => update({ ...draft, defaultModel: event.target.value })} /></label>
+    <div className="agent-pool-model-policy__roles">
+      {selected.map((role) => <label key={role}>{roleLabel(role, t)}<input value={draft.roleModels[role] ?? ''} maxLength={160}
+        onChange={(event) => update({ ...draft, roleModels: { ...draft.roleModels, [role]: event.target.value } })} /></label>)}
+    </div>
+    <label>{t('备用模型（逗号或换行分隔）', 'Fallback models (comma or newline separated)', '備用模型（逗號或換行分隔）')}
+      <textarea rows={2} value={draft.fallbackModels} maxLength={2600} onChange={(event) => update({ ...draft, fallbackModels: event.target.value })} /></label>
+  </section>;
+}
+
 function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
   pool: AgentPoolState; canManageTeam: boolean; locked: boolean; onDone: () => void; t: Translate;
 }) {
@@ -77,6 +116,7 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
   const [workers, setWorkers] = useState('');
   const [capabilities, setCapabilities] = useState('code');
   const [selectedRoles, setSelectedRoles] = useState<OrchestrationAgentRole[]>(['implementer']);
+  const [models, setModels] = useState(() => modelDraft());
   const [concurrency, setConcurrency] = useState('1');
   const [priority, setPriority] = useState('100');
   const [validation, setValidation] = useState('');
@@ -92,6 +132,8 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
     if (!/^[a-z0-9][a-z0-9._:-]{0,63}$/i.test(resolvedProvider) || NON_BACKEND_CAPABILITY_KEYS.has(resolvedProvider)) {
       setValidation(t('请输入有效的运行工具标识（例如 claude:zai 或 open:my-bot）。', 'Enter a valid runtime provider ID (e.g. claude:zai or open:my-bot).', '請輸入有效的執行工具識別碼（例如 claude:zai 或 open:my-bot）。')); return;
     }
+    const modelPolicy = normalizeModels(models, selectedRoles);
+    if (!modelPolicy) { setValidation(modelError(t)); return; }
     if (bytes(name.trim()) > 240 || workerIds.length > 256 || workerIds.some((item) => bytes(item) > 160)
       || capabilityList.length > 128 || capabilityList.some((item) => bytes(item) > 120)
       || !Number.isInteger(Number(concurrency)) || Number(concurrency) < 1 || Number(concurrency) > 100
@@ -102,7 +144,7 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
     try {
       await pool.createProfile({ displayName: name, ownerType: canManageTeam ? ownerType : 'user', provider: resolvedProvider,
         workerIds, capabilities: capabilityList, allowedRoles: selectedRoles,
-        maxConcurrency: Number(concurrency), costPriority: Number(priority) });
+        modelPolicy, maxConcurrency: Number(concurrency), costPriority: Number(priority) });
       onDone();
     } catch { /* The shared status retains the draft and offers exact request recovery. */ }
   };
@@ -125,6 +167,7 @@ function CreateProfileForm({ pool, canManageTeam, locked, onDone, t }: {
       <label>{t('机器 ID', 'Worker IDs', '機器 ID')}<textarea rows={2} value={workers} onChange={(event) => setWorkers(event.target.value)} placeholder={t('每行一个已连接的机器 ID', 'One connected Worker ID per line', '每行一個已連線的機器 ID')} /></label>
       <label>{t('能力', 'Capabilities', '能力')}<input value={capabilities} onChange={(event) => setCapabilities(event.target.value)} placeholder="code, git" /></label>
       <RoleFields value={selectedRoles} onChange={setSelectedRoles} t={t} />
+      <ModelFields draft={models} update={setModels} selected={selectedRoles} t={t} />
       <label>{t('最大并发数', 'Maximum concurrency', '最大並行數')}<input type="number" min={1} max={100} value={concurrency} onChange={(event) => setConcurrency(event.target.value)} /></label>
       <label>{t('成本优先级', 'Cost priority', '成本優先級')}<input type="number" min={0} max={1000} value={priority} onChange={(event) => setPriority(event.target.value)} /></label>
     </fieldset>
@@ -195,6 +238,7 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
   profile: AgentProfileV1; pool: AgentPoolState; canEdit: boolean; locked: boolean; t: Translate; locale: LocaleCode;
 }) {
   const [editing, setEditing] = useState(false);
+  const [models, setModels] = useState(() => modelDraft(profile.model_policy));
   const [name, setName] = useState(profile.display_name);
   const [status, setStatus] = useState(profile.status);
   const [granting, setGranting] = useState(false);
@@ -202,12 +246,21 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
   const [reauthorize, setReauthorize] = useState<string | null>(null);
   const [validation, setValidation] = useState('');
   const grants = pool.grantsByProfile[profile.profile_id] ?? [];
+  const modelPolicy = profile.model_policy;
+  const modelRouting = modelPolicy ? [
+    modelPolicy.default_model ? `${t('默认', 'default', '預設')} · ${modelPolicy.default_model}` : '',
+    ...Object.entries(modelPolicy.role_models ?? {}).map(([role, model]) => `${roleLabel(role as OrchestrationAgentRole, t)} · ${model}`),
+    ...(modelPolicy.fallback_models?.length ? [`${t('备用', 'fallback', '備用')} · ${modelPolicy.fallback_models.join(', ')}`] : []),
+  ].filter(Boolean).join(' · ') : '';
   const canGrant = canEdit && profile.owner_type === 'user';
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (locked || !canEdit) return;
     if (!name.trim() || bytes(name.trim()) > 240) { setValidation(t('名称为空或过长，请填写一个简短名称。', 'The name is empty or too long. Enter a short name.', '名稱為空或過長，請填寫一個簡短名稱。')); return; }
-    try { await pool.updateProfile(profile, { displayName: name, status }); setEditing(false); } catch { /* Shared error. */ }
+    const policy = normalizeModels(models, profile.allowed_roles);
+    if (!policy) { setValidation(modelError(t)); return; }
+    const changed = JSON.stringify(models) !== JSON.stringify(modelDraft(profile.model_policy));
+    try { await pool.updateProfile(profile, { displayName: name, status, ...(changed ? { modelPolicy: policy } : {}) }); setEditing(false); } catch { /* Shared error. */ }
   };
   const revokeAccess = async (grant: AgentGrantV1) => {
     if (locked || !canGrant) return;
@@ -220,6 +273,7 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
       <div><dt>{t('角色', 'Roles', '角色')}</dt><dd>{profile.allowed_roles.map((role) => roleLabel(role, t)).join(' · ')}</dd></div>
       <div><dt>{t('机器', 'Workers', '機器')}</dt><dd>{profile.worker_selector.worker_ids.join(', ') || t('按可达机器选择', 'Any reachable Worker', '依可達機器選擇')}</dd></div>
       <div><dt>{t('能力', 'Capabilities', '能力')}</dt><dd>{profile.capabilities.join(', ')}</dd></div>
+      <div><dt>{t('模型路由', 'Models', '模型路由')}</dt><dd>{modelRouting || t('使用运行工具默认模型', 'Provider default', '使用執行工具預設模型')}</dd></div>
       <div><dt>{t('最大并发数', 'Concurrency', '最大並行數')}</dt><dd>{profile.max_concurrency}</dd></div>
       <div><dt>{t('成本优先级', 'Cost priority', '成本優先級')}</dt><dd>{profile.cost_priority}</dd></div></dl>
     <p className="agent-pool-help">{profile.status === 'ready'
@@ -227,10 +281,12 @@ function ProfileCard({ profile, pool, canEdit, locked, t, locale }: {
       : t('当前状态不接收新的工作分配。已有执行仍可在工作详情中查看。', 'This status does not accept new assignments. Existing execution remains visible in Work details.', '目前狀態不接收新的工作分配。既有執行仍可在工作詳情中查看。')}</p>
     {editing && canEdit ? <form className="agent-pool-form" onSubmit={(event) => { void save(event); }}>
       <fieldset className="agent-pool-fields" disabled={locked}><label>{t('名称', 'Name', '名稱')}<input value={name} onChange={(event) => setName(event.target.value)} /></label>
-        <label>{t('状态', 'Status', '狀態')}<select value={status} onChange={(event) => setStatus(event.target.value as AgentProfileStatus)}>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, t)}</option>)}</select></label></fieldset>
+        <label>{t('状态', 'Status', '狀態')}<select value={status} onChange={(event) => setStatus(event.target.value as AgentProfileStatus)}>{statuses.map((item) => <option key={item} value={item}>{statusLabel(item, t)}</option>)}</select></label>
+        <ModelFields draft={models} update={setModels} selected={profile.allowed_roles} t={t} />
+      </fieldset>
       {validation ? <p role="alert">{validation}</p> : null}
       <div className="agent-pool-actions"><button type="submit" className="is-primary" disabled={locked}>{t('保存', 'Save', '儲存')}</button><button type="button" disabled={locked} onClick={() => setEditing(false)}>{t('取消', 'Cancel', '取消')}</button></div>
-    </form> : canEdit ? <button type="button" disabled={locked} onClick={() => { setName(profile.display_name); setStatus(profile.status); setEditing(true); }}>{t('编辑名称与状态', 'Edit name and status', '編輯名稱與狀態')}</button> : null}
+    </form> : canEdit ? <button type="button" disabled={locked} onClick={() => { setName(profile.display_name); setStatus(profile.status); setModels(modelDraft(profile.model_policy)); setValidation(''); setEditing(true); }}>{t('编辑名称与状态', 'Edit name and status', '編輯名稱與狀態')}</button> : null}
     <section className="agent-pool-grants"><h4><ShieldCheck aria-hidden="true" />{t('项目授权', 'Project access', '項目授權')}</h4>
       {profile.owner_type === 'space' ? <p>{t('团队 Agent 面向整个空间的协调器。项目授权用于共享个人 Agent；这里的既有记录不限制团队 Agent 的调度范围。', 'Team Agents are available to the whole Space’s coordinator. Project access shares personal Agents; existing records here do not restrict team scheduling.', '團隊 Agent 面向整個空間的協調器。項目授權用於共用個人 Agent；這裡的既有記錄不限制團隊 Agent 的排程範圍。')}</p> : null}
       {!grants.length && profile.owner_type === 'user' ? <p>{t('尚未共享到项目。添加授权后，协调器才能为项目选择此 Agent。', 'Not shared with a project yet. Add access so the coordinator can select this Agent.', '尚未共用至項目。新增授權後，協調器才能為項目選擇此 Agent。')}</p> : null}

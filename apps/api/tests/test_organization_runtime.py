@@ -137,6 +137,36 @@ def dispatched(runtime, key="backend", project="org-backend"):
     return response.json()
 
 
+def test_mandated_checks_are_frozen_read_only_and_retained_on_repair(runtime):
+    from app.models import WorkStep, WorkTaskRevision
+    from app.organization_runtime import run_organization_tick
+    team, goal, _, mandate = runtime
+    app = team[0][0].app
+    body = {"request_key": "auto", "expected_version": 1, "mandate_id": mandate["id"],
+            "project_id": "org-backend", "title": "Git", "brief": "Format", "source_key": "auto",
+            "acceptance": ["Formatting"], "verification_contract": {"criterion-1": "git_diff"}}
+    path = f'/objectives/{goal["id"]}/dispatch'
+    invalid = call(team[0], "POST", path, {**body, "verification_contract": {"criterion-1": "shell"}})
+    assert invalid.status_code == 422
+    response = call(team[0], "POST", path, body)
+    assert response.status_code == 200, response.text
+    assert call(team[0], "POST", path, body).json() == response.json()
+    with app.state.SessionLocal() as db:
+        head = db.get(WorkTaskHead, response.json()["task_head_id"])
+        head.execution_state, head.review_state = "failed", "rejected"
+        db.commit()
+    assert run_organization_tick(app) == 1
+    with app.state.SessionLocal() as db:
+        links = db.query(OrganizationWorkLink).all()
+        assert len(links) == 2
+        for link in links:
+            head = db.get(WorkTaskHead, link.task_head_id)
+            revision = db.get(WorkTaskRevision, head.current_task_revision_id)
+            assert loads_json(revision.acceptance_criteria_json, [])[0]["check"] == "git_diff"
+            verify = db.query(WorkStep).filter_by(run_id=head.current_run_id, kind="test").one()
+            assert loads_json(verify.authority_policy_json, {})["ceiling"] == "read_workspace"
+
+
 def test_mandated_work_uses_existing_run_and_deduplicates(runtime):
     team, goal, _, _ = runtime
     first = dispatched(runtime)
