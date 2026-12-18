@@ -266,6 +266,17 @@ describe('WorkOsShell', () => {
     expect(onOpenSessions).toHaveBeenCalledTimes(1);
   });
 
+  it('clears queue filters before opening a Work from Project Center', async () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    vi.mocked(apiGet).mockResolvedValueOnce({ items: [{ project_id: 'project-1', name: 'AgentHub', description_markdown: '', version: 1, graph_version: 1, archived: false }] });
+    vi.mocked(apiGet).mockResolvedValueOnce({ schema: 'work-graph.project-graph.v2', project: { project_id: 'project-1', name: 'AgentHub', description_markdown: '', version: 1, graph_version: 1, archived: false }, graph_version: 1, items: [{ ...workDetail().task, title: 'Release Work Graph' }], relations: [], next_cursor: null });
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    expect(await screen.findByRole('heading', { name: 'Projects' })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /Release Work Graph/ }));
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'team_queue', projectId: 'project-1', freezeSelection: false });
+  });
+
   it('exposes the complete execution and evidence snapshot in the overview', () => {
     mockedUseWorkOs.mockReturnValue(dataState());
     const openSession = vi.fn();

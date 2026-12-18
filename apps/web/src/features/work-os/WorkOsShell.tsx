@@ -929,6 +929,8 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
           if (navigationLocked) return;
           setShowProjects(false);
           setProjectId(selectedProjectId);
+          setQuery('');
+          setState('all');
           setLens('team_queue');
           liveData.retryInbox(taskHeadId);
           setMobilePane('detail');
