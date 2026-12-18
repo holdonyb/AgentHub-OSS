@@ -243,6 +243,67 @@ def test_work_inbox_is_bounded_prioritized_and_tenant_scoped(
     ).status_code == 422
 
 
+def test_work_inbox_supports_team_search_project_and_state_filters(
+    enabled_work_graph_client: TestClient,
+) -> None:
+    auth = bootstrap_owner(enabled_work_graph_client)
+    headers = auth_headers(auth)
+    space_id = auth["space"]["space_id"]
+    user_id = auth["user"]["id"]
+    with enabled_work_graph_client.app.state.SessionLocal() as db:
+        db.add(WorkProject(
+            project_id="wpr-filter-a", space_id=space_id, name="Payments", created_by=user_id,
+        ))
+        db.add(WorkProject(
+            project_id="wpr-filter-b", space_id=space_id, name="Mobile", created_by=user_id,
+        ))
+        db.flush()
+        grant_project_creator(db, db.get(WorkProject, "wpr-filter-a"), user_id)
+        grant_project_creator(db, db.get(WorkProject, "wpr-filter-b"), user_id)
+        db.commit()
+
+    _seed_inbox_work(
+        enabled_work_graph_client, space_id=space_id, project_id="wpr-filter-a",
+        task_head_id="wth-filter-payments", task_id="tsk-filter-payments", title="Payment retry",
+        created_by=user_id, execution_state="running", review_state="not_requested", attention_state="none",
+    )
+    _seed_inbox_work(
+        enabled_work_graph_client, space_id=space_id, project_id="wpr-filter-b",
+        task_head_id="wth-filter-mobile", task_id="tsk-filter-mobile", title="Mobile review",
+        created_by=user_id, execution_state="succeeded", review_state="pending", attention_state="review_required",
+    )
+
+    response = enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?lens=team_queue&q=Payment&project_id=wpr-filter-a&state=running",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["filters"] == {"q": "Payment", "project_id": "wpr-filter-a", "state": "running"}
+    assert payload["projects"] == [
+        {"project_id": "wpr-filter-b", "name": "Mobile"},
+        {"project_id": "wpr-filter-a", "name": "Payments"},
+    ]
+    assert [item["task_head_id"] for item in payload["items"]] == ["wth-filter-payments"]
+    assert payload["counts"] == {"my_work": 1, "needs_attention": 0, "needs_review": 0, "team_queue": 1}
+
+    hidden_project = enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?lens=team_queue&project_id=does-not-exist", headers=headers,
+    )
+    assert hidden_project.status_code == 200
+    assert hidden_project.json()["items"] == []
+    assert hidden_project.json()["projects"] == [
+        {"project_id": "wpr-filter-b", "name": "Mobile"},
+        {"project_id": "wpr-filter-a", "name": "Payments"},
+    ]
+
+    escaped = enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?lens=team_queue&q=%25_%5C&state=all", headers=headers,
+    )
+    assert escaped.status_code == 200
+    assert escaped.json()["items"] == []
+
+
 def test_owner_can_create_and_exactly_replay_project_mutation(
     enabled_work_graph_client: TestClient,
 ) -> None:

@@ -538,7 +538,7 @@ describe('WorkOsShell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Start Run' }));
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    expect(screen.getByText('Not started')).toBeInTheDocument();
+    expect(screen.getByText('Not started', { selector: 'strong' })).toBeInTheDocument();
   });
 
   it('dispatches ready Steps and shares readiness with Canvas and Inspector', async () => {

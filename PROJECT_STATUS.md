@@ -1,5 +1,11 @@
 # One-click small-server Docker candidate — 2026-12-18
 
+## Team Workbench continuation — 2026-12-18
+
+This branch keeps the existing Organization, WorkGraph, runtime fencing and transparent-session model. Following the public Multica workbench pattern, the WorkGraph inbox now accepts bounded team search (`q`), project filtering, and execution/review state filtering. The response includes the visible project picker and echoes the effective filters. Filtering is applied after the existing Space/project access query, so an inaccessible project returns an empty result without becoming an existence oracle. The Web Mission Control queue uses the same endpoint, debounces search input, clears stale selection before a filtered refresh, and keeps the queue height elastic as filter controls expand or collapse.
+
+Focused API regression: **15 passed** (`test_work_graph_api.py`). Focused Web regression: **36 passed** (`useWorkOs.test.tsx`, `WorkOsShell.test.tsx`). Web production build passed. This is an additive discoverability slice, not a replacement for the existing WorkGraph or Organization execution path. General blackboard facts, project-center navigation, saved views, and a complete autonomous manager wake-up loop remain separate follow-up work.
+
 The current branch `feat/server-one-click-20261218` contains the first shippable small-server path. It adds Linux and Windows Docker Desktop installers, generated stable secrets, optional Caddy HTTPS, loopback-safe defaults, per-install Compose project isolation, read-only/minimal-privilege API and Web containers, Node 22 alignment, shared protocol import fixes, and configurable PostgreSQL support. Local-file access remains an explicit Worker enrollment with workspace roots. The control plane never mounts a user's home directory by default.
 
 PR #162 is open against `main`. Local onboarding assets passed (`6 passed, 2 skipped`), Docker Compose config passed, and a real temporary GCP `e2-medium` smoke VM built both images, returned `/healthz` 200, served the Web root and Worker manifest, created an owner, logged in after container restart, imported `agenthub_protocol` in the API image, and confirmed API/Web read-only roots plus non-root API. The VM and boot disk were deleted and the smoke resource query returned zero. Existing production GCP instances were not modified.

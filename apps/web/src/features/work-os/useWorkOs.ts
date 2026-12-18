@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { WorkInboxLens, WorkInboxV2, WorkTaskDetailV2 } from '@agenthub/protocol';
+import type { WorkInboxLens, WorkInboxStateFilter, WorkInboxV2, WorkTaskDetailV2 } from '@agenthub/protocol';
 
 import { apiGet } from '../../api';
 
 interface UseWorkOsOptions {
   spaceId: string;
   lens: WorkInboxLens;
+  query?: string;
+  state?: WorkInboxStateFilter;
+  projectId?: string;
   freezeSelection?: boolean;
 }
 
@@ -35,7 +38,7 @@ function spaceRequest(spaceId: string, signal: AbortSignal) {
   };
 }
 
-export function useWorkOs({ spaceId, lens, freezeSelection = false }: UseWorkOsOptions): WorkOsDataState {
+export function useWorkOs({ spaceId, lens, query = '', state = 'all', projectId = '', freezeSelection = false }: UseWorkOsOptions): WorkOsDataState {
   const [inbox, setInbox] = useState<WorkInboxV2 | null>(null);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [inboxError, setInboxError] = useState<Error | null>(null);
@@ -45,10 +48,15 @@ export function useWorkOs({ spaceId, lens, freezeSelection = false }: UseWorkOsO
   const [detailError, setDetailError] = useState<Error | null>(null);
   const [inboxRetry, setInboxRetry] = useState(0);
   const [detailRetry, setDetailRetry] = useState(0);
+  const [debouncedQuery, setDebouncedQuery] = useState(query.trim());
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
   const inboxGeneration = useRef(0);
   const detailGeneration = useRef(0);
   const detailScope = useRef({ spaceId, taskHeadId: selectedTaskHeadId });
-  const previousScope = useRef({ spaceId, lens });
+  const previousScope = useRef({ spaceId, lens, query: '', state: 'all' as WorkInboxStateFilter, projectId: '' });
   const preferredSelection = useRef<{ spaceId: string; taskHeadId: string } | null>(null);
   const selectionFrozen = useRef(freezeSelection);
   selectionFrozen.current = freezeSelection;
@@ -61,6 +69,18 @@ export function useWorkOs({ spaceId, lens, freezeSelection = false }: UseWorkOsO
     retained.current = { spaceId, taskHeadId: selectedTaskHeadId, detail };
   }
   const previouslyFrozen = useRef(false);
+  useEffect(() => {
+    if (!spaceId) return;
+    if (previousScope.current.spaceId === spaceId && previousScope.current.lens === lens
+      && previousScope.current.query === debouncedQuery && previousScope.current.state === state
+      && previousScope.current.projectId === projectId) return;
+    if (!selectionFrozen.current) {
+      setSelectedTaskHeadId(null);
+      setDetail(null);
+      setDetailError(null);
+    }
+  }, [debouncedQuery, lens, projectId, spaceId, state]);
+
   useEffect(() => {
     if (previouslyFrozen.current && !freezeSelection) {
       const deferred = deferredDetail.current;
@@ -78,9 +98,11 @@ export function useWorkOs({ spaceId, lens, freezeSelection = false }: UseWorkOsO
     const generation = ++inboxGeneration.current;
     const controller = new AbortController();
     const spaceChanged = previousScope.current.spaceId !== spaceId;
-    const scopeChanged = spaceChanged || previousScope.current.lens !== lens;
+    const scopeChanged = spaceChanged || previousScope.current.lens !== lens
+      || previousScope.current.query !== debouncedQuery || previousScope.current.state !== state
+      || previousScope.current.projectId !== projectId;
     if (spaceChanged) { preferredSelection.current = null; deferredDetail.current = null; }
-    previousScope.current = { spaceId, lens };
+    previousScope.current = { spaceId, lens, query: debouncedQuery, state, projectId };
     const preferred = preferredSelection.current?.spaceId === spaceId ? preferredSelection.current.taskHeadId : null;
     if (scopeChanged) {
       setInbox(null);
@@ -97,6 +119,9 @@ export function useWorkOs({ spaceId, lens, freezeSelection = false }: UseWorkOsO
     if (!spaceId) return () => controller.abort();
 
     const params = new URLSearchParams({ lens });
+    if (debouncedQuery) params.set('q', debouncedQuery);
+    if (state !== 'all') params.set('state', state);
+    if (projectId) params.set('project_id', projectId);
     apiGet<WorkInboxV2>(`/api/work-graph/v2/inbox?${params.toString()}`, spaceRequest(spaceId, controller.signal))
       .then((payload) => {
         if (controller.signal.aborted || generation !== inboxGeneration.current) return;
@@ -124,7 +149,7 @@ export function useWorkOs({ spaceId, lens, freezeSelection = false }: UseWorkOsO
       });
 
     return () => controller.abort();
-  }, [inboxRetry, lens, spaceId]);
+  }, [debouncedQuery, inboxRetry, lens, projectId, spaceId, state]);
 
   useEffect(() => {
     const generation = ++detailGeneration.current;

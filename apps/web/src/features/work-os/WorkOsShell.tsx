@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type {
   ReassignmentCandidateV1,
   WorkInboxLens,
+  WorkInboxStateFilter,
   WorkRunReadinessV1,
   WorkStepReadinessV1,
   WorkStepV2,
@@ -95,6 +96,30 @@ function LensIcon({ lens }: { lens: WorkInboxLens }) {
   if (lens === 'needs_review') return <ClipboardCheck aria-hidden="true" />;
   if (lens === 'team_queue') return <UsersRound aria-hidden="true" />;
   return <Inbox aria-hidden="true" />;
+}
+
+const stateFilters: WorkInboxStateFilter[] = [
+  'all', 'not_started', 'queued', 'running', 'blocked', 'succeeded', 'failed',
+  'cancelled', 'review', 'accepted', 'changes_requested', 'rejected', 'attention',
+];
+
+function stateFilterLabel(state: WorkInboxStateFilter, locale: LocaleCode) {
+  const labels: Record<WorkInboxStateFilter, [string, string, string]> = {
+    all: ['全部状态', 'All states', '全部狀態'],
+    not_started: ['未开始', 'Not started', '未開始'],
+    queued: ['排队中', 'Queued', '排隊中'],
+    running: ['运行中', 'Running', '執行中'],
+    blocked: ['已阻塞', 'Blocked', '已阻塞'],
+    succeeded: ['执行完成', 'Succeeded', '執行完成'],
+    failed: ['执行失败', 'Failed', '執行失敗'],
+    cancelled: ['已取消', 'Cancelled', '已取消'],
+    review: ['等待验收', 'Needs review', '等待驗收'],
+    accepted: ['已验收', 'Accepted', '已驗收'],
+    changes_requested: ['需要返工', 'Changes requested', '需要返工'],
+    rejected: ['已拒绝', 'Rejected', '已拒絕'],
+    attention: ['需要关注', 'Needs attention', '需要關注'],
+  };
+  return pickLocale(locale, ...labels[state]);
 }
 
 function stateTone(state: string) {
@@ -229,6 +254,12 @@ function WorkQueue({
   data,
   onOpenWork,
   onCreate,
+  query,
+  onQuery,
+  state,
+  onState,
+  projectId,
+  onProject,
   compact,
   navigationLocked = false,
 }: {
@@ -237,6 +268,12 @@ function WorkQueue({
   data: ReturnType<typeof useWorkOs>;
   onOpenWork?: (taskHeadId: string) => void;
   onCreate?: () => void;
+  query: string;
+  onQuery: (query: string) => void;
+  state: WorkInboxStateFilter;
+  onState: (state: WorkInboxStateFilter) => void;
+  projectId: string;
+  onProject: (projectId: string) => void;
   compact: boolean;
   navigationLocked?: boolean;
 }) {
@@ -247,10 +284,18 @@ function WorkQueue({
           <span>{pickLocale(locale, '当前视图', 'Current view', '目前檢視')}</span>
           <h2>{lensLabel(lens, locale)}</h2>
         </div>
-        {compact && onCreate ? <button type="button" onClick={onCreate} aria-label={pickLocale(locale, '新建工作', 'Create Work', '建立工作')}><Plus aria-hidden="true" /></button> : <button type="button" aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} disabled>
-          <Search aria-hidden="true" />
-        </button>}
+        {compact && onCreate ? <button type="button" onClick={onCreate} aria-label={pickLocale(locale, '新建工作', 'Create Work', '建立工作')}><Plus aria-hidden="true" /></button> : null}
       </header>
+      <div className="work-os-queue__filters" aria-label={pickLocale(locale, '筛选团队工作', 'Filter team Work', '篩選團隊工作')}>
+        <label className="work-os-queue__search"><Search aria-hidden="true" /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={pickLocale(locale, '搜索工作或项目', 'Search Work or project', '搜尋工作或項目')} aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} /></label>
+        <select value={projectId} onChange={(event) => onProject(event.target.value)} aria-label={pickLocale(locale, '筛选项目', 'Filter project', '篩選項目')}>
+          <option value="">{pickLocale(locale, '全部项目', 'All projects', '全部項目')}</option>
+          {data.inbox?.projects?.map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
+        </select>
+        <select value={state} onChange={(event) => onState(event.target.value as WorkInboxStateFilter)} aria-label={pickLocale(locale, '筛选状态', 'Filter state', '篩選狀態')}>
+          {stateFilters.map((item) => <option key={item} value={item}>{stateFilterLabel(item, locale)}</option>)}
+        </select>
+      </div>
       {data.inboxLoading ? (
         <div className="work-os-state" role="status">
           <RotateCcw className="is-spinning" aria-hidden="true" />
@@ -766,11 +811,15 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     return () => window.removeEventListener('beforeunload', guard);
   }, [navigationLocked]);
   const [lens, setLens] = useState<WorkInboxLens>('my_work');
+  const [query, setQuery] = useState('');
+  const [state, setState] = useState<WorkInboxStateFilter>('all');
+  const [projectId, setProjectId] = useState('');
   const [view, setView] = useState<WorkView>('overview');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [command, setCommand] = useState('');
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
-  const liveData = useWorkOs({ spaceId, lens, freezeSelection: navigationLocked });
+  const liveData = useWorkOs({ spaceId, lens, freezeSelection: navigationLocked,
+    ...(query ? { query } : {}), ...(state !== 'all' ? { state } : {}), ...(projectId ? { projectId } : {}) });
   const openedTaskRequest = useRef<string | null>(null);
   useEffect(() => {
     if (!requestedTaskHeadId) { openedTaskRequest.current = null; return; }
@@ -881,7 +930,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
   return (
     <div className={`work-os-shell${compact ? ' is-compact' : ''}${compact && mobilePane === 'list' ? ' is-mobile-list' : ''}${view === 'canvas' ? ' is-canvas-view' : ''}`}>
       {navigation}
-      <WorkQueue locale={locale} lens={lens} data={accessUnavailable ? { ...data, inbox: null, detail: null } : data} compact={compact} navigationLocked={navigationLocked} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
+      <WorkQueue locale={locale} lens={lens} data={accessUnavailable ? { ...data, inbox: null, detail: null } : data} compact={compact} navigationLocked={navigationLocked} query={query} onQuery={setQuery} state={state} onState={setState} projectId={projectId} onProject={setProjectId} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
       {accessUnavailable ? <main className="work-os-main"><div className="work-os-detail-state" role="alert"><CircleAlert /><strong>{pickLocale(locale, '暂时无法访问这项工作，原操作仍待确认。', 'Work access is unavailable. The original action is still pending confirmation.', '暫時無法存取這項工作，原操作仍待確認。')}</strong><button type="button" disabled={liveData.detailLoading} onClick={data.retryDetail}>{pickLocale(locale, '重新检查访问权限', 'Recheck Work access', '重新檢查存取權限')}</button></div></main> : null}
       <main className="work-os-main" style={accessUnavailable ? { display: 'none' } : undefined}>
         <header className="work-os-topbar">
