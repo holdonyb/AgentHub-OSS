@@ -45,6 +45,7 @@ import { AgentPoolPanel } from './AgentPoolPanel';
 import { ExecutionEnvironmentsPanel } from './ExecutionEnvironmentsPanel';
 import { MutationRecoveryNotice, useMutationRecovery } from './MutationRecoveryNotice';
 import { ResourceAccessPanel } from './ResourceAccessPanel';
+import { ProjectPanel } from './ProjectPanel';
 import { WorkDeliveryPanel } from './WorkDeliveryPanel';
 import { TransparencyPanel } from './TransparencyPanel';
 import { attentionLabel, orderSteps, shortHash, workLabel } from './workOsModel';
@@ -184,9 +185,11 @@ function Navigation({
   onOpenAgentPool,
   onOpenEnvironments,
   onOpenResourceAccess,
+  onOpenProjects,
   agentPoolSelected = false,
   environmentsSelected = false,
   resourceAccessSelected = false,
+  projectsSelected = false,
   navigationLocked = false,
 }: {
   locale: LocaleCode;
@@ -197,9 +200,11 @@ function Navigation({
   onOpenAgentPool?: () => void;
   onOpenEnvironments?: () => void;
   onOpenResourceAccess?: () => void;
+  onOpenProjects?: () => void;
   agentPoolSelected?: boolean;
   environmentsSelected?: boolean;
   resourceAccessSelected?: boolean;
+  projectsSelected?: boolean;
   navigationLocked?: boolean;
 }) {
   return (
@@ -225,7 +230,7 @@ function Navigation({
         ))}
       </div>
       <div className="work-os-nav__secondary">
-        <button type="button" aria-label={pickLocale(locale, '项目', 'Projects', '項目')} disabled title={pickLocale(locale, '项目中心即将开放', 'Project center is coming soon', '項目中心即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, '项目', 'Projects', '項目')} disabled={navigationLocked || !onOpenProjects} onClick={onOpenProjects} aria-current={projectsSelected ? 'page' : undefined}>
           <FolderKanban aria-hidden="true" /><span>{pickLocale(locale, '项目', 'Projects', '項目')}</span>
         </button>
         <button type="button" aria-label={pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')} disabled={navigationLocked || !onOpenAgentPool} onClick={onOpenAgentPool} aria-current={agentPoolSelected ? 'page' : undefined}>
@@ -793,6 +798,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
   const mutationRecovery = useMutationRecovery(spaceId, csrfToken);
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [showAgentPool, setShowAgentPool] = useState(false);
+  const [showProjects, setShowProjects] = useState(false);
   const [showEnvironments, setShowEnvironments] = useState(false);
   const [showResourceAccess, setShowResourceAccess] = useState(false);
   const [resourceAccessBusy, setResourceAccessBusy] = useState(false);
@@ -829,7 +835,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     if (navigationLocked || openedTaskRequest.current === request) return;
     openedTaskRequest.current = request;
     liveData.retryInbox(requestedTaskHeadId);
-    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false);
+    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowProjects(false); setShowEnvironments(false); setShowResourceAccess(false);
     onTaskRequestOpened?.();
   }, [requestedTaskHeadId, spaceId, navigationLocked, liveData.retryInbox, onTaskRequestOpened]);
   const accessUnavailable = !liveData.detail && Boolean(liveData.retainedDetail);
@@ -883,16 +889,19 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
   const openLens = (nextLens: WorkInboxLens) => {
     if (navigationLocked) return;
     setShowAgentPool(false);
+    setShowProjects(false);
     setShowEnvironments(false);
     setShowResourceAccess(false);
     setLens(nextLens);
     if (compact) setMobilePane('list');
   };
 
-  const openAgentPool = () => { if (!navigationLocked) { setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
-  const openEnvironments = () => { if (!navigationLocked) { setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
-  const openResourceAccess = () => { if (!navigationLocked) { setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
+  const openProjects = () => { if (!navigationLocked) { setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false); setShowProjects(true); } };
+  const openAgentPool = () => { if (!navigationLocked) { setShowProjects(false); setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
+  const openEnvironments = () => { if (!navigationLocked) { setShowProjects(false); setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
+  const openResourceAccess = () => { if (!navigationLocked) { setShowProjects(false); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
   const navigation = <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions}
+    onOpenProjects={openProjects} projectsSelected={showProjects}
     onOpenAgentPool={orchestrationEnabled ? openAgentPool : undefined} agentPoolSelected={showAgentPool && orchestrationEnabled}
     onOpenEnvironments={orchestrationEnabled ? openEnvironments : undefined} environmentsSelected={showEnvironments && orchestrationEnabled}
     onOpenResourceAccess={canManageTeam ? openResourceAccess : undefined} resourceAccessSelected={showResourceAccess} navigationLocked={navigationLocked} />;
@@ -908,6 +917,24 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
       {navigation}<main className="work-os-pool-main"><ResourceAccessPanel key={spaceId} spaceId={spaceId} locale={locale}
         csrfToken={csrfToken} canManage={canManageTeam} onBusyChange={setResourceAccessBusy}
         onBack={() => { if (!navigationLocked) setShowResourceAccess(false); }} /></main>
+    </div>;
+  }
+
+  if (showProjects) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}
+      <main className="work-os-pool-main"><ProjectPanel key={spaceId} spaceId={spaceId} locale={locale}
+        onBack={() => { if (!navigationLocked) setShowProjects(false); }}
+        onOpenWork={(taskHeadId, selectedProjectId) => {
+          if (navigationLocked) return;
+          setShowProjects(false);
+          setProjectId(selectedProjectId);
+          setLens('team_queue');
+          liveData.retryInbox(taskHeadId);
+          setMobilePane('detail');
+        }}
+        onCreateWork={workGraphWritable && !navigationLocked ? () => { setShowProjects(false); setCreatingSpaceId(spaceId); } : undefined}
+      /></main>
     </div>;
   }
 
