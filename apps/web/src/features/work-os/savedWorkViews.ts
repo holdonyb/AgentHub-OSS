@@ -65,4 +65,8 @@ export function createSavedWorkViewId() {
   return `view-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export const savedWorkViewLimits = { maxViews: MAX_VIEWS, maxNameLength: MAX_NAME_LENGTH };
+export const savedWorkViewLimits = {
+  maxViews: MAX_VIEWS,
+  maxNameLength: MAX_NAME_LENGTH,
+  maxQueryLength: MAX_QUERY_LENGTH,
+};

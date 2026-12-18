@@ -327,7 +327,7 @@ function WorkQueue({
         {compact && onCreate ? <button type="button" onClick={onCreate} aria-label={pickLocale(locale, '新建工作', 'Create Work', '建立工作')}><Plus aria-hidden="true" /></button> : null}
       </header>
       <div className="work-os-queue__filters" aria-label={pickLocale(locale, '筛选团队工作', 'Filter team Work', '篩選團隊工作')}>
-        <label className="work-os-queue__search"><Search aria-hidden="true" /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={pickLocale(locale, '搜索工作或项目', 'Search Work or project', '搜尋工作或項目')} aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} /></label>
+        <label className="work-os-queue__search"><Search aria-hidden="true" /><input value={query} maxLength={savedWorkViewLimits.maxQueryLength} onChange={(event) => onQuery(event.target.value)} placeholder={pickLocale(locale, '搜索工作或项目', 'Search Work or project', '搜尋工作或項目')} aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} /></label>
         <select value={projectId} onChange={(event) => onProject(event.target.value)} aria-label={pickLocale(locale, '筛选项目', 'Filter project', '篩選項目')}>
           <option value="">{pickLocale(locale, '全部项目', 'All projects', '全部項目')}</option>
           {data.inbox?.projects?.map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
@@ -336,14 +336,14 @@ function WorkQueue({
           {stateFilters.map((item) => <option key={item} value={item}>{stateFilterLabel(item, locale)}</option>)}
         </select>
         <div className="work-os-queue__views">
-          <div className="work-os-queue__views-head"><span><Bookmark aria-hidden="true" />{pickLocale(locale, '我的视图', 'My views', '我的檢視')}</span><button type="button" disabled={navigationLocked || !filtersActive || savedViews.length >= savedWorkViewLimits.maxViews} onClick={() => setViewMenuOpen((value) => !value)} aria-expanded={viewMenuOpen} aria-label={pickLocale(locale, '保存当前筛选', 'Save current filters', '儲存目前篩選')}><Save aria-hidden="true" /></button></div>
+          <div className="work-os-queue__views-head"><span><Bookmark aria-hidden="true" />{pickLocale(locale, '我的视图', 'My views', '我的檢視')}</span><button type="button" disabled={navigationLocked || savedViews.length >= savedWorkViewLimits.maxViews} onClick={() => setViewMenuOpen((value) => !value)} aria-expanded={viewMenuOpen} aria-label={pickLocale(locale, '保存当前视图', 'Save current view', '儲存目前檢視')}><Save aria-hidden="true" /></button></div>
           {viewMenuOpen ? <form className="work-os-queue__view-form" onSubmit={(event) => { event.preventDefault(); saveView(); }}>
             <input autoFocus value={viewName} maxLength={savedWorkViewLimits.maxNameLength} onChange={(event) => setViewName(event.target.value)} placeholder={pickLocale(locale, '例如：待验收发布', 'For example: Release reviews', '例如：待驗收發布')} aria-label={pickLocale(locale, '视图名称', 'View name', '檢視名稱')} />
             <button type="submit" disabled={!viewName.trim()}>{pickLocale(locale, '保存', 'Save', '儲存')}</button>
           </form> : null}
           {savedViews.length ? <ul className="work-os-queue__view-list">
             {savedViews.map((view) => <li key={view.id}><button type="button" disabled={navigationLocked} onClick={() => onApplySavedView(view)}><strong>{view.name}</strong><small>{lensLabel(view.lens, locale)} · {view.state === 'all' ? pickLocale(locale, '全部状态', 'All states', '全部狀態') : stateFilterLabel(view.state, locale)}{view.query ? ` · ${view.query}` : ''}</small></button><button type="button" disabled={navigationLocked} onClick={() => onDeleteSavedView(view.id)} aria-label={`${pickLocale(locale, '删除', 'Delete', '刪除')} ${view.name}`}><Trash2 aria-hidden="true" /></button></li>)}
-          </ul> : <small className="work-os-queue__views-empty">{pickLocale(locale, '保存筛选后，可快速回到常用队列。', 'Save filters to return to common queues quickly.', '儲存篩選後，可快速回到常用佇列。')}</small>}
+          </ul> : <small className="work-os-queue__views-empty">{pickLocale(locale, '保存当前视图后，可快速回到常用队列。', 'Save the current view to return to common queues quickly.', '儲存目前檢視後，可快速回到常用佇列。')}</small>}
         </div>
       </div>
       {data.inboxLoading ? (

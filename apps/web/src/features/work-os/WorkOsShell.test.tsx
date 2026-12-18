@@ -286,7 +286,7 @@ describe('WorkOsShell', () => {
 
     fireEvent.change(screen.getByRole('textbox', { name: 'Search Work' }), { target: { value: 'lease' } });
     fireEvent.change(screen.getByRole('combobox', { name: 'Filter state' }), { target: { value: 'failed' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save current filters' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save current view' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'View name' }), { target: { value: 'Release failures' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
@@ -302,6 +302,20 @@ describe('WorkOsShell', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Delete Release failures' }));
     expect(screen.queryByText('Release failures')).not.toBeInTheDocument();
+  });
+
+  it('allows saving an unfiltered team queue as a personal view', async () => {
+    localStorage.clear();
+    mockedUseWorkOs.mockReturnValue(dataState());
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" userId="member-1" locale="en-US" />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Team queue/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save current view' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'View name' }), { target: { value: 'All team work' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('All team work')).toBeInTheDocument();
+    expect(localStorage.getItem('agenthub.work-os.views.v1:member-1:space-1')).toContain('team_queue');
   });
 
   it('clears queue filters before opening a Work from Project Center', async () => {
