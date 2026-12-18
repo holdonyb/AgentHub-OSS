@@ -103,6 +103,8 @@ export function ProjectPanel({ spaceId, locale, onBack, onOpenWork, onCreateWork
   }, [spaceId, reload]);
 
   useEffect(() => {
+    setGraphError(false);
+    setGraphLoading(false);
     if (!selectedProjectId) return;
     const cached = graphs[selectedProjectId];
     if (cached) return;
