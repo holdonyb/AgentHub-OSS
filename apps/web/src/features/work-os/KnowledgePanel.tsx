@@ -82,6 +82,7 @@ export function KnowledgePanel({ spaceId, locale, onBack }: KnowledgePanelProps)
       return;
     }
     const controller = new AbortController();
+    setDetail(null);
     setDetailLoading(true);
     setDetailError(false);
     apiGet<TeamSkillDetail>(`/api/team/skills/${encodeURIComponent(selectedSkillId)}`, requestOptions(spaceId, controller.signal))
