@@ -304,7 +304,15 @@ def get_work_inbox(
         elif state == "rejected":
             base_query = base_query.filter(WorkTaskHead.review_state == "rejected")
         elif state == "attention":
-            base_query = base_query.filter(WorkTaskHead.attention_state != "none")
+            # Failed execution is actionable even when the projection did not
+            # persist a separate attention state. Keep this filter aligned with
+            # the Project Center's attention count and the needs-attention lens.
+            base_query = base_query.filter(
+                or_(
+                    WorkTaskHead.attention_state != "none",
+                    WorkTaskHead.execution_state == "failed",
+                )
+            )
         else:
             base_query = base_query.filter(WorkTaskHead.execution_state == state)
 
@@ -332,7 +340,12 @@ def get_work_inbox(
                 WorkTaskRevision.created_by_actor_id == actor.actor_id,
             )
         if selected_lens == "needs_attention":
-            return unfiltered_base_query.filter(WorkTaskHead.attention_state != "none")
+            return unfiltered_base_query.filter(
+                or_(
+                    WorkTaskHead.attention_state != "none",
+                    WorkTaskHead.execution_state == "failed",
+                )
+            )
         if selected_lens == "needs_review":
             return unfiltered_base_query.filter(
                 or_(

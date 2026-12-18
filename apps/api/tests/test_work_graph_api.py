@@ -272,6 +272,11 @@ def test_work_inbox_supports_team_search_project_and_state_filters(
         task_head_id="wth-filter-mobile", task_id="tsk-filter-mobile", title="Mobile review",
         created_by=user_id, execution_state="succeeded", review_state="pending", attention_state="review_required",
     )
+    _seed_inbox_work(
+        enabled_work_graph_client, space_id=space_id, project_id="wpr-filter-a",
+        task_head_id="wth-filter-failed", task_id="tsk-filter-failed", title="Failed deployment",
+        created_by=user_id, execution_state="failed", review_state="not_requested", attention_state="none",
+    )
 
     response = enabled_work_graph_client.get(
         "/api/work-graph/v2/inbox?lens=team_queue&q=Payment&project_id=wpr-filter-a&state=running",
@@ -280,13 +285,19 @@ def test_work_inbox_supports_team_search_project_and_state_filters(
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["filters"] == {"q": "Payment", "project_id": "wpr-filter-a", "state": "running"}
-    assert payload["unfiltered_counts"] == {"my_work": 2, "needs_attention": 1, "needs_review": 1, "team_queue": 2}
+    assert payload["unfiltered_counts"] == {"my_work": 3, "needs_attention": 2, "needs_review": 1, "team_queue": 3}
     assert payload["projects"] == [
         {"project_id": "wpr-filter-b", "name": "Mobile"},
         {"project_id": "wpr-filter-a", "name": "Payments"},
     ]
     assert [item["task_head_id"] for item in payload["items"]] == ["wth-filter-payments"]
     assert payload["counts"] == {"my_work": 1, "needs_attention": 0, "needs_review": 0, "team_queue": 1}
+
+    failed = enabled_work_graph_client.get(
+        "/api/work-graph/v2/inbox?lens=team_queue&state=attention", headers=headers,
+    )
+    assert failed.status_code == 200, failed.text
+    assert [item["task_head_id"] for item in failed.json()["items"]] == ["wth-filter-mobile", "wth-filter-failed"]
 
     hidden_project = enabled_work_graph_client.get(
         "/api/work-graph/v2/inbox?lens=team_queue&project_id=does-not-exist", headers=headers,
