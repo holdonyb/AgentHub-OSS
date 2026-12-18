@@ -254,6 +254,7 @@ describe('WorkOsShell', () => {
     expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-label', 'My Work · 2');
     expect(screen.getByRole('button', { name: /Needs attention/ })).toHaveTextContent('1');
     expect(screen.getByRole('button', { name: 'Projects' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Knowledge' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Projects' })).not.toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('heading', { name: 'Release Work Graph' })).toBeInTheDocument();
@@ -264,6 +265,16 @@ describe('WorkOsShell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Sessions' }));
     expect(onOpenSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the existing team knowledge catalog without entering a Work run', async () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    vi.mocked(apiGet).mockResolvedValueOnce({ items: [] });
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Knowledge' }));
+    expect(await screen.findByRole('heading', { name: 'Team knowledge' })).toBeInTheDocument();
+    expect(screen.getByText('No team skills yet')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Knowledge' })).toHaveAttribute('aria-current', 'page');
   });
 
   it('clears queue filters before opening a Work from Project Center', async () => {
