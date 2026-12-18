@@ -57,6 +57,10 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    environment:
+      AGENTHUB_API_HOST: ${AGENTHUB_API_HOST:-api}
+      AGENTHUB_API_PORT: ${AGENTHUB_API_PORT:-8019}
+      AGENTHUB_API_WAIT_ATTEMPTS: ${AGENTHUB_API_WAIT_ATTEMPTS:-60}
     ports:
       - "${AGENTHUB_HTTP_BIND:-127.0.0.1}:${AGENTHUB_HTTP_PORT:-8080}:80"
     read_only: true

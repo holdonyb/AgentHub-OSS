@@ -45,6 +45,7 @@ def test_selfhost_onboarding_assets_are_present_and_linked() -> None:
         "deploy/docker-compose.selfhost.yml",
         "deploy/docker/Dockerfile.api",
         "deploy/docker/Dockerfile.web",
+        "deploy/docker/nginx-wait-for-api.sh",
         "deploy/docker/nginx-selfhost.conf",
         "deploy/nginx/agenthub-selfhost.conf.template",
         "website/download/index.html",
@@ -351,6 +352,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     docker_compose = (REPO_ROOT / "deploy" / "docker-compose.selfhost.yml").read_text(encoding="utf-8")
     docker_api = (REPO_ROOT / "deploy" / "docker" / "Dockerfile.api").read_text(encoding="utf-8")
     docker_web = (REPO_ROOT / "deploy" / "docker" / "Dockerfile.web").read_text(encoding="utf-8")
+    docker_web_wait = (REPO_ROOT / "deploy" / "docker" / "nginx-wait-for-api.sh").read_text(encoding="utf-8")
     docker_nginx = (REPO_ROOT / "deploy" / "docker" / "nginx-selfhost.conf").read_text(encoding="utf-8")
     workflow = (REPO_ROOT / ".github" / "workflows" / "selfhost-smoke.yml").read_text(encoding="utf-8")
     publish_workflow = (REPO_ROOT / ".github" / "workflows" / "npm-worker-publish.yml").read_text(encoding="utf-8")
@@ -454,6 +456,10 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "FROM nginx:" in docker_web
     assert "build-worker-bundle.py" in docker_web
     assert "npm run web:build" in docker_web
+    assert "/docker-entrypoint.d/05-agenthub-wait-for-api.sh" in docker_web
+    assert "AGENTHUB_API_WAIT_ATTEMPTS" in docker_web_wait
+    assert "healthz" in docker_web_wait
+    assert "agenthub web startup timed out" in docker_web_wait
 
     assert "location /api/" in docker_nginx
     assert "proxy_pass http://api:8019" in docker_nginx
