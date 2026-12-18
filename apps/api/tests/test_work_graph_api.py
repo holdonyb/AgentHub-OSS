@@ -298,6 +298,7 @@ def test_work_inbox_supports_team_search_project_and_state_filters(
     )
     assert failed.status_code == 200, failed.text
     assert [item["task_head_id"] for item in failed.json()["items"]] == ["wth-filter-mobile", "wth-filter-failed"]
+    assert failed.json()["counts"]["needs_attention"] == 2
 
     hidden_project = enabled_work_graph_client.get(
         "/api/work-graph/v2/inbox?lens=team_queue&project_id=does-not-exist", headers=headers,

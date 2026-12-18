@@ -323,7 +323,12 @@ def get_work_inbox(
                 WorkTaskRevision.created_by_actor_id == actor.actor_id,
             )
         if selected_lens == "needs_attention":
-            return base_query.filter(WorkTaskHead.attention_state != "none")
+            return base_query.filter(
+                or_(
+                    WorkTaskHead.attention_state != "none",
+                    WorkTaskHead.execution_state == "failed",
+                )
+            )
         if selected_lens == "needs_review":
             return base_query.filter(
                 or_(
