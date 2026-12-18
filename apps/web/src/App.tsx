@@ -9254,6 +9254,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               key={activeSpace.space_id}
               spaceId={activeSpace.space_id}
               spaceName={activeSpace.name}
+              userId={user?.id ?? 'anonymous'}
               locale={locale}
               csrfToken={csrfToken}
               workGraphWritable={Boolean(settings.features?.work_graph_v2_canonical_writes_enabled && ['owner', 'admin', 'operator'].includes(activeSpace.role ?? user?.role ?? 'viewer'))}

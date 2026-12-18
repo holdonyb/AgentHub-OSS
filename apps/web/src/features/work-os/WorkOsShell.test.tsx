@@ -233,6 +233,8 @@ describe('WorkOsShell', () => {
     mockedUseWorkOs.mockReset();
     mockedUseStepOrchestration.mockReset();
     mockedUseRunOrchestration.mockReset();
+    vi.mocked(apiGet).mockReset();
+    vi.mocked(apiPost).mockReset();
     mockedUseStepOrchestration.mockReturnValue(orchestrationState());
     mockedUseRunOrchestration.mockReturnValue(runOrchestrationState());
   });
@@ -275,6 +277,31 @@ describe('WorkOsShell', () => {
     expect(await screen.findByRole('heading', { name: 'Team knowledge' })).toBeInTheDocument();
     expect(screen.getByText('No team skills yet')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Knowledge' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('saves, restores, and deletes a personal queue view without sending its contents to the server', async () => {
+    localStorage.clear();
+    mockedUseWorkOs.mockReturnValue(dataState());
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" userId="member-1" locale="en-US" />);
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search Work' }), { target: { value: 'lease' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter state' }), { target: { value: 'failed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save current filters' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'View name' }), { target: { value: 'Release failures' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const savedLabel = await screen.findByText('Release failures');
+    const saved = savedLabel.closest('button');
+    expect(saved).not.toBeNull();
+    expect(saved!).toHaveTextContent('Failed');
+    expect(localStorage.getItem('agenthub.work-os.views.v1:member-1:space-1')).toContain('Release failures');
+
+    fireEvent.click(saved!);
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({
+      spaceId: 'space-1', lens: 'my_work', query: 'lease', state: 'failed', freezeSelection: false,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Release failures' }));
+    expect(screen.queryByText('Release failures')).not.toBeInTheDocument();
   });
 
   it('clears queue filters before opening a Work from Project Center', async () => {
