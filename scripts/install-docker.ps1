@@ -1,6 +1,13 @@
 param(
     [string]$SourceRef = $(if ($env:AGENTHUB_SOURCE_REF) { $env:AGENTHUB_SOURCE_REF } else { "main" }),
     [string]$Repository = $(if ($env:AGENTHUB_REPO_URL) { $env:AGENTHUB_REPO_URL } else { "https://github.com/holdonyb/AgentHub-OSS.git" }),
+    [string]$InstallRoot = "",
+    [string]$ProjectName = "",
+    [string]$PublicBaseUrl = "",
+    [string]$Domain = "",
+    [int]$HttpPort = 0,
+    [switch]$Public,
+    [switch]$SkipBuild,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$InstallerArgs
 )
@@ -18,7 +25,16 @@ try {
     if (-not $sourceRoot -or -not (Test-Path (Join-Path $sourceRoot.FullName "scripts\install-docker-selfhost.ps1"))) {
         throw "Unable to fetch AgentHub source from $archiveUrl"
     }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sourceRoot.FullName "scripts\install-docker-selfhost.ps1") @InstallerArgs
+    $forwardedArgs = @()
+    if ($InstallRoot) { $forwardedArgs += @("-InstallRoot", $InstallRoot) }
+    if ($ProjectName) { $forwardedArgs += @("-ProjectName", $ProjectName) }
+    if ($PublicBaseUrl) { $forwardedArgs += @("-PublicBaseUrl", $PublicBaseUrl) }
+    if ($Domain) { $forwardedArgs += @("-Domain", $Domain) }
+    if ($HttpPort -gt 0) { $forwardedArgs += @("-HttpPort", $HttpPort) }
+    if ($Public) { $forwardedArgs += "-Public" }
+    if ($SkipBuild) { $forwardedArgs += "-SkipBuild" }
+    $forwardedArgs += $InstallerArgs
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sourceRoot.FullName "scripts\install-docker-selfhost.ps1") @forwardedArgs
     if ($LASTEXITCODE -ne 0) { throw "AgentHub Docker installer failed with exit code $LASTEXITCODE" }
 }
 finally {

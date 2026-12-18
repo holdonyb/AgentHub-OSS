@@ -142,6 +142,16 @@ volume. If you already have a checkout, run
 and authorize a Worker from **Add Worker**. The server never mounts a user's
 home directory by default.
 
+Windows users should install Docker Desktop first, then run this in PowerShell:
+
+```powershell
+Invoke-WebRequest https://myagenthub.dev/install-docker.ps1 -OutFile .\install-docker.ps1
+powershell -ExecutionPolicy Bypass -File .\install-docker.ps1
+```
+
+The default install root is `%USERPROFILE%\AgentHub`, with the same
+`http://localhost:8080` entry.
+
 ### Public VM: self-host with HTTPS
 
 Use this when you want always-on access, worker downloads, and optional public relay.

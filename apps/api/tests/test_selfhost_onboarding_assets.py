@@ -355,6 +355,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     workflow = (REPO_ROOT / ".github" / "workflows" / "selfhost-smoke.yml").read_text(encoding="utf-8")
     publish_workflow = (REPO_ROOT / ".github" / "workflows" / "npm-worker-publish.yml").read_text(encoding="utf-8")
     nginx_template = (REPO_ROOT / "deploy" / "nginx" / "agenthub-selfhost.conf.template").read_text(encoding="utf-8")
+    docker_mode = (REPO_ROOT / "docs" / "DOCKER_SELFHOST_MODE.md").read_text(encoding="utf-8")
 
     assert "private-domain" in export_audit
     assert ("agenthub" + ".ifix.xin") in export_audit
@@ -480,6 +481,9 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "Expand-Archive" in docker_windows_bootstrap
     assert "EndsWith(\".git\")" in docker_windows_bootstrap
     assert "ValueFromRemainingArguments" in docker_windows_bootstrap
+    assert 'InstallRoot = ""' in docker_windows_bootstrap
+    assert "forwardedArgs" in docker_windows_bootstrap
+    assert "https://myagenthub.dev/install-docker.ps1" in docker_mode
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow

@@ -141,6 +141,16 @@ API/Web、等待健康检查，并保留 SQLite 数据卷。已经有源码 chec
 在 Web 的 **Add Worker** 中安装并授权对应电脑的 Worker，服务器不会默认挂载
 任何人的 home 目录。
 
+Windows 用户先安装 Docker Desktop，再在 PowerShell 执行：
+
+```powershell
+Invoke-WebRequest https://myagenthub.dev/install-docker.ps1 -OutFile .\install-docker.ps1
+powershell -ExecutionPolicy Bypass -File .\install-docker.ps1
+```
+
+它会把 AgentHub 安装到 `%USERPROFILE%\AgentHub`，默认入口仍是
+`http://localhost:8080`。
+
 ### 有公网入口：用 HTTPS 自托管到 VM
 
 适合需要长期在线、worker bundle 下载、公网入口或 public relay 的场景。

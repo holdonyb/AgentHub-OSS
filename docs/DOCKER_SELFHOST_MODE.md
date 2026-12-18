@@ -80,6 +80,22 @@ Each installation uses the Compose project name `agenthub` by default. When
 several isolated teams share one Docker host, give each installation a unique
 `--project-name` so its network and named volumes cannot collide.
 
+### Windows Docker Desktop
+
+On Windows, install Docker Desktop with the WSL2 backend first. In PowerShell,
+download the reviewed bootstrap to a local file, then run it:
+
+```powershell
+Invoke-WebRequest https://myagenthub.dev/install-docker.ps1 -OutFile .\install-docker.ps1
+powershell -ExecutionPolicy Bypass -File .\install-docker.ps1 `
+  -InstallRoot "$env:USERPROFILE\AgentHub"
+```
+
+The script forwards `-ProjectName`, `-Domain`, `-PublicBaseUrl`, `-HttpPort`,
+`-Public`, and `-SkipBuild` to the same Windows Docker installer. The default
+Web entry is `http://localhost:8080`. Windows local-file access still happens
+through an explicitly enrolled Worker and selected workspace roots.
+
 ## Manual quick start
 
 1. Create `.env` from `.env.example`.
