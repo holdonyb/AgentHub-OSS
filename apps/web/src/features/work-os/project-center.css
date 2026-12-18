@@ -32,7 +32,7 @@
 .project-center__stats span { color: var(--ah-muted); font-size: 10px; }
 .project-center__stats .is-active strong { color: var(--ah-status-running); }
 .project-center__stats .is-review strong { color: var(--ah-status-approval); }
-.project-center__stats .is-blocked strong { color: var(--ah-status-failed); }
+.project-center__stats .is-attention strong { color: var(--ah-status-failed); }
 .project-center__tasks { display: grid; gap: 6px; border-top: 1px solid var(--ah-border-soft); padding-top: 12px; }
 .project-center__tasks button { display: grid; grid-template-columns: 10px minmax(0, 1fr) 16px; align-items: center; justify-content: initial; gap: 10px; min-height: 52px; padding: 9px 10px; text-align: left; border-color: var(--ah-border-soft); background: var(--ah-surface); }
 .project-center__tasks button > span:nth-child(2) { display: grid; min-width: 0; gap: 3px; }

@@ -64,7 +64,7 @@ function projectStats(graph: WorkProjectGraphV2 | null) {
     total: items.length,
     active: items.filter((item) => item.execution_state === 'running' || item.execution_state === 'queued').length,
     review: items.filter((item) => item.review_state === 'pending' || item.attention_state === 'review_required').length,
-    blocked: items.filter((item) => item.attention_state === 'blocked' || item.execution_state === 'failed').length,
+    attention: items.filter((item) => item.attention_state !== 'none' || item.execution_state === 'failed').length,
   };
 }
 
@@ -160,7 +160,7 @@ export function ProjectPanel({ spaceId, locale, onBack, onOpenWork, onCreateWork
                 <div><strong>{stats.total}</strong><span>{t('全部工作', 'All Work', '全部工作')}</span></div>
                 <div className="is-active"><strong>{stats.active}</strong><span>{t('执行中', 'Running', '執行中')}</span></div>
                 <div className="is-review"><strong>{stats.review}</strong><span>{t('待验收', 'Needs review', '待驗收')}</span></div>
-                <div className="is-blocked"><strong>{stats.blocked}</strong><span>{t('需处理', 'Needs attention', '需處理')}</span></div>
+                <div className="is-attention"><strong>{stats.attention}</strong><span>{t('需处理', 'Needs attention', '需處理')}</span></div>
               </div>
               {graphLoading && !graph ? <p className="project-center__state" role="status">{t('正在载入项目工作…', 'Loading project Work…', '正在載入項目工作…')}</p> : graphError ? <div className="project-center__error" role="alert"><CircleAlert aria-hidden="true" />{t('无法读取这个项目的工作。', 'This project Work could not be loaded.', '無法讀取這個項目的工作。')}<button type="button" onClick={() => setGraphs((current) => { const next = { ...current }; delete next[selectedProjectId]; return next; })}>{t('重试', 'Try again', '重試')}</button></div> : graph && graph.items.length ? <div className="project-center__tasks" aria-label={t('项目工作', 'Project Work', '項目工作')}>
                 {graph.items.map((task) => <button type="button" key={task.task_head_id} onClick={() => onOpenWork?.(task.task_head_id, selectedProject.project_id)}>
