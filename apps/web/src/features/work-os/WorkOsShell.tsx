@@ -46,6 +46,7 @@ import { ExecutionEnvironmentsPanel } from './ExecutionEnvironmentsPanel';
 import { MutationRecoveryNotice, useMutationRecovery } from './MutationRecoveryNotice';
 import { ResourceAccessPanel } from './ResourceAccessPanel';
 import { ProjectPanel } from './ProjectPanel';
+import { KnowledgePanel } from './KnowledgePanel';
 import { WorkDeliveryPanel } from './WorkDeliveryPanel';
 import { TransparencyPanel } from './TransparencyPanel';
 import { attentionLabel, orderSteps, shortHash, workLabel } from './workOsModel';
@@ -186,10 +187,12 @@ function Navigation({
   onOpenEnvironments,
   onOpenResourceAccess,
   onOpenProjects,
+  onOpenKnowledge,
   agentPoolSelected = false,
   environmentsSelected = false,
   resourceAccessSelected = false,
   projectsSelected = false,
+  knowledgeSelected = false,
   navigationLocked = false,
 }: {
   locale: LocaleCode;
@@ -201,10 +204,12 @@ function Navigation({
   onOpenEnvironments?: () => void;
   onOpenResourceAccess?: () => void;
   onOpenProjects?: () => void;
+  onOpenKnowledge?: () => void;
   agentPoolSelected?: boolean;
   environmentsSelected?: boolean;
   resourceAccessSelected?: boolean;
   projectsSelected?: boolean;
+  knowledgeSelected?: boolean;
   navigationLocked?: boolean;
 }) {
   return (
@@ -220,7 +225,7 @@ function Navigation({
             key={item}
             disabled={navigationLocked}
             aria-label={`${lensLabel(item, locale)} · ${counts?.[item] ?? 0}`}
-            aria-current={!projectsSelected && !agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
+            aria-current={!projectsSelected && !knowledgeSelected && !agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
             onClick={() => onLens(item)}
           >
             <LensIcon lens={item} />
@@ -242,7 +247,7 @@ function Navigation({
         {onOpenResourceAccess ? <button type="button" aria-label={pickLocale(locale, '成员资源权限', 'Member resource access', '成員資源權限')} disabled={navigationLocked} onClick={onOpenResourceAccess} aria-current={resourceAccessSelected ? 'page' : undefined}>
           <ShieldCheck aria-hidden="true" /><span>{pickLocale(locale, '成员资源权限', 'Member resource access', '成員資源權限')}</span>
         </button> : null}
-        <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled={navigationLocked || !onOpenKnowledge} onClick={onOpenKnowledge} aria-current={knowledgeSelected ? 'page' : undefined}>
           <Brain aria-hidden="true" /><span>{pickLocale(locale, '知识', 'Knowledge', '知識')}</span>
         </button>
         <button type="button" aria-label={pickLocale(locale, '会话', 'Sessions', '工作階段')} disabled={navigationLocked || !onOpenSessions} onClick={onOpenSessions}>
@@ -799,6 +804,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [showAgentPool, setShowAgentPool] = useState(false);
   const [showProjects, setShowProjects] = useState(false);
+  const [showKnowledge, setShowKnowledge] = useState(false);
   const [showEnvironments, setShowEnvironments] = useState(false);
   const [showResourceAccess, setShowResourceAccess] = useState(false);
   const [resourceAccessBusy, setResourceAccessBusy] = useState(false);
@@ -835,7 +841,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     if (navigationLocked || openedTaskRequest.current === request) return;
     openedTaskRequest.current = request;
     liveData.retryInbox(requestedTaskHeadId);
-    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowProjects(false); setShowEnvironments(false); setShowResourceAccess(false);
+    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowProjects(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false);
     onTaskRequestOpened?.();
   }, [requestedTaskHeadId, spaceId, navigationLocked, liveData.retryInbox, onTaskRequestOpened]);
   const accessUnavailable = !liveData.detail && Boolean(liveData.retainedDetail);
@@ -865,23 +871,23 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     spaceId,
     run: selectedRun,
     csrfToken,
-    enabled: orchestrationEnabled && !showProjects && !showAgentPool && !showEnvironments && !showResourceAccess,
+    enabled: orchestrationEnabled && !showProjects && !showKnowledge && !showAgentPool && !showEnvironments && !showResourceAccess,
     writable: orchestrationWritable && !mutationRecovery.pending && !accessUnavailable && !deliveryBusy && !poolBusy && !planBusy,
     onChanged: handleRunChanged,
     onBusyChange: setRunBusy,
   });
   const hasActiveSteps = Boolean(data.detail?.steps.some((step) => step.execution_state === 'running' || step.execution_state === 'queued'));
   useEffect(() => {
-    if (!hasActiveSteps || navigationLocked || showProjects || showAgentPool || showEnvironments || showResourceAccess) return;
+    if (!hasActiveSteps || navigationLocked || showProjects || showKnowledge || showAgentPool || showEnvironments || showResourceAccess) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       handleRunChanged(); runOrchestration.retry();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [hasActiveSteps, navigationLocked, showProjects, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
+  }, [hasActiveSteps, navigationLocked, showProjects, showKnowledge, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
   const orchestration = useStepOrchestration({
     spaceId,
-    stepId: orchestrationEnabled && !showProjects && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
+    stepId: orchestrationEnabled && !showProjects && !showKnowledge && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
     csrfToken,
     onReassigned: data.retryDetail,
   });
@@ -890,18 +896,20 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     if (navigationLocked) return;
     setShowAgentPool(false);
     setShowProjects(false);
+    setShowKnowledge(false);
     setShowEnvironments(false);
     setShowResourceAccess(false);
     setLens(nextLens);
     if (compact) setMobilePane('list');
   };
 
-  const openProjects = () => { if (!navigationLocked) { setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false); setShowProjects(true); } };
-  const openAgentPool = () => { if (!navigationLocked) { setShowProjects(false); setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
-  const openEnvironments = () => { if (!navigationLocked) { setShowProjects(false); setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
-  const openResourceAccess = () => { if (!navigationLocked) { setShowProjects(false); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
+  const openProjects = () => { if (!navigationLocked) { setShowAgentPool(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false); setShowProjects(true); } };
+  const openKnowledge = () => { if (!navigationLocked) { setShowProjects(false); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false); setShowKnowledge(true); } };
+  const openAgentPool = () => { if (!navigationLocked) { setShowProjects(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
+  const openEnvironments = () => { if (!navigationLocked) { setShowProjects(false); setShowKnowledge(false); setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
+  const openResourceAccess = () => { if (!navigationLocked) { setShowProjects(false); setShowKnowledge(false); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
   const navigation = <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions}
-    onOpenProjects={openProjects} projectsSelected={showProjects}
+    onOpenProjects={openProjects} projectsSelected={showProjects} onOpenKnowledge={openKnowledge} knowledgeSelected={showKnowledge}
     onOpenAgentPool={orchestrationEnabled ? openAgentPool : undefined} agentPoolSelected={showAgentPool && orchestrationEnabled}
     onOpenEnvironments={orchestrationEnabled ? openEnvironments : undefined} environmentsSelected={showEnvironments && orchestrationEnabled}
     onOpenResourceAccess={canManageTeam ? openResourceAccess : undefined} resourceAccessSelected={showResourceAccess} navigationLocked={navigationLocked} />;
@@ -937,6 +945,12 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
         }}
         onCreateWork={workGraphWritable && !navigationLocked ? () => { setShowProjects(false); setCreatingSpaceId(spaceId); } : undefined}
       /></main>
+    </div>;
+  }
+
+  if (showKnowledge) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}<main className="work-os-pool-main"><KnowledgePanel key={spaceId} spaceId={spaceId} locale={locale} onBack={() => { if (!navigationLocked) setShowKnowledge(false); }} /></main>
     </div>;
   }
 
