@@ -280,6 +280,7 @@ def test_work_inbox_supports_team_search_project_and_state_filters(
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["filters"] == {"q": "Payment", "project_id": "wpr-filter-a", "state": "running"}
+    assert payload["unfiltered_counts"] == {"my_work": 2, "needs_attention": 1, "needs_review": 1, "team_queue": 2}
     assert payload["projects"] == [
         {"project_id": "wpr-filter-b", "name": "Mobile"},
         {"project_id": "wpr-filter-a", "name": "Payments"},

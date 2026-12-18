@@ -277,6 +277,8 @@ function WorkQueue({
   compact: boolean;
   navigationLocked?: boolean;
 }) {
+  const filtersActive = Boolean(query.trim() || projectId || state !== 'all');
+  const unfilteredTeamCount = data.inbox?.unfiltered_counts?.team_queue ?? data.inbox?.counts.team_queue ?? 0;
   return (
     <aside className="work-os-queue" aria-label={pickLocale(locale, '工作队列', 'Work queue', '工作佇列')}>
       <header>
@@ -311,13 +313,13 @@ function WorkQueue({
       ) : data.inbox && data.inbox.items.length === 0 ? (
         <div className="work-os-state">
           <CheckCircle2 aria-hidden="true" />
-          {data.inbox.counts.team_queue === 0 && onCreate ? <>
+          {data.inbox.counts.team_queue === 0 && onCreate && !filtersActive && unfilteredTeamCount === 0 ? <>
             <strong>{pickLocale(locale, '从一项明确的工作开始', 'Start with a clear outcome', '從一項明確的工作開始')}</strong>
             <span>{pickLocale(locale, '写下目标和验收条件，建立第一项工作。', 'Define the objective and acceptance criteria for your first Work.', '寫下目標和驗收條件，建立第一項工作。')}</span>
             <button type="button" className="work-os-create-button" onClick={onCreate}>{pickLocale(locale, '创建第一项工作', 'Create your first Work', '建立第一項工作')}</button>
           </> : <>
-            <strong>{pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
-            <span>{pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
+            <strong>{filtersActive ? pickLocale(locale, '没有符合筛选条件的工作。', 'No Work matches these filters.', '沒有符合篩選條件的工作。') : pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
+            <span>{filtersActive ? pickLocale(locale, '可以放宽关键词、项目或状态后再看。', 'Try a broader search, project, or state.', '可以放寬關鍵字、項目或狀態後再看。') : pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
           </>}
         </div>
       ) : (

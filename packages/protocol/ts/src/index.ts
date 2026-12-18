@@ -545,6 +545,7 @@ export interface WorkInboxV2 {
     state: WorkInboxStateFilter;
   };
   projects?: Array<{ project_id: string; name: string }>;
+  unfiltered_counts?: Record<WorkInboxLens, number>;
   counts: Record<WorkInboxLens, number>;
   items: WorkInboxItemV2[];
   truncated: boolean;

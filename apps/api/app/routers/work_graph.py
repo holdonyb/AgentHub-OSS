@@ -273,6 +273,7 @@ def get_work_inbox(
             WorkTaskHead.lifecycle_state == "active",
         )
     )
+    unfiltered_base_query = base_query
     if project_id:
         # An inaccessible project behaves like an empty filter result. This keeps
         # the endpoint useful for saved views without turning it into a project
@@ -324,8 +325,34 @@ def get_work_inbox(
             )
         return base_query
 
+    def unfiltered_query(selected_lens: str):
+        if selected_lens == "my_work":
+            return unfiltered_base_query.filter(
+                WorkTaskRevision.created_by_actor_class == "user",
+                WorkTaskRevision.created_by_actor_id == actor.actor_id,
+            )
+        if selected_lens == "needs_attention":
+            return unfiltered_base_query.filter(WorkTaskHead.attention_state != "none")
+        if selected_lens == "needs_review":
+            return unfiltered_base_query.filter(
+                or_(
+                    WorkTaskHead.review_state == "pending",
+                    WorkTaskHead.attention_state == "review_required",
+                )
+            )
+        return unfiltered_base_query
+
     counts = {
         selected_lens: filtered_query(selected_lens).count()
+        for selected_lens in (
+            "my_work",
+            "needs_attention",
+            "needs_review",
+            "team_queue",
+        )
+    }
+    unfiltered_counts = {
+        selected_lens: unfiltered_query(selected_lens).count()
         for selected_lens in (
             "my_work",
             "needs_attention",
@@ -365,6 +392,7 @@ def get_work_inbox(
             .order_by(WorkProject.name.asc(), WorkProject.project_id.asc())
             .all()
         ],
+        "unfiltered_counts": unfiltered_counts,
         "counts": counts,
         "items": [
             {
