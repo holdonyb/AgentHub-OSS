@@ -220,7 +220,7 @@ function Navigation({
             key={item}
             disabled={navigationLocked}
             aria-label={`${lensLabel(item, locale)} · ${counts?.[item] ?? 0}`}
-            aria-current={!agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
+            aria-current={!projectsSelected && !agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
             onClick={() => onLens(item)}
           >
             <LensIcon lens={item} />

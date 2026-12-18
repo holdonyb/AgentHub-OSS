@@ -254,6 +254,8 @@ describe('WorkOsShell', () => {
     expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-label', 'My Work · 2');
     expect(screen.getByRole('button', { name: /Needs attention/ })).toHaveTextContent('1');
     expect(screen.getByRole('button', { name: 'Projects' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Projects' })).not.toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('heading', { name: 'Release Work Graph' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Freeze release plan' })).toBeInTheDocument();
 
