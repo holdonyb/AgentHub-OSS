@@ -112,5 +112,17 @@ try {
     Pop-Location
 }
 
+$healthUrl = "http://127.0.0.1:$HttpPort/healthz"
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    try {
+        $health = Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 5
+        if ($health.StatusCode -eq 200) { break }
+    }
+    catch {
+        if ($attempt -eq 59) { throw "AgentHub did not become healthy at $healthUrl" }
+    }
+    Start-Sleep -Seconds 2
+}
+
 Write-Host "AgentHub Docker is starting at $effectiveUrl"
 Write-Host "Read the one-time owner token with: Get-Content '$envPath' | Select-String AGENTHUB_BOOTSTRAP_TOKEN"

@@ -31,6 +31,7 @@ def test_selfhost_onboarding_assets_are_present_and_linked() -> None:
         "scripts/install-hooks.ps1",
         "scripts/install.sh",
         "scripts/install-docker.sh",
+        "scripts/install-docker.ps1",
         "scripts/install-docker-selfhost.sh",
         "scripts/install-docker-selfhost.ps1",
         "scripts/install-selfhost-linux.sh",
@@ -461,6 +462,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     docker_bootstrap = (REPO_ROOT / "scripts" / "install-docker.sh").read_text(encoding="utf-8")
     docker_check = (REPO_ROOT / "scripts" / "check-docker-selfhost.sh").read_text(encoding="utf-8")
     docker_windows = (REPO_ROOT / "scripts" / "install-docker-selfhost.ps1").read_text(encoding="utf-8")
+    docker_windows_bootstrap = (REPO_ROOT / "scripts" / "install-docker.ps1").read_text(encoding="utf-8")
     assert "docker compose" in docker_installer
     assert "AGENTHUB_SECRET_ENCRYPTION_KEY" in docker_installer
     assert "--profile public" in docker_installer
@@ -474,6 +476,9 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "docker compose" in docker_windows
     assert "RandomNumberGenerator" in docker_windows
     assert '"-p", $ProjectName' in docker_windows
+    assert 'http://127.0.0.1:$HttpPort/healthz' in docker_windows
+    assert "Expand-Archive" in docker_windows_bootstrap
+    assert "EndsWith(\".git\")" in docker_windows_bootstrap
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow
