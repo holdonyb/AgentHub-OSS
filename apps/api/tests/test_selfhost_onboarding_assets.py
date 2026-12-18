@@ -479,6 +479,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert 'http://127.0.0.1:$HttpPort/healthz' in docker_windows
     assert "Expand-Archive" in docker_windows_bootstrap
     assert "EndsWith(\".git\")" in docker_windows_bootstrap
+    assert "ValueFromRemainingArguments" in docker_windows_bootstrap
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow

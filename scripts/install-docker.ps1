@@ -1,6 +1,8 @@
 param(
     [string]$SourceRef = $(if ($env:AGENTHUB_SOURCE_REF) { $env:AGENTHUB_SOURCE_REF } else { "main" }),
-    [string]$Repository = $(if ($env:AGENTHUB_REPO_URL) { $env:AGENTHUB_REPO_URL } else { "https://github.com/holdonyb/AgentHub-OSS.git" })
+    [string]$Repository = $(if ($env:AGENTHUB_REPO_URL) { $env:AGENTHUB_REPO_URL } else { "https://github.com/holdonyb/AgentHub-OSS.git" }),
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$InstallerArgs
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,7 +18,7 @@ try {
     if (-not $sourceRoot -or -not (Test-Path (Join-Path $sourceRoot.FullName "scripts\install-docker-selfhost.ps1"))) {
         throw "Unable to fetch AgentHub source from $archiveUrl"
     }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sourceRoot.FullName "scripts\install-docker-selfhost.ps1") @args
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sourceRoot.FullName "scripts\install-docker-selfhost.ps1") @InstallerArgs
     if ($LASTEXITCODE -ne 0) { throw "AgentHub Docker installer failed with exit code $LASTEXITCODE" }
 }
 finally {
