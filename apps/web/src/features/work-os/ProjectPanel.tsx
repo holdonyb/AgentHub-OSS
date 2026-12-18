@@ -20,6 +20,30 @@ const requestOptions = (spaceId: string, signal?: AbortSignal) => ({
   signal,
 });
 
+async function loadProjectGraph(spaceId: string, projectId: string, signal: AbortSignal): Promise<WorkProjectGraphV2> {
+  const items: WorkProjectGraphV2['items'] = [];
+  let cursor: string | null = null;
+  let first: WorkProjectGraphV2 | null = null;
+  let pageCount = 0;
+  do {
+    const params = new URLSearchParams({ limit: '200' });
+    if (cursor) params.set('cursor', cursor);
+    if (first) params.set('graph_version', String(first.graph_version));
+    const result = await apiGet<WorkProjectGraphV2>(
+      `/api/work-graph/v2/projects/${encodeURIComponent(projectId)}/graph?${params.toString()}`,
+      requestOptions(spaceId, signal),
+    );
+    if (result.schema !== 'work-graph.project-graph.v2' || !Array.isArray(result.items)) throw new Error('Invalid project graph');
+    first ??= result;
+    items.push(...result.items);
+    cursor = result.next_cursor;
+    pageCount += 1;
+    if (pageCount >= 20 && cursor) throw new Error('Project graph exceeds the supported page limit');
+  } while (cursor);
+  if (!first) throw new Error('Project graph is empty');
+  return { ...first, items, next_cursor: null };
+}
+
 function projectStatus(project: WorkProjectV2, locale: LocaleCode) {
   return project.archived
     ? pickLocale(locale, '已归档', 'Archived', '已封存')
@@ -62,7 +86,7 @@ export function ProjectPanel({ spaceId, locale, onBack, onOpenWork, onCreateWork
     apiGet<{ items: WorkProjectV2[] }>('/api/work-graph/v2/projects', requestOptions(spaceId, controller.signal))
       .then((result) => {
         if (controller.signal.aborted) return;
-        const next = result.items.filter((project) => !project.archived);
+        const next = result.items;
         setProjects(next);
         setSelectedProjectId((current) => next.some((project) => project.project_id === current)
           ? current : next[0]?.project_id ?? '');
@@ -85,13 +109,9 @@ export function ProjectPanel({ spaceId, locale, onBack, onOpenWork, onCreateWork
     const controller = new AbortController();
     setGraphLoading(true);
     setGraphError(false);
-    apiGet<WorkProjectGraphV2>(
-      `/api/work-graph/v2/projects/${encodeURIComponent(selectedProjectId)}/graph?limit=200`,
-      requestOptions(spaceId, controller.signal),
-    )
+    loadProjectGraph(spaceId, selectedProjectId, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
-        if (result.schema !== 'work-graph.project-graph.v2' || !Array.isArray(result.items)) throw new Error('Invalid project graph');
         setGraphs((current) => ({ ...current, [selectedProjectId]: result }));
       })
       .catch(() => { if (!controller.signal.aborted) setGraphError(true); })

@@ -865,23 +865,23 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     spaceId,
     run: selectedRun,
     csrfToken,
-    enabled: orchestrationEnabled && !showAgentPool && !showEnvironments && !showResourceAccess,
+    enabled: orchestrationEnabled && !showProjects && !showAgentPool && !showEnvironments && !showResourceAccess,
     writable: orchestrationWritable && !mutationRecovery.pending && !accessUnavailable && !deliveryBusy && !poolBusy && !planBusy,
     onChanged: handleRunChanged,
     onBusyChange: setRunBusy,
   });
   const hasActiveSteps = Boolean(data.detail?.steps.some((step) => step.execution_state === 'running' || step.execution_state === 'queued'));
   useEffect(() => {
-    if (!hasActiveSteps || navigationLocked || showAgentPool || showEnvironments || showResourceAccess) return;
+    if (!hasActiveSteps || navigationLocked || showProjects || showAgentPool || showEnvironments || showResourceAccess) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       handleRunChanged(); runOrchestration.retry();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [hasActiveSteps, navigationLocked, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
+  }, [hasActiveSteps, navigationLocked, showProjects, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
   const orchestration = useStepOrchestration({
     spaceId,
-    stepId: orchestrationEnabled && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
+    stepId: orchestrationEnabled && !showProjects && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
     csrfToken,
     onReassigned: data.retryDetail,
   });
