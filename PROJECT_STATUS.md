@@ -781,4 +781,3 @@ and transcript-free Evidence review are release evidence rather than optional po
 - Preserve old API, worker, Web, WebView, React Native, desktop, CLI/MCP, and data
   contracts through capability negotiation and additive migrations.
 - Keep the deployment overlay a thin shell; product code belongs in AgentHub-OSS.
-
