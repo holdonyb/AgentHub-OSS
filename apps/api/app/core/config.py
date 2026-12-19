@@ -97,6 +97,7 @@ class Settings(BaseSettings):
     sync_signing_key: str | None = None
     sync_stream_enabled: bool = True
     inbox_acl_omission_enabled: bool = True
+    readonly_local_cache_disabled: bool = False
     job_blobs_split_enabled: bool = False
     voice_asr_provider: Literal["doubao", "openai"] = "doubao"
     doubao_asr_api_key: str = ""

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import hashlib
 import inspect
 from typing import Annotated, Any
 
@@ -21,6 +22,77 @@ ROLE_RANK = {"viewer": 10, "operator": 20, "admin": 30, "owner": 40}
 SESSION_COOKIE = "agenthub_session"
 CSRF_COOKIE = "agenthub_csrf"
 SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 14
+AUTH_PROVENANCE_HEADERS = (
+    "X-AgentHub-Credential-Selected",
+    "X-AgentHub-Authenticated-Actor-Mode",
+    "X-AgentHub-Inbound-Cookie-Tag",
+)
+VALID_AUTHENTICATED_ACTOR_MODES = frozenset({"cookie", "pat", "worker", "unauthenticated"})
+
+
+def compute_session_cookie_tag(raw_cookie: str | None) -> str:
+    if not raw_cookie:
+        return "none"
+    return hashlib.sha256(
+        f"agenthub-session-tag-v1|{raw_cookie}".encode("utf-8", "surrogatepass")
+    ).hexdigest()
+
+
+def _record_authenticated_actor_mode(request: Request, actor: Actor | None) -> Actor | None:
+    mode = actor.auth_mode if actor is not None and actor.auth_mode in VALID_AUTHENTICATED_ACTOR_MODES else "unauthenticated"
+    request.scope.setdefault("state", {})["_authenticated_actor_mode"] = mode
+    setattr(request.state, "_authenticated_actor_mode", mode)
+    return actor
+
+
+def compute_auth_provenance_headers(request: Request) -> dict[str, str]:
+    raw_pairs = compute_auth_provenance_raw_headers(request.scope)
+    return {
+        AUTH_PROVENANCE_HEADERS[idx]: val.decode("latin-1")
+        for idx, (_, val) in enumerate(raw_pairs)
+    }
+
+
+def compute_auth_provenance_raw_headers(scope: dict[str, Any]) -> tuple[tuple[bytes, bytes], tuple[bytes, bytes], tuple[bytes, bytes]]:
+    from starlette.requests import cookie_parser
+
+    auth_val = ""
+    cookie_headers: list[str] = []
+    for raw_k, raw_v in scope.get("headers") or ():
+        k_low = raw_k.lower()
+        if k_low == b"authorization" and not auth_val:
+            auth_val = raw_v.decode("latin-1")
+        elif k_low == b"cookie" and raw_v:
+            cookie_headers.append(raw_v.decode("latin-1"))
+
+    has_bearer = False
+    if auth_val and auth_val[:7].lower() == "bearer ":
+        if auth_val[7:].strip():
+            has_bearer = True
+
+    raw_cookie = ""
+    if cookie_headers:
+        parsed_cookies: dict[str, str] = {}
+        for ch in cookie_headers:
+            parsed_cookies.update(cookie_parser(ch))
+        raw_cookie = parsed_cookies.get(SESSION_COOKIE) or ""
+
+    if has_bearer:
+        cred_bytes = b"bearer"
+    elif raw_cookie:
+        cred_bytes = b"cookie"
+    else:
+        cred_bytes = b"none"
+
+    tag_bytes = compute_session_cookie_tag(raw_cookie).encode("latin-1") if raw_cookie else b"none"
+    state = scope.get("state")
+    raw_mode = state.get("_authenticated_actor_mode") if isinstance(state, dict) else None
+    mode_str = raw_mode if raw_mode in VALID_AUTHENTICATED_ACTOR_MODES else "unauthenticated"
+    return (
+        (b"x-agenthub-credential-selected", cred_bytes),
+        (b"x-agenthub-authenticated-actor-mode", mode_str.encode("latin-1")),
+        (b"x-agenthub-inbound-cookie-tag", tag_bytes),
+    )
 
 
 @dataclass
@@ -57,7 +129,8 @@ def _bearer_token(request: Request) -> str | None:
     authorization = request.headers.get("authorization", "")
     if not authorization.lower().startswith("bearer "):
         return None
-    return authorization.split(" ", 1)[1].strip()
+    token = authorization.split(" ", 1)[1].strip()
+    return token or None
 
 
 def authenticate_actor(
@@ -83,11 +156,17 @@ def authenticate_actor(
         if tok_row is not None:
             access_token, user = tok_row
             if user and user.is_active:
-                return Actor("user", user.id, "pat", user=user, access_token=access_token)
+                return _record_authenticated_actor_mode(
+                    request,
+                    Actor("user", user.id, "pat", user=user, access_token=access_token),
+                )
         worker = db.query(Worker).filter(Worker.token_hash == token_hash).one_or_none()
         if worker:
-            return Actor("worker", worker.worker_id, "worker", worker=worker, space_id=worker.space_id)
-        return None
+            return _record_authenticated_actor_mode(
+                request,
+                Actor("worker", worker.worker_id, "worker", worker=worker, space_id=worker.space_id),
+            )
+        return _record_authenticated_actor_mode(request, None)
 
     cookie_token = request.cookies.get(SESSION_COOKIE)
     if cookie_token:
@@ -105,8 +184,11 @@ def authenticate_actor(
         if sess_row is not None:
             session_token, user = sess_row
             if user and user.is_active:
-                return Actor("user", user.id, "cookie", user=user, session_token=session_token)
-    return None
+                return _record_authenticated_actor_mode(
+                    request,
+                    Actor("user", user.id, "cookie", user=user, session_token=session_token),
+                )
+    return _record_authenticated_actor_mode(request, None)
 
 
 _DEFAULT_AUTHENTICATE_ACTOR = authenticate_actor
@@ -142,22 +224,24 @@ def _call_authenticate_actor(
 ) -> Actor | None:
     fn: Any = authenticate_actor
     if fn is _DEFAULT_AUTHENTICATE_ACTOR:
-        return fn(request, db, now=now)
+        return _record_authenticated_actor_mode(request, fn(request, db, now=now))
     spec = _EXPLICIT_AUTH_OVERRIDE
     if spec is not None and spec[0] is fn:
-        return fn(request, db, now=now) if spec[1] else fn(request, db)
+        actor = fn(request, db, now=now) if spec[1] else fn(request, db)
+        return _record_authenticated_actor_mode(request, actor)
     attr_flag = getattr(fn, "accepts_now_kwarg", None)
     if isinstance(attr_flag, bool):
-        return fn(request, db, now=now) if attr_flag else fn(request, db)
+        actor = fn(request, db, now=now) if attr_flag else fn(request, db)
+        return _record_authenticated_actor_mode(request, actor)
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return fn(request, db)
+        return _record_authenticated_actor_mode(request, fn(request, db))
     try:
         sig.bind(request, db, now=now)
     except TypeError:
-        return fn(request, db)
-    return fn(request, db, now=now)
+        return _record_authenticated_actor_mode(request, fn(request, db))
+    return _record_authenticated_actor_mode(request, fn(request, db, now=now))
 
 
 def _require_csrf(request: Request, actor: Actor) -> None:
@@ -196,6 +280,51 @@ def verify_viewer_in_snapshot(
     """Authenticate and verify viewer role inside an already-opened read-only snapshot (`0` DML)."""
     eff_now = now or utcnow()
     _clear_staged_pat_usage(request)
+    if (
+        authenticate_actor is _DEFAULT_AUTHENTICATE_ACTOR
+        and request.method == "GET"
+        and not _bearer_token(request)
+        and request.url.path not in ("/api/sync/stream",)
+        and not request.url.path.startswith("/api/workspaces/files/transfers/")
+    ):
+        cookie_token = request.cookies.get(SESSION_COOKIE)
+        hdr_space = request.headers.get("x-space-id", "").strip()
+        exp_space = explicit_space_id.strip()
+        if cookie_token and (hdr_space or exp_space) and (not hdr_space or not exp_space or hdr_space == exp_space):
+            target_space = hdr_space or exp_space
+            joined = (
+                db.query(SessionToken, User, SpaceMembership, Space)
+                .join(User, User.id == SessionToken.user_id)
+                .join(SpaceMembership, SpaceMembership.user_id == User.id)
+                .join(Space, Space.space_id == SpaceMembership.space_id)
+                .filter(
+                    SessionToken.token_hash == hash_token(cookie_token),
+                    SessionToken.revoked_at.is_(None),
+                    SessionToken.created_at > eff_now - timedelta(seconds=SESSION_MAX_AGE_SECONDS),
+                    User.is_active.is_(True),
+                    SpaceMembership.space_id == target_space,
+                    Space.archived_at.is_(None),
+                )
+                .one_or_none()
+            )
+            if joined is not None:
+                sess_tok, usr, memb, spc = joined
+                fast_actor = _record_authenticated_actor_mode(
+                    request,
+                    Actor(
+                        "user",
+                        usr.id,
+                        "cookie",
+                        user=usr,
+                        session_token=sess_tok,
+                        space_id=spc.space_id,
+                        space_role=memb.role,
+                        space=spc,
+                        space_membership=memb,
+                    ),
+                )
+                assert fast_actor is not None
+                return require_space_role(fast_actor, "viewer")
     actor = _call_authenticate_actor(request, db, now=eff_now)
     if actor is None:
         raise HTTPException(
@@ -230,7 +359,7 @@ def verify_viewer_in_snapshot(
 
 def require_account_user(request: Request, db: DbSession) -> Actor:
     _clear_staged_pat_usage(request)
-    actor = authenticate_actor(request, db)
+    actor = _record_authenticated_actor_mode(request, authenticate_actor(request, db))
     if actor is None:
         raise HTTPException(status_code=401, detail={"message": "Authentication required", "code": "AUTH_REQUIRED"})
     if actor.actor_type != "user" or actor.user is None:
@@ -243,7 +372,7 @@ def require_account_user(request: Request, db: DbSession) -> Actor:
 
 
 def require_user(request: Request, db: DbSession) -> Actor:
-    actor = require_account_user(request, db)
+    actor = _record_authenticated_actor_mode(request, require_account_user(request, db))
     _clear_staged_pat_usage(request)
     resolved = resolve_actor_space(request, db, actor, required=False)
     _stage_authorized_pat_usage(request, resolved)
@@ -251,7 +380,7 @@ def require_user(request: Request, db: DbSession) -> Actor:
 
 
 def require_space_user(request: Request, db: DbSession) -> Actor:
-    actor = require_user(request, db)
+    actor = _record_authenticated_actor_mode(request, require_user(request, db))
     _clear_staged_pat_usage(request)
     resolved = resolve_actor_space(request, db, actor, required=True)
     _stage_authorized_pat_usage(request, resolved)
@@ -260,6 +389,7 @@ def require_space_user(request: Request, db: DbSession) -> Actor:
 
 def require_min_role(min_role: str):
     def dependency(request: Request, actor: Annotated[Actor, Depends(require_space_user)]) -> Actor:
+        _record_authenticated_actor_mode(request, actor)
         _clear_staged_pat_usage(request)
         checked = require_space_role(actor, min_role)
         _stage_authorized_pat_usage(request, checked)
@@ -269,7 +399,7 @@ def require_min_role(min_role: str):
 
 
 def require_worker(request: Request, db: DbSession) -> Actor:
-    actor = authenticate_actor(request, db)
+    actor = _record_authenticated_actor_mode(request, authenticate_actor(request, db))
     if actor is None:
         if _bearer_token(request):
             raise HTTPException(status_code=403, detail={"message": "Invalid worker token", "code": "WORKER_TOKEN_INVALID"})

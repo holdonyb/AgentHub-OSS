@@ -204,6 +204,7 @@ def begin_readonly_repeatable_snapshot(db: Session) -> None:
         raw_conn = conn.connection.dbapi_connection
         if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
             conn.exec_driver_sql("BEGIN")
+        conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
 
 
 @contextmanager
@@ -607,6 +608,8 @@ def clear_phase2_sync_caches() -> None:
     _INTERNAL_SCOPE_CACHE.clear()
     _ACTOR_JOBS_DIGEST_CACHE.clear()
     _SPACE_DIGEST_CACHE.clear()
+    with _SQLITE_P2_SCHEMA_CACHE_LOCK:
+        _SQLITE_P2_SCHEMA_CACHE.clear()
 
 
 register_sync_cache_invalidation_callback(clear_phase2_sync_caches)
@@ -652,6 +655,55 @@ def _parse_signing_keys(raw_value: str | list[str] | None) -> list[bytes]:
     return out
 
 
+_FERNET_CACHE_LOCK = threading.Lock()
+_FERNET_CACHE: dict[str, tuple[list[bytes], MultiFernet]] = {}
+
+
+def _get_cached_keys_and_fernet(raw_key: str) -> tuple[list[bytes], MultiFernet | None]:
+    with _FERNET_CACHE_LOCK:
+        hit = _FERNET_CACHE.get(raw_key)
+        if hit is not None:
+            return hit[0], hit[1]
+    key_bytes_list = _parse_signing_keys(raw_key)
+    if not key_bytes_list:
+        return [], None
+    mf = MultiFernet([Fernet(kb) for kb in key_bytes_list])
+    with _FERNET_CACHE_LOCK:
+        if len(_FERNET_CACHE) >= 64:
+            _FERNET_CACHE.clear()
+        _FERNET_CACHE[raw_key] = (key_bytes_list, mf)
+    return key_bytes_list, mf
+
+
+_SQLITE_P2_SCHEMA_CACHE_LOCK = threading.Lock()
+_SQLITE_P2_SCHEMA_CACHE: OrderedDict[tuple[int, str, int], bool] = OrderedDict()
+
+
+def _cached_has_phase2_changelog_schema(db: Session) -> bool:
+    try:
+        conn = db.connection()
+        if conn.dialect.name == "sqlite":
+            bind = db.get_bind()
+            eng = getattr(bind, "engine", bind)
+            schema_ver = int(conn.exec_driver_sql("PRAGMA schema_version").scalar() or 0)
+            ckey = (id(eng), str(eng.url), schema_ver)
+            with _SQLITE_P2_SCHEMA_CACHE_LOCK:
+                hit = _SQLITE_P2_SCHEMA_CACHE.get(ckey)
+                if hit is not None:
+                    _SQLITE_P2_SCHEMA_CACHE.move_to_end(ckey)
+                    return hit
+            ok = has_phase2_changelog_schema(db)
+            with _SQLITE_P2_SCHEMA_CACHE_LOCK:
+                _SQLITE_P2_SCHEMA_CACHE[ckey] = ok
+                _SQLITE_P2_SCHEMA_CACHE.move_to_end(ckey)
+                while len(_SQLITE_P2_SCHEMA_CACHE) > 256:
+                    _SQLITE_P2_SCHEMA_CACHE.popitem(last=False)
+            return ok
+    except Exception:
+        pass
+    return has_phase2_changelog_schema(db)
+
+
 def load_sync_snapshot_meta_and_acl_state(
     db: Session,
     space_id: str,
@@ -669,7 +721,7 @@ def load_sync_snapshot_meta_and_acl_state(
         watermark_gc_floor_seq=0,
     )
 
-    if not has_phase2_changelog_schema(db):
+    if not _cached_has_phase2_changelog_schema(db):
         _INTERNAL_SCOPE_CACHE.fence_identity(engine_id, "", "")
         return (
             SyncSnapshotMeta(
@@ -753,14 +805,14 @@ def load_sync_snapshot_meta_and_acl_state(
 
     try:
         if eff_settings.sync_signing_key and eff_settings.sync_signing_key.strip():
-            key_bytes_list = _parse_signing_keys(eff_settings.sync_signing_key)
+            key_bytes_list, fernet = _get_cached_keys_and_fernet(eff_settings.sync_signing_key)
         else:
             db_key_val = loads_json(kv.get(SYNC_SIGNING_KEY_SETTING), "")
-            key_bytes_list = _parse_signing_keys(db_key_val)
+            key_bytes_list, fernet = _get_cached_keys_and_fernet(str(db_key_val))
     except Exception:
-        key_bytes_list = []
+        key_bytes_list, fernet = [], None
 
-    if not key_bytes_list:
+    if not key_bytes_list or fernet is None:
         return (
             SyncSnapshotMeta(
                 has_phase2_schema=False,
@@ -773,7 +825,6 @@ def load_sync_snapshot_meta_and_acl_state(
             acl_state,
         )
 
-    fernet = MultiFernet([Fernet(kb) for kb in key_bytes_list])
     return (
         SyncSnapshotMeta(
             has_phase2_schema=True,

@@ -18,6 +18,20 @@ import type {
 import { RuntimeOverview } from '../features/cockpit/RuntimeOverviewView';
 import { projectRuntimeOverview } from '../features/cockpit/runtimeOverview';
 import { useAsyncResource } from '../state/asyncResource';
+import {
+  executePhase3InboxRevalidationRound,
+  getDefaultMobileReadonlyCache,
+  getSharedScopedSettings,
+  MobileProtectedSnapshotStore,
+  ProtectedRegion,
+  ProtectedSubtreeBoundary,
+  ProtectedTextLeaf,
+  recordInboxProofReadyFirstRaf,
+  recordSessionRowPressTimestamp,
+  registerDiagnosticSessionRowPressHandler,
+  useProtectedFenceSnapshot,
+  type MobileReadonlySessionCache,
+} from '../storage/readonlySessionCache';
 import { ResourceErrorBanner, ResourceHeader, ResourceState } from '../ui/ResourceState';
 import { createThemedStyles, hitSlop, useThemeColors, type ThemeColors } from '../ui/theme';
 import { backendLabel, filterBackendKeys, normalizedBackends } from './backendPresentation';
@@ -673,27 +687,49 @@ const SessionRow = memo(function SessionRow({
         pressed && styles.cardPressed,
       ]}
     >
-      <View style={styles.cardTitleRow}>
-        <Text numberOfLines={2} style={styles.cardTitle}>{item.title}</Text>
-        <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={18} />
-      </View>
-      <View style={styles.metadataRow}>
-        <View style={styles.badge}><Text style={styles.badgeText}>{backendLabel(item.backend)}</Text></View>
-        {item.session_role === 'subagent' ? (
-          <View style={styles.subagentTag}>
-            <Text style={styles.subagentTagText}>↳ 子代理{item.subagent_role ? ` · ${item.subagent_role}` : ''}</Text>
-          </View>
+      <ProtectedRegion surfaceId="S1">
+        <View style={styles.cardTitleRow}>
+          <ProtectedTextLeaf
+            leafKey={`s1-title:${item.session_id}`}
+            numberOfLines={2}
+            style={styles.cardTitle}
+            surfaceId="S1"
+            value={item.title}
+          />
+          <Ionicons color={selected ? colors.accent : colors.muted} name={batchSelecting ? (selected ? 'checkmark-circle' : 'ellipse-outline') : 'chevron-forward'} size={18} />
+        </View>
+        <View style={styles.metadataRow}>
+          <View style={styles.badge}><Text style={styles.badgeText}>{backendLabel(item.backend)}</Text></View>
+          {item.session_role === 'subagent' ? (
+            <View style={styles.subagentTag}>
+              <Text style={styles.subagentTagText}>↳ 子代理{item.subagent_role ? ` · ${item.subagent_role}` : ''}</Text>
+            </View>
+          ) : null}
+          {subagentCount > 0 ? (
+            <View style={styles.subagentPill}>
+              <Text style={styles.subagentPillText}>
+                ↳ {subagentCount} 个子代理{runningSubagentCount > 0 ? ` · ${runningSubagentCount} 运行中` : ''}
+              </Text>
+            </View>
+          ) : null}
+          <ProtectedTextLeaf
+            leafKey={`s1-worker:${item.session_id}`}
+            numberOfLines={1}
+            style={styles.workerText}
+            surfaceId="S1"
+            value={item.worker_id}
+          />
+        </View>
+        {summary ? (
+          <ProtectedTextLeaf
+            leafKey={`s1-summary:${item.session_id}`}
+            numberOfLines={2}
+            style={styles.summaryText}
+            surfaceId="S1"
+            value={summary}
+          />
         ) : null}
-        {subagentCount > 0 ? (
-          <View style={styles.subagentPill}>
-            <Text style={styles.subagentPillText}>
-              ↳ {subagentCount} 个子代理{runningSubagentCount > 0 ? ` · ${runningSubagentCount} 运行中` : ''}
-            </Text>
-          </View>
-        ) : null}
-        <Text numberOfLines={1} style={styles.workerText}>{item.worker_id}</Text>
-      </View>
-      {summary ? <Text numberOfLines={2} style={styles.summaryText}>{summary}</Text> : null}
+      </ProtectedRegion>
       <View style={styles.footerRow}>
         <View style={[styles.statusPill, { backgroundColor: tone.bg }]}>
           <View style={[styles.statusDot, { backgroundColor: tone.dot }]} />
@@ -723,8 +759,10 @@ export function SessionsScreen({
   onOpenFile,
   onOpenTask,
   onInboxSyncStateChange,
+  protectedStore: externalProtectedStore,
+  readonlyCache: externalReadonlyCache,
 }: {
-  api: SessionsApi;
+  api: SessionsApi & { getSessionSync?: MobileApi['getSessionSync'] };
   onRequestError?(error: unknown): void;
   csrfToken?: string;
   canOperate?: boolean;
@@ -739,10 +777,19 @@ export function SessionsScreen({
   onOpenFile?(target: RequestedFileTarget): void;
   onOpenTask?(taskId: string): void;
   onInboxSyncStateChange?(snapshot: MobileInboxSyncStateSnapshot): void;
+  protectedStore?: MobileProtectedSnapshotStore;
+  readonlyCache?: MobileReadonlySessionCache;
 }) {
   const styles = useStyles();
   const colors = useThemeColors();
+  const protectedStore = useMemo(
+    () => externalProtectedStore ?? new MobileProtectedSnapshotStore(),
+    [externalProtectedStore],
+  );
+  const activeCache = externalReadonlyCache ?? getDefaultMobileReadonlyCache();
   const [selectedSession, setSelectedSession] = useState<NativeSessionSummary | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(null);
+  selectedSessionIdRef.current = selectedSession?.session_id ?? null;
   const [viewMode, setViewMode] = useState<'overview' | 'inbox'>('inbox');
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -774,7 +821,7 @@ export function SessionsScreen({
   const activeIdentityScopeKeyRef = useRef(identityScopeKey);
   const onInboxSyncStateChangeRef = useRef(onInboxSyncStateChange);
   onInboxSyncStateChangeRef.current = onInboxSyncStateChange;
-  // Rule 4: Synchronously reset (aclToken, provenAuthorizedIds, streamCursor) whenever spaceId, userId, or auth session changes!
+  // Rule 4: Synchronously reset (aclToken, provenAuthorizedIds, streamCursor) AND advance snapshot fence whenever spaceId, userId, or auth session changes!
   if (!Object.is(activeIdentityScopeKeyRef.current, identityScopeKey)) {
     const validPrefix = `${identityScopeKey}|`;
     for (const [key, staleState] of Array.from(inboxStatesByScopeRef.current.entries())) {
@@ -788,9 +835,13 @@ export function SessionsScreen({
         inboxStatesByScopeRef.current.delete(key);
       }
     }
+    protectedStore.syncScopeDuringRender(syncScopeKey);
   }
   activeIdentityScopeKeyRef.current = identityScopeKey;
   const activeSyncScopeKeyRef = useRef(syncScopeKey);
+  if (!Object.is(activeSyncScopeKeyRef.current, syncScopeKey)) {
+    protectedStore.syncScopeDuringRender(syncScopeKey);
+  }
   activeSyncScopeKeyRef.current = syncScopeKey;
   const mountedRef = useRef(true);
   const pendingSessionOpensRef = useRef<Set<PendingSessionOpen>>(new Set());
@@ -827,7 +878,10 @@ export function SessionsScreen({
   const loadComposerPreferences = useCallback(async () => {
     const capturedIdentityKey = activeIdentityScopeKeyRef.current;
     try {
-      const loaded = await api.getSettings();
+      const loaded =
+        activeCache.getMode() === 'ready'
+          ? (await getSharedScopedSettings({ api, cache: activeCache })).settings
+          : await api.getSettings();
       if (!mountedRef.current || activeIdentityScopeKeyRef.current !== capturedIdentityKey) {
         return;
       }
@@ -840,7 +894,7 @@ export function SessionsScreen({
         onRequestError?.(error);
       }
     }
-  }, [api, onRequestError]);
+  }, [activeCache, api, onRequestError]);
 
   const loadSessions = useCallback(async (): Promise<NativeSessionSummary[]> => {
     const isArchived = archiveView === 'archived';
@@ -903,6 +957,12 @@ export function SessionsScreen({
         }
       }
       if (activeSyncScopeKeyRef.current === requestScopeKey) {
+        protectedStore.commitAtomicInboxAndDetail({
+          scopeKey: requestScopeKey,
+          provenSessions: effectiveItems,
+          selectedSessionId: null,
+          advanceFence: true,
+        });
         updateRenderedSessionsRef.current?.(() => effectiveItems);
         setSelectedSession((current) => (current && presentIds.has(current.session_id) ? current : null));
         setSelectedSessionIds((current) => {
@@ -927,10 +987,59 @@ export function SessionsScreen({
       return effectiveItems;
     };
 
+    // Phase 3 C1 Revalidation & Encrypted Read-Only Cache Path (when cache is active/ready)
+    if (activeCache.getMode() === 'ready') {
+      const cacheGen = ++scopeState.syncGeneration;
+      const sharedPolicy = await getSharedScopedSettings({ api, cache: activeCache });
+      if (sharedPolicy.admitted && sharedPolicy.activeBinding) {
+        if (scopeState.syncGeneration !== cacheGen) {
+          return scopeState.sessions;
+        }
+        const outcome = await executePhase3InboxRevalidationRound({
+          api,
+          cache: activeCache,
+          binding: sharedPolicy.activeBinding,
+          protectedStore,
+          scopeKey: requestScopeKey,
+          archivedView: isArchived,
+          previousSelectedSessionId: selectedSessionIdRef.current,
+          inboxSyncAlreadyUnsupported: scopeState.unsupported,
+        });
+        if (scopeState.syncGeneration !== cacheGen) {
+          return scopeState.sessions;
+        }
+        scopeState.unsupported = outcome.persistentInboxUnsupported;
+        scopeState.aclToken = outcome.aclToken;
+        scopeState.streamCursor = outcome.streamAnchorCursor;
+        scopeState.cursor = outcome.finalInboxCursor;
+        scopeState.sessions = outcome.finalList;
+        scopeState.bootstrapped = true;
+        scopeState.provenAuthorizedIds = new Set(outcome.finalList.map((x) => x.session_id));
+        if (activeSyncScopeKeyRef.current === requestScopeKey) {
+          onInboxSyncStateChangeRef.current?.({
+            aclToken: scopeState.aclToken,
+            provenAuthorizedIds: Array.from(scopeState.provenAuthorizedIds),
+            streamCursor: scopeState.streamCursor,
+            cursor: scopeState.cursor,
+          });
+          setSelectedSession((current) => {
+            if (!current) return null;
+            return outcome.finalList.find((s) => s.session_id === current.session_id) ?? null;
+          });
+        }
+        return outcome.finalList;
+      }
+    }
+
     // Fallback directly to /api/sessions when mock or legacy server does not support /api/sync/inbox.
     if (typeof inboxFn !== 'function') {
       const fallbackGeneration = ++scopeState.syncGeneration;
-      const listed = await api.listSessions({ archived: isArchived });
+      if (serverUrl) {
+        scopeState.unsupported = true;
+      }
+      const listed = serverUrl
+        ? await api.listSessions({ archived: isArchived, include_subagents: true })
+        : await api.listSessions({ archived: isArchived });
       return applyFallbackList(listed.items, fallbackGeneration);
     }
     if (scopeState.unsupported) {
@@ -972,6 +1081,13 @@ export function SessionsScreen({
       }
       if (activeSyncScopeKeyRef.current !== requestScopeKey) {
         return;
+      }
+      const evictedSnapshotSet = new Set<string>();
+      for (const s of protectedStore.getSnapshot().provenSessions) {
+        if (isEvicted(s.session_id)) evictedSnapshotSet.add(s.session_id);
+      }
+      if (evictedSnapshotSet.size > 0) {
+        protectedStore.evictSessionsSynchronously(evictedSnapshotSet);
       }
       updateRenderedSessionsRef.current?.((current) => {
         if (!current || current.length === 0) return current;
@@ -1484,6 +1600,14 @@ export function SessionsScreen({
         scopeState.bootstrapped = true;
 
         if (activeSyncScopeKeyRef.current === requestScopeKey) {
+          protectedStore.commitAtomicInboxAndDetail({
+            scopeKey: requestScopeKey,
+            provenSessions: merged,
+            selectedSessionId: null,
+          });
+          if (merged.length > 0) {
+            recordInboxProofReadyFirstRaf();
+          }
           onInboxSyncStateChangeRef.current?.({
             aclToken: scopeState.aclToken,
             provenAuthorizedIds: scopeState.provenAuthorizedIds
@@ -1532,6 +1656,7 @@ export function SessionsScreen({
             }
           }
           if (activeSyncScopeKeyRef.current === requestScopeKey) {
+            protectedStore.advanceFenceAndReset(requestScopeKey);
             onInboxSyncStateChangeRef.current?.({
               aclToken: '',
               provenAuthorizedIds: null,
@@ -1542,6 +1667,18 @@ export function SessionsScreen({
             setSelectedSessionIds((current) => (current.size === 0 ? current : new Set()));
           }
           throw error;
+        }
+
+        if (status === 400) {
+          // Single-shot 400 cursor repair: fall back to listSessions({ archived, include_subagents: true }) WITHOUT setting persistent unsupported!
+          if (scopeState.syncGeneration !== myGeneration) {
+            return scopeState.sessions;
+          }
+          const listed = await api.listSessions({ archived: isArchived, include_subagents: true });
+          if (scopeState.syncGeneration !== myGeneration) {
+            return scopeState.sessions;
+          }
+          return applyFallbackList(listed.items, myGeneration);
         }
 
         if (status === 404 || status === 405 || status === 501) {
@@ -1571,7 +1708,7 @@ export function SessionsScreen({
         scopeState.inFlight = null;
       }
     }
-  }, [api, archiveView, getOrCreateScopeState, syncScopeKey]);
+  }, [activeCache, api, archiveView, getOrCreateScopeState, protectedStore, serverUrl, syncScopeKey]);
 
   const resource = useAsyncResource(loadSessions, {
     onError: onRequestError,
@@ -1594,9 +1731,12 @@ export function SessionsScreen({
     onError: onRequestError,
     resetKey: identityScopeKey,
   });
+  const fenceSnapshot = useProtectedFenceSnapshot(protectedStore);
+  const effectiveSessionSource =
+    fenceSnapshot.scopeKey === syncScopeKey ? fenceSnapshot.provenSessions : (resource.data ?? []);
   const sessions = useMemo(
-    () => sortSessionsByRecentActivity(resource.data ?? []),
-    [resource.data],
+    () => sortSessionsByRecentActivity(effectiveSessionSource),
+    [effectiveSessionSource],
   );
   const overviewProjection = useMemo(
     () => projectRuntimeOverview(
@@ -1944,6 +2084,7 @@ export function SessionsScreen({
           oppositeScope.pendingMovedOutIds.delete(targetId);
         }
         if (mountedRef.current && activeSyncScopeKeyRef.current === capturedScopeKey) {
+          protectedStore.evictSessionsSynchronously(new Set([targetId]));
           updateRenderedSessionsRef.current?.((current) => {
             if (!current || current.length === 0) return current;
             if (!current.some((item) => item.session_id === targetId)) return current;
@@ -2167,9 +2308,37 @@ export function SessionsScreen({
         return next;
       });
     } else {
+      recordSessionRowPressTimestamp();
+      if (activeCache.getMode() === 'ready') {
+        void activeCache.captureCurrentPolicyBindingReadOnly().then((binding) => {
+          if (!binding) return;
+          return activeCache.readTimeline(binding, item.session_id).then((cachedTl) => {
+            if (cachedTl) {
+              protectedStore.updateSessionTimeline(
+                item.session_id,
+                cachedTl.items as unknown as never[],
+              );
+            }
+          });
+        });
+      }
       setSelectedSession(item);
     }
-  }, []);
+  }, [activeCache, protectedStore]);
+
+  useEffect(() => {
+    registerDiagnosticSessionRowPressHandler((targetSessionId: string) => {
+      if (selectedSession !== null) return false;
+      const match = filteredSessions.find((s) => s.session_id === targetSessionId);
+      if (!match) return false;
+      handleSessionPress(match);
+      return true;
+    });
+    return () => {
+      registerDiagnosticSessionRowPressHandler(null);
+    };
+  }, [filteredSessions, handleSessionPress, selectedSession]);
+
   const renderSession = useCallback(
     ({ item }: { item: NativeSessionSummary }) => {
       const children = subagentsByParentId.get(item.session_id) ?? [];
@@ -2189,37 +2358,43 @@ export function SessionsScreen({
   );
 
   if (selectedSession) {
+    const cachedSeed = fenceSnapshot.timelinesBySessionId[selectedSession.session_id] ?? null;
     return (
-      <SessionDetailScreen
-        api={api}
-        canOperate={canOperate}
-        canTerminate={canTerminate}
-        childSubagents={subagentsByParentId.get(selectedSession.session_id) ?? []}
-        csrfToken={csrfToken}
-        onBack={() => {
-          setSelectedSession(null);
-          void resource.reloadSilently();
-        }}
-        onOpenRelatedSession={(sessionId) => {
-          const currentScope = inboxStatesByScopeRef.current.get(activeSyncScopeKeyRef.current);
-          if (currentScope?.evictedSessionIds.has(sessionId)) {
-            return;
-          }
-          const found = sessions.find((item) => item.session_id === sessionId);
-          if (found) {
-            setSelectedSession(found);
-            return;
-          }
-          openSessionAsync(sessionId);
-        }}
-        onRequestError={onRequestError}
-        focusedPermissionId={requestedPermissionId}
-        onFocusedPermissionHandled={onRequestedPermissionHandled}
-        onOpenFile={(sessionId, path) => onOpenFile?.({ sessionId, path })}
-        quickReplies={composerPreferences.quick_replies}
-        session={selectedSession}
-        voiceLanguage={composerPreferences.voice_language}
-      />
+      <ProtectedSubtreeBoundary>
+        <SessionDetailScreen
+          api={api}
+          canOperate={canOperate}
+          canTerminate={canTerminate}
+          childSubagents={subagentsByParentId.get(selectedSession.session_id) ?? []}
+          csrfToken={csrfToken}
+          initialCachedTimeline={cachedSeed}
+          onBack={() => {
+            setSelectedSession(null);
+            void resource.reloadSilently();
+          }}
+          onOpenRelatedSession={(sessionId) => {
+            const currentScope = inboxStatesByScopeRef.current.get(activeSyncScopeKeyRef.current);
+            if (currentScope?.evictedSessionIds.has(sessionId)) {
+              return;
+            }
+            const found = sessions.find((item) => item.session_id === sessionId);
+            if (found) {
+              recordSessionRowPressTimestamp();
+              setSelectedSession(found);
+              return;
+            }
+            openSessionAsync(sessionId);
+          }}
+          onRequestError={onRequestError}
+          focusedPermissionId={requestedPermissionId}
+          onFocusedPermissionHandled={onRequestedPermissionHandled}
+          onOpenFile={(sessionId, path) => onOpenFile?.({ sessionId, path })}
+          protectedStore={protectedStore}
+          quickReplies={composerPreferences.quick_replies}
+          session={selectedSession}
+          voiceLanguage={composerPreferences.voice_language}
+        />
+      </ProtectedSubtreeBoundary>
     );
   }
 
@@ -2228,6 +2403,7 @@ export function SessionsScreen({
     && filteredSessions.length === 0;
   const fullState = resource.loading || (resource.error !== null && resource.data === null) || (sessions.length === 0 && !normalizedQuery);
   return (
+    <ProtectedSubtreeBoundary>
     <SafeAreaView edges={['top']} style={styles.screen}>
       <ResourceHeader
         actions={(
@@ -2781,6 +2957,7 @@ export function SessionsScreen({
         </View>
       </Modal>
     </SafeAreaView>
+    </ProtectedSubtreeBoundary>
   );
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { apiPost } from './api';
+import { completeSessionPrivacyDeletionEviction } from './features/cache/readonlyLocalCache';
 import { pickLocale, type LocaleCode } from './i18n';
 import { releaseMutationForRecovery } from './mutationRecovery';
 
@@ -15,6 +16,7 @@ export function SessionContentDeletion({ spaceId, userId, csrfToken, locale, ses
   const [accessLost, setAccessLost] = useState(false);
   const pending = useRef<Envelope | null>(null), inFlight = useRef(false), mounted = useRef(true);
   const busyCallback = useRef(onBusy); busyCallback.current = onBusy;
+  const deletedCallback = useRef(onDeleted); deletedCallback.current = onDeleted;
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -25,18 +27,25 @@ export function SessionContentDeletion({ spaceId, userId, csrfToken, locale, ses
   }, [userId, spaceId]);
   const send = async () => {
     if (!pending.current || inFlight.current) return;
+    const targetSessionId = session.session_id;
     inFlight.current = true; setBusy(true); onBusy(true); setError('');
     try {
-      const response = await apiPost<Result>(`/api/privacy/v1/sessions/${encodeURIComponent(session.session_id)}/delete`, pending.current, csrfToken,
+      const response = await apiPost<Result>(`/api/privacy/v1/sessions/${encodeURIComponent(targetSessionId)}/delete`, pending.current, csrfToken,
         { headers: { 'X-AgentHub-Space': spaceId } });
-      if (response.schema !== 'privacy.session-deletion.v1' || response.session_id !== session.session_id || response.scope !== 'agenthub_server') throw new Error('Deletion unconfirmed');
+      if (response.schema !== 'privacy.session-deletion.v1' || response.session_id !== targetSessionId || response.scope !== 'agenthub_server') throw new Error('Deletion unconfirmed');
       pending.current = null;
-      if (mounted.current) { setUnknown(false); onBusy(false); onDeleted(session.session_id); }
+      await completeSessionPrivacyDeletionEviction({ spaceId, userId, sessionId: targetSessionId });
+      if (mounted.current) { setUnknown(false); onBusy(false); }
+      deletedCallback.current(targetSessionId);
     } catch (failure) {
-      if (!mounted.current) return;
       if (failure instanceof AgentHubApiError && failure.status === 410 && failure.code === 'SESSION_CONTENT_DELETED') {
-        pending.current = null; setUnknown(false); onBusy(false); onDeleted(session.session_id); return;
+        pending.current = null;
+        await completeSessionPrivacyDeletionEviction({ spaceId, userId, sessionId: targetSessionId });
+        if (mounted.current) { setUnknown(false); onBusy(false); }
+        deletedCallback.current(targetSessionId);
+        return;
       }
+      if (!mounted.current) return;
       const denied = failure instanceof AgentHubApiError && [401, 403, 404].includes(failure.status);
       const definitive = failure instanceof AgentHubApiError && failure.status >= 400 && failure.status < 500 && failure.status !== 408 && !(unknown && denied);
       if (definitive) { pending.current = null; setUnknown(false); onBusy(false); setConfirmed(false); }

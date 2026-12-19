@@ -28,6 +28,10 @@ import { SessionsScreen } from '../screens/SessionsScreen';
 import { TasksScreen } from '../screens/TasksScreen';
 import { WorkersScreen } from '../screens/WorkersScreen';
 import { TeamScreen } from '../screens/TeamScreen';
+import {
+  getDefaultMobileReadonlyCache,
+  getSharedScopedSettings,
+} from '../storage/readonlySessionCache';
 import { palette, createThemedStyles, useThemeColors } from '../ui/theme';
 import { applyThemePreference, readThemePreference, saveThemePreference, type NativeThemeMode } from '../ui/themePreference';
 import { isSafeExternalUrl, openSafeExternalUrl, resolveClientDownloadUrl } from './openSafeExternalUrl';
@@ -106,11 +110,15 @@ export function ProfileScreen({
     ? presentReleaseStatus(currentVersion, release.version, release.source)
     : { action: 'check' as const, detail: '尚未检查更新', latestLabel: '等待检查' };
 
-  const loadSettings = useCallback(async () => {
+  const loadSettings = useCallback(async (forceRefresh = false) => {
     setSettingsBusy(true);
     setSettingsError(null);
     try {
-      const loaded = await api.getSettings();
+      const cache = getDefaultMobileReadonlyCache();
+      const loaded =
+        cache.getMode() === 'ready'
+          ? (await getSharedScopedSettings({ api, cache, forceRefresh })).settings
+          : await api.getSettings();
       setSettings(loaded);
       setQuickReplyDraft(quickRepliesText(loaded.preferences.quick_replies));
       const preferred = await readThemePreference(loaded.preferences.theme_mode);
@@ -124,7 +132,7 @@ export function ProfileScreen({
   }, [api]);
 
   useEffect(() => {
-    void loadSettings();
+    void loadSettings(false);
   }, [loadSettings]);
 
   useEffect(() => {
@@ -495,6 +503,7 @@ interface MainTabsProps {
   api: MobileApi;
   csrfToken: string;
   user: NativeUser;
+  spaceId?: string | null;
   serverUrl: string;
   busy: boolean;
   error: string | null;
@@ -507,6 +516,7 @@ export function MainTabs({
   api,
   csrfToken,
   user,
+  spaceId = null,
   serverUrl,
   busy,
   error,
@@ -689,6 +699,9 @@ export function MainTabs({
                     onOpenTask={openNotificationTask}
                     requestedSessionId={requestedSessionId}
                     requestedPermissionId={requestedPermissionId}
+                    serverUrl={serverUrl}
+                    spaceId={spaceId}
+                    userId={user.id}
                   />
                 );
               }

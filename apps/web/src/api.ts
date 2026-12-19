@@ -1,26 +1,146 @@
 import { createAgentHubClient, type RequestOptions } from '@agenthub/client-core';
 import { trackWorkMutation } from './mutationRecovery';
 import { guardAccess } from './accessRecovery';
+import {
+  LS_LOCAL_SIGN_OUT_V2,
+  SS_LOCAL_SIGN_OUT_V1,
+  isPlainObject,
+  parseAuthProvenanceHeaders,
+  peekCurrentSignedOutSettlementId,
+  type AuthProvenanceEcho,
+  type RequestDispatchCapture,
+} from './features/cache/readonlyLocalCache';
 export { setAuthenticatedUser } from './mutationRecovery';
-
-const client = createAgentHubClient();
 
 const SPACE_STORAGE_KEY = 'agenthub.active-space.v1';
 const SIGNED_OUT_STORAGE_KEY = 'agenthub.signed-out.v1';
 let requestSpaceId: string | null | undefined;
 
+const responseProvenanceMap = new WeakMap<object, AuthProvenanceEcho>();
+let latestApiProvenance: AuthProvenanceEcho | null = null;
+
+export interface ApiResponseObservation {
+  method: string;
+  path: string;
+  ok: boolean;
+  provenance: AuthProvenanceEcho;
+}
+
+const provenanceObservers = new Set<(obs: ApiResponseObservation) => void>();
+
+export function subscribeApiResponseProvenance(
+  observer: (obs: ApiResponseObservation) => void,
+): () => void {
+  provenanceObservers.add(observer);
+  return () => {
+    provenanceObservers.delete(observer);
+  };
+}
+
+export function hasExplicitApiResponseProvenance(target: unknown): boolean {
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return false;
+  return responseProvenanceMap.has(target as object);
+}
+
+export function getApiResponseProvenance(target?: unknown): AuthProvenanceEcho | null {
+  if (target && (typeof target === 'object' || typeof target === 'function')) {
+    const found = responseProvenanceMap.get(target as object);
+    if (found) return found;
+  }
+  return latestApiProvenance;
+}
+
+function runTrackedRequest<T>(
+  method: string,
+  url: string,
+  dispatchContext: RequestDispatchCapture | undefined,
+  invoke: (client: ReturnType<typeof createAgentHubClient>) => Promise<T>,
+): Promise<T> {
+  const dispatchSettlementId =
+    dispatchContext?.dispatchSettlementId ?? peekCurrentSignedOutSettlementId();
+  let captured: AuthProvenanceEcho | null = null;
+
+  const perCallClient = createAgentHubClient({
+    fetcher: async (input, init) => {
+      const response = await globalThis.fetch(input, init);
+      captured = parseAuthProvenanceHeaders(
+        response,
+        dispatchSettlementId,
+        dispatchContext ?? null,
+      );
+      latestApiProvenance = captured;
+      if (provenanceObservers.size > 0) {
+        for (const obs of [...provenanceObservers]) {
+          obs({ method, path: url, ok: response.ok, provenance: captured });
+        }
+      }
+      return response;
+    },
+  });
+
+  const wrapped = invoke(perCallClient).then(
+    (result) => {
+      if (captured && result && typeof result === 'object') {
+        responseProvenanceMap.set(result as object, captured);
+      }
+      return result;
+    },
+    (error: unknown) => {
+      if (captured && error && typeof error === 'object') {
+        responseProvenanceMap.set(error as object, captured);
+      }
+      throw error;
+    },
+  );
+
+  return guardAccess(url, wrapped, () => captured);
+}
+
 export function localSignOutReason(): string | null {
   const query = new URLSearchParams(window.location.search);
   if (query.get('signed_out') === '1') return query.get('server_revoke') === 'failed' ? 'failed' : 'complete';
-  try { return sessionStorage.getItem(SIGNED_OUT_STORAGE_KEY); } catch { return null; }
+  try {
+    const legacy = sessionStorage.getItem(SIGNED_OUT_STORAGE_KEY) ?? sessionStorage.getItem(SS_LOCAL_SIGN_OUT_V1);
+    if (legacy) return legacy;
+  } catch { /* Optional browser storage. */ }
+  try {
+    const rawV2 = localStorage.getItem(LS_LOCAL_SIGN_OUT_V2);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as unknown;
+      if (isPlainObject(parsed) && typeof parsed.state === 'string') {
+        return parsed.state;
+      }
+    }
+  } catch { /* Optional browser storage. */ }
+  return null;
 }
 
 export function rememberLocalSignOut(reason: 'pending' | 'failed' | 'complete') {
-  try { sessionStorage.setItem(SIGNED_OUT_STORAGE_KEY, reason); } catch { /* The navigation flag also keeps the signed-out page closed. */ }
+  try {
+    sessionStorage.setItem(SIGNED_OUT_STORAGE_KEY, reason);
+    sessionStorage.setItem(SS_LOCAL_SIGN_OUT_V1, reason);
+  } catch { /* The navigation flag also keeps the signed-out page closed. */ }
+  try {
+    localStorage.setItem(
+      LS_LOCAL_SIGN_OUT_V2,
+      JSON.stringify({
+        state: reason,
+        settlementId: null,
+        settledInboundCookieTag: null,
+        updatedAtMs: Date.now(),
+      }),
+    );
+  } catch { /* Optional browser storage. */ }
 }
 
 export function clearLocalSignOut() {
-  try { sessionStorage.removeItem(SIGNED_OUT_STORAGE_KEY); } catch { /* Optional browser storage. */ }
+  try {
+    sessionStorage.removeItem(SIGNED_OUT_STORAGE_KEY);
+    sessionStorage.removeItem(SS_LOCAL_SIGN_OUT_V1);
+  } catch { /* Optional browser storage. */ }
+  try {
+    localStorage.removeItem(LS_LOCAL_SIGN_OUT_V2);
+  } catch { /* Optional browser storage. */ }
   const url = new URL(window.location.href);
   if (url.searchParams.has('signed_out')) {
     url.searchParams.delete('signed_out');
@@ -86,6 +206,7 @@ export interface InboxSyncRequestOptions {
   session_after?: string;
   known_acl_token?: string;
   limit?: number;
+  suppressLegacyCursorParams?: boolean;
 }
 
 export function splitInboxCompositeCursor(cursor: string): { updatedAfter: string; sessionAfter: string } {
@@ -104,8 +225,12 @@ export function buildInboxSyncUrl(options: InboxSyncRequestOptions = {}): string
   if (options.include_archived) params.set('include_archived', 'true');
   if (options.cursor) params.set('cursor', options.cursor);
   const split = options.cursor ? splitInboxCompositeCursor(options.cursor) : { updatedAfter: '', sessionAfter: '' };
-  const updatedAfter = options.updated_after ?? split.updatedAfter;
-  const sessionAfter = options.session_after ?? (updatedAfter ? split.sessionAfter : '');
+  const updatedAfter = options.suppressLegacyCursorParams
+    ? (options.updated_after ?? '')
+    : (options.updated_after ?? split.updatedAfter);
+  const sessionAfter = options.suppressLegacyCursorParams
+    ? (options.session_after ?? '')
+    : (options.session_after ?? (updatedAfter ? split.sessionAfter : ''));
   if (updatedAfter) params.set('updated_after', updatedAfter);
   if (sessionAfter) params.set('session_after', sessionAfter);
   if (options.known_acl_token) params.set('known_acl_token', options.known_acl_token);
@@ -118,35 +243,55 @@ export function buildSpaceStreamUrl(spaceId: string, cursor = ''): string {
   return `/api/sync/stream?space_id=${encodeURIComponent(spaceId)}&cursor=${encodeURIComponent(cursor)}`;
 }
 
-export function apiGet<T>(url: string, options?: RequestOptions): Promise<T> {
-  return guardAccess(url, client.get<T>(url, { ...options, headers: { ...spaceHeaders(), ...options?.headers } }));
+export interface ExtendedRequestOptions extends RequestOptions {
+  dispatchContext?: RequestDispatchCapture;
 }
 
-export function apiPost<T>(url: string, body: unknown, csrfToken?: string, options?: RequestOptions): Promise<T> {
-  const request = { ...options, csrfToken: csrfToken ?? options?.csrfToken, headers: { ...spaceHeaders(), ...options?.headers } };
-  return guardAccess(url, trackWorkMutation(url, body, request.headers['X-AgentHub-Space'], () => client.post<T>(url, body, request)));
+export function apiGet<T>(url: string, options?: ExtendedRequestOptions): Promise<T> {
+  const { dispatchContext, ...rest } = options ?? {};
+  return runTrackedRequest('GET', url, dispatchContext, (c) =>
+    c.get<T>(url, { ...rest, headers: { ...spaceHeaders(), ...rest.headers } }),
+  );
 }
 
-export function apiPatch<T>(url: string, body: unknown, csrfToken?: string, options?: RequestOptions): Promise<T> {
-  const request = { ...options, csrfToken: csrfToken ?? options?.csrfToken, headers: { ...spaceHeaders(), ...options?.headers } };
-  return guardAccess(url, trackWorkMutation(url, body, request.headers['X-AgentHub-Space'], () => client.patch<T>(url, body, request)));
+export function apiPost<T>(url: string, body: unknown, csrfToken?: string, options?: ExtendedRequestOptions): Promise<T> {
+  const { dispatchContext, ...rest } = options ?? {};
+  const request = { ...rest, csrfToken: csrfToken ?? rest.csrfToken, headers: { ...spaceHeaders(), ...rest.headers } };
+  return runTrackedRequest('POST', url, dispatchContext, (c) =>
+    trackWorkMutation(url, body, request.headers['X-AgentHub-Space'], () => c.post<T>(url, body, request)),
+  );
+}
+
+export function apiPatch<T>(url: string, body: unknown, csrfToken?: string, options?: ExtendedRequestOptions): Promise<T> {
+  const { dispatchContext, ...rest } = options ?? {};
+  const request = { ...rest, csrfToken: csrfToken ?? rest.csrfToken, headers: { ...spaceHeaders(), ...rest.headers } };
+  return runTrackedRequest('PATCH', url, dispatchContext, (c) =>
+    trackWorkMutation(url, body, request.headers['X-AgentHub-Space'], () => c.patch<T>(url, body, request)),
+  );
 }
 
 export function apiPutRaw<T>(url: string, body: BodyInit, contentType: string, csrfToken?: string): Promise<T> {
-  return guardAccess(url, client.putRaw<T>(url, body, {
-    csrfToken,
-    headers: { ...spaceHeaders(), 'Content-Type': contentType || 'application/octet-stream' },
-  }));
+  return runTrackedRequest('PUT', url, undefined, (c) =>
+    c.putRaw<T>(url, body, {
+      csrfToken,
+      headers: { ...spaceHeaders(), 'Content-Type': contentType || 'application/octet-stream' },
+    }),
+  );
 }
 
-export function apiPut<T>(url: string, body: unknown, csrfToken?: string, options?: RequestOptions): Promise<T> {
-  return guardAccess(url, client.putRaw<T>(url, JSON.stringify(body), {
-    ...options, csrfToken: csrfToken ?? options?.csrfToken,
-    headers: { ...spaceHeaders(), ...options?.headers, 'Content-Type': 'application/json' },
-  }));
+export function apiPut<T>(url: string, body: unknown, csrfToken?: string, options?: ExtendedRequestOptions): Promise<T> {
+  const { dispatchContext, ...rest } = options ?? {};
+  return runTrackedRequest('PUT', url, dispatchContext, (c) =>
+    c.putRaw<T>(url, JSON.stringify(body), {
+      ...rest,
+      csrfToken: csrfToken ?? rest.csrfToken,
+      headers: { ...spaceHeaders(), ...rest.headers, 'Content-Type': 'application/json' },
+    }),
+  );
 }
 
-export function apiDelete<T>(url: string, csrfToken?: string, options?: RequestOptions): Promise<T> {
-  const request = { ...options, csrfToken: csrfToken ?? options?.csrfToken, headers: { ...spaceHeaders(), ...options?.headers } };
-  return guardAccess(url, client.delete<T>(url, request));
+export function apiDelete<T>(url: string, csrfToken?: string, options?: ExtendedRequestOptions): Promise<T> {
+  const { dispatchContext, ...rest } = options ?? {};
+  const request = { ...rest, csrfToken: csrfToken ?? rest.csrfToken, headers: { ...spaceHeaders(), ...rest.headers } };
+  return runTrackedRequest('DELETE', url, dispatchContext, (c) => c.delete<T>(url, request));
 }
