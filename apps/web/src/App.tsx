@@ -9251,9 +9251,10 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         workOsAvailable && activeSpace ? (
           <Suspense fallback={<div className="work-os-detail-state" role="status">{pickLocale(locale, '正在打开工作空间…', 'Opening the Work workspace…', '正在開啟工作空間…')}</div>}>
             <WorkOsShell
-              key={activeSpace.space_id}
+              key={`${user?.id ?? 'anonymous'}:${activeSpace.space_id}`}
               spaceId={activeSpace.space_id}
               spaceName={activeSpace.name}
+              userId={user?.id ?? 'anonymous'}
               locale={locale}
               csrfToken={csrfToken}
               workGraphWritable={Boolean(settings.features?.work_graph_v2_canonical_writes_enabled && ['owner', 'admin', 'operator'].includes(activeSpace.role ?? user?.role ?? 'viewer'))}

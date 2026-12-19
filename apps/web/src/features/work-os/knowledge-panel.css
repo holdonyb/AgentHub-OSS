@@ -1,0 +1,42 @@
+.knowledge-panel { min-width: 0; width: 100%; height: 100%; box-sizing: border-box; overflow: auto; padding: 24px 28px; color: var(--ah-text); background: var(--ah-bg); }
+.knowledge-panel__header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+.knowledge-panel__header h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 26px; letter-spacing: -.03em; }
+.knowledge-panel__header h2 svg { width: 22px; height: 22px; color: var(--ah-accent); }
+.knowledge-panel__header p { max-width: 760px; margin: 0; color: var(--ah-muted-strong); font-size: 13px; line-height: 1.7; }
+.knowledge-panel__back { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0; margin: 0 0 14px; color: var(--ah-muted-strong); border: 0; background: transparent; font: inherit; cursor: pointer; }
+.knowledge-panel__back:hover { color: var(--ah-accent); }
+.knowledge-panel__back svg { width: 16px; }
+.knowledge-panel button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 42px; padding: 8px 12px; color: var(--ah-text); font: inherit; font-size: 13px; border: 1px solid var(--ah-border); border-radius: 8px; background: var(--ah-surface-soft); cursor: pointer; }
+.knowledge-panel button:hover:not(:disabled) { color: var(--ah-accent); border-color: var(--ah-accent); background: var(--ah-surface); }
+.knowledge-panel button:disabled { cursor: not-allowed; opacity: .5; }
+.knowledge-panel__header > button { width: 42px; padding: 0; }
+.knowledge-panel__header > button svg { width: 16px; }
+.knowledge-panel__layout { display: grid; grid-template-columns: minmax(210px, 270px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.knowledge-panel__list { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--ah-border); border-radius: 12px; background: var(--ah-surface-soft); }
+.knowledge-panel__list button { display: flex; align-items: center; justify-content: space-between; min-width: 0; width: 100%; padding: 11px 12px; text-align: left; border-color: transparent; background: transparent; }
+.knowledge-panel__list button.is-selected { color: var(--ah-text); border-color: color-mix(in srgb, var(--ah-accent) 36%, var(--ah-border)); background: var(--ah-accent-soft); }
+.knowledge-panel__list button > span { display: grid; min-width: 0; gap: 4px; }
+.knowledge-panel__list strong { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.knowledge-panel__list small, .knowledge-panel__list em { color: var(--ah-muted); font-size: 10px; font-style: normal; }
+.knowledge-panel__list em { min-width: 18px; text-align: right; }
+.knowledge-panel__detail { min-width: 0; padding: 20px; border: 1px solid var(--ah-border); border-radius: 14px; background: var(--ah-bg-elevated); }
+.knowledge-panel__detail > header span { color: var(--ah-accent); font-size: 10px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.knowledge-panel__detail h3 { margin: 6px 0; font-size: 22px; }
+.knowledge-panel__detail p { margin: 0; color: var(--ah-muted-strong); font-size: 12px; line-height: 1.6; }
+.knowledge-panel__detail pre { max-height: min(60vh, 620px); margin: 20px 0; padding: 16px; overflow: auto; white-space: pre-wrap; color: var(--ah-text); border: 1px solid var(--ah-border-soft); border-radius: 9px; background: var(--ah-surface-soft); font: 12px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.knowledge-panel__detail footer { color: var(--ah-muted); font-size: 10px; }
+.knowledge-panel__detail code { color: var(--ah-muted-strong); }
+.knowledge-panel__state, .knowledge-panel__empty, .knowledge-panel__error { display: grid; align-content: center; justify-items: center; gap: 9px; min-height: 180px; padding: 24px; color: var(--ah-muted); text-align: center; }
+.knowledge-panel__empty strong { color: var(--ah-muted-strong); font-size: 14px; }
+.knowledge-panel__empty span { font-size: 12px; }
+.knowledge-panel__empty svg { width: 30px; height: 30px; }
+.knowledge-panel__error { justify-items: start; min-height: 0; color: var(--ah-status-failed); text-align: left; border: 1px solid var(--ah-status-failed-bg); border-radius: 10px; background: var(--ah-status-failed-bg); }
+.knowledge-panel__error svg { width: 18px; }
+.knowledge-panel__error button { min-height: 34px; }
+@media (max-width: 760px) {
+  .knowledge-panel { padding: 18px 14px; }
+  .knowledge-panel__header { flex-direction: column; }
+  .knowledge-panel__layout { grid-template-columns: minmax(0, 1fr); }
+  .knowledge-panel__list { display: flex; overflow-x: auto; }
+  .knowledge-panel__list button { min-width: 180px; }
+}

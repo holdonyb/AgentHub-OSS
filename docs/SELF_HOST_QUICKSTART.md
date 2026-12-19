@@ -47,7 +47,7 @@ sudo bash scripts/install-selfhost-linux.sh \
   --install-root /opt/agenthub
 ```
 
-The script installs Python, Node.js 20, nginx, certbot, creates `/opt/agenthub/.env`, builds the Web console, builds worker bundles, creates `agenthub-api.service`, requests a Let's Encrypt certificate, and renders nginx.
+The script installs Python, Node.js 22, nginx, certbot, creates `/opt/agenthub/.env`, builds the Web console, builds worker bundles, creates `agenthub-api.service`, requests a Let's Encrypt certificate, and renders nginx.
 
 If DNS is not ready yet, render everything with a temporary self-signed certificate:
 

@@ -1,20 +1,54 @@
 services:
+  # The default quickstart remains compatible with port 8080. The host bind is
+  # loopback-only so an operator must explicitly choose a public edge.
   api:
     build:
       context: ..
       dockerfile: deploy/docker/Dockerfile.api
     restart: unless-stopped
+    init: true
     env_file:
       - path: ../.env
         required: false
     environment:
-      - AGENTHUB_DATABASE_URL=sqlite+pysqlite:////var/lib/agenthub/agenthub.db
-      - AGENTHUB_PUBLIC_BASE_URL=${AGENTHUB_PUBLIC_BASE_URL:-http://localhost:8080}
-      - AGENTHUB_COOKIE_SECURE=${AGENTHUB_COOKIE_SECURE:-false}
+      AGENTHUB_DATABASE_URL: ${AGENTHUB_DATABASE_URL:-sqlite+pysqlite:////var/lib/agenthub/agenthub.db}
+      AGENTHUB_ENVIRONMENT: ${AGENTHUB_ENVIRONMENT:-production}
+      AGENTHUB_PUBLIC_BASE_URL: ${AGENTHUB_PUBLIC_BASE_URL:-http://localhost:8080}
+      AGENTHUB_COOKIE_SECURE: ${AGENTHUB_COOKIE_SECURE:-false}
+      AGENTHUB_CORS_ORIGINS: ${AGENTHUB_CORS_ORIGINS:-http://localhost:8080}
+      AGENTHUB_FILE_TRANSFER_DIR: ${AGENTHUB_FILE_TRANSFER_DIR:-/var/lib/agenthub/file-transfers}
+      AGENTHUB_RUNTIME_FABRIC_ENABLED: ${AGENTHUB_RUNTIME_FABRIC_ENABLED:-true}
+      AGENTHUB_WORK_GRAPH_ENABLED: ${AGENTHUB_WORK_GRAPH_ENABLED:-true}
+      AGENTHUB_WORK_GRAPH_V2_API_ENABLED: ${AGENTHUB_WORK_GRAPH_V2_API_ENABLED:-true}
+      AGENTHUB_WORK_GRAPH_V2_CANONICAL_WRITES_ENABLED: ${AGENTHUB_WORK_GRAPH_V2_CANONICAL_WRITES_ENABLED:-true}
+      AGENTHUB_ORGANIZATION_ENABLED: ${AGENTHUB_ORGANIZATION_ENABLED:-true}
+      AGENTHUB_ORCHESTRATION_V1_API_ENABLED: ${AGENTHUB_ORCHESTRATION_V1_API_ENABLED:-true}
+      AGENTHUB_ORCHESTRATION_V1_WRITES_ENABLED: ${AGENTHUB_ORCHESTRATION_V1_WRITES_ENABLED:-true}
+      AGENTHUB_ORCHESTRATION_V1_SCHEDULER_ENABLED: ${AGENTHUB_ORCHESTRATION_V1_SCHEDULER_ENABLED:-false}
+      AGENTHUB_CLOUD_RUNTIME_ENABLED: ${AGENTHUB_CLOUD_RUNTIME_ENABLED:-false}
+      AGENTHUB_CLOUD_RUNTIME_PROVIDER: ${AGENTHUB_CLOUD_RUNTIME_PROVIDER:-gcp}
+      AGENTHUB_CLOUD_RUNTIME_PROJECT_ID: ${AGENTHUB_CLOUD_RUNTIME_PROJECT_ID:-}
+      AGENTHUB_CLOUD_RUNTIME_ZONE: ${AGENTHUB_CLOUD_RUNTIME_ZONE:-us-central1-a}
+      AGENTHUB_CLOUD_RUNTIME_MACHINE_TYPE: ${AGENTHUB_CLOUD_RUNTIME_MACHINE_TYPE:-e2-small}
+      AGENTHUB_CLOUD_RUNTIME_SOURCE_IMAGE: ${AGENTHUB_CLOUD_RUNTIME_SOURCE_IMAGE:-projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64}
+      AGENTHUB_CLOUD_RUNTIME_NETWORK: ${AGENTHUB_CLOUD_RUNTIME_NETWORK:-global/networks/default}
+      AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL: ${AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL:-}
+      AGENTHUB_CLOUD_RUNTIME_BACKEND: ${AGENTHUB_CLOUD_RUNTIME_BACKEND:-codex}
+      AGENTHUB_CLOUD_RUNTIME_CLI_VERSION: ${AGENTHUB_CLOUD_RUNTIME_CLI_VERSION:-0.167.0}
+      AGENTHUB_CLOUD_RUNTIME_IDLE_SECONDS: ${AGENTHUB_CLOUD_RUNTIME_IDLE_SECONDS:-900}
+      AGENTHUB_CLOUD_RUNTIME_PROVISION_TIMEOUT_SECONDS: ${AGENTHUB_CLOUD_RUNTIME_PROVISION_TIMEOUT_SECONDS:-1800}
+      AGENTHUB_CLOUD_RUNTIME_RETENTION_SECONDS: ${AGENTHUB_CLOUD_RUNTIME_RETENTION_SECONDS:-86400}
+      AGENTHUB_CLOUD_RUNTIME_REAPER_INTERVAL_SECONDS: ${AGENTHUB_CLOUD_RUNTIME_REAPER_INTERVAL_SECONDS:-60}
     volumes:
       - agenthub-data:/var/lib/agenthub
     expose:
       - "8019"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
     healthcheck:
       test:
         [
@@ -33,11 +67,60 @@ services:
       context: ..
       dockerfile: deploy/docker/Dockerfile.web
     restart: unless-stopped
+    init: true
     depends_on:
       api:
         condition: service_healthy
+    environment:
+      AGENTHUB_API_HOST: ${AGENTHUB_API_HOST:-api}
+      AGENTHUB_API_PORT: ${AGENTHUB_API_PORT:-8019}
+      AGENTHUB_API_WAIT_ATTEMPTS: ${AGENTHUB_API_WAIT_ATTEMPTS:-60}
     ports:
-      - "8080:80"
+      - "${AGENTHUB_HTTP_BIND:-127.0.0.1}:${AGENTHUB_HTTP_PORT:-8080}:80"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, NET_BIND_SERVICE, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+      - /var/cache/nginx:rw,nosuid,nodev,noexec,size=16m
+      - /var/run:rw,nosuid,nodev,noexec,size=1m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Optional public edge. Keep it disabled for a local/LAN deployment. When
+  # enabled, Caddy owns ports 80/443 and obtains/renews certificates for the
+  # domain in AGENTHUB_DOMAIN.
+  caddy:
+    image: caddy:2.10-alpine
+    profiles: [public]
+    restart: unless-stopped
+    init: true
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      AGENTHUB_DOMAIN: ${AGENTHUB_DOMAIN:-localhost}
+    ports:
+      - "${AGENTHUB_PUBLIC_HTTP_PORT:-80}:80"
+      - "${AGENTHUB_PUBLIC_HTTPS_PORT:-443}:443"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
 
 volumes:
   agenthub-data:
+  caddy-data:
+  caddy-config:

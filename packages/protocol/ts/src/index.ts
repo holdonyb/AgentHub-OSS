@@ -525,6 +525,11 @@ export interface WorkTaskHeadV2 {
 
 export type WorkInboxLens = 'my_work' | 'needs_attention' | 'needs_review' | 'team_queue';
 
+export type WorkInboxStateFilter =
+  | 'all' | 'not_started' | 'queued' | 'running' | 'blocked' | 'succeeded'
+  | 'failed' | 'cancelled' | 'review' | 'accepted' | 'changes_requested'
+  | 'rejected' | 'attention';
+
 export interface WorkInboxItemV2 extends WorkTaskHeadV2 {
   project_name: string;
   brief_markdown: string;
@@ -534,6 +539,13 @@ export interface WorkInboxItemV2 extends WorkTaskHeadV2 {
 export interface WorkInboxV2 {
   schema: 'work-graph.inbox.v2';
   lens: WorkInboxLens;
+  filters?: {
+    q: string;
+    project_id: string | null;
+    state: WorkInboxStateFilter;
+  };
+  projects?: Array<{ project_id: string; name: string }>;
+  unfiltered_counts?: Record<WorkInboxLens, number>;
   counts: Record<WorkInboxLens, number>;
   items: WorkInboxItemV2[];
   truncated: boolean;

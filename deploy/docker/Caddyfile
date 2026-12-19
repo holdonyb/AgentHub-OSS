@@ -1,0 +1,4 @@
+{$AGENTHUB_DOMAIN} {
+    reverse_proxy web:80
+    encode gzip
+}
