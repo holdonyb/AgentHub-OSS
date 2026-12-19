@@ -11,7 +11,7 @@ from app.models import FileTransfer
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-CURRENT_MIGRATION_HEAD = "0032_verification_and_model_policy"
+CURRENT_MIGRATION_HEAD = "0033_cloud_runtime_leases"
 
 
 def test_fresh_sqlite_upgrade_bootstraps_current_schema(
@@ -49,6 +49,7 @@ def test_fresh_sqlite_upgrade_bootstraps_current_schema(
             "project_grants",
             "work_step_leases",
             "work_run_controls",
+            "cloud_runtime_leases",
         }.issubset(tables)
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()

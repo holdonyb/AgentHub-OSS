@@ -14,7 +14,7 @@ from app.core.database import Base, create_db_engine
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-HEAD = "0032_verification_and_model_policy"
+HEAD = "0033_cloud_runtime_leases"
 RUN_CONTROL_REVISION = "0016_work_run_controls_v1"
 PREVIOUS = "0015_work_step_leases_v1"
 

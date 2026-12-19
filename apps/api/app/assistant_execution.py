@@ -43,8 +43,22 @@ def validate_route(db, actor, route):
     worker_id, backend = route.get("worker_id"), route.get("backend")
     if not isinstance(worker_id, str) or not worker_id or not isinstance(backend, str) or not backend:
         service.fail("ASSISTANT_INFERENCE_STALE", "推理请求已失效。")
-    require_worker_inference(db, actor, worker_id)
+    cloud_route = route.get("cloud_runtime") if isinstance(route.get("cloud_runtime"), dict) else None
+    if cloud_route:
+        from app.models import CloudRuntimeLease
+        lease = db.scalar(select(CloudRuntimeLease).where(
+            CloudRuntimeLease.space_id == actor.space_id,
+            CloudRuntimeLease.user_id == actor.actor_id,
+            CloudRuntimeLease.worker_id == worker_id,
+            CloudRuntimeLease.lifecycle_state.in_(["requested", "provisioning", "starting", "ready", "idle"]),
+        ))
+        if lease is None or lease.backend != backend:
+            service.fail("ASSISTANT_RUNTIME_UNAVAILABLE", "这台云端执行环境不存在或已被回收。")
+    else:
+        require_worker_inference(db, actor, worker_id)
     worker = db.scalar(select(Worker).where(Worker.space_id == actor.space_id, Worker.worker_id == worker_id))
+    if cloud_route and worker is None:
+        return None
     normalized_backend = backend.strip().lower()
     reachable = set(reachable_agent_backends(loads_json(worker.reachable_backends_json, []))) if worker is not None else set()
     if (
@@ -90,10 +104,23 @@ def _round_tools(route, round_number, tool_count):
 
 
 def queue_round(db, actor, turn, run):
+    route = loads_json(run.route_json, {})
+    worker = validate_route(db, actor, route)
+    if route.get("cloud_runtime"):
+        from app.models import CloudRuntimeLease
+        lease = db.scalar(select(CloudRuntimeLease).where(
+            CloudRuntimeLease.space_id == actor.space_id,
+            CloudRuntimeLease.user_id == actor.actor_id,
+            CloudRuntimeLease.worker_id == route["worker_id"],
+        ))
+        if lease is None or lease.lifecycle_state != "ready" or worker is None:
+            return
+        from app.cloud_runtime import touch_lease
+        settings = db.info.get("agenthub_settings")
+        if settings is not None:
+            touch_lease(db, lease, settings=settings)
     from app.organization_runtime import reserve_manager_round
     reserve_manager_round(db, actor, turn.turn_id, run.round_number)
-    route = loads_json(run.route_json, {})
-    validate_route(db, actor, route)
     job = Job(space_id=actor.space_id, kind="assistant_inference", worker_id=route["worker_id"],
         backend=route["backend"], created_by=actor.actor_id, namespace=turn.turn_id)
     set_job_bodies(db, job, payload_json=dumps_json({
@@ -132,6 +159,42 @@ def start(db, actor, thread_id, turn_id, token, route, *, commit=True):
     queue_round(db, actor, turn, run)
     if commit:
         db.commit()
+
+
+def resume_pending_cloud_turns(app) -> int:
+    """Attach queued inference jobs after an elastic Worker has heartbeated."""
+    count = 0
+    with app.state.SessionLocal() as db:
+        rows = db.scalars(
+            select(AssistantExecution)
+            .join(AssistantTurn, AssistantTurn.turn_id == AssistantExecution.turn_id)
+            .where(
+                AssistantTurn.status == "processing",
+                AssistantExecution.job_id.is_(None),
+            )
+            .order_by(AssistantExecution.updated_at)
+            .limit(32)
+        ).all()
+        for run in rows:
+            route = loads_json(run.route_json, {})
+            if not isinstance(route.get("cloud_runtime"), dict):
+                continue
+            turn = db.get(AssistantTurn, run.turn_id)
+            thread = db.get(AssistantThread, turn.thread_id) if turn else None
+            if turn is None or thread is None:
+                continue
+            try:
+                actor = load_delegated_actor(db, thread.space_id, thread.actor_id)
+                queue_round(db, actor, turn, run)
+                if run.job_id:
+                    count += 1
+            except Exception:
+                db.rollback()
+                logger.exception("Could not resume pending cloud runtime turn %s", run.turn_id)
+                continue
+        if count:
+            db.commit()
+    return count
 
 
 def advance(db, turn_id):
@@ -265,6 +328,7 @@ def tick(app):
 async def loop(app, stop):
     while not stop.is_set():
         try:
+            resume_pending_cloud_turns(app)
             await asyncio.to_thread(tick, app)
         except Exception:
             logger.exception("Manager recovery tick failed")

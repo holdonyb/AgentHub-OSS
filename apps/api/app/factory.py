@@ -129,10 +129,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_: FastAPI):
         from app.assistant_execution import loop as assistant_loop
         from app.assistant_api_execution import loop as assistant_api_loop
+        from app.cloud_runtime_reaper import loop as cloud_runtime_loop
         bg_app = _BgAppProxy()
         dispatch_stop = asyncio.Event()
         assistant_task = asyncio.create_task(assistant_loop(bg_app, dispatch_stop))
         assistant_api_task = asyncio.create_task(assistant_api_loop(bg_app, dispatch_stop))
+        cloud_runtime_task = asyncio.create_task(cloud_runtime_loop(bg_app, dispatch_stop)) if settings.cloud_runtime_enabled else None
         dispatch_task = asyncio.create_task(work_dispatch_loop(bg_app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
         if push_dispatcher is not None:
             push_dispatcher.start()
@@ -147,6 +149,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             dispatch_stop.set()
             await assistant_task
             await assistant_api_task
+            if cloud_runtime_task is not None:
+                await cloud_runtime_task
             if dispatch_task is not None:
                 await dispatch_task
             file_transfer_cleanup.stop()

@@ -120,6 +120,23 @@ class Settings(BaseSettings):
     voice_agent_base_url: str = "https://api.openai.com/v1"
     voice_agent_model: str = "gpt-4.1-mini"
     voice_agent_timeout_seconds: Annotated[float, Field(ge=1, le=120)] = 30.0
+    # Managed elastic execution machines. The control plane stays resident and
+    # these settings only become active when the operator explicitly enables
+    # cloud runtime provisioning.
+    cloud_runtime_enabled: bool = False
+    cloud_runtime_provider: Literal["gcp"] = "gcp"
+    cloud_runtime_project_id: str = ""
+    cloud_runtime_zone: str = "us-central1-a"
+    cloud_runtime_machine_type: str = "e2-small"
+    cloud_runtime_source_image: str = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
+    cloud_runtime_network: str = "global/networks/default"
+    cloud_runtime_public_base_url: str = ""
+    cloud_runtime_backend: str = "codex"
+    cloud_runtime_cli_version: str = "0.167.0"
+    cloud_runtime_idle_seconds: Annotated[int, Field(ge=60, le=86400)] = 900
+    cloud_runtime_retention_seconds: Annotated[int, Field(ge=3600, le=30 * 86400)] = 86400
+    cloud_runtime_reaper_interval_seconds: Annotated[int, Field(ge=10, le=3600)] = 60
+    cloud_runtime_request_timeout_seconds: Annotated[float, Field(ge=5, le=120)] = 30.0
 
     @model_validator(mode="after")
     def validate_runtime_fabric_bounds(self) -> "Settings":
@@ -148,6 +165,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AGENTHUB_SECRET_ENCRYPTION_KEY must be at least 32 characters in production"
             )
+        if self.cloud_runtime_enabled:
+            if not self.cloud_runtime_project_id.strip():
+                raise ValueError("AGENTHUB_CLOUD_RUNTIME_PROJECT_ID is required when cloud runtime is enabled")
+            if not self.cloud_runtime_public_base_url.strip():
+                raise ValueError("AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL is required when cloud runtime is enabled")
+            if self.cloud_runtime_backend not in {"codex", "claude"}:
+                raise ValueError("AGENTHUB_CLOUD_RUNTIME_BACKEND must be codex or claude")
         return self
 
     @property

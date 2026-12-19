@@ -131,7 +131,8 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
   const [runtimeRefresh, setRuntimeRefresh] = useState(0);
   const [workAvailable, setWorkAvailable] = useState(false);
   const [runtime, setRuntime] = useState<AssistantRuntime | null>(saved.current?.pending?.input.runtime ?? null);
-  const inferenceReady = runtime ? runtimes.some((item) => item.worker_id === runtime.worker_id && item.backend === runtime.backend && item.supported) : providerReady;
+  const [cloudRuntime, setCloudRuntime] = useState(false);
+  const inferenceReady = cloudRuntime || (runtime ? runtimes.some((item) => item.worker_id === runtime.worker_id && item.backend === runtime.backend && item.supported) : providerReady);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [pending, setPending] = useState<Pending | null>(saved.current?.pending ?? null);
   const [loading, setLoading] = useState(true);
@@ -181,9 +182,11 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       const items = Array.isArray(result.items) ? result.items : [];
       setRuntimes(items);
       setWorkAvailable(Boolean(result.work_available));
-      if (!result.api_available && !pendingRef.current) {
+      if (!pendingRef.current) {
         const ready = items.find((item) => item.supported && item.status === 'online');
-        if (ready) setRuntime((current) => current ?? { worker_id: ready.worker_id, backend: ready.backend });
+        const elastic = items.find((item) => item.billing_source === 'team_cloud_runtime');
+        if (elastic) setCloudRuntime((current) => current || elastic.status === 'available' || elastic.status === 'provisioning' || elastic.status === 'starting');
+        if (!result.api_available && ready) setRuntime((current) => current ?? { worker_id: ready.worker_id, backend: ready.backend });
       }
     }).catch(() => { /* Older servers retain the existing API mode. */ });
     return () => controller.abort();
@@ -387,7 +390,7 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
       }
       const request = pendingRef.current ?? { threadId: id, input: {
         request_key: assistantRequestKey(), text: draft.text.trim(), allow_dispatch: draft.allow,
-        ...(runtime ? { runtime } : {}),
+        ...(cloudRuntime ? { cloud_runtime: { profile: 'default' } } : runtime ? { runtime } : {}),
         ...(draft.work ? { work: draft.work } : {}),
         ...(draft.reading ? { reading: draft.reading } : {}), ...(draft.target ? { target_session_id: draft.target } : {}),
       } };
@@ -497,10 +500,12 @@ function AssistantConversation({ userId, spaceId, csrfToken, locale, open, readi
         {!fileReading ? <button type="button" disabled={locked || loading || denied || Boolean(workRequest?.objective_id)} onClick={() => { void (async () => { if (threadId || await createThread()) setConfigOpen(true); })(); }}>{detail?.companion?.name || t('管家设置', 'Companion settings')}</button> : null}
       </div>
       {configOpen && threadId && !denied ? <CompanionSettings key={threadId} threadId={threadId} spaceId={spaceId} csrfToken={csrfToken} locale={locale} companion={detail?.companion} runtime={runtime} onClose={() => setConfigOpen(false)} onSaved={(profile) => { setConfigOpen(false); setRuntime(profile?.runtime ?? null); void refresh(); }} /> : null}
-      <div className={fileReading ? 'assistant-toolbar assistant-file-source' : 'assistant-toolbar'}><label>{t('管家模型来源', 'Assistant model source')}<select aria-label={t('管家模型来源', 'Assistant model source')} disabled={locked || denied} value={runtime ? `${runtime.worker_id}:${runtime.backend}` : 'api'} onChange={(event) => {
+      <div className={fileReading ? 'assistant-toolbar assistant-file-source' : 'assistant-toolbar'}><label>{t('管家模型来源', 'Assistant model source')}<select aria-label={t('管家模型来源', 'Assistant model source')} disabled={locked || denied} value={cloudRuntime ? 'cloud-runtime' : runtime ? `${runtime.worker_id}:${runtime.backend}` : 'api'} onChange={(event) => {
+        if (event.target.value === 'cloud-runtime') { setCloudRuntime(true); setRuntime(null); return; }
+        setCloudRuntime(false);
         const selected = runtimes.find((item) => `${item.worker_id}:${item.backend}` === event.target.value);
         setRuntime(selected ? { worker_id: selected.worker_id, backend: selected.backend } : null);
-      }}><option value="api">{t('服务器 API / 网关', 'Server API / gateway')}{!providerReady ? t(' · 未配置', ' · Not configured') : ''}</option>{runtimes.map((item) => <option key={`${item.worker_id}:${item.backend}`} value={`${item.worker_id}:${item.backend}`} disabled={!item.supported}>{item.worker_name} · {item.backend} · {t('已有订阅', 'Existing subscription')}{!item.supported ? t(' · 需要更新', ' · Update required') : item.status !== 'online' ? t(' · 离线', ' · Offline') : ''}</option>)}</select></label><small>{runtime ? t('使用此电脑原生登录的订阅；费用未知。', 'Uses the native subscription on this computer; cost unknown.') : t('使用服务器配置的模型服务；费用未知。', 'Uses the server model service; cost unknown.')}</small></div>
+      }}><option value="api">{t('服务器 API / 网关', 'Server API / gateway')}{!providerReady ? t(' · 未配置', ' · Not configured') : ''}</option>{runtimes.map((item) => <option key={`${item.worker_id}:${item.backend}`} value={item.billing_source === 'team_cloud_runtime' ? 'cloud-runtime' : `${item.worker_id}:${item.backend}`} disabled={!item.supported}>{item.worker_name} · {item.backend}{item.billing_source === 'team_cloud_runtime' ? t(' · 按需云机', ' · Elastic cloud') : ` · ${t('已有订阅', 'Existing subscription')}`}{!item.supported ? t(' · 需要更新', ' · Update required') : item.status !== 'online' && item.status !== 'available' ? ` · ${item.status}` : ''}</option>)}</select></label><small>{cloudRuntime ? t('第一次发送时启动云端执行机，空闲后自动停止。', 'Starts an elastic cloud worker on first send and stops it after idle time.') : runtime ? t('使用此电脑原生登录的订阅；费用未知。', 'Uses the native subscription on this computer; cost unknown.') : t('使用服务器配置的模型服务；费用未知。', 'Uses the server model service; cost unknown.')}</small></div>
       {!inferenceReady ? <div className="assistant-notice" role="status">{t('管家模型暂不可用，请检查所选电脑或模型配置。', 'The assistant model is unavailable. Check the selected computer or model configuration.')} <button type="button" onClick={() => { setRuntimeRefresh((value) => value + 1); void refresh(); }}>{t('重新检查', 'Check again')}</button></div> : null}
       {importing ? <form className="assistant-import" onSubmit={(event) => {
         event.preventDefault(); if (!articleDraft.content.trim() || locked) return;
