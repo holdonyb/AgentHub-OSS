@@ -323,7 +323,7 @@ class GcpComputeProvider:
         startup = (
             "#!/bin/bash\n"
             "set -Eeuo pipefail\n"
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git rsync openssl\n"
+            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git rsync openssl python3-venv python3-pip\n"
             "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -\n"
             "DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs\n"
             f"npm install --global --no-audit --no-fund {package_arg}\n"
