@@ -254,7 +254,7 @@ def reap_expired_leases(db: Session, *, settings: Settings, provider: CloudRunti
                 lease.provider_state = instance.state or "DELETED"
                 lease.updated_at = now
                 count += 1
-            elif lease.idle_deadline and lease.idle_deadline <= now and lease.lifecycle_state != "stopped":
+            elif lease.lifecycle_state in {"ready", "idle"} and lease.idle_deadline and lease.idle_deadline <= now:
                 instance = provider.stop(name=lease.provider_instance_name, settings=settings)
                 if instance.state == "DELETED":
                     lease.lifecycle_state = "deleted"
