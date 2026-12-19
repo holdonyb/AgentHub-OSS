@@ -240,7 +240,20 @@ def reap_expired_leases(db: Session, *, settings: Settings, provider: CloudRunti
     )).all()
     for lease in rows:
         try:
-            if lease.retention_deadline and lease.retention_deadline <= now and lease.lifecycle_state != "stopped":
+            provisioning_started_at = lease.last_activity_at or lease.created_at
+            if (
+                lease.lifecycle_state in {"requested", "provisioning", "starting"}
+                and provisioning_started_at
+                and provisioning_started_at <= now - timedelta(seconds=settings.cloud_runtime_provision_timeout_seconds)
+            ):
+                instance = provider.delete(name=lease.provider_instance_name, settings=settings)
+                lease.lifecycle_state = "deleted"
+                lease.deleted_at = now
+                lease.provider_state = instance.state or "DELETED"
+                lease.last_error = "Cloud runtime provisioning timed out"
+                lease.updated_at = now
+                count += 1
+            elif lease.retention_deadline and lease.retention_deadline <= now and lease.lifecycle_state != "stopped":
                 instance = provider.delete(name=lease.provider_instance_name, settings=settings)
                 lease.lifecycle_state = "deleted"
                 lease.deleted_at = now

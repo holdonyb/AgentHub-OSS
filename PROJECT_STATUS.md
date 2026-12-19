@@ -1,5 +1,13 @@
 # One-click small-server Docker candidate — 2026-12-18
 
+## Elastic per-user cloud runtime — 2026-12-20
+
+The branch now contains a user-scoped GCP runtime lease. Selecting the elastic cloud source on the Assistant panel creates one deterministic e2-small worker per Space member and profile on first use, waits for the Worker heartbeat before queueing inference, stops the VM after the idle deadline, and deletes it after the retention deadline. Provider-side deletion rotates the Worker identity before reprovisioning. A failed startup is deleted after the bounded provisioning timeout instead of remaining billable indefinitely. The manual cloud-runtime stop endpoint and status projection are available to authorized Space members.
+
+Validation includes 21 focused API tests, 17 execution tests, 2 migration checks, Web Assistant tests and a production Web build. A real GCP lifecycle smoke created an e2-small, installed the Linux Worker, observed the lease become `ready`, forced idle stop, forced retention deletion, and verified the disposable tenant and cloud resources were cleaned up. The dedicated team control-plane VM is running the branch head and `/healthz` returns 200.
+
+This is the elastic runtime foundation for the team-hosted flow. Public self-signup, billing/quota enforcement, domain-backed HTTPS, provider subscription login, and production rollout approval remain separate product work. The current GCP endpoint is a test deployment over HTTP and must be placed behind HTTPS before real credentials are used.
+
 ## Team Workbench continuation — 2026-12-18
 
 This branch keeps the existing Organization, WorkGraph, runtime fencing and transparent-session model. Following the public Multica workbench pattern, the WorkGraph inbox now accepts bounded team search (`q`), project filtering, and execution/review state filtering. The response includes the visible project picker and echoes the effective filters. Filtering is applied after the existing Space/project access query, so an inaccessible project returns an empty result without becoming an existence oracle. The Web Mission Control queue uses the same endpoint, debounces search input, clears stale selection before a filtered refresh, and keeps the queue height elastic as filter controls expand or collapse.

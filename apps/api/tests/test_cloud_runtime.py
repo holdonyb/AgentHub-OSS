@@ -100,3 +100,22 @@ def test_deleted_provider_instance_is_reprovisioned_with_new_worker_identity(cli
         reconcile_lease(db, lease, settings=settings, actor_id=auth["user"]["id"], provider=provider)
         assert lease.worker_id != old_worker_id
         assert [call[0] for call in provider.calls] == ["create", "inspect", "create"]
+
+
+def test_provisioning_lease_is_deleted_after_startup_timeout(client):
+    response = client.post("/api/auth/bootstrap", json={"bootstrap_token": "bootstrap-test-token", "email": "timeout@example.com", "password": "Correct Horse Battery Staple 42"})
+    assert response.status_code == 200, response.text
+    auth = response.json()
+    with client.app.state.SessionLocal() as db:
+        settings = _settings().model_copy(update={"cloud_runtime_provision_timeout_seconds": 60})
+        lease = get_or_create_lease(db, space_id=auth["space"]["space_id"], user_id=auth["user"]["id"], profile="default", backend="codex", settings=settings)
+        lease.lifecycle_state = "provisioning"
+        lease.last_activity_at = utcnow() - timedelta(minutes=2)
+        lease.retention_deadline = utcnow() + timedelta(hours=2)
+        db.commit()
+        provider = FakeProvider()
+        assert reap_expired_leases(db, settings=settings, provider=provider) == 1
+        db.refresh(lease)
+        assert lease.lifecycle_state == "deleted"
+        assert lease.last_error == "Cloud runtime provisioning timed out"
+        assert [call[0] for call in provider.calls] == ["delete"]

@@ -134,6 +134,7 @@ class Settings(BaseSettings):
     cloud_runtime_backend: str = "codex"
     cloud_runtime_cli_version: str = "0.167.0"
     cloud_runtime_idle_seconds: Annotated[int, Field(ge=60, le=86400)] = 900
+    cloud_runtime_provision_timeout_seconds: Annotated[int, Field(ge=60, le=86400)] = 1800
     cloud_runtime_retention_seconds: Annotated[int, Field(ge=3600, le=30 * 86400)] = 86400
     cloud_runtime_reaper_interval_seconds: Annotated[int, Field(ge=10, le=3600)] = 60
     cloud_runtime_request_timeout_seconds: Annotated[float, Field(ge=5, le=120)] = 30.0
