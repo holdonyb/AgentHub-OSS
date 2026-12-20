@@ -15,6 +15,7 @@ import asyncio
 from dataclasses import dataclass
 import hashlib
 import logging
+import re
 from typing import Any, NoReturn
 
 from fastapi import HTTPException
@@ -32,6 +33,8 @@ from app.core.config import Settings
 from app.core.job_blobs import resolve_job_payload_json
 from app.core.json import dumps_json, loads_json
 from app.core.resource_access import revalidate_job_authorization
+from app.core.secrets import decrypt_secret_value, encrypt_secret_value
+from app.hosted_models import HostedUsageLedger
 from app.job_receipts import timestamp
 from app.models import CloudRuntimeLease, Event, Job
 
@@ -88,7 +91,12 @@ def _reject(status: int, code: str, message: str) -> NoReturn:
 
 def gateway_available(settings: Settings) -> bool:
     """True when elastic machines can be served by the server-side provider."""
-    return bool(settings.cloud_runtime_enabled and assistant_provider.provider_ready(settings))
+    if settings.hosted_gateway_provider == "vertex":
+        return bool(
+            settings.hosted_enabled and settings.cloud_runtime_enabled
+            and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", settings.cloud_runtime_project_id)
+        )
+    return bool(settings.cloud_runtime_enabled and assistant_provider.provider_configured(settings))
 
 
 def _marker(kind: str, *parts: str) -> str:
@@ -199,7 +207,7 @@ def _provider_request(settings: Settings, payload: Any) -> tuple[str, list[dict[
             raise ValueError
     except (KeyError, TypeError, ValueError):
         _reject(409, "HOSTED_GATEWAY_REQUEST_INVALID", "这一轮推理的内容不可用，请重新发送消息。")
-    model = settings.voice_agent_model.strip()
+    model = settings.hosted_vertex_model if settings.hosted_gateway_provider == "vertex" else settings.voice_agent_model.strip()
     if str(payload.get("model") or model) != model:
         _reject(403, "HOSTED_GATEWAY_MODEL_NOT_ALLOWED", "云端模型服务不提供所选模型。")
     return model, messages, tools
@@ -217,6 +225,32 @@ def _calls_for_turn(db: Session, space_id: str, turn_id: str) -> int:
             Event.source_id.in_(jobs),
         )
     ) or 0
+
+
+def _usage_row(db: Session, space_id: str, turn_id: str) -> HostedUsageLedger:
+    row = db.scalar(select(HostedUsageLedger).where(
+        HostedUsageLedger.space_id == space_id, HostedUsageLedger.turn_id == turn_id,
+    ))
+    if row is None:
+        _reject(403, "HOSTED_GATEWAY_UNMETERED", "本轮没有可用的云端额度记录。")
+    return row
+
+
+def _continuations(row: HostedUsageLedger, settings: Settings) -> dict[str, str]:
+    if not row.continuation_encrypted:
+        return {}
+    return loads_json(decrypt_secret_value(row.continuation_encrypted, settings), {})
+
+
+def _restore_signatures(messages: list[dict], signatures: dict[str, str]) -> None:
+    # Only restore provider-issued metadata within its original turn. Never
+    # forward an extra_content field received from a Worker or a client.
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            call.pop("extra_content", None)
+            signature = signatures.get(call.get("id"))
+            if signature:
+                call["extra_content"] = {"google": {"thought_signature": signature}}
 
 
 def _begin(sessions, settings: Settings, **caller: str) -> _Round:
@@ -243,6 +277,10 @@ def _begin(sessions, settings: Settings, **caller: str) -> _Round:
             _reject(404, "JOB_NOT_FOUND", "推理任务不存在或已结束。")
         job, run = _authorize(db, **caller)
         model, messages, tools = _provider_request(settings, loads_json(resolve_job_payload_json(db, job), {}))
+        if settings.hosted_enabled:
+            row = _usage_row(db, job.space_id, run.turn_id)
+            if settings.hosted_gateway_provider == "vertex":
+                _restore_signatures(messages, _continuations(row, settings))
         if _calls_for_turn(db, job.space_id, run.turn_id) >= MAX_CALLS_PER_TURN:
             _reject(429, "HOSTED_GATEWAY_BUDGET_EXHAUSTED", "这条消息的模型调用次数已达上限，请发送一条新消息。")
         round_ = _Round(**caller, turn_id=run.turn_id, number=run.round_number, model=model, messages=messages, tools=tools)
@@ -277,11 +315,19 @@ def _active(sessions, round_: _Round) -> bool:
         return _still_authorized(db, round_)
 
 
-def _settle(sessions, round_: _Round, failed: str | None, usage: dict[str, int]) -> bool:
+def _settle(sessions, round_: _Round, failed: str | None, usage: dict[str, int],
+            settings: Settings, signatures: dict[str, str], has_tools: bool) -> bool:
     """Record how the round ended. True while its reply may still be handed to the machine."""
     with sessions() as db:
         active = _still_authorized(db, round_)
         code = failed or (None if active else WITHDRAWN[1])
+        if settings.hosted_enabled and settings.hosted_gateway_provider == "vertex":
+            row = _usage_row(db, round_.space_id, round_.turn_id)
+            if code or not has_tools:
+                row.continuation_encrypted = None
+            elif signatures:
+                previous = _continuations(row, settings)
+                row.continuation_encrypted = encrypt_secret_value(dumps_json(previous | signatures), settings)
         if code:
             logger.warning("Hosted gateway round for job %s ended with %s", round_.job_id, code)
             payload: dict[str, Any] = {"code": code}
@@ -319,9 +365,25 @@ def _usage(data: Any) -> dict[str, int]:
     }
 
 
+async def _vertex_auth(client: httpx.AsyncClient, project: str) -> tuple[str, str]:
+    from app.cloud_runtime_gcp import METADATA_TOKEN_URL
+
+    # Fixed endpoints, no environment proxy, redirects or caller-provided URL.
+    if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
+        raise _RoundFailed(*PROVIDER_FAILED)
+    response = await client.get(METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}, timeout=5)
+    if response.status_code != 200 or response.headers.get("Metadata-Flavor") != "Google":
+        raise _RoundFailed(*PROVIDER_FAILED)
+    token = response.json()["access_token"]
+    if not isinstance(token, str) or not token.isascii() or not token.isprintable() or not token.strip():
+        raise _RoundFailed(*PROVIDER_FAILED)
+    return (f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/"
+            "endpoints/openapi/chat/completions", token)
+
+
 async def _complete(
     settings: Settings, round_: _Round, transport: httpx.AsyncBaseTransport | None
-) -> tuple[dict[str, Any], dict[str, int]]:
+) -> tuple[dict[str, Any], dict[str, int], dict[str, str]]:
     """Send the queued round to the configured provider and validate its reply."""
     body: dict[str, Any] = {"model": round_.model, "messages": round_.messages, "max_tokens": MAX_OUTPUT_TOKENS}
     if round_.tools:
@@ -331,9 +393,11 @@ async def _complete(
     budget = min(float(settings.voice_agent_timeout_seconds), PROVIDER_TIMEOUT_SECONDS)
     try:
         async with asyncio.timeout(budget):
-            async with httpx.AsyncClient(timeout=budget, transport=transport) as client:
+            async with httpx.AsyncClient(timeout=budget, transport=transport, trust_env=False) as client:
+                if settings.hosted_gateway_provider == "vertex":
+                    url, key = await _vertex_auth(client, settings.cloud_runtime_project_id)
                 response = await client.post(url, headers={"Authorization": "Bearer " + key}, json=body)
-    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, KeyError, TypeError):
         raise _RoundFailed(*PROVIDER_FAILED) from None
     if response.status_code == 429:
         raise _RoundFailed(*PROVIDER_LIMITED)
@@ -342,12 +406,21 @@ async def _complete(
         if response.status_code != 200 or len(response.content) > MAX_REPLY_BYTES:
             raise ValueError
         data = response.json()
-        message = assistant_provider.normalize_message(data["choices"][0]["message"])
+        raw = data["choices"][0]["message"]
+        message = assistant_provider.normalize_message(raw)
+        signatures: dict[str, str] = {}
+        if settings.hosted_gateway_provider == "vertex":
+            for original, clean in zip(raw.get("tool_calls") or [], message.get("tool_calls", []), strict=True):
+                signature = ((original.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                if signature is not None:
+                    if not isinstance(signature, str) or len(signature) > 64_000:
+                        raise ValueError
+                    signatures[clean["id"]] = signature
         if any(call["function"]["name"] not in offered for call in message.get("tool_calls", [])):
             raise ValueError
-    except (ValueError, TypeError, KeyError, IndexError, assistant_provider.AssistantProviderError):
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, assistant_provider.AssistantProviderError):
         raise _RoundFailed(*PROVIDER_FAILED) from None
-    return message, _usage(data)
+    return message, _usage(data), signatures
 
 
 async def run_inference(app, *, space_id: str, worker_id: str, job_id: str, attempt: str) -> dict[str, Any]:
@@ -365,19 +438,22 @@ async def run_inference(app, *, space_id: str, worker_id: str, job_id: str, atte
     failure: _RoundFailed | None = None
     message: dict[str, Any] = {}
     usage: dict[str, int] = {}
+    signatures: dict[str, str] = {}
     try:
         while not request.done():
             await asyncio.wait({request}, timeout=POLL_SECONDS)
             if not request.done() and not await run_in_threadpool(_active, sessions, round_):
                 raise _RoundFailed(*WITHDRAWN)
-        message, usage = request.result()
+        message, usage, signatures = request.result()
     except _RoundFailed as error:
         failure = error
     finally:
         if not request.done():
             request.cancel()
         await asyncio.gather(request, return_exceptions=True)
-    released = await run_in_threadpool(_settle, sessions, round_, failure.code if failure else None, usage)
+    released = await run_in_threadpool(
+        _settle, sessions, round_, failure.code if failure else None, usage, settings, signatures, bool(message.get("tool_calls"))
+    )
     if failure is None and not released:
         failure = _RoundFailed(*WITHDRAWN)
     if failure is not None:

@@ -17,6 +17,9 @@
  *       so the register / login handoff can be followed by hand.
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import http from 'node:http';
@@ -142,6 +145,10 @@ function buildSite({ hostedAppUrl = '', mirror = false } = {}) {
   for (const [source, target] of DEPLOY_ASSETS) {
     files.set(target, readFileSync(path.join(repoRoot, ...source.split('/'))));
   }
+  files.set('/site-release.json', Buffer.from(JSON.stringify({
+    schema: 'agenthub.site-release.v1', github_repo: STAGE_REPO, hosted_app_url: hostedAppUrl || null,
+    entry: { register: '/app/?mode=register', login: '/app/?mode=login' }, locales: ['en', 'zh-CN'],
+  })));
   if (mirror) addSyntheticMirror(files);
   return files;
 }
@@ -596,10 +603,10 @@ async function registerChecks() {
     assert.ok(robots.includes(`Sitemap: ${SITE_ORIGIN}/sitemap.xml`));
     assert.ok(!/^Disallow:\s*\/\s*$/m.test(robots), 'robots.txt must not block the whole site');
 
-    const source = JSON.parse(readFileSync(path.join(websiteRoot, 'site-release.json'), 'utf8'));
+    const source = JSON.parse(files.get('/site-release.json').toString('utf8'));
     assert.equal(source.schema, 'agenthub.site-release.v1');
-    assert.equal(source.hosted_app_url, HOSTED_PLACEHOLDER);
-    assert.equal(source.github_repo, REPO_PLACEHOLDER);
+    assert.equal(source.hosted_app_url, null);
+    assert.equal(source.github_repo, STAGE_REPO);
     for (const [mode, entry] of Object.entries(source.entry)) {
       assert.equal(entry, `/app/?mode=${mode}`);
       assert.ok(site.ENTRY_MODES.includes(mode));
@@ -961,20 +968,32 @@ async function registerChecks() {
     }
   });
 
-  test('the deploy script publishes every website file', (context) => {
-    const deployPath = path.join(repoRoot, 'scripts', 'deploy-website.sh');
-    if (!existsSync(deployPath)) {
-      context.skip('scripts/deploy-website.sh is not in this checkout');
-      return;
-    }
-    const script = readFileSync(deployPath, 'utf8');
-    const copiesTree = /(cp\s+-\w*[rRa]\w*|rsync\b|find)\s[^\n]*\/website\b/.test(script);
-    const gaps = copiesTree ? [] : walk(websiteRoot).filter((relative) => !script.includes(`website/${relative}`)).map((relative) => `website/${relative} is not published`);
-    if (!script.includes(HOSTED_PLACEHOLDER)) gaps.push(`${HOSTED_PLACEHOLDER} is not filled in, so the deployed site stays in self-hosted mode`);
-    if (flag('--strict-deploy')) {
-      assert.deepEqual(gaps, []);
-    } else if (gaps.length) {
-      context.diagnostic(`scripts/deploy-website.sh needs integration (run with --strict-deploy to enforce):\n  ${gaps.join('\n  ')}`);
+  test('the deploy script renders and hashes every website file', () => {
+    const deploy = readFileSync(path.join(repoRoot, 'scripts', 'deploy-website.sh'), 'utf8');
+    const renderer = deploy.match(/<<'AGENTHUB_WEBSITE_BUILD'\r?\n([\s\S]*?)\r?\nAGENTHUB_WEBSITE_BUILD/);
+    assert.ok(renderer, 'release renderer must be available');
+    const tmp = mkdtempSync(path.join(tmpdir(), 'agenthub-site-'));
+    try {
+      const target = path.join(tmp, 'site');
+      const proc = spawnSync(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+        ['-', repoRoot, target, 'test', SYNTHETIC_REPO, SYNTHETIC_HOSTED_ORIGIN, path.join(tmp, 'downloads'), '0', 'test'],
+        { input: renderer[1], encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1' } });
+      assert.equal(proc.status, 0, proc.stderr || String(proc.error));
+      const manifest = JSON.parse(readFileSync(path.join(target, 'site-release.json'), 'utf8'));
+      const expected = JSON.parse(buildSite({ hostedAppUrl: SYNTHETIC_HOSTED_ORIGIN }).get('/site-release.json'));
+      assert.equal(manifest.schema, expected.schema);
+      assert.equal(manifest.github_repo, SYNTHETIC_REPO);
+      assert.equal(manifest.hosted_app_url, SYNTHETIC_HOSTED_ORIGIN);
+      assert.deepEqual(manifest.entry, expected.entry);
+      assert.deepEqual(manifest.locales, expected.locales);
+      const hashes = new Map(manifest.files.map((entry) => [entry.path, entry.sha256]));
+      for (const relative of walk(websiteRoot)) {
+        const body = readFileSync(path.join(target, relative));
+        assert.equal(hashes.get(relative), createHash('sha256').update(body).digest('hex'), relative);
+        if (relative.endsWith('.html')) assert.ok(body.includes(SYNTHETIC_HOSTED_ORIGIN), relative);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 }

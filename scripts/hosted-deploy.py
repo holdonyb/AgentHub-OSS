@@ -340,8 +340,14 @@ def evaluate(
     registration = _flag(values, "AGENTHUB_HOSTED_REGISTRATION_ENABLED", False)
     smtp_host = values.get("AGENTHUB_SMTP_HOST", "").strip()
     smtp_from = values.get("AGENTHUB_SMTP_FROM", "").strip()
+    method = values.get("AGENTHUB_HOSTED_REGISTRATION_METHOD", "email_code").strip()
+    if method not in {"email_code", "username"}:
+        error("signup.method", "Registration method must be email_code or username.")
     if registration is None:
         error("signup.flag", "AGENTHUB_HOSTED_REGISTRATION_ENABLED must be true or false.")
+    elif registration and method == "username":
+        if values.get("AGENTHUB_HOSTED_ALLOWED_EMAIL_DOMAINS", "").strip() not in {"", "[]"}:
+            error("signup.domains", "Username registration cannot enforce an email domain allowlist.")
     elif registration:
         if not smtp_host or "@" not in parseaddr(smtp_from)[1]:
             error(
@@ -434,6 +440,14 @@ def evaluate(
             error("cloud.backend", "AGENTHUB_CLOUD_RUNTIME_BACKEND must be codex or claude.")
         elif cloud["backend"] not in _string_list(values, "AGENTHUB_HOSTED_CLOUD_BACKENDS", ["codex"]):
             error("cloud.hosted_backend", "AGENTHUB_HOSTED_CLOUD_BACKENDS must include AGENTHUB_CLOUD_RUNTIME_BACKEND.")
+        gateway = values.get("AGENTHUB_HOSTED_GATEWAY_PROVIDER", "configured")
+        if gateway not in {"configured", "vertex"}:
+            error("cloud.gateway", "AGENTHUB_HOSTED_GATEWAY_PROVIDER must be configured or vertex.")
+        elif gateway == "vertex":
+            if not re.fullmatch(r"google/gemini-[a-z0-9.-]{1,80}", values.get("AGENTHUB_HOSTED_VERTEX_MODEL", "google/gemini-3.5-flash-lite")):
+                error("cloud.model", "The Vertex gateway needs a valid google/gemini model identifier.")
+        elif not any(values.get(key, "").strip() for key in ("AGENTHUB_OPENAI_API_KEY", "AGENTHUB_VOICE_AGENT_API_KEY")):
+            warn("cloud.gateway", "No model provider is configured. Hosted tasks are unavailable until the gateway is configured.")
         if cloud_paused:
             warn(
                 "cloud.paused",
@@ -1081,7 +1095,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         f"AGENTHUB_BOOTSTRAP_TOKEN={secrets.token_urlsafe(36)}",
         f"AGENTHUB_SECRET_ENCRYPTION_KEY={secrets.token_hex(32)}",
         "",
-        "# Self sign-up stays closed until outgoing mail is configured.",
+        "# Explicitly choose email_code with SMTP or username with sign-up limits.",
+        "# AGENTHUB_HOSTED_REGISTRATION_METHOD=email_code",
+        "# AGENTHUB_HOSTED_MAX_ACCOUNTS=25",
+        "# AGENTHUB_HOSTED_VERIFICATION_IP_HOURLY_LIMIT=3",
+        "# AGENTHUB_HOSTED_VERIFICATION_DAILY_LIMIT=10",
         "# Values must not contain '$'.",
         "AGENTHUB_HOSTED_REGISTRATION_ENABLED=false",
         "# AGENTHUB_SMTP_HOST=",
@@ -1096,6 +1114,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         "# AGENTHUB_CLOUD_RUNTIME_PROJECT_ID=",
         "# AGENTHUB_CLOUD_RUNTIME_ZONE=us-central1-a",
         "# AGENTHUB_CLOUD_RUNTIME_NETWORK=global/networks/agenthub-runtime",
+        "# AGENTHUB_CLOUD_RUNTIME_SUBNETWORK=regions/us-central1/subnetworks/agenthub-runtime-central",
+        "# AGENTHUB_HOSTED_GATEWAY_PROVIDER=vertex",
+        "# AGENTHUB_HOSTED_VERTEX_MODEL=google/gemini-3.5-flash-lite",
+        "# AGENTHUB_HOSTED_GLOBAL_MACHINE_LIMIT=2",
+        "# AGENTHUB_HOSTED_GLOBAL_TURN_LIMIT=20",
     ]
     if ctx.dry_run:
         log(f"dry run: would create {ctx.env_file} for {hosted_url}")

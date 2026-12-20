@@ -171,7 +171,8 @@ export function HostedRegisterForm({ status, busy, onRequestCode, onRegister }: 
   }, [coolingDown]);
 
   const trimmedEmail = email.trim();
-  const emailReady = isLikelyEmail(trimmedEmail);
+  const usernameMode = status.username_registration && !status.verification_required;
+  const emailReady = usernameMode ? /^[a-z][a-z0-9_-]{3,31}$/i.test(trimmedEmail) : isLikelyEmail(trimmedEmail);
   const needsCode = status.verification_required;
   const working = busy || submitting;
   const canRequestCode = emailReady && !sendingCode && !coolingDown && !working;
@@ -201,11 +202,9 @@ export function HostedRegisterForm({ status, busy, onRequestCode, onRegister }: 
     setError(null);
     setSubmitting(true);
     try {
-      await onRegister({
-        email: trimmedEmail,
-        password,
-        ...(needsCode ? { code: code.trim() } : {}),
-      });
+      await onRegister(usernameMode
+        ? { username: trimmedEmail, password }
+        : { email: trimmedEmail, password, ...(needsCode ? { code: code.trim() } : {}) });
     } catch (registerError) {
       if (mountedRef.current) setError(registrationErrorMessage(registerError, '注册未完成，请稍后重试'));
     } finally {
@@ -224,13 +223,14 @@ export function HostedRegisterForm({ status, busy, onRequestCode, onRegister }: 
   return (
     <View style={styles.form}>
       <View style={styles.field}>
-        <Text style={styles.label}>邮箱</Text>
+        <Text style={styles.label}>{usernameMode ? '用户名' : '邮箱'}</Text>
+        {usernameMode ? <Text style={styles.help}>4 到 32 位，以英文字母开头，可用数字、下划线和短横线。请保存密码，当前无法通过邮箱找回。</Text> : null}
         <TextInput
-          accessibilityLabel="注册邮箱"
+          accessibilityLabel={usernameMode ? '注册用户名' : '注册邮箱'}
           autoCapitalize="none"
-          autoComplete="email"
+          autoComplete={usernameMode ? 'username' : 'email'}
           autoCorrect={false}
-          keyboardType="email-address"
+          keyboardType={usernameMode ? 'default' : 'email-address'}
           onChangeText={setEmail}
           style={styles.input}
           value={email}

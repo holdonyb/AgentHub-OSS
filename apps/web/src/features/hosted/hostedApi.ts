@@ -9,6 +9,7 @@ export interface HostedStatus {
   registration_enabled: boolean;
   cloud_enabled: boolean;
   verification_required: boolean;
+  username_registration?: boolean;
 }
 
 export type HostedProbe =
@@ -39,6 +40,8 @@ export function normalizeHostedStatus(payload: unknown): HostedStatus {
     registration_enabled: value?.registration_enabled === true,
     cloud_enabled: value?.cloud_enabled === true,
     verification_required: value?.verification_required === true,
+    ...(value?.enabled === true && value?.username_registration === true && value?.verification_required === false
+      ? { username_registration: true } : {}),
   };
 }
 
@@ -66,17 +69,18 @@ export async function probeHosted(signal?: AbortSignal): Promise<HostedProbe> {
   }
 }
 
-export interface HostedRegistration {
-  email: string;
-  password: string;
-  code?: string;
-}
+export type HostedRegistration =
+  | { email: string; password: string; code?: string }
+  | { username: string; password: string };
 
 export function requestRegistrationCode(email: string): Promise<unknown> {
   return apiPost<unknown>('/api/auth/register/request', { email });
 }
 
 export function submitRegistration<T>(input: HostedRegistration): Promise<T> {
+  if ('username' in input) {
+    return apiPost<T>('/api/auth/register', { username: input.username, password: input.password });
+  }
   const code = input.code?.trim();
   return apiPost<T>('/api/auth/register', { email: input.email, password: input.password, ...(code ? { code } : {}) });
 }
@@ -106,6 +110,7 @@ export function classifyRegistrationError(error: unknown): RegistrationIssue {
   if (!(error instanceof AgentHubApiError)) return 'network';
   if (error.status === 429) return 'rate_limited';
   const code = (error.code ?? '').toUpperCase();
+  if (code === 'HOSTED_REGISTRATION_FULL') return 'closed';
   if (/(^|_)(CODE|OTP)(_|$)|VERIF/.test(code)) return 'code_invalid';
   if (/EXISTS|TAKEN|ALREADY|DUPLICATE|REGISTERED/.test(code)) return 'email_taken';
   if (code.includes('PASSWORD')) return 'password_weak';

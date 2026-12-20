@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Eye, EyeOff, LogIn, RefreshCw, UserPlus } from 'lucide-react';
 import { pickLocale, type LocaleCode } from '../../i18n';
-import { writeAuthMode, type AuthMode } from './authEntry';
+import { writeAuthMode, type AuthMode } from './authMode';
 import {
   classifyRegistrationError,
   hostedStatusOf,
@@ -48,9 +48,10 @@ function issueMessage(issue: RegistrationIssue, phase: 'request' | 'submit', loc
   }
 }
 
-function RegisterForm({ locale, verificationRequired, onRegister, onContinueWithLogin }: {
+function RegisterForm({ locale, verificationRequired, usernameMode, onRegister, onContinueWithLogin }: {
   locale: LocaleCode;
   verificationRequired: boolean;
+  usernameMode: boolean;
   onRegister: (input: HostedRegistration) => Promise<void>;
   onContinueWithLogin: (email: string, hint: string) => void;
 }) {
@@ -81,8 +82,8 @@ function RegisterForm({ locale, verificationRequired, onRegister, onContinueWith
   }, [cooldown]);
 
   useEffect(() => {
-    if (verificationRequired && step === 'details') codeInput.current?.focus();
-  }, [verificationRequired, step]);
+    if (verificationRequired && step === 'details' && !busy) codeInput.current?.focus();
+  }, [verificationRequired, step, busy]);
 
   const address = email.trim();
   const emailLooksValid = /^[^\s@]+@[^\s@]+$/.test(address);
@@ -120,7 +121,11 @@ function RegisterForm({ locale, verificationRequired, onRegister, onContinueWith
     event.preventDefault();
     if (busy) return;
     if (verificationRequired && step === 'email') { await sendCode(); return; }
-    if (!emailLooksValid) {
+    if (usernameMode && !/^[a-z][a-z0-9_-]{3,31}$/i.test(address)) {
+      setIssue({ kind: 'email_invalid', text: t('用户名需以英文字母开头，长度为 4 到 32 位，可包含数字、下划线和短横线。', 'Use 4 to 32 characters. Start with a letter and use letters, numbers, underscores or hyphens.') });
+      return;
+    }
+    if (!usernameMode && !emailLooksValid) {
       setIssue({ kind: 'email_invalid', text: issueMessage('email_invalid', 'submit', locale) });
       return;
     }
@@ -135,7 +140,9 @@ function RegisterForm({ locale, verificationRequired, onRegister, onContinueWith
     setBusy('submit');
     setIssue(null);
     try {
-      await onRegister({ email: address, password, ...(verificationRequired ? { code: code.trim() } : {}) });
+      await onRegister(usernameMode
+        ? { username: address, password }
+        : { email: address, password, ...(verificationRequired ? { code: code.trim() } : {}) });
     } catch (error) {
       if (!mounted.current) return;
       if (error instanceof RegistrationLoadError) {
@@ -143,7 +150,9 @@ function RegisterForm({ locale, verificationRequired, onRegister, onContinueWith
         return;
       }
       const kind = classifyRegistrationError(error);
-      setIssue({ kind, text: issueMessage(kind, 'submit', locale) });
+      setIssue({ kind, text: usernameMode && kind === 'email_taken'
+        ? t('这个用户名已被使用，请换一个或直接登录。', 'That username is taken. Try another or sign in.')
+        : issueMessage(kind, 'submit', locale) });
     } finally {
       if (mounted.current) setBusy(null);
     }
@@ -160,7 +169,9 @@ function RegisterForm({ locale, verificationRequired, onRegister, onContinueWith
     <form className="auth-form" onSubmit={(event) => void submit(event)} noValidate aria-busy={busy !== null}>
       <div className="login-welcome">
         <h2>{t('创建账号', 'Create your account')}</h2>
-        <p>{collectingEmail
+        <p>{usernameMode
+          ? t('用用户名和密码登录。请妥善保存，当前无法通过邮箱找回密码。', 'Save your username and password. Email recovery is unavailable for this account.')
+          : collectingEmail
           ? t('先验证邮箱，再设置密码。注册后会自动为你准备个人空间。', 'Verify your email, then choose a password. A personal space is prepared for you after sign-up.')
           : verificationRequired
             ? t('填写邮件中的验证码并设置密码，即可进入工作区。', 'Enter the code from the email and choose a password to enter your workspace.')
@@ -174,7 +185,13 @@ function RegisterForm({ locale, verificationRequired, onRegister, onContinueWith
           <button type="button" className="auth-link" disabled={busy !== null} onClick={changeEmail}>{t('更换邮箱', 'Use another email')}</button>
         </div>
       ) : (
-        <label>
+        usernameMode ? <>
+          <label>
+            {t('用户名', 'Username')}
+            <input name="username" type="text" autoCapitalize="none" autoComplete="username" maxLength={32} required disabled={busy !== null} value={email} onChange={(event) => setEmail(event.target.value)} />
+          </label>
+          <small>{t('4 到 32 位，以英文字母开头，可用数字、下划线和短横线。', '4 to 32 characters. Start with a letter. Numbers, underscores and hyphens are allowed.')}</small>
+        </> : <label>
           {t('邮箱', 'Email')}
           <input name="email" type="email" autoComplete="email" inputMode="email" required disabled={busy !== null} value={email} onChange={(event) => setEmail(event.target.value)} />
         </label>
@@ -321,6 +338,7 @@ export function AuthEntry({ locale, brandMark, probe, onRetryProbe, requestedMod
               key={status?.verification_required ? 'verified' : 'direct'}
               locale={locale}
               verificationRequired={Boolean(status?.verification_required)}
+              usernameMode={Boolean(status?.username_registration)}
               onRegister={onRegister}
               onContinueWithLogin={continueWithLogin}
             />
@@ -344,8 +362,8 @@ export function AuthEntry({ locale, brandMark, probe, onRetryProbe, requestedMod
               {loginHint ? <p className="auth-info" role="status">{loginHint}</p> : null}
               {banner}
               <label>
-                {t('邮箱', 'Email')}
-                <input key={loginEmail} name="email" type="email" autoComplete="email" required defaultValue={loginEmail} />
+                {status?.username_registration ? t('用户名或邮箱', 'Username or email') : t('邮箱', 'Email')}
+                <input key={loginEmail} name="email" type={status?.username_registration ? 'text' : 'email'} autoComplete={status?.username_registration ? 'username' : 'email'} autoCapitalize="none" required defaultValue={loginEmail} />
               </label>
               <label>
                 {t('密码', 'Password')}

@@ -12,7 +12,7 @@ import secrets
 from typing import NoReturn
 
 from fastapi import HTTPException
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -31,6 +31,8 @@ from app.models import Space, User, new_id, utcnow
 logger = logging.getLogger("agenthub.hosted")
 
 REGISTRATION_GATE = "hosted.registration_gate"
+# Internal IDs use a reserved, non-deliverable namespace. No user can claim an external mailbox.
+USERNAME_DOMAIN = "id.agenthub.example"
 CODE_DIGITS = 6
 HOSTED_ACCOUNT_ROLE = "viewer"
 PERSONAL_SPACE_NAME = "个人空间"
@@ -42,7 +44,18 @@ class RegisterRequestIn(BaseModel):
     email: EmailStr
 
 
+class UsernameLoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{3,31}$")
+    password: str = Field(max_length=256)
+
+
+class UsernameRegisterIn(UsernameLoginIn):
+    password: str = Field(min_length=12, max_length=256)
+
+
 class RegisterIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     email: EmailStr
     password: str = Field(min_length=12, max_length=256)
     code: str = Field(min_length=1, max_length=32)
@@ -65,7 +78,10 @@ def _invalid_code() -> NoReturn:
 
 
 def registration_open(settings: Settings, mailer: HostedMailer | None) -> bool:
-    return bool(settings.hosted_enabled and settings.hosted_registration_enabled and mailer is not None)
+    return bool(
+        settings.hosted_enabled and settings.hosted_registration_enabled
+        and (settings.hosted_registration_method == "username" or mailer is not None)
+    )
 
 
 def public_status(settings: Settings, mailer: HostedMailer | None) -> dict[str, bool]:
@@ -74,7 +90,8 @@ def public_status(settings: Settings, mailer: HostedMailer | None) -> dict[str, 
         "enabled": enabled,
         "registration_enabled": registration_open(settings, mailer),
         "cloud_enabled": cloud_available(settings),
-        "verification_required": enabled,
+        "verification_required": enabled and settings.hosted_registration_method == "email_code",
+        **({"username_registration": True} if enabled and settings.hosted_registration_method == "username" else {}),
     }
 
 
@@ -153,6 +170,8 @@ def request_verification(
     """
     _require_registration_open(settings, mailer)
     normalized = normalize_email(email)
+    if settings.hosted_registration_method != "email_code" or normalized.endswith("@" + USERNAME_DOMAIN):
+        _fail(403, "HOSTED_EMAIL_NOT_ALLOWED", "此账号无法通过邮箱注册。")
     _require_allowed_domain(settings, normalized)
     lock_gate(db, REGISTRATION_GATE)
     now = utcnow()
@@ -290,7 +309,9 @@ def _reserve_platform_space(db: Session, now: datetime) -> None:
     db.flush()
 
 
-def _create_account(db: Session, email: str, password_hash: str, now: datetime) -> User:
+def _create_account(
+    db: Session, email: str, password_hash: str, now: datetime, *, requester_hash: str | None = None,
+) -> User:
     from app.core.resource_access import initialize_space_access
 
     _reserve_platform_space(db, now)
@@ -311,7 +332,10 @@ def _create_account(db: Session, email: str, password_hash: str, now: datetime) 
     db.flush()
     ensure_space_membership(db, space_id, user, role="owner")
     db.add(
-        HostedAccount(user_id=user.id, space_id=space_id, email_key=email_key(email), email_verified_at=now)
+        HostedAccount(
+            user_id=user.id, space_id=space_id, email_key=email_key(email),
+            email_verified_at=now if requester_hash is None else None, requester_hash=requester_hash, created_at=now,
+        )
     )
     db.flush()
     initialize_space_access(db, space_id)
@@ -324,9 +348,43 @@ def _create_account(db: Session, email: str, password_hash: str, now: datetime) 
         source_type="auth",
         source_id=user.id,
         event_type="auth.register",
-        payload={"method": "email_code"},
+        payload={"method": "email_code" if requester_hash is None else "username"},
     )
     return user
+
+
+def username_id(username: str) -> str:
+    return f"{username.lower()}@{USERNAME_DOMAIN}"
+
+
+def register_username(db: Session, settings: Settings, payload: UsernameRegisterIn, client_ip: str) -> User:
+    """Admit a local ID under the same transactional account cap as verified mail."""
+    _require_registration_open(settings, None)
+    if settings.hosted_registration_method != "username" or settings.hosted_allowed_email_domains:
+        _fail(403, "HOSTED_USERNAME_DISABLED", "当前服务未开放用户名注册。")
+    email = username_id(payload.username)
+    requester = purpose_hmac("hosted-signup-requester:v1", client_ip, settings)
+    password_hash = hash_password(payload.password)
+    lock_gate(db, REGISTRATION_GATE)
+    now = utcnow()
+    hour_ago = now - timedelta(hours=1)
+    db.execute(update(HostedAccount).where(
+        HostedAccount.requester_hash.is_not(None), HostedAccount.created_at <= hour_ago
+    ).values(requester_hash=None))
+    count = select(func.count()).select_from(HostedAccount)
+    recent = db.scalar(count.where(HostedAccount.requester_hash == requester))
+    if recent >= settings.hosted_verification_ip_hourly_limit:
+        _fail(429, "HOSTED_SIGNUP_RATE_LIMITED", "注册过于频繁，请稍后再试。", retry_after=3600)
+    daily = db.scalar(count.where(HostedAccount.created_at > now - timedelta(days=1)))
+    if daily >= settings.hosted_verification_daily_limit or _account_count(db) >= settings.hosted_max_accounts:
+        _fail(503, "HOSTED_REGISTRATION_FULL", "当前注册名额已满，请稍后再试。")
+    if _email_registered(db, email):
+        _fail(409, "HOSTED_USERNAME_TAKEN", "这个用户名已被使用，请换一个或直接登录。")
+    try:
+        return _create_account(db, email, password_hash, now, requester_hash=requester)
+    except IntegrityError:
+        db.rollback()
+        _fail(409, "HOSTED_USERNAME_TAKEN", "这个用户名已被使用，请换一个或直接登录。")
 
 
 def register_account(
@@ -345,6 +403,8 @@ def register_account(
     """
     _require_registration_open(settings, mailer)
     normalized = normalize_email(email)
+    if settings.hosted_registration_method != "email_code" or normalized.endswith("@" + USERNAME_DOMAIN):
+        _fail(403, "HOSTED_EMAIL_NOT_ALLOWED", "此账号无法通过邮箱注册。")
     _require_allowed_domain(settings, normalized)
     submitted = "".join(code.split())
     if len(submitted) != CODE_DIGITS or not (submitted.isascii() and submitted.isdigit()):

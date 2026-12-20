@@ -162,6 +162,18 @@ describe('hosted first-use entry on the native login screen', () => {
     expect(renderedText(renderer)).toContain('45 秒后可重发');
   });
 
+  it('registers a username without claiming a mailbox', async () => {
+    const hosted = hostedAccess({
+      loadStatus: jest.fn(async () => ({ ...openHosted, verification_required: false, username_registration: true })),
+    });
+    const { renderer } = await renderHosted(hosted);
+    expect(renderer.root.findAllByProps({ accessibilityLabel: '获取邮箱验证码' })).toHaveLength(0);
+    await type(renderer, '注册用户名', 'test_user');
+    await type(renderer, '设置密码', 'correct horse battery');
+    await press(renderer, '注册并开始使用');
+    expect(hosted.register).toHaveBeenCalledWith({ username: 'test_user', password: 'correct horse battery' });
+  });
+
   it('skips the code step when the server does not require verification', async () => {
     const hosted = hostedAccess({
       loadStatus: jest.fn(async () => ({ ...openHosted, verification_required: false, cloud_enabled: false })),

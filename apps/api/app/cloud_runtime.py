@@ -121,7 +121,7 @@ def hosted_enabled(settings: Settings) -> bool:
 
 
 def allowed_profiles(settings: Settings) -> tuple[str, ...]:
-    configured = getattr(settings, "cloud_runtime_profiles", None)
+    configured = settings.hosted_cloud_profiles if settings.hosted_enabled else getattr(settings, "cloud_runtime_profiles", None)
     values = tuple(str(item) for item in configured) if configured else ()
     return values or DEFAULT_PROFILES
 
@@ -481,6 +481,10 @@ def resolve_request(settings: Settings, *, profile: str, backend: str) -> dict[s
     """Validate a turn's cloud route without touching the database or the provider."""
     if not settings.cloud_runtime_enabled:
         _reject("CLOUD_RUNTIME_DISABLED", "云端执行环境尚未启用，请联系空间管理员。", 503)
+    if settings.hosted_enabled:
+        from app.hosted_gateway import gateway_available
+        if not gateway_available(settings):
+            _reject("HOSTED_GATEWAY_UNAVAILABLE", "云端模型服务尚未配置，请联系管理员。", 503)
     if profile not in allowed_profiles(settings):
         _reject("CLOUD_RUNTIME_PROFILE_UNSUPPORTED", "当前空间只提供默认的云端执行环境。", 422)
     resolved = backend or settings.cloud_runtime_backend

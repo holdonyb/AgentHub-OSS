@@ -319,6 +319,7 @@ def test_complete_settings_for_real_usage_are_accepted(tool: Any, tmp_path: Path
         AGENTHUB_CLOUD_RUNTIME_ENABLED="true",
         AGENTHUB_CLOUD_RUNTIME_PROJECT_ID="agenthub-runtime-test",
         AGENTHUB_CLOUD_RUNTIME_ZONE="europe-west4-b",
+        AGENTHUB_HOSTED_GATEWAY_PROVIDER="vertex",
         AGENTHUB_CLOUD_RUNTIME_NETWORK="global/networks/agenthub-runtime",
         AGENTHUB_CLOUD_RUNTIME_BACKEND="claude",
         AGENTHUB_HOSTED_CLOUD_BACKENDS='["codex", "claude"]',

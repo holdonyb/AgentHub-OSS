@@ -150,6 +150,7 @@ def test_machine_has_no_cloud_identity_and_its_metadata_holds_no_secret():
     assert body["name"] == SPEC.name
     assert body["machineType"] == "zones/us-central1-a/machineTypes/e2-small"
     assert body["serviceAccounts"] == []
+    assert body["scheduling"] == {"maxRunDuration": {"seconds": "86400"}, "instanceTerminationAction": "DELETE"}
     assert body["shieldedInstanceConfig"] == {"enableSecureBoot": True, "enableVtpm": True,
                                               "enableIntegrityMonitoring": True}
     assert body["tags"] == {"items": ["agenthub-runtime"]}

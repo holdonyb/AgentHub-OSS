@@ -131,9 +131,15 @@ class Settings(BaseSettings):
     cloud_runtime_machine_type: str = "e2-small"
     cloud_runtime_source_image: str = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
     cloud_runtime_network: str = "global/networks/default"
+    cloud_runtime_subnetwork: str = ""
+    cloud_runtime_boot_disk_gb: Annotated[int, Field(ge=10, le=500)] = 30
+    cloud_runtime_worker_package_sha256: Annotated[str, Field(pattern=r"^(?:[a-fA-F0-9]{64})?$")] = ""
     cloud_runtime_public_base_url: str = ""
     cloud_runtime_backend: str = "codex"
     cloud_runtime_cli_version: str = "0.167.0"
+    # Provider-side backstop if the control plane is offline. Set above the
+    # longest supported continuous session, independently of normal idle expiry.
+    cloud_runtime_max_run_seconds: Annotated[int, Field(ge=3600, le=604800)] = 86400
     cloud_runtime_idle_seconds: Annotated[int, Field(ge=60, le=86400)] = 900
     cloud_runtime_provision_timeout_seconds: Annotated[int, Field(ge=60, le=86400)] = 1800
     cloud_runtime_retention_seconds: Annotated[int, Field(ge=3600, le=30 * 86400)] = 86400
@@ -142,7 +148,10 @@ class Settings(BaseSettings):
     # Hosted (managed, multi-tenant) mode. Off by default: a self-hosted install
     # keeps owner bootstrap and invitations as its only sign-up paths.
     hosted_enabled: bool = False
+    hosted_gateway_provider: Literal["configured", "vertex"] = "configured"
+    hosted_vertex_model: Annotated[str, Field(pattern=r"^google/gemini-[a-z0-9.-]{1,80}$")] = "google/gemini-3.5-flash-lite"
     hosted_registration_enabled: bool = False
+    hosted_registration_method: Literal["email_code", "username"] = "email_code"
     hosted_max_accounts: Annotated[int, Field(ge=0, le=10_000_000)] = 500
     hosted_allowed_email_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
     hosted_verification_code_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 600
@@ -212,6 +221,9 @@ class Settings(BaseSettings):
         if self.hosted_registration_enabled:
             if not self.hosted_enabled:
                 raise ValueError("AGENTHUB_HOSTED_ENABLED is required when hosted registration is enabled")
+            if self.hosted_registration_method == "username" and self.hosted_allowed_email_domains:
+                raise ValueError("Username registration cannot enforce AGENTHUB_HOSTED_ALLOWED_EMAIL_DOMAINS")
+        if self.hosted_registration_enabled and self.hosted_registration_method == "email_code":
             if not self.smtp_host.strip() or "@" not in parseaddr(self.smtp_from)[1]:
                 raise ValueError(
                     "AGENTHUB_SMTP_HOST and a valid AGENTHUB_SMTP_FROM address are required when hosted registration is enabled"
@@ -221,6 +233,10 @@ class Settings(BaseSettings):
             if is_production and self.smtp_security == "none":
                 raise ValueError("AGENTHUB_SMTP_SECURITY must be starttls or ssl in production")
         if self.hosted_enabled:
+            if self.cloud_runtime_enabled and self.hosted_gateway_provider == "vertex":
+                import re
+                if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", self.cloud_runtime_project_id):
+                    raise ValueError("A valid GCP project ID is required for the hosted Vertex gateway")
             if is_production and not self.cookie_secure:
                 raise ValueError("AGENTHUB_COOKIE_SECURE must stay enabled for hosted mode in production")
             if self.cloud_runtime_enabled and self.cloud_runtime_backend not in self.hosted_cloud_backends:

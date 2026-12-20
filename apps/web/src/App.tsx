@@ -80,7 +80,7 @@ import { JobProgress } from './features/assistant/JobProgress';
 import { oauthAuthorizationResume } from './externalOAuth';
 import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
 import { AuthEntry } from './features/hosted/AuthEntry';
-import { clearAuthMode, readAuthMode } from './features/hosted/authEntry';
+import { clearAuthMode, readAuthMode } from './features/hosted/authMode';
 import { HostedAccountCard, HostedStart, HostedStartLink } from './features/hosted/HostedStart';
 import {
   claimHostedWelcome,
@@ -6916,13 +6916,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     clearActiveSpace();
     setAuthenticatedUser(null);
     try {
+      const login = String(form.get('email')).trim();
       const payload = await apiPost<AuthPayload>('/api/auth/login', {
-        email: String(form.get('email')),
+        ...(login.includes('@') ? { email: login } : { username: login }),
         password: String(form.get('password')),
       });
       await completeSignIn(payload);
     } catch {
-      setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your email and password and try again.'));
+      setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your account and password and try again.'));
     } finally {
       setSigningIn(false);
     }

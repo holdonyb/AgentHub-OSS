@@ -22,7 +22,7 @@ from app.core.spaces import (
     preferred_space_id,
     set_preferred_space,
 )
-from app.hosted_identity import RegisterIn, RegisterRequestIn
+from app.hosted_identity import RegisterIn, RegisterRequestIn, UsernameLoginIn, UsernameRegisterIn
 from app.models import AccessToken, Invite, PushDevice, SessionToken, SettingEntry, Space, SpaceMembership, User, utcnow
 from app.schemas import BootstrapIn, InviteAcceptIn, InviteCreateIn, LoginIn, LogoutIn, TokenCreateIn
 from app.services import user_out
@@ -156,9 +156,14 @@ def bootstrap_owner(payload: BootstrapIn, request: Request, response: Response, 
 
 
 @router.post("/api/auth/login")
-def login(payload: LoginIn, request: Request, response: Response, db: DbSession):
+def login(payload: LoginIn | UsernameLoginIn, request: Request, response: Response, db: DbSession):
     response.headers["Cache-Control"] = "no-store"
-    normalized_email = _normalize_email(payload.email)
+    if isinstance(payload, UsernameLoginIn):
+        if not request.app.state.settings.hosted_enabled:
+            raise HTTPException(status_code=422, detail={"message": "Email required", "code": "EMAIL_REQUIRED"})
+        normalized_email = hosted_identity.username_id(payload.username)
+    else:
+        normalized_email = _normalize_email(payload.email)
     user = db.query(User).filter(User.email == normalized_email).one_or_none()
     if user is None:
         user = (
@@ -222,16 +227,20 @@ def request_registration_code(
 
 
 @router.post("/api/auth/register")
-def register(payload: RegisterIn, request: Request, response: Response, db: DbSession):
+def register(payload: RegisterIn | UsernameRegisterIn, request: Request, response: Response, db: DbSession):
     response.headers["Cache-Control"] = "no-store"
-    user = hosted_identity.register_account(
-        db,
-        request.app.state.settings,
-        email=payload.email,
-        password=payload.password,
-        code=payload.code,
-        mailer=getattr(request.app.state, "hosted_mailer", None),
-    )
+    settings = request.app.state.settings
+    if isinstance(payload, UsernameRegisterIn):
+        user = hosted_identity.register_username(db, settings, payload, client_ip(request, settings.trusted_proxy_ips))
+    else:
+        user = hosted_identity.register_account(
+            db,
+            settings,
+            email=payload.email,
+            password=payload.password,
+            code=payload.code,
+            mailer=getattr(request.app.state, "hosted_mailer", None),
+        )
     csrf_token = _issue_session(request, response, db, user)
     return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
 

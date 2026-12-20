@@ -166,6 +166,19 @@ describe('account entry on a hosted server', () => {
     expect(screen.getByRole('status')).toHaveTextContent('如果 corrected@example.test 可以注册');
   });
 
+  it('keeps a local username separate from verified email identities', async () => {
+    const { onRegister } = renderEntry({ probe: hosted({ verification_required: false, username_registration: true }), requestedMode: 'register' });
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: EMAIL } });
+    fireEvent.change(screen.getByLabelText('设置密码'), { target: { value: PASSWORD } });
+    fireEvent.click(screen.getByRole('button', { name: '创建账号' }));
+    expect(onRegister).not.toHaveBeenCalled();
+    expect(screen.getByText(/用户名需以英文字母开头/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'alice_h' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建账号' }));
+    await waitFor(() => expect(onRegister).toHaveBeenCalledWith({ username: 'alice_h', password: PASSWORD }));
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
   it('creates the account in one step when verification is not required', async () => {
     const { onRegister } = renderEntry({ probe: hosted({ verification_required: false }), requestedMode: 'register' });
     fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: EMAIL } });

@@ -136,8 +136,11 @@ describe('hosted entry from the website', () => {
 
     fireEvent.change(within(dialog).getByLabelText('给管家的消息'), { target: { value: TASK } });
     fireEvent.click(within(dialog).getByRole('button', { name: '发送' }));
-    expect(await within(dialog).findByText(/云端执行机正在启动，首次启动通常需要几分钟/)).toBeInTheDocument();
-    expect(await within(dialog).findByText('云端执行机 · 正在启动')).toBeInTheDocument();
+    // The optimistic message is replaced when the turn and its lease arrive.
+    await waitFor(() => {
+      expect(within(dialog).getByText('云端执行机 · 正在启动')).toBeInTheDocument();
+      expect(within(dialog).getByText(/云端执行机正在启动，首次启动通常需要几分钟/)).toBeInTheDocument();
+    });
 
     expect(creations(hub)).toEqual(['/api/assistant/threads', '/api/assistant/threads/thread-1/turns']);
     const sent = hub.calls.find((call) => call.url.endsWith('/turns'))!;

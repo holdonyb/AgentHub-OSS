@@ -26,7 +26,6 @@ from app.cloud_runtime_gcp import BOOT_SCRIPT
 from app.cloud_runtime_local import LocalCloudProvider
 from app.core.json import dumps_json
 from app.models import CloudRuntimeLease, Event, Worker
-from app.routers.hosted_gateway import router as gateway_router
 from conftest import auth_headers, bootstrap_owner, create_worker
 
 PROVIDER_KEY = "sk-synthetic-provider-key"
@@ -89,8 +88,6 @@ def hosted(client, monkeypatch) -> Hosted:
     settings.voice_agent_api_key = PROVIDER_KEY
     settings.voice_agent_base_url = PROVIDER_URL
     settings.voice_agent_model = MODEL
-    if GATEWAY not in {getattr(route, "path", "") for route in app.routes}:
-        app.include_router(gateway_router)
     provider = FakeProvider()
     app.state.cloud_runtime_provider = LocalCloudProvider()
     app.state.hosted_gateway_transport = httpx.MockTransport(provider)
@@ -404,5 +401,61 @@ def test_worker_and_control_plane_agree_on_the_flag_and_where_the_boot_script_st
 
 
 def test_application_mounts_the_gateway_route(client):
-    if GATEWAY not in {getattr(route, "path", "") for route in client.app.routes}:
-        pytest.xfail("app.factory does not include app.routers.hosted_gateway yet, see docs/HOSTED_GATEWAY.md")
+    assert GATEWAY in client.app.openapi()["paths"]
+
+
+def test_vertex_continuation_is_metered_and_kept_in_the_control_plane(hosted, monkeypatch):
+    from app.hosted_models import HostedUsageLedger
+
+    hosted.settings.hosted_enabled = True
+    hosted.settings.hosted_gateway_provider = "vertex"
+    assert not assistant_provider.provider_ready(hosted.settings)
+    first = tool_call("list_projects")
+    opaque = "opaque-provider-continuation"
+    first["choices"][0]["message"]["tool_calls"][0]["extra_content"] = {"google": {"thought_signature": opaque}}
+    hosted.provider.replies += [first, answer("No projects yet.")]
+    def transport(request):
+        if request.url.host == "metadata.google.internal":
+            assert request.method == "GET" and request.headers["metadata-flavor"] == "Google"
+            assert "authorization" not in request.headers
+            return httpx.Response(200, headers={"Metadata-Flavor": "Google"}, json={"access_token":"ephemeral-test"})
+        assert str(request.url) == ("https://aiplatform.googleapis.com/v1/projects/synthetic-project/"
+                                    "locations/global/endpoints/openapi/chat/completions")
+        assert request.headers["authorization"] == "Bearer ephemeral-test"
+        return hosted.provider(request)
+    hosted.app.state.hosted_gateway_transport = httpx.MockTransport(transport)
+    thread = new_thread(hosted)
+    response = send_turn(hosted, thread)
+    assert response.status_code == 200, response.text
+    machine, runtime_env = boot_machine(hosted)
+    assert runtime_env == {hosted_gateway.RUNTIME_ENV_FLAG: hosted_gateway.RUNTIME_ENV_MODE}
+    use_gateway_flag(monkeypatch)
+    for step in range(2):
+        job = claim_round(hosted, machine)
+        result = inference.execute(job, machine)
+        assert opaque not in result + json.dumps(job)
+        assert "ephemeral-test" not in result + json.dumps(job)
+        with hosted.app.state.SessionLocal() as db:
+            row = db.query(HostedUsageLedger).one()
+            assert bool(row.continuation_encrypted) == (step == 0)
+            assert opaque not in (row.continuation_encrypted or "")
+        machine.complete_job(job["job_id"], result)
+        assistant_execution.tick(hosted.app)
+    turn = first_turn(hosted, thread)
+    assert turn["status"] == "completed" and turn["answer"] == "No projects yet."
+    assert turn["inference"]["billing_source"] == "team_cloud_runtime"
+    assert opaque not in json.dumps(turn) + "".join(event.payload_json for event in gateway_events(hosted))
+    opening, followup = hosted.provider.bodies()
+    assert opening["model"] == followup["model"] == hosted.settings.hosted_vertex_model
+    assert opaque in json.dumps(followup["messages"]) and opaque not in json.dumps(opening)
+
+
+def test_missing_gateway_refuses_hosted_turn_before_any_machine_is_requested(hosted):
+    hosted.settings.hosted_enabled = True
+    hosted.settings.voice_agent_api_key = ""
+    hosted.settings.openai_api_key = ""
+    refused = send_turn(hosted, new_thread(hosted))
+    assert refused.status_code == 503 and refused.json()["detail"]["code"] == "HOSTED_GATEWAY_UNAVAILABLE"
+    with hosted.app.state.SessionLocal() as db:
+        assert db.query(CloudRuntimeLease).count() == 0
+    assert hosted.provider.requests == []

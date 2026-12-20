@@ -35,7 +35,7 @@ def test_workspace_snapshot_migration_round_trips_empty_schema(
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0033_cloud_runtime_leases"
+                == "0034_hosted_identity_and_quota"
             )
     finally:
         engine.dispose()

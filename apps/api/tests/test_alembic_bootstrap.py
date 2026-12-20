@@ -11,7 +11,7 @@ from app.models import FileTransfer
 
 ROOT = Path(__file__).resolve().parents[3]
 API_ROOT = ROOT / "apps" / "api"
-CURRENT_MIGRATION_HEAD = "0033_cloud_runtime_leases"
+CURRENT_MIGRATION_HEAD = "0034_hosted_identity_and_quota"
 
 
 def test_fresh_sqlite_upgrade_bootstraps_current_schema(

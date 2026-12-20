@@ -286,6 +286,10 @@ def instance_body(spec: InstanceSpec, settings: Settings) -> dict[str, Any]:
         }],
         "networkInterfaces": [interface],
         "serviceAccounts": [],
+        "scheduling": {
+            "maxRunDuration": {"seconds": str(settings.cloud_runtime_max_run_seconds)},
+            "instanceTerminationAction": "DELETE",
+        },
         "shieldedInstanceConfig": {"enableSecureBoot": True, "enableVtpm": True, "enableIntegrityMonitoring": True},
         "tags": {"items": [NETWORK_TAG]},
         "labels": labels,

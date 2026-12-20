@@ -6,14 +6,14 @@ never reads them, so switching hosted mode on or off requires no data change.
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
 
 class HostedAccount(Base):
-    """A self-registered account with a verified mailbox and its personal Space."""
+    """A self-registered account and personal Space. Only confirmed mailboxes have a verification date."""
 
     __tablename__ = "hosted_accounts"
     __table_args__ = (
@@ -24,7 +24,9 @@ class HostedAccount(Base):
     user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id"), primary_key=True)
     space_id: Mapped[str] = mapped_column(String(64), ForeignKey("spaces.space_id"), nullable=False)
     email_key: Mapped[str] = mapped_column(String(320), nullable=False)
-    email_verified_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Keyed source fingerprint for short-lived username sign-up throttling.
+    requester_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -52,9 +54,8 @@ class HostedEmailChallenge(Base):
 class HostedUsageLedger(Base):
     """One row per accepted hosted cloud turn.
 
-    The accounting columns are written once. ``machine_claimed_at`` is the only
-    column refreshed afterwards: it keeps a machine slot held while an admitted
-    turn waits for its execution machine to exist.
+    Accounting is written once. The claim timestamp holds a machine slot.
+    Provider continuation metadata is transient and never serialized to clients.
     """
 
     __tablename__ = "hosted_usage_ledger"
@@ -75,4 +76,5 @@ class HostedUsageLedger(Base):
     period: Mapped[str] = mapped_column(String(16), nullable=False)
     units: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     machine_claimed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    continuation_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)

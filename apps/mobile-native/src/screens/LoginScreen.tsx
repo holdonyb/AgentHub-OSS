@@ -212,12 +212,12 @@ export function LoginScreen({
           ) : (
             <>
               <View style={styles.field}>
-                <Text style={styles.label}>邮箱</Text>
+                <Text style={styles.label}>{hostedAccess.status?.username_registration ? '用户名或邮箱' : '邮箱'}</Text>
                 <TextInput
                   autoCapitalize="none"
-                  autoComplete="email"
+                  autoComplete={hostedAccess.status?.username_registration ? 'username' : 'email'}
                   autoCorrect={false}
-                  keyboardType="email-address"
+                  keyboardType={hostedAccess.status?.username_registration ? 'default' : 'email-address'}
                   onChangeText={setEmail}
                   style={styles.input}
                   value={email}

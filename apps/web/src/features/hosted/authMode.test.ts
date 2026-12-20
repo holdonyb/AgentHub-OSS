@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { clearAuthMode, readAuthMode, writeAuthMode } from './authEntry';
+import { clearAuthMode, readAuthMode, writeAuthMode } from './authMode';
 import { oauthAuthorizationResume } from '../../externalOAuth';
 
 afterEach(() => {

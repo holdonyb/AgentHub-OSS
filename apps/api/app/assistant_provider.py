@@ -9,6 +9,11 @@ class AssistantProviderError(RuntimeError):
 
 
 def provider_ready(settings) -> bool:
+    # Hosted calls must first reserve a turn and an authorized runtime.
+    return not getattr(settings, "hosted_enabled", False) and provider_configured(settings)
+
+
+def provider_configured(settings) -> bool:
     return bool(settings.voice_agent_provider != "disabled" and settings.voice_agent_model.strip()
                 and (settings.voice_agent_api_key or settings.openai_api_key).strip())
 

@@ -152,7 +152,7 @@ def queue_round(db, actor, turn, run):
         "schema": "assistant-inference.v1", "turn_id": turn.turn_id, "round": run.round_number,
         "messages": loads_json(run.messages_json, []), "model": route.get("model", ""),
         "tools": _round_tools(route, run.round_number, run.tool_count),
-        "timeout_seconds": 180, "billing_source": "existing_subscription"}))
+        "timeout_seconds": 180, "billing_source": "team_cloud_runtime" if cloud_route else "existing_subscription"}))
     db.add(job)
     db.flush()
     run.job_id = job.job_id
@@ -334,6 +334,7 @@ def advance(db, turn_id):
         turn.status, turn.error = "failed", "执行端或来源权限发生变化。本轮已停止；已提交的工作不会重复派发。"
         if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("code") in {
             "ASSISTANT_AUTH_EXPIRED", "ASSISTANT_AUTH_CONTEXT_MISMATCH", "ASSISTANT_QUOTA_EXHAUSTED",
+            "ASSISTANT_GATEWAY_UNAVAILABLE",
             "ASSISTANT_SUBSCRIPTION_LOGIN_REQUIRED", "ASSISTANT_RUNTIME_FAILED", "ASSISTANT_TOOL_LIMIT"}:
             turn.error = exc.detail["message"]
         turn.updated_at = utcnow()
@@ -355,6 +356,8 @@ def consume_result(db, turn, run):
         return
     if job.status != "succeeded":
         full_err = resolve_job_error_text(db, job) or ""
+        if full_err.startswith("ASSISTANT_GATEWAY_UNAVAILABLE"):
+            service.fail("ASSISTANT_GATEWAY_UNAVAILABLE", "云端模型服务暂时不可用，本轮已停止。请稍后重试。")
         if full_err.startswith("ASSISTANT_AUTH_CONTEXT_MISMATCH"):
             service.fail("ASSISTANT_AUTH_CONTEXT_MISMATCH", "这台电脑的 AgentHub 使用了单独的登录目录。请让它使用已登录的 CLI 配置后重试。")
         if full_err.startswith("ASSISTANT_AUTH_EXPIRED"):

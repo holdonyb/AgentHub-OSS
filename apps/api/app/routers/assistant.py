@@ -172,7 +172,9 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
                 "supported": inference_supported(worker),
                 "billing_source": "existing_subscription", "cost": None})
     settings = request.app.state.settings
-    if settings.cloud_runtime_enabled and actor.user is not None:
+    from app.hosted_quota import cloud_available
+    available_cloud = cloud_available(settings) if settings.hosted_enabled else settings.cloud_runtime_enabled
+    if available_cloud and actor.user is not None:
         lease = cloud_runtime.lease_for(db, str(actor.space_id), actor.user.id, "default")
         cloud = cloud_runtime.lease_summary(lease) if lease else {"profile": "default", "lifecycle_state": "available"}
         worker_id = lease.worker_id if lease else "cloud:default"
@@ -191,7 +193,7 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
     from app.assistant_work import available
     return {"items": result, "api_available": provider_ready(request.app.state.settings),
         "work_available": available(request.app.state.settings),
-        "cloud_runtime_available": request.app.state.settings.cloud_runtime_enabled}
+        "cloud_runtime_available": available_cloud}
 
 
 @router.post("/threads/{thread_id}/turns/{turn_id}/cancel")

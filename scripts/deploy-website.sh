@@ -349,6 +349,9 @@ for relative in sorted(published):
     data = published[relative].read_bytes()
     files.append({"path": relative, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 manifest = {
+    "schema": "agenthub.site-release.v1",
+    "entry": {"register": "/app/?mode=register", "login": "/app/?mode=login"},
+    "locales": sorted({path.parts[0] for path in map(Path, published) if path.name == "index.html" and len(path.parts) == 2 and len(path.parts[0]) == 2} | {"zh-CN"}),
     "release": release_id,
     "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "source_revision": source_revision,

@@ -256,7 +256,8 @@ def detail(db, actor, thread_id, settings):
                 "round": execution.round_number + 1, "received_at": turn.created_at, "updated_at": execution.updated_at,
                 "model": execution_route.get("model"), "billing_source": "configured_api", "cost": None}
                 if execution_route.get("kind") == "api" and accessible else None),
-            "inference": ({"source": loads_json(execution.route_json, {}), "billing_source": "existing_subscription",
+            "inference": ({"source": execution_route,
+                "billing_source": "team_cloud_runtime" if execution_route.get("cloud_runtime") else "existing_subscription",
                 "cost": None, "receipt": receipt(db, inference_job, offline_seconds=settings.heartbeat_offline_seconds)}
                 if execution and inference_job and accessible else None),
             "context_available": accessible,

@@ -20,14 +20,14 @@ depends_on = None
 
 
 COLUMNS = {
-    "hosted_accounts": {"user_id", "space_id", "email_key", "email_verified_at", "created_at"},
+    "hosted_accounts": {"user_id", "space_id", "email_key", "email_verified_at", "requester_hash", "created_at"},
     "hosted_email_challenges": {
         "id", "email", "code_hash", "requester_hash", "delivery", "attempts",
         "expires_at", "consumed_at", "created_at",
     },
     "hosted_usage_ledger": {
         "id", "turn_id", "space_id", "user_id", "profile", "backend", "period",
-        "units", "machine_claimed_at", "created_at",
+        "units", "machine_claimed_at", "continuation_encrypted", "created_at",
     },
 }
 UNIQUE_COLUMNS = {
@@ -57,7 +57,8 @@ def _create(name: str) -> None:
             sa.Column("user_id", sa.String(64), sa.ForeignKey("users.id"), primary_key=True),
             sa.Column("space_id", sa.String(64), sa.ForeignKey("spaces.space_id"), nullable=False),
             sa.Column("email_key", sa.String(320), nullable=False),
-            sa.Column("email_verified_at", sa.DateTime(), nullable=False),
+            sa.Column("email_verified_at", sa.DateTime(), nullable=True),
+            sa.Column("requester_hash", sa.String(64), nullable=True),
             sa.Column("created_at", sa.DateTime(), nullable=False),
             sa.UniqueConstraint("space_id", name="uq_hosted_accounts_space"),
             sa.UniqueConstraint("email_key", name="uq_hosted_accounts_email_key"),
@@ -87,6 +88,7 @@ def _create(name: str) -> None:
             sa.Column("period", sa.String(16), nullable=False),
             sa.Column("units", sa.Integer(), nullable=False),
             sa.Column("machine_claimed_at", sa.DateTime(), nullable=False),
+            sa.Column("continuation_encrypted", sa.Text(), nullable=True),
             sa.Column("created_at", sa.DateTime(), nullable=False),
             sa.UniqueConstraint("turn_id", name="uq_hosted_usage_ledger_turn"),
         )

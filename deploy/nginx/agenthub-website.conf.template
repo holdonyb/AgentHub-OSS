@@ -1,8 +1,7 @@
 # AgentHub public website.
 #
 # Rendered by scripts/deploy-website.sh. Change this template and run the script
-# again instead of editing the rendered file. Lines between "# @section NAME"
-# and "# @end NAME" are kept only when the script enables that section.
+# again instead of editing the rendered file. The script selects optional blocks.
 
 server {
     listen 80;

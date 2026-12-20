@@ -480,13 +480,12 @@ export interface NativeHostedStatus {
   registration_enabled: boolean;
   cloud_enabled: boolean;
   verification_required: boolean;
+  username_registration?: boolean;
 }
 
-export interface NativeRegistrationInput {
-  email: string;
-  password: string;
-  code?: string;
-}
+export type NativeRegistrationInput =
+  | { email: string; password: string; code?: string }
+  | { username: string; password: string };
 
 export interface NativeRegistrationReceipt {
   resend_after_seconds: number | null;
@@ -511,6 +510,8 @@ function normalizeHostedStatus(payload: unknown): NativeHostedStatus {
     registration_enabled: enabled && record.registration_enabled === true,
     cloud_enabled: enabled && record.cloud_enabled === true,
     verification_required: record.verification_required !== false,
+    ...(enabled && record.username_registration === true && record.verification_required === false
+      ? { username_registration: true } : {}),
   };
 }
 
@@ -1002,7 +1003,8 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       authEpoch += 1;
       spaceId = undefined;
       activeUserId = '';
-      return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
+      const body = email.includes('@') ? { email, password } : { username: email, password };
+      return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', body));
     },
     getHostedStatus: async (signal) => {
       try {
@@ -1018,13 +1020,15 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     },
     requestRegistrationCode: async (email) =>
       normalizeRegistrationReceipt(await client.post<unknown>(REGISTRATION_REQUEST_PATH, { email })),
-    register: async ({ email, password, code }) => {
+    register: async (input) => {
       authEpoch += 1;
       spaceId = undefined;
       activeUserId = '';
       return bindAuth(await client.post<NativeAuthPayload>(
         REGISTRATION_PATH,
-        code ? { email, password, code } : { email, password },
+        'username' in input
+          ? { username: input.username, password: input.password }
+          : { email: input.email, password: input.password, ...(input.code ? { code: input.code } : {}) },
       ));
     },
     me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),

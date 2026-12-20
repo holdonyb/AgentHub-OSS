@@ -71,6 +71,6 @@ def build_mailer(settings: Settings) -> HostedMailer | None:
     """Return the sign-up mailer, or None when hosted registration is not configured."""
     if not (settings.hosted_enabled and settings.hosted_registration_enabled):
         return None
-    if not settings.smtp_host.strip() or not settings.smtp_from.strip():
+    if settings.hosted_registration_method != 'email_code' or not settings.smtp_host.strip() or not settings.smtp_from.strip():
         return None
     return SmtpMailer(settings)

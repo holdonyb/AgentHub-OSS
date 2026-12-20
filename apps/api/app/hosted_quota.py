@@ -66,9 +66,11 @@ def _limit_reached(code: str, scope: str, message: str, *, limit: int, used: int
 
 
 def cloud_available(settings: Settings) -> bool:
+    from app.hosted_gateway import gateway_available
+
     return bool(
         settings.hosted_enabled
-        and settings.cloud_runtime_enabled
+        and gateway_available(settings)
         and settings.hosted_global_turn_limit > 0
         and settings.hosted_global_machine_limit > 0
     )

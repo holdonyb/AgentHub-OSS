@@ -149,6 +149,8 @@ def test_hosted_status_reports_cloud_only_while_it_can_be_used(tmp_path: Path) -
         "cloud_runtime_project_id": "project-test",
         "cloud_runtime_public_base_url": "https://agenthub.example.com",
     }
+    assert public_status(hosted_settings(tmp_path, **cloud), FakeMailer())["cloud_enabled"] is False
+    cloud["hosted_gateway_provider"] = "vertex"
     assert public_status(hosted_settings(tmp_path, **cloud), FakeMailer())["cloud_enabled"] is True
     paused = hosted_settings(tmp_path, hosted_global_turn_limit=0, **cloud)
     assert public_status(paused, FakeMailer())["cloud_enabled"] is False
@@ -662,3 +664,45 @@ def test_smtp_mailer_uses_starttls_and_the_configured_account(
     assert "验证码" in message["Subject"]
     assert "246810" not in message["Subject"]
     assert "246810" in message.get_content()
+
+
+def test_username_registration_never_claims_an_inbox_and_limits_new_accounts(tmp_path: Path) -> None:
+    from app.hosted_models import HostedAccount
+    from app.models import CloudRuntimeLease
+
+    with hosted_app(tmp_path, hosted_registration_method="username", smtp_host="", smtp_from="",
+                    hosted_verification_ip_hourly_limit=2, hosted_max_accounts=3) as (client, mailer):
+        status = client.get("/api/auth/hosted").json()
+        assert status["username_registration"] and status["registration_enabled"] and not status["verification_required"]
+        assert client.post(REQUEST_CODE, json={"email": "ada@example.com"}).status_code == 403
+        assert submit(client, "ada@example.com", "111111").status_code == 403
+        def signup(name):
+            return client.post(REGISTER, json={"username": name, "password": PASSWORD})
+        for name in ("ada@example.com", "x", "a/bc", "1-test", "a" * 33):
+            assert signup(name).status_code == 422
+        assert client.post(REGISTER, json={"username":"test_me","password":"123"}).status_code == 422
+        first = signup("Test_me")
+        assert first.status_code == 200, first.text
+        user = first.json()["user"]
+        assert user["email"] == "test_me@id.agenthub.example" and user["role"] == "viewer"
+        assert signup("test_ME").status_code == 409
+        client.cookies.clear()
+        login = client.post("/api/auth/login", json={"username":"TEST_me", "password":PASSWORD})
+        assert login.status_code == 200 and login.json()["space"] == first.json()["space"]
+        second = signup("Another-id")
+        assert second.status_code == 200 and second.json()["space"] != first.json()["space"]
+        assert signup("Third").status_code == 429
+        assert not mailer.sent
+        with client.app.state.SessionLocal() as db:
+            assert db.query(HostedAccount).count() == 2
+            assert all(item.email_verified_at is None for item in db.query(HostedAccount))
+            assert db.query(CloudRuntimeLease).count() == 0
+
+
+def test_username_cannot_bypass_email_verification_or_domain_allowlist(hosted, tmp_path: Path) -> None:
+    client, mailer = hosted
+    assert client.post(REGISTER, json={"username":"member","password":PASSWORD}).status_code == 404
+    assert client.post(REQUEST_CODE, json={"email":"ada@id.agenthub.example"}).status_code == 403
+    assert not mailer.sent
+    with pytest.raises(ValueError, match="ALLOWED_EMAIL_DOMAINS"):
+        hosted_settings(tmp_path, hosted_registration_method="username", hosted_allowed_email_domains=["example.com"])
