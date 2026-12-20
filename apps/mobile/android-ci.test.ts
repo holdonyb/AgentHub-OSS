@@ -27,9 +27,11 @@ describe('Android APK GitHub Actions workflow', () => {
     for (const source of [ciWorkflow, apkWorkflow, faultWorkflow, releaseWorkflow, secretScanWorkflow]) {
       expect(source).toMatch(/permissions:\r?\n\s+contents:\s*read/);
     }
-    expect(ciWorkflow).toMatch(/uses:\s*android-actions\/setup-android@[0-9a-f]{40}\s+#\s*v4/);
-    expect(apkWorkflow).toMatch(/uses:\s*android-actions\/setup-android@[0-9a-f]{40}\s+#\s*v3/);
-    expect(releaseWorkflow).toMatch(/uses:\s*android-actions\/setup-android@[0-9a-f]{40}\s+#\s*v4/);
+    const pinnedAndroidSdk = /uses:\s*android-actions\/setup-android@([0-9a-f]{40})\s+#\s*v4\b/;
+    const ciAndroidSdk = ciWorkflow.match(pinnedAndroidSdk)?.[1];
+    expect(ciAndroidSdk).toBeDefined();
+    expect(apkWorkflow.match(pinnedAndroidSdk)?.[1]).toBe(ciAndroidSdk);
+    expect(releaseWorkflow.match(pinnedAndroidSdk)?.[1]).toBe(ciAndroidSdk);
     expect(releaseWorkflow).toMatch(/uses:\s*softprops\/action-gh-release@[0-9a-f]{40}\s+#\s*v2/);
     expect(secretScanWorkflow).toMatch(/uses:\s*gitleaks\/gitleaks-action@[0-9a-f]{40}\s+#\s*v2/);
   });
