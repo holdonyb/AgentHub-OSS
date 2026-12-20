@@ -308,10 +308,15 @@ def _work_step_lease_http_error(error: OrchestrationServiceError) -> HTTPExcepti
     )
 
 
+def _job_transition_time(job: Job) -> datetime:
+    """A clock correction must not put a claim or result before its job."""
+    return max(utcnow(), job.created_at, job.updated_at, job.claimed_at or datetime.min)
+
+
 def _fence_invalid_work_step_job(
     db: DbSession, job: Job, worker: Worker, error: OrchestrationServiceError
 ) -> None:
-    now = utcnow()
+    now = _job_transition_time(job)
     code = str(error)
     job.status = "failed"
     update_job_bodies(db, job, error_text=code)
@@ -401,8 +406,8 @@ def _touch_session_activity(
     summary: str | None = None,
 ) -> datetime:
     touched_at = at or utcnow()
-    session.last_activity_at = touched_at
-    session.updated_at = touched_at
+    session.last_activity_at = max(touched_at, session.last_activity_at or datetime.min)
+    session.updated_at = max(touched_at, session.updated_at or datetime.min)
     if message is not None:
         session.last_message = message
     if role is not None:
@@ -643,7 +648,7 @@ def claim_job(
         except HTTPException:
             candidate.status = "failed"
             update_job_bodies(db, candidate, error_text="Job authorization is no longer valid; submit a new job")
-            candidate.completed_at = candidate.updated_at = utcnow()
+            candidate.completed_at = candidate.updated_at = _job_transition_time(candidate)
             write_event(db, space_id=worker.space_id, actor_type="system", actor_id="resource-access", source_type="job", source_id=candidate.job_id, event_type="job.fail", level="warning", payload={"code": "RESOURCE_ACCESS_REVOKED"})
             continue
         if not _job_has_valid_work_step_lease(db, candidate, worker) or not _job_is_claimable(db, candidate):
@@ -663,7 +668,7 @@ def claim_job(
                 code = exc.detail.get("code", "WORKSPACE_ROOT_NOT_ALLOWED") if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) else "WORKSPACE_ROOT_NOT_ALLOWED"
                 candidate.status = "failed"
                 update_job_bodies(db, candidate, error_text="File job authorization is no longer valid")
-                candidate.completed_at = candidate.updated_at = utcnow()
+                candidate.completed_at = candidate.updated_at = _job_transition_time(candidate)
                 write_event(db, space_id=worker.space_id, actor_type="system", actor_id="file-access",
                             source_type="job", source_id=candidate.job_id, event_type="job.fail",
                             level="warning", payload={"kind": candidate.kind, "code": code})
@@ -676,7 +681,7 @@ def claim_job(
         return None
     job.worker_id = payload.worker_id
     job.status = "running"
-    now = utcnow()
+    now = _job_transition_time(job)
     job.claimed_at = now
     job.updated_at = now
     project_task_job_lifecycle(
@@ -769,7 +774,7 @@ def complete_job(
             # exception body. A concurrent cancel/terminal callback wins the CAS.
             if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
                 code = "WORK_PREPARATION_REJECTED"
-            now = utcnow()
+            now = _job_transition_time(job)
             changed = db.query(Job).filter(Job.space_id == worker.space_id, Job.job_id == job_id,
                 Job.worker_id == worker.worker_id, Job.kind == "workspace_prepare", Job.status == "running").update(
                     {Job.status: "failed", Job.completed_at: now, Job.updated_at: now}, synchronize_session=False)
@@ -813,7 +818,7 @@ def complete_job(
     job.status = "succeeded" if passed else "failed"
     update_job_bodies(db, job, result_text=result_text,
                       error_text=None if passed else "WORK_VERIFICATION_FAILED")
-    now = utcnow()
+    now = _job_transition_time(job)
     job.completed_at = now
     job.updated_at = now
     if job.target_session_id and job.kind == "session_btw":
@@ -896,7 +901,7 @@ def fail_job(
     if job.status != "running":
         raise HTTPException(status_code=409, detail={"message": "Job is not running", "code": "JOB_STATE_INVALID"})
     _require_valid_work_step_lease(db, job, worker)
-    now = utcnow()
+    now = _job_transition_time(job)
     should_retry, retry_attempt = schedule_snapshot_job_retry(
         job, error_text=payload.error_text, at=now, db=db
     )

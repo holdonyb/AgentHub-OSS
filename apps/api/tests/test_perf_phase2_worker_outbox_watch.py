@@ -1097,18 +1097,19 @@ def _isolated_discovery_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     shared_discovery.reset_recent_session_index()
 
 
-def _seed_multi_provider_home(base: Path, workspace: Path) -> list[Path]:
+def _seed_multi_provider_home(base: Path, workspace: Path, *, day: str) -> list[Path]:
     workspace.mkdir(parents=True, exist_ok=True)
     ws_norm = str(workspace).replace("\\", "/")
 
     # Core: codex, claude, kimi
-    codex_dir = base / ".codex" / "sessions" / "2026" / "12" / "07"
+    # Provider-limited discovery inspects only the last 14 local calendar days.
+    codex_dir = base / ".codex" / "sessions" / day.replace("-", "/")
     codex_dir.mkdir(parents=True, exist_ok=True)
-    (codex_dir / "rollout-2026-12-07T01-00-00-codex-sid-1.jsonl").write_text(
+    (codex_dir / f"rollout-{day}T01-00-00-codex-sid-1.jsonl").write_text(
         json.dumps({"type": "session_meta", "payload": {"id": "codex-sid-1", "cwd": ws_norm}}) + "\n"
         + json.dumps(
             {
-                "timestamp": "2026-12-07T01:00:01Z",
+                "timestamp": f"{day}T01:00:01Z",
                 "type": "response_item",
                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello codex"}]},
             }
@@ -1337,7 +1338,8 @@ def test_three_os_launchers_push_down_only_providers_without_touching_other_prov
 ) -> None:
     home_base = tmp_path / f"home-{launcher_name}"
     workspace = tmp_path / f"work-{launcher_name}"
-    roots = _seed_multi_provider_home(home_base, workspace)
+    day = datetime.now().date().isoformat()
+    roots = _seed_multi_provider_home(home_base, workspace, day=day)
     tracker = _WalkTracker(monkeypatch, home_base)
 
     # 1) Direct OS discovery module push-down for core (`codex`), OpenCode (`opencode`), and extended (`agy`, `dsh`)
@@ -1454,7 +1456,8 @@ def test_fs_watcher_steady_state_zero_walks_10min_reconcile_and_watchfiles_p95_u
 ) -> None:
     home_base = tmp_path / "watch-home"
     workspace = tmp_path / "watch-work"
-    roots = _seed_multi_provider_home(home_base, workspace)
+    day = datetime.now().date().isoformat()
+    roots = _seed_multi_provider_home(home_base, workspace, day=day)
 
     clock_now = [1000.0]
     watcher = ProviderSessionFsWatcher(
@@ -1536,7 +1539,7 @@ def test_fs_watcher_steady_state_zero_walks_10min_reconcile_and_watchfiles_p95_u
         loop_thread.start()
         try:
             ws_norm = str(workspace).replace("\\", "/")
-            codex_day_dir = home_base / ".codex" / "sessions" / "2026" / "12" / "07"
+            codex_day_dir = home_base / ".codex" / "sessions" / day.replace("-", "/")
             latencies: list[float] = []
             for idx in range(10):
                 publish_signal.clear()
@@ -1544,11 +1547,11 @@ def test_fs_watcher_steady_state_zero_walks_10min_reconcile_and_watchfiles_p95_u
                 tracker.clear()
                 t_write = time.perf_counter()
                 sid = f"codex-live-{idx}"
-                (codex_day_dir / f"rollout-2026-12-07T02-00-{idx:02d}-{sid}.jsonl").write_text(
+                (codex_day_dir / f"rollout-{day}T02-00-{idx:02d}-{sid}.jsonl").write_text(
                     json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": ws_norm}}) + "\n"
                     + json.dumps(
                         {
-                            "timestamp": "2026-12-07T02:00:00Z",
+                            "timestamp": f"{day}T02:00:{idx:02d}Z",
                             "type": "response_item",
                             "payload": {
                                 "type": "message",

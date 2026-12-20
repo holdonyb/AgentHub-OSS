@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import object_session
 
@@ -964,16 +964,11 @@ def provider_snapshot_out(snapshot: ProviderSnapshot) -> dict[str, Any]:
     }
 
 
-def _parse_created_at(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
-    if isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
-        except ValueError:
-            return utcnow()
-    return utcnow()
+def _timeline_write_time(now: datetime, previous: datetime | None) -> datetime:
+    """Keep updates strictly beyond a previously issued (updated_at, seq) cursor."""
+    if previous is None or now > previous:
+        return now
+    return previous + timedelta(microseconds=1)
 
 
 def _timeline_payload(item: Any) -> dict[str, Any]:
@@ -1098,6 +1093,9 @@ def upsert_timeline_items(
     if space_id is not None:
         existing_query = existing_query.filter(AgentTimeline.space_id == space_id)
     existing_rows = existing_query.all()
+    # Read the server watermark under the session lock, before replacement or
+    # reconciliation can delete it. Imported created_at values are event times.
+    previous_update = max((row.updated_at for row in existing_rows), default=None)
     if replace:
         items = _merge_replace_timeline_with_local_inputs(existing_rows, items)
         existing_query.delete()
@@ -1128,7 +1126,7 @@ def upsert_timeline_items(
     existing = {item.seq: item for item in existing_rows}
     next_seq = (max(existing) + 1) if existing else 1
     saved: list[AgentTimeline] = []
-    now = utcnow()
+    now = _timeline_write_time(utcnow(), previous_update)
     for raw in items:
         payload = _timeline_payload(raw)
         item_type = str(payload.get("item_type") or "")
@@ -1153,7 +1151,7 @@ def upsert_timeline_items(
         item.status = payload.get("status") if isinstance(payload.get("status"), str) else None
         item.payload_json = dumps_json(payload.get("payload") if isinstance(payload.get("payload"), dict) else {})
         if is_new_item or payload.get("created_at") is not None:
-            item.created_at = _parse_created_at(payload.get("created_at"))
+            item.created_at = _timeline_created_at(payload) or now
         item.updated_at = now
         saved.append(item)
     db.flush()
@@ -1243,7 +1241,7 @@ def sync_session_from_timeline(db: Any, session: AgentSession) -> None:
         session.last_role,
     )
     if next_visible != previous_visible:
-        session.updated_at = utcnow()
+        session.updated_at = max(utcnow(), session.updated_at or datetime.min, latest_timeline_update or datetime.min)
 
 
 def _timeline_type_for_summary_role(role: str) -> str:
@@ -1295,25 +1293,22 @@ def ensure_session_summary_timeline_row(
     payload_str = dumps_json({"source": "session_summary_reconciliation"})
 
     for _ in range(2):
-        current_max_seq = (
-            db.query(AgentTimeline.seq)
+        current_max_seq, previous_update = (
+            db.query(func.max(AgentTimeline.seq), func.max(AgentTimeline.updated_at))
             .filter(space_pred, AgentTimeline.session_id == session.session_id)
-            .order_by(AgentTimeline.seq.desc())
-            .limit(1)
-            .scalar()
-            or 0
+            .one()
         )
         row = AgentTimeline(
             space_id=session.space_id,
             session_id=session.session_id,
-            seq=int(current_max_seq) + 1,
+            seq=int(current_max_seq or 0) + 1,
             item_type=_timeline_type_for_summary_role(role),
             role=role,
             text=last_message,
             status="completed",
             payload_json=payload_str,
             created_at=created_at,
-            updated_at=updated_at,
+            updated_at=_timeline_write_time(updated_at, previous_update),
         )
         try:
             with db.begin_nested():

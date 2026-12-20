@@ -133,7 +133,7 @@ describe('account entry on a hosted server', () => {
     // The confirmation never states whether the address already has an account.
     expect(screen.getByRole('status')).toHaveTextContent(`如果 ${EMAIL} 可以注册`);
     expect(screen.getByRole('button', { name: /重新发送验证码（\d+ 秒后可用）/ })).toBeDisabled();
-    expect(code).toHaveFocus();
+    await waitFor(() => expect(code).toHaveFocus());
 
     fireEvent.change(code, { target: { value: ' 482913 ' } });
     fireEvent.change(screen.getByLabelText('设置密码'), { target: { value: PASSWORD } });

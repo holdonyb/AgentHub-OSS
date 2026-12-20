@@ -20,6 +20,7 @@ from app.models import SettingEntry, Space, WorkTaskHead, utcnow
 from app.organization import Mutation, fail, mutation
 from app.organization_models import (
     OrganizationMandate,
+    OrganizationRevision,
     OrganizationSignal,
     OrganizationWorkDependency,
     OrganizationWorkLink,
@@ -79,6 +80,37 @@ def setting(db, mandate_id):
     )
 
 
+def pin_dispatch_rule(db, link: OrganizationWorkLink) -> None:
+    """Record which follow-up rule, if any, was enabled when this work was created."""
+    rule = setting(db, link.mandate_id)
+    if not rule["enabled"] or not rule.get("pin_dispatch"):
+        return
+    db.add(OrganizationRevision(
+        space_id=link.space_id, entity_kind="followup_dispatch", entity_id=link.id,
+        version=rule["version"], created_by=link.created_by,
+        content_json=dumps_json({"mandate_id": link.mandate_id, "run_id": link.run_id}),
+    ))
+
+
+def _dispatch_matches_rule(db, link, rule) -> bool:
+    if "pin_dispatch" not in rule:
+        # Existing rules predate dispatch receipts. Reconfiguring one enables
+        # version checks without enrolling its historical work.
+        return link.created_at > datetime.fromisoformat(rule["starts_at"])
+    if rule["pin_dispatch"] is not True:
+        return False
+    receipt = db.scalar(select(OrganizationRevision.content_json).where(
+        OrganizationRevision.space_id == link.space_id,
+        OrganizationRevision.entity_kind == "followup_dispatch",
+        OrganizationRevision.entity_id == link.id,
+        OrganizationRevision.version == rule["version"],
+        OrganizationRevision.created_by == link.created_by,
+    ))
+    return bool(receipt) and loads_json(receipt, {}) == {
+        "mandate_id": link.mandate_id, "run_id": link.run_id,
+    }
+
+
 def _auto_turns_used(db, space_id: str, mandate_id: str) -> int:
     return int(db.scalar(select(func.count()).select_from(OrganizationSignal).where(
         OrganizationSignal.space_id == space_id,
@@ -116,7 +148,7 @@ def configure(identifier: str, payload: FollowupIn, db: DbSession, actor: Actor 
                 fail("ASSISTANT_RUNTIME_UNAVAILABLE", "请选择回顾使用的模型来源。", 422)
             assistant_execution.validate_route(db, actor, route)
             value.update(route=route, starts_at=utcnow().isoformat())
-        set_setting(db, scope_type=SCOPE, scope_id=identifier, key="rule", value=value)
+        set_setting(db, scope_type=SCOPE, scope_id=identifier, key="rule", value={**value, "pin_dispatch": True})
         return value
 
     return mutation(db, actor, payload, "organization.followup:" + identifier, save)
@@ -124,6 +156,7 @@ def configure(identifier: str, payload: FollowupIn, db: DbSession, actor: Actor 
 
 def _sanitized_rule(db, actor, rule: dict) -> dict:
     sanitized = dict(rule)
+    sanitized.pop("pin_dispatch", None)
     route = sanitized.get("route")
     if isinstance(route, dict) and route:
         try:
@@ -313,7 +346,7 @@ def queue(
             return False
         event = "dependency_ready:" + sha256(f"{link.id}:{dependency.id}:{dependency.upstream_run_id}".encode()).hexdigest()
     else:
-        if link.created_at <= starts_at or head.review_state != "accepted":
+        if head.review_state != "accepted" or not _dispatch_matches_rule(db, link, rule):
             return False
         event = "accepted:" + sha256(f"{link.id}:{link.run_id}".encode()).hexdigest()
 

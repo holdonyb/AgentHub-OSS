@@ -428,7 +428,12 @@ def create_work(db, actor, payload, settings, *, authority_override=None):
         responsibility_id=responsibility.id, responsibility_version=responsibility.version, task_head_id=task.task_head_id,
         mandate_id=authorization.id, mandate_version=authorization.version, trigger_key=source_key,
         source_request_sha256=source_digest, run_id=run.run_id, created_by=actor.actor_id)
-    db.add(link); db.flush()
+    db.add(link)
+    db.flush()
+    # The same space lock serializes rule changes and dispatch. Record the
+    # active version once, before the idempotent receipt can be returned.
+    from app.organization_followup import pin_dispatch_rule
+    pin_dispatch_rule(db, link)
     for observed in payload.depends_on:
         parent_link = db.scalar(select(OrganizationWorkLink).where(OrganizationWorkLink.space_id == actor.space_id,
             OrganizationWorkLink.objective_id == objective.id, OrganizationWorkLink.task_head_id == observed.task_head_id,
