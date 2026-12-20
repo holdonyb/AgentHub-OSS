@@ -22,12 +22,15 @@ import type {
   NativeSettings,
   NativeUser,
 } from '../api/mobileApi';
+import { hostedConsoleEntryUrl } from '../config/hostedDistribution';
+import { dismissHostedStart, isHostedStartDismissed } from '../config/hostedPreferences';
 import { useNativeNotificationGuard } from '../notifications/useNativeNotificationGuard';
 import { FilesScreen } from '../screens/FilesScreen';
 import { SessionsScreen } from '../screens/SessionsScreen';
 import { TasksScreen } from '../screens/TasksScreen';
 import { WorkersScreen } from '../screens/WorkersScreen';
 import { TeamScreen } from '../screens/TeamScreen';
+import { expoSecureStore } from '../storage/expoSecureStore';
 import { palette, createThemedStyles, useThemeColors } from '../ui/theme';
 import { applyThemePreference, readThemePreference, saveThemePreference, type NativeThemeMode } from '../ui/themePreference';
 import { isSafeExternalUrl, openSafeExternalUrl, resolveClientDownloadUrl } from './openSafeExternalUrl';
@@ -43,6 +46,7 @@ export function ProfileScreen({
   csrfToken,
   user,
   serverUrl,
+  hostedConsoleUrl,
   busy,
   error,
   onLogout,
@@ -70,6 +74,7 @@ export function ProfileScreen({
   releaseBusy?: boolean;
   onCheckRelease?(): Promise<NativeReleaseMetadata | null | void>;
   serverUrl: string;
+  hostedConsoleUrl?: string;
   busy: boolean;
   error: string | null;
   onLogout(): Promise<void>;
@@ -99,6 +104,7 @@ export function ProfileScreen({
   const release = controlledRelease !== undefined ? controlledRelease : localRelease;
   const releaseBusy = controlledReleaseBusy ?? localReleaseBusy;
   const currentVersion = Constants.expoConfig?.version ?? '未知';
+  const webConsoleUrl = hostedConsoleUrl ? hostedConsoleEntryUrl(hostedConsoleUrl, 'login') : null;
   const directDownloadUrl = (release?.downloadUrl && isSafeExternalUrl(release.downloadUrl))
     ? release.downloadUrl
     : resolveClientDownloadUrl(serverUrl);
@@ -319,6 +325,24 @@ export function ProfileScreen({
           <Text style={styles.detailLabel}>服务器</Text>
           <Text selectable style={styles.serverUrl}>{serverUrl}</Text>
         </View>
+        {webConsoleUrl ? (
+          <View style={styles.profileDetails}>
+            <View style={styles.settingHeader}>
+              <View style={styles.settingCopy}>
+                <Text style={styles.detailLabel}>网页控制台</Text>
+                <Text style={styles.settingHint}>在浏览器中使用完整控制台，登录同一账号即可继续工作。</Text>
+              </View>
+              <Pressable
+                accessibilityLabel="在浏览器打开网页控制台"
+                accessibilityRole="button"
+                onPress={() => void openSafeExternalUrl(webConsoleUrl)}
+                style={({ pressed }) => [styles.settingButton, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.settingButtonText}>打开</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
         <View style={styles.profileDetails}>
           <View style={styles.settingHeader}>
             <View style={styles.settingCopy}>
@@ -496,6 +520,7 @@ interface MainTabsProps {
   csrfToken: string;
   user: NativeUser;
   serverUrl: string;
+  hostedConsoleUrl?: string;
   busy: boolean;
   error: string | null;
   onRequestError(error: unknown): void;
@@ -508,6 +533,7 @@ export function MainTabs({
   csrfToken,
   user,
   serverUrl,
+  hostedConsoleUrl,
   busy,
   error,
   onRequestError,
@@ -547,6 +573,28 @@ export function MainTabs({
   useEffect(() => {
     void checkRelease();
   }, [checkRelease]);
+
+  const [hostedStartVisible, setHostedStartVisible] = useState(false);
+  useEffect(() => {
+    if (!hostedConsoleUrl) return undefined;
+    let active = true;
+    void Promise.all([isHostedStartDismissed(expoSecureStore), api.getHostedStatus()]).then(
+      ([dismissed, status]) => {
+        if (active && !dismissed && status.cloud_enabled) setHostedStartVisible(true);
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [api, hostedConsoleUrl]);
+  const dismissHostedStartCard = useCallback(() => {
+    setHostedStartVisible(false);
+    void dismissHostedStart(expoSecureStore);
+  }, []);
+  const hostedStartUrl = hostedStartVisible && hostedConsoleUrl
+    ? hostedConsoleEntryUrl(hostedConsoleUrl, 'login')
+    : null;
 
   const bannerDownloadUrl = (release?.downloadUrl && isSafeExternalUrl(release.downloadUrl))
     ? release.downloadUrl
@@ -652,6 +700,34 @@ export function MainTabs({
           </View>
         </View>
       ) : null}
+      {hostedStartUrl ? (
+        <View style={[styles.hostedStartCard, { paddingTop: showUpdateBanner ? 10 : Math.max(insets.top, 10) }]}>
+          <View style={styles.hostedStartCopy}>
+            <Text style={styles.hostedStartTitle}>开始第一项工作</Text>
+            <Text style={styles.hostedStartBody}>
+              在网页控制台描述任务，云端执行机会按需启动，无需自建 Worker。
+            </Text>
+          </View>
+          <View style={styles.hostedStartActions}>
+            <Pressable
+              accessibilityLabel="打开网页控制台"
+              accessibilityRole="button"
+              onPress={() => void openSafeExternalUrl(hostedStartUrl)}
+              style={({ pressed }) => [styles.topUpdateButton, pressed && styles.buttonPressed]}
+            >
+              <Text style={styles.topUpdateButtonText}>打开网页控制台</Text>
+            </Pressable>
+            <Pressable
+              accessibilityLabel="关闭首次工作提示"
+              accessibilityRole="button"
+              onPress={dismissHostedStartCard}
+              style={({ pressed }) => [styles.hostedStartLater, pressed && styles.buttonPressed]}
+            >
+              <Text style={styles.hostedStartLaterText}>稍后</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
       <Tab.Navigator
         screenOptions={({ route }) => {
           const definition = nativeTabs.find((tab) => tab.key === route.name)!;
@@ -747,6 +823,7 @@ export function MainTabs({
                     onRefreshNotifications={notificationGuard.refresh}
                     release={release}
                     releaseBusy={releaseBusy}
+                    hostedConsoleUrl={hostedConsoleUrl}
                     serverUrl={serverUrl}
                     user={user}
                   />
@@ -933,6 +1010,20 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
     minWidth: 32,
   },
   topUpdateDismissText: { color: colors.muted, fontSize: 18, fontWeight: '700', lineHeight: 20 },
+  hostedStartCard: {
+    backgroundColor: colors.surface,
+    borderBottomColor: colors.borderSoft,
+    borderBottomWidth: 1,
+    gap: 10,
+    paddingBottom: 12,
+    paddingHorizontal: 16,
+  },
+  hostedStartCopy: { gap: 4 },
+  hostedStartTitle: { color: colors.text, fontSize: 15, fontWeight: '700' },
+  hostedStartBody: { color: colors.muted, fontSize: 13, lineHeight: 19 },
+  hostedStartActions: { alignItems: 'center', flexDirection: 'row', gap: 12 },
+  hostedStartLater: { alignItems: 'center', justifyContent: 'center', minHeight: 32, paddingHorizontal: 6 },
+  hostedStartLaterText: { color: colors.muted, fontSize: 13, fontWeight: '600' },
   dismissButton: { alignItems: 'center', justifyContent: 'center', minHeight: 36, paddingHorizontal: 3 },
   dismissButtonText: { color: colors.muted, fontSize: 12, fontWeight: '700' },
   buttonPressed: { opacity: 0.65 },

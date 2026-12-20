@@ -3,145 +3,752 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AgentHub | Self-hosted AI Agent Control Plane</title>
+    <title>AgentHub｜团队 Agent 工作台：派工、可观察会话、授权交接</title>
     <meta
       name="description"
-      content="AgentHub 是一个 self-hosted control plane，用来统一管理你自己机器上的 Codex、Claude、Kimi、OpenCode session。"
+      content="AgentHub 让团队在同一个工作台里给 Codex、Claude、Kimi 等 Agent 派工，过程以会话完整留痕，交接和本地文件访问都要明确授权。可以自托管；使用托管模式时，第一项真实任务发出后才启动云端执行机，空闲停机，到期回收。"
     />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f141c" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://myagenthub.dev/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/" />
+    <link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/" />
+    <link rel="alternate" hreflang="x-default" href="https://myagenthub.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AgentHub" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:title" content="AgentHub｜把工作交给 Agent，每一步都看得见" />
+    <meta
+      property="og:description"
+      content="团队 Agent 工作台：给不同的 Agent 派工，过程以会话留痕，交接和本地文件访问都要明确授权。可自托管，也支持按需启动的云端执行机。"
+    />
+    <meta property="og:url" content="https://myagenthub.dev/" />
+    <meta property="og:image" content="https://myagenthub.dev/assets/agenthub-readme-hero.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="agenthub:hosted-app-url" content="__AGENTHUB_HOSTED_APP_URL__" />
+    <meta name="agenthub:github-repo" content="__AGENTHUB_GITHUB_REPO__" />
     <link rel="icon" type="image/svg+xml" href="/assets/agenthub-mark.svg" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/site.js"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "AgentHub",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Web, Windows, Android",
+        "description": "团队 Agent 工作台：派工、可观察会话、授权交接，可自托管，也支持按需启动的云端执行机。",
+        "url": "https://myagenthub.dev/",
+        "image": "https://myagenthub.dev/assets/agenthub-readme-hero.png",
+        "license": "https://opensource.org/licenses/MIT",
+        "sameAs": "https://github.com/__AGENTHUB_GITHUB_REPO__"
+      }
+    </script>
   </head>
   <body>
-    <div class="page">
-      <header class="hero">
-        <div class="brand">
-          <img src="/assets/agenthub-mark.svg" alt="AgentHub" class="brand-mark" />
-          <div>
-            <div class="eyebrow">Self-hosted AI Agent Control Plane</div>
-            <h1>AgentHub</h1>
-          </div>
-        </div>
-        <p class="lead">
-          多设备、多电脑、多 Agent Runtime 的统一控制平面。把 server 跑在本机或 VM 上，通过
-          Tailscale private mode 或 HTTPS public relay，统一控制 Codex、Claude、Kimi、OpenCode。
-        </p>
-        <div class="hero-actions">
-          <a class="button button-primary" href="/download/">下载 Release</a>
-          <a class="button" href="/install/">先选安装模式</a>
-          <a class="button" href="/release/">版本说明</a>
-          <a class="button" href="/press/">分享文案</a>
-          <a class="button" href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a>
-        </div>
-        <div class="hero-grid">
-          <div class="stat">
-            <div class="stat-label">部署方式</div>
-            <div class="stat-value">Local / VM / Tailscale</div>
-          </div>
-          <div class="stat">
-            <div class="stat-label">当前客户端</div>
-            <div class="stat-value">Web / Android / Windows</div>
-          </div>
-          <div class="stat">
-            <div class="stat-label">当前 worker</div>
-            <div class="stat-value">Windows / Linux</div>
-          </div>
-        </div>
-      </header>
-
-      <main>
-        <section class="band">
-          <div class="section-copy">
-            <h2>它解决什么</h2>
-            <p>
-              AgentHub 不是托管 SaaS，也不是任意远程 shell。agent 继续运行在你的机器上，使用你的文件、工具和运行环境；AgentHub
-              负责会话收件箱、控制界面、worker 接入和审计记录。
-            </p>
-          </div>
-          <div class="card-grid">
-            <article class="card">
-              <h3>统一会话收件箱</h3>
-              <p>把本机和远程机器上的 Codex、Claude、Kimi、OpenCode 会话放到一个入口里。</p>
-            </article>
-            <article class="card">
-              <h3>多机器控制</h3>
-              <p>Windows 和 Linux worker 都能接入，任务会被路由到对应机器执行。</p>
-            </article>
-            <article class="card">
-              <h3>手机可控</h3>
-              <p>Android 可以直接处理审批、发回复、查看 session 和 worker 状态。</p>
-            </article>
-            <article class="card">
-              <h3>私有优先</h3>
-              <p>优先走 Tailscale private mode；需要公网入口时，再单独挂 HTTPS public relay。</p>
-            </article>
-          </div>
-        </section>
-
-        <section class="band image-band">
-          <div class="section-copy">
-            <h2>两种入口，并行成立</h2>
-            <p>
-              Tailscale private mode 和 HTTPS public relay 不是二选一。你可以只走私网，也可以只暴露 Web/API
-              入口，同时让 worker 继续通过私网或出站连接通信。
-            </p>
-          </div>
-          <img src="/assets/agenthub-architecture-overview.png" alt="AgentHub architecture" class="architecture" />
-        </section>
-
-        <section class="band image-band">
-          <div class="section-copy">
-            <h2>先跑起来，再考虑规模化</h2>
-            <p>
-              对个人和小团队来说，最实用的起点是把 server 跑在本地笔记本、工作站或一台小 VM 上。当前 release
-              已经覆盖 Web、Android、Windows Desktop、Windows/Linux worker。
-            </p>
-          </div>
-          <img src="/assets/agenthub-readme-hero.png" alt="AgentHub hero" class="hero-image" />
-        </section>
-
-        <section class="band">
-          <div class="section-copy">
-            <h2>先选安装模式</h2>
-            <p>本机、Docker、VM 三条路径都已经有真实 smoke。先按自己的机器条件选一种，再抄对应命令。</p>
-          </div>
-          <div class="steps">
-            <article class="step">
-              <div class="step-index">1</div>
-              <h3>本机模式</h3>
-              <p>一台主力电脑、先跑自己用的控制台。默认入口 `http://localhost:43073`。</p>
-              <a href="/install/">看本机命令</a>
-            </article>
-            <article class="step">
-              <div class="step-index">2</div>
-              <h3>Docker 模式</h3>
-              <p>已经有 Docker，不想手装 Python/Node/nginx。默认入口 `http://localhost:8080`。</p>
-              <a href="/install/">看 compose 命令</a>
-            </article>
-            <article class="step">
-              <div class="step-index">3</div>
-              <h3>VM 模式</h3>
-              <p>需要长期在线、HTTPS 和 worker bundle 下载，就走 Linux VM + `install.sh`。</p>
-              <a href="/install/">看 VM 命令</a>
-            </article>
-          </div>
-        </section>
-
-        <section class="band">
-          <div class="section-copy">
-            <h2>下载与文档</h2>
-            <p>官网先给你一层稳定入口：先拿客户端和 worker，再按 Local / Docker / VM 选部署路径。真正的 release 资产仍然来自 GitHub Releases。</p>
-          </div>
-          <div class="link-grid">
-            <a class="link-card" href="/download/">Android APK / Windows Desktop / worker bundles</a>
-            <a class="link-card" href="/install/">安装模式选择页</a>
-            <a class="link-card" href="/release/">当前稳定版说明</a>
-            <a class="link-card" href="/press/">Press kit / 分享文案</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/CONFIGURATION_REFERENCE.md">配置参考</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/TAILSCALE_PRIVATE_MODE.md">Tailscale private mode</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/TESTING.md">测试与 smoke</a>
-          </div>
-        </section>
-      </main>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <div class="locale-hint" data-locale-hint="en" lang="en">
+      <span>This page is available in English.</span>
+      <a href="/en/" hreflang="en" data-locale-switch="en">Switch to English</a>
+      <button type="button" data-locale-dismiss>Dismiss</button>
     </div>
+    <header class="site-header" data-site-header>
+      <div class="site-header__inner">
+        <a class="brand" href="/" aria-label="AgentHub 首页">
+          <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+          <span>AgentHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" data-nav-toggle>菜单</button>
+        <div class="site-menu" id="site-menu" data-site-menu>
+          <nav class="site-nav" aria-label="主导航">
+            <a href="/" aria-current="page">产品</a>
+            <a href="/download/">下载</a>
+            <a href="/install/">安装</a>
+            <a href="/release/">版本</a>
+            <a href="/press/">媒体</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a>
+          </nav>
+          <div class="site-actions">
+            <a class="lang-switch" href="/en/" hreflang="en" lang="en" data-locale-switch="en">English</a>
+            <a class="link-quiet" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+            <a class="button button--primary button--small" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册</a>
+            <a class="button button--small" href="/app/" data-selfhost-only>工作台入口</a>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero__inner">
+          <p class="hero__eyebrow">AgentHub · 团队 Agent 工作台</p>
+          <h1 class="hero__title" id="hero-title">
+            <span class="hero__line">把工作交给 Agent，</span>
+            <span class="hero__line"><em>每一步都看得见。</em></span>
+          </h1>
+          <p class="hero__lead">
+            团队在同一个工作台里给 Codex、Claude、Kimi 等 Agent 派工。过程以会话完整留痕，交接和本地文件访问都要经过明确授权。使用托管模式时，第一项真实任务发出后才启动一台小型云端执行机，空闲即停，到期回收；也可以完全自托管。
+          </p>
+          <div class="hero__actions">
+            <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册并发出第一项工作</a>
+            <a class="button button--large" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+            <a class="button button--primary button--large" href="/download/" data-selfhost-only>下载客户端</a>
+            <a class="button button--large" href="/install/" data-selfhost-only>先选安装模式</a>
+          </div>
+          <p class="hero__note" data-hosted-only>注册、登录和浏览不会创建云端执行机。也可以<a href="/download/">下载客户端</a>，或者<a href="/install/">自托管</a>。</p>
+          <p class="hero__note" data-selfhost-only>这个站点目前提供自托管版本：服务器跑在你自己的电脑或 VM 上，客户端连接你的地址。</p>
+
+          <div class="hero__stage">
+            <section class="stage" data-stage data-step="deleted" data-vm="deleted" data-grant="allow" aria-labelledby="stage-title">
+              <div class="stage__bar">
+                <span class="stage__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <h2 class="stage__title" id="stage-title">工作台演示：从第一项任务到执行机回收</h2>
+                <span class="stage__badge">示例演示，不会创建任何云资源</span>
+              </div>
+              <div class="stage__body">
+                <aside class="stage__queue" aria-label="团队工作">
+                  <h3 class="stage__label">团队工作</h3>
+                  <ul class="work-list">
+                    <li class="work work--active">
+                      <span class="work__title">整理发布说明</span>
+                      <span class="work__meta">Codex · 云端执行机</span>
+                      <span
+                        class="chip"
+                        data-stage-chip
+                        data-tone="settled"
+                        data-label-start="待发出"
+                        data-label-starting="启动执行机"
+                        data-label-running="执行中"
+                        data-label-grant="等待授权"
+                        data-label-settled="待审查"
+                        data-label-settled-deny="等待处理"
+                        >待审查</span
+                      >
+                    </li>
+                    <li class="work">
+                      <span class="work__title">复核变更</span>
+                      <span class="work__meta">Claude · 独立审查</span>
+                      <span class="chip">等待草稿</span>
+                    </li>
+                    <li class="work">
+                      <span class="work__title">调研 Android 兼容性</span>
+                      <span class="work__meta">Kimi · 成员电脑 win-studio-01</span>
+                      <span class="chip" data-tone="running">执行中</span>
+                    </li>
+                  </ul>
+                </aside>
+
+                <div class="stage__session">
+                  <div class="stage__session-head">
+                    <h3 class="stage__session-title">整理发布说明</h3>
+                    <span class="stage__session-meta">会话 · Codex · 每一步都留在这里</span>
+                  </div>
+                  <div class="stage__log" data-stage-log role="log" aria-live="off" aria-label="会话记录" tabindex="0">
+                    <div class="event event--system" data-stage-on="start">
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>空间已就绪。现在没有任何云资源在运行。</p></div>
+                    </div>
+                    <div class="event event--user" data-stage-on="provisioning">
+                      <span class="event__who">你</span>
+                      <div class="event__body"><p data-stage-echo="first">把最近一版的更新整理成发布说明草稿。</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="provisioning">
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>这是你发出的第一项任务，正在为你启动一台云端执行机。消息会保留，就绪后自动接续，不用重发。</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="running">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body">
+                        <p>执行机已就绪，开始整理。需要先读一下项目里的变更记录。</p>
+                        <details>
+                          <summary>工具调用 · read_remote_file</summary>
+                          <pre>path: CHANGELOG.md
+status: 等待授权</pre>
+                        </details>
+                      </div>
+                    </div>
+                    <div class="event event--approval" data-stage-on="grant">
+                      <span class="event__who">授权请求</span>
+                      <div class="event__body">
+                        <p>云端执行机读不到你电脑上的文件。Codex 请求只读访问你已连接的项目 <code>AgentHub-OSS</code>。</p>
+                        <div class="event__actions js-only" data-stage-grant-actions>
+                          <button class="ink-button ink-button--primary" type="button" data-stage-grant="allow">允许只读</button>
+                          <button class="ink-button" type="button" data-stage-grant="deny">拒绝</button>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="event event--system" data-stage-on="idle" data-stage-branch="allow">
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>已授权只读，这次授权记入操作记录。Codex 不能修改或删除文件。</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="idle" data-stage-branch="allow">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body"><p>发布说明草稿已生成，已提交给 Claude 审查。</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="idle" data-stage-branch="deny" hidden>
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>已拒绝。Codex 没有读取任何本地文件，任务停在“等待处理”。</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="stopped">
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>空闲超过时限，执行机已自动停机。会话和结果都还在。</p></div>
+                    </div>
+                    <div class="event event--user" data-stage-on="waking">
+                      <span class="event__who">你</span>
+                      <div class="event__body"><p data-stage-echo="second">再检查一遍安装文档里的命令。</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="waking">
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>收到新任务，正在唤醒执行机。</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="running2">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body"><p>执行机已恢复，开始检查。</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="idle2">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body"><p>检查完成，结果已写入会话。</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="deleted">
+                      <span class="event__who">系统</span>
+                      <div class="event__body"><p>保留期已到，执行机和磁盘已删除。下次发任务时会重新创建。</p></div>
+                    </div>
+                  </div>
+                  <form class="stage__composer js-only" data-stage-form>
+                    <label class="sr-only" for="stage-input">任务内容</label>
+                    <input
+                      class="stage__input"
+                      id="stage-input"
+                      type="text"
+                      maxlength="120"
+                      autocomplete="off"
+                      data-stage-input
+                      data-sample-start="把最近一版的更新整理成发布说明草稿。"
+                      data-sample-stopped="再检查一遍安装文档里的命令。"
+                    />
+                    <button class="ink-button ink-button--primary" type="submit" data-stage-send>发送</button>
+                  </form>
+                  <div class="stage__controls js-only">
+                    <button class="ink-button" type="button" data-stage-skip data-label-idle="快进到空闲超时" data-label-idle2="快进到保留期满" hidden>快进</button>
+                    <button class="ink-button ink-button--quiet" type="button" data-stage-reset>重新演示</button>
+                  </div>
+                </div>
+
+                <aside class="stage__runtime" aria-label="云端执行机状态">
+                  <h3 class="stage__label">你的云端执行机</h3>
+                  <ol class="vm">
+                    <li data-vm-state="none">未创建</li>
+                    <li data-vm-state="starting">启动中</li>
+                    <li data-vm-state="running">执行中</li>
+                    <li data-vm-state="idle">空闲</li>
+                    <li data-vm-state="stopped">已停机</li>
+                    <li data-vm-state="deleted">已删除</li>
+                  </ol>
+                  <p class="stage__note" data-stage-note="start" hidden><strong>还没有执行机</strong>注册、登录和浏览都不会创建云资源。发出第一项任务才会启动。</p>
+                  <p class="stage__note" data-stage-note="provisioning" hidden><strong>首次启动</strong>正在创建执行机并等待它上线。重复点击不会多开一台。</p>
+                  <p class="stage__note" data-stage-note="running" hidden><strong>执行中</strong>有任务在跑，执行机保持运行，不会因为空闲被停掉。</p>
+                  <p class="stage__note" data-stage-note="grant" hidden><strong>等待你的授权</strong>任务仍占用执行机。访问你电脑上的文件，必须由你明确同意。</p>
+                  <p class="stage__note" data-stage-note="idle" hidden><strong>空闲</strong>任务已结束，开始空闲计时。超过时限会自动停机。</p>
+                  <p class="stage__note" data-stage-note="stopped" hidden><strong>已停机</strong>磁盘保留，不再运行。没有新任务时，它不会自己启动。</p>
+                  <p class="stage__note" data-stage-note="waking" hidden><strong>唤醒中</strong>新任务到来，正在恢复同一台执行机。</p>
+                  <p class="stage__note" data-stage-note="running2" hidden><strong>执行中</strong>执行机已恢复，继续处理新任务。</p>
+                  <p class="stage__note" data-stage-note="idle2" hidden><strong>空闲</strong>再次进入空闲计时。停机后超过保留期，执行机会被删除。</p>
+                  <p class="stage__note" data-stage-note="deleted"><strong>已删除</strong>执行机和磁盘都已回收。再发任务，会用全新的身份重新创建。</p>
+                </aside>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <div class="rail" data-rail>
+        <span class="rail__line" aria-hidden="true"></span>
+        <span class="rail__fill" aria-hidden="true"></span>
+
+        <section class="section" id="lifecycle" aria-labelledby="lifecycle-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">01 · 按需执行机</p>
+              <h2 class="section__title" id="lifecycle-title">执行机只在有工作时存在</h2>
+              <p class="section__lead">托管模式下，每位成员在工作区里有一台互相隔离的小型云端执行机。它跟着任务出现，也跟着空闲离开。</p>
+            </div>
+            <div class="lifecycle" data-tabs data-reveal>
+              <div class="lifecycle__list" data-tabs-list data-tabs-label="云端执行机生命周期">
+                <a href="#lc-signup" data-tab="signup"><span class="lifecycle__step">01</span>注册与登录</a>
+                <a href="#lc-first" data-tab="first"><span class="lifecycle__step">02</span>第一项任务</a>
+                <a href="#lc-run" data-tab="run"><span class="lifecycle__step">03</span>执行中</a>
+                <a href="#lc-idle" data-tab="idle"><span class="lifecycle__step">04</span>空闲停机</a>
+                <a href="#lc-resume" data-tab="resume"><span class="lifecycle__step">05</span>再次使用</a>
+                <a href="#lc-delete" data-tab="delete"><span class="lifecycle__step">06</span>到期删除</a>
+              </div>
+              <div class="lifecycle__panel" id="lc-signup">
+                <div>
+                  <span class="tag">执行机：未创建</span>
+                  <h3>注册、登录和浏览，都不占用云资源</h3>
+                  <p>打开工作台、翻看会话、查看状态，只读取已有数据。这个阶段没有任何执行机在运行。</p>
+                </div>
+                <ul class="facts">
+                  <li>注册后自动准备好你的个人空间</li>
+                  <li>没有任务，就没有执行机</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-first">
+                <div>
+                  <span class="tag tag--warn">执行机：启动中</span>
+                  <h3>发出第一项真实任务，才启动执行机</h3>
+                  <p>任务发出后，系统为你创建一台小型云端执行机，并等它上线。消息保持处理中，就绪后自动接续，不需要重发。</p>
+                </div>
+                <ul class="facts">
+                  <li>每位成员各用各的执行机，互相隔离</li>
+                  <li>重复点击或重试，不会多开一台</li>
+                  <li>启动失败会被清理，不留下无人管理的机器</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-run">
+                <div>
+                  <span class="tag tag--ok">执行机：执行中</span>
+                  <h3>有工作在跑，就不会被停掉</h3>
+                  <p>进行中的消息、排队和执行中的任务都算占用。占用期间，空闲计时不会触发停机。</p>
+                </div>
+                <ul class="facts">
+                  <li>你可以随时手动停止</li>
+                  <li>手动停止会先取消这台执行机上进行中的任务</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-idle">
+                <div>
+                  <span class="tag">执行机：已停机</span>
+                  <h3>空闲超过时限，自动停机</h3>
+                  <p>最后一项任务结束后开始计时。到时间执行机自动停机，磁盘保留；会话记录和结果一直留在工作台里。</p>
+                </div>
+                <ul class="facts">
+                  <li>停机后不再运行</li>
+                  <li>没有新任务，它不会自己启动</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-resume">
+                <div>
+                  <span class="tag tag--warn">执行机：唤醒或重建</span>
+                  <h3>再发任务，恢复或重建</h3>
+                  <p>已停机的执行机会被唤醒，接着用原来的磁盘。如果已经被删除，就重新创建一台。</p>
+                </div>
+                <ul class="facts">
+                  <li>每次重建都换用新的身份，旧凭据立即作废</li>
+                  <li>只有新的真实任务才会触发恢复</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-delete">
+                <div>
+                  <span class="tag">执行机：已删除</span>
+                  <h3>保留期满，彻底删除</h3>
+                  <p>停机超过保留期后，执行机和磁盘一起删除。启动失败、任务取消、服务重启，或者云端资源被外部删除，同样会被回收。</p>
+                </div>
+                <ul class="facts">
+                  <li>删除以云平台确认没有残留为准</li>
+                  <li>没有任务时，不会自行复活</li>
+                </ul>
+              </div>
+            </div>
+            <p class="section__foot">空闲时限和保留期由托管方设置。自托管部署默认不启用云端执行机，Agent 继续跑在你自己的电脑上。</p>
+          </div>
+        </section>
+
+        <section class="section section--tint" id="team" aria-labelledby="team-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">02 · 团队派工</p>
+              <h2 class="section__title" id="team-title">不同的 Agent，各做擅长的一段</h2>
+              <p class="section__lead">把目标拆成任务，交给不同的 Agent 执行、验证和审查。每一步都有负责人、验收条件和证据。</p>
+            </div>
+            <div class="feature feature--flip" data-reveal>
+              <div class="feature__copy">
+                <ul class="points">
+                  <li><strong>按角色选模型。</strong>每个 Agent 配置可以选用适合自己分工的模型。</li>
+                  <li><strong>能并行的就并行。</strong>互不依赖的步骤同时执行，并发数有上限。</li>
+                  <li><strong>跑完不等于通过。</strong>交付要过自动检查和独立审查，证据逐项留存。</li>
+                </ul>
+              </div>
+              <div class="feature__visual">
+                <div class="panel">
+                  <div class="panel__bar">
+                    <span class="panel__title">目标 · 发布 AgentHub 更新说明</span>
+                    <span class="panel__tag">示例数据</span>
+                  </div>
+                  <div class="board" data-tabs="vertical">
+                    <div class="board__list" data-tabs-list data-tabs-label="任务步骤">
+                      <a href="#team-exec" data-tab="exec"><span class="board__role">执行 · Codex</span><span class="board__name">整理发布说明</span></a>
+                      <a href="#team-review" data-tab="review"><span class="board__role">审查 · Claude</span><span class="board__name">复核变更</span></a>
+                      <a href="#team-research" data-tab="research"><span class="board__role">调研 · Kimi</span><span class="board__name">Android 兼容性</span></a>
+                    </div>
+                    <div class="board__panels">
+                      <div class="board__panel" id="team-exec">
+                        <h3>整理发布说明 <span class="chip" data-tone="settled">待审查</span></h3>
+                        <dl>
+                          <div>
+                            <dt>任务书</dt>
+                            <dd>根据最近一版的变更，整理一份面向用户的发布说明草稿。</dd>
+                          </div>
+                          <div>
+                            <dt>验收条件</dt>
+                            <dd>覆盖所有面向用户的变化，每一条都能对应到变更记录。</dd>
+                          </div>
+                          <div>
+                            <dt>运行位置</dt>
+                            <dd>成员的云端执行机</dd>
+                          </div>
+                          <div>
+                            <dt>证据</dt>
+                            <dd>草稿文件 1 份，执行会话 1 条</dd>
+                          </div>
+                        </dl>
+                      </div>
+                      <div class="board__panel" id="team-review">
+                        <h3>复核变更 <span class="chip">等待草稿</span></h3>
+                        <dl>
+                          <div>
+                            <dt>任务书</dt>
+                            <dd>独立复核草稿与变更记录是否一致。</dd>
+                          </div>
+                          <div>
+                            <dt>验收条件</dt>
+                            <dd>指出遗漏或不准确的条目，给出通过或返工的结论。</dd>
+                          </div>
+                          <div>
+                            <dt>运行位置</dt>
+                            <dd>与执行者不同的 Agent 配置和运行环境</dd>
+                          </div>
+                          <div>
+                            <dt>依赖</dt>
+                            <dd>等“整理发布说明”交付后开始</dd>
+                          </div>
+                        </dl>
+                      </div>
+                      <div class="board__panel" id="team-research">
+                        <h3>Android 兼容性 <span class="chip" data-tone="running">执行中</span></h3>
+                        <dl>
+                          <div>
+                            <dt>任务书</dt>
+                            <dd>核对新版本在 Android 客户端上的兼容性变化。</dd>
+                          </div>
+                          <div>
+                            <dt>验收条件</dt>
+                            <dd>列出受影响的功能和对应的验证方式。</dd>
+                          </div>
+                          <div>
+                            <dt>运行位置</dt>
+                            <dd>成员电脑 win-studio-01 上的 Worker</dd>
+                          </div>
+                          <div>
+                            <dt>并行</dt>
+                            <dd>与“整理发布说明”互不依赖，同时进行</dd>
+                          </div>
+                        </dl>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sessions" aria-labelledby="sessions-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">03 · 可观察会话</p>
+              <h2 class="section__title" id="sessions-title">过程不是黑箱，是一条可以回看的会话</h2>
+              <p class="section__lead">每项任务都对应一条会话。消息、工具调用和执行记录按发生顺序留存，团队可以在明确共享后一起看。</p>
+            </div>
+            <div class="feature" data-reveal>
+              <div class="feature__copy">
+                <ul class="points">
+                  <li><strong>共享要明确开启。</strong>目标开启全透明模式后，成员才可以共享与它关联的完整会话。</li>
+                  <li><strong>看得见，不等于能操作。</strong>查看共享会话，不会获得操作电脑、修改文件或发送消息的权限。</li>
+                  <li><strong>私人对话留在私人范围。</strong>个人对话不会自动进入团队目标；撤回共享后，其他成员随即失去访问。</li>
+                </ul>
+              </div>
+              <div class="feature__visual">
+                <div class="panel" data-state-scope data-state="private">
+                  <div class="panel__bar">
+                    <span class="panel__title">会话 · 整理发布说明</span>
+                    <div class="segmented js-only" role="group" aria-label="会话可见范围">
+                      <button class="ink-button" type="button" data-state-set="private" aria-pressed="true">仅负责人</button>
+                      <button class="ink-button" type="button" data-state-set="shared" aria-pressed="false">全透明模式</button>
+                    </div>
+                  </div>
+                  <div class="panel__body">
+                    <ol class="record">
+                      <li class="event event--user">
+                        <span class="event__who">林夏</span>
+                        <div class="event__body"><p>把最近一版的更新整理成发布说明草稿。</p></div>
+                      </li>
+                      <li class="event event--agent">
+                        <span class="event__who">Codex</span>
+                        <div class="event__body">
+                          <p>先读取变更记录。</p>
+                          <details>
+                            <summary>工具调用 · read_remote_file</summary>
+                            <pre>path: CHANGELOG.md
+result: 已读取，共 55 行</pre>
+                          </details>
+                        </div>
+                      </li>
+                      <li class="event event--agent">
+                        <span class="event__who">Codex</span>
+                        <div class="event__body"><p>草稿已生成，列出 6 条面向用户的变化。</p></div>
+                      </li>
+                    </ol>
+                    <div class="viewer" aria-live="polite">
+                      <p class="viewer__label">队友陈默看到的</p>
+                      <p class="viewer__state" data-state-when="private">任务状态“待审查”。会话正文没有共享，他看不到消息和工具记录。</p>
+                      <p class="viewer__state" data-state-when="shared" hidden>完整会话：消息、工具输入输出和执行记录。只能查看，不能操作电脑、修改文件或代发消息。</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section section--tint" id="handoff" aria-labelledby="handoff-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">04 · 授权交接</p>
+              <h2 class="section__title" id="handoff-title">交接和访问，都要有人点头</h2>
+              <p class="section__lead">谁在负责、Agent 能碰什么，都以明确的授权为准，并且留下记录。</p>
+            </div>
+            <div class="feature feature--flip" data-reveal>
+              <div class="feature__copy">
+                <ul class="points">
+                  <li><strong>交接要接收者确认。</strong>确认之前，原负责人继续负责；确认之后，原负责人的运行授权随即失效，新负责人需要重新授权。</li>
+                  <li><strong>本地文件默认碰不到。</strong>Worker 和 MCP 只有在你明确授权后才能访问本地文件，首次接入默认只读。</li>
+                  <li><strong>写入先留回执。</strong>每次修改先记录回执再执行；撤销授权后，重新授予也需要重新提交。</li>
+                </ul>
+              </div>
+              <div class="feature__visual">
+                <div class="panel">
+                  <div class="panel__bar">
+                    <span class="panel__title">目标 · 发布 AgentHub 更新说明</span>
+                    <span class="panel__tag">示例数据</span>
+                  </div>
+                  <div class="panel__body">
+                    <div class="grant" data-state-scope data-state="proposed">
+                      <h3 class="grant__title">职责交接</h3>
+                      <div class="handoff" aria-live="polite">
+                        <div class="handoff__person">
+                          <span class="handoff__name">林夏</span>
+                          <span class="chip" data-tone="ok" data-state-when="proposed">仍在负责，运行授权有效</span>
+                          <span class="chip" data-state-when="accepted" hidden>已交出，运行授权失效</span>
+                        </div>
+                        <span class="handoff__arrow" aria-hidden="true">→</span>
+                        <div class="handoff__person">
+                          <span class="handoff__name">陈默</span>
+                          <span class="chip" data-tone="wait" data-state-when="proposed">等待确认</span>
+                          <span class="chip" data-tone="ok" data-state-when="accepted" hidden>已接手，需重新授权运行</span>
+                        </div>
+                      </div>
+                      <div class="grant__actions js-only" role="group" aria-label="交接状态">
+                        <button class="ink-button" type="button" data-state-set="proposed" aria-pressed="true">林夏发起交接</button>
+                        <button class="ink-button" type="button" data-state-set="accepted" aria-pressed="false">陈默确认接手</button>
+                      </div>
+                    </div>
+                    <div class="grant" data-state-scope data-state="none">
+                      <h3 class="grant__title">本地文件访问 · AgentHub-OSS</h3>
+                      <div class="grant__actions js-only" role="group" aria-label="授权范围">
+                        <button class="ink-button" type="button" data-state-set="none" aria-pressed="true">未授权</button>
+                        <button class="ink-button" type="button" data-state-set="read" aria-pressed="false">只读</button>
+                        <button class="ink-button" type="button" data-state-set="write" aria-pressed="false">允许修改</button>
+                      </div>
+                      <ul class="tools" aria-live="polite">
+                        <li>
+                          <code>read_remote_file</code>
+                          <span class="chip" data-state-when="none">不可用</span>
+                          <span class="chip" data-tone="ok" data-state-when="read write" hidden>可用</span>
+                        </li>
+                        <li>
+                          <code>apply_remote_patch</code>
+                          <span class="chip" data-state-when="none read">不可用</span>
+                          <span class="chip" data-tone="ok" data-state-when="write" hidden>可用，每次写入先留回执</span>
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="modes" aria-labelledby="modes-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">05 · 运行方式</p>
+              <h2 class="section__title" id="modes-title">托管省事，自托管掌控</h2>
+              <p class="section__lead">两种方式用的是同一套工作台，团队协作、会话和授权规则完全一样。</p>
+            </div>
+            <div class="modes" data-reveal>
+              <div class="mode">
+                <p class="mode__kicker">托管模式</p>
+                <h3>注册后直接发任务</h3>
+                <ul class="points">
+                  <li>网页和客户端都可以直接进入，不用填写服务器地址，也不用自己安装 Worker。</li>
+                  <li>云端执行机按实际使用启动，空闲停机，到期回收。</li>
+                  <li>需要处理本地项目时，再连接自己的电脑并明确授权。</li>
+                </ul>
+                <div class="mode__actions" data-hosted-only>
+                  <a class="button button--primary" href="/app/?mode=register" data-app-entry="register">注册</a>
+                  <a class="text-link" href="/app/?mode=login" data-app-entry="login">已有账号，直接登录</a>
+                </div>
+                <p class="mode__note" data-selfhost-only>这个站点目前没有开放托管注册。</p>
+              </div>
+              <div class="mode">
+                <p class="mode__kicker">自托管</p>
+                <h3>跑在你自己的机器上</h3>
+                <ul class="points">
+                  <li>服务器可以装在本机、Docker 或一台 VM 上，数据留在你的环境里。</li>
+                  <li>Agent 继续使用你电脑上的文件、工具和运行环境。</li>
+                  <li>通过 Tailscale 私有网络或 HTTPS 接入，Worker 不需要对公网开放端口。</li>
+                </ul>
+                <div class="mode__actions">
+                  <a class="button" href="/install/">查看安装方式</a>
+                  <a class="text-link" href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">自托管快速开始</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section section--tint" id="platforms" aria-labelledby="platforms-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">06 · 客户端</p>
+              <h2 class="section__title" id="platforms-title">在浏览器、Windows 和 Android 上继续工作</h2>
+              <p class="section__lead">同一个账号，换一台设备接着处理：回复 Agent、处理审批、查看执行机和 Worker 的状态。</p>
+            </div>
+            <div class="table-wrap" role="region" aria-labelledby="platforms-title" tabindex="0" data-reveal>
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th scope="col">客户端</th>
+                    <th scope="col">状态</th>
+                    <th scope="col">说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Web 工作台</th>
+                    <td><span class="tag tag--ok">已支持</span></td>
+                    <td>浏览器直接使用，无需安装。</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Windows 桌面端</th>
+                    <td><span class="tag tag--ok">已支持</span></td>
+                    <td>x64 安装包，随每个版本发布。</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Android</th>
+                    <td><span class="tag tag--ok">已支持</span></td>
+                    <td>原生客户端（推荐）和 WebView 兼容版两个渠道。</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">macOS 桌面端</th>
+                    <td><span class="tag tag--warn">候选</span></td>
+                    <td>发布流程自动构建 DMG；公开分发仍需要签名与公证。</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">iOS</th>
+                    <td><span class="tag">暂无安装包</span></td>
+                    <td>源码可以在模拟器中编译，尚未提供签名安装包。</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Worker</th>
+                    <td><span class="tag tag--ok">已支持</span></td>
+                    <td>Windows、Linux、macOS，用来连接你自己的电脑。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="shots" data-reveal>
+              <figure class="shot">
+                <img src="/assets/agenthub-web-codex-real.png" alt="AgentHub Web 工作台：左侧是会话收件箱，中间是 Codex 会话的时间线，右侧是运行状态" width="1600" height="1200" loading="lazy" decoding="async" />
+                <figcaption>Web 工作台：会话收件箱、时间线和运行状态。截图来自自托管演示环境。</figcaption>
+              </figure>
+              <figure class="shot shot--phone">
+                <img src="/assets/agenthub-android-approval-real.png" alt="AgentHub Android 客户端：在手机上处理一条等待选择的审批" width="1080" height="2400" loading="lazy" decoding="async" />
+                <figcaption>Android：在手机上处理审批。</figcaption>
+              </figure>
+            </div>
+            <div class="mode__actions">
+              <a class="button" href="/download/">下载客户端</a>
+              <a class="text-link" href="/release/">查看版本说明</a>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="cta" id="start" aria-labelledby="start-title">
+        <div class="container">
+          <h2 class="cta__title" id="start-title">
+            <span data-hosted-only>现在就发出第一项工作</span>
+            <span data-selfhost-only>先在自己的机器上跑起来</span>
+          </h2>
+          <p class="cta__lead" data-hosted-only>注册后直接在网页里描述要做的事。发送之后，执行机按需启动并开始处理。</p>
+          <p class="cta__lead" data-selfhost-only>选一种安装方式启动服务器，再用 Web、Windows 或 Android 客户端连接它。</p>
+          <div class="cta__actions">
+            <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册并发出第一项工作</a>
+            <a class="button button--large" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+            <a class="button button--primary button--large" href="/install/" data-selfhost-only>查看安装方式</a>
+            <a class="button button--large" href="/download/" data-selfhost-only>下载客户端</a>
+            <a class="text-link" href="/press/">媒体资料</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <div class="site-footer__inner">
+          <div class="site-footer__brand">
+            <a class="brand" href="/" aria-label="AgentHub 首页">
+              <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+              <span>AgentHub</span>
+            </a>
+            <p>团队 Agent 工作台。以 MIT 许可开源，可以自托管。</p>
+          </div>
+          <nav class="site-footer__nav" aria-label="页脚导航">
+            <div>
+              <h2>产品</h2>
+              <ul>
+                <li><a href="/">产品介绍</a></li>
+                <li><a href="/app/">工作台入口</a></li>
+                <li><a href="/download/">下载</a></li>
+                <li><a href="/release/">版本说明</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>自托管</h2>
+              <ul>
+                <li><a href="/install/">安装方式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">自托管快速开始</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/DOCKER_SELFHOST_MODE.md">Docker 模式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/TAILSCALE_PRIVATE_MODE.md">Tailscale 私有模式</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>资源</h2>
+              <ul>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a></li>
+                <li><a href="/press/">媒体资料</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SECURITY.md">安全说明</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/LICENSE">许可证</a></li>
+              </ul>
+            </div>
+          </nav>
+        </div>
+        <p class="site-footer__meta">AgentHub 是开源项目。托管入口是否开放，以这个站点的实际配置为准。</p>
+      </div>
+    </footer>
   </body>
 </html>

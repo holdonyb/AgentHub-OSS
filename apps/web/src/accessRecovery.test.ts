@@ -35,6 +35,28 @@ describe('access recovery request boundary', () => {
     expect(lost).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['/api/assistant/threads/thread-1/turns', 403, 'HOSTED_QUOTA_EXCEEDED'],
+    ['/api/assistant/threads/thread-1/turns', 403, 'TURN_LIMIT_REACHED'],
+    ['/api/assistant/cloud-runtime/stop', 403, 'MACHINE_LIMIT_EXCEEDED'],
+    ['/api/assistant/threads/thread-1/turns', 402, undefined],
+    ['/api/assistant/threads/thread-1/turns', 503, 'CLOUD_RUNTIME_PROVISIONING'],
+  ])('keeps the member signed in when a hosted allowance or machine start rejects one request: %s %s %s', async (path, status, code) => {
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    vi.stubGlobal('fetch', vi.fn(async () => response(Number(status), code as string | undefined)));
+    await expect(apiGet(String(path))).rejects.toMatchObject({ status });
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it('still treats a plain denial on the assistant as lost access', async () => {
+    const lost = vi.fn();
+    cleanups.push(subscribeAccessLoss(lost));
+    vi.stubGlobal('fetch', vi.fn(async () => response(403, 'FORBIDDEN')));
+    await expect(apiGet('/api/assistant/threads/thread-1/turns')).rejects.toMatchObject({ status: 403 });
+    expect(lost).toHaveBeenCalledOnce();
+  });
+
   it('still discards cached Work when the run itself is no longer available', async () => {
     const lost = vi.fn();
     cleanups.push(subscribeAccessLoss(lost));
@@ -89,5 +111,14 @@ describe('access recovery request boundary', () => {
     expect(store.has('agenthub.organization.accept.v1:user-a:assign-1')).toBe(false);
     expect(store.has('agenthub.privacy-pending.v1')).toBe(false);
     expect(store.get('agenthub.signed-out.v1')).toBe('complete');
+  });
+
+  it('forgets the hosted welcome of the previous identity while keeping the selected space', () => {
+    sessionStorage.setItem('agenthub.hosted.welcome.v1:user-a:space-a', '1');
+    sessionStorage.setItem('agenthub.active-space.v1', 'space-a');
+    clearAgentHubSessionStorage();
+    expect(sessionStorage.getItem('agenthub.hosted.welcome.v1:user-a:space-a')).toBeNull();
+    expect(sessionStorage.getItem('agenthub.active-space.v1')).toBe('space-a');
+    sessionStorage.clear();
   });
 });

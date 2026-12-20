@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgentHub | Agent workbench for teams with observable sessions</title>
+    <meta
+      name="description"
+      content="AgentHub lets a team assign work to Codex, Claude, Kimi and other agents in one workbench. Every step stays in a session, and handoffs and local file access need explicit authorization. Self-host it, or use hosted mode where a cloud machine starts only after the first real task is sent."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f141c" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://myagenthub.dev/en/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/" />
+    <link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/" />
+    <link rel="alternate" hreflang="x-default" href="https://myagenthub.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AgentHub" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content="AgentHub | Hand work to agents. See every step." />
+    <meta
+      property="og:description"
+      content="A workbench for teams working with agents: assigned work, observable sessions and authorized handoffs. Self-host it, or let a cloud machine start on demand."
+    />
+    <meta property="og:url" content="https://myagenthub.dev/en/" />
+    <meta property="og:image" content="https://myagenthub.dev/assets/agenthub-readme-hero.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="agenthub:hosted-app-url" content="__AGENTHUB_HOSTED_APP_URL__" />
+    <meta name="agenthub:github-repo" content="__AGENTHUB_GITHUB_REPO__" />
+    <link rel="icon" type="image/svg+xml" href="/assets/agenthub-mark.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/site.js"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "AgentHub",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Web, Windows, Android",
+        "description": "A workbench for teams working with agents: assigned work, observable sessions and authorized handoffs. Self-hostable, with optional cloud machines that start on demand.",
+        "url": "https://myagenthub.dev/en/",
+        "image": "https://myagenthub.dev/assets/agenthub-readme-hero.png",
+        "license": "https://opensource.org/licenses/MIT",
+        "sameAs": "https://github.com/__AGENTHUB_GITHUB_REPO__"
+      }
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+    <div class="locale-hint" data-locale-hint="zh" lang="zh-CN">
+      <span>这个页面有中文版。</span>
+      <a href="/" hreflang="zh-CN" data-locale-switch="zh">切换到中文</a>
+      <button type="button" data-locale-dismiss>关闭</button>
+    </div>
+    <header class="site-header" data-site-header>
+      <div class="site-header__inner">
+        <a class="brand" href="/en/" aria-label="AgentHub home">
+          <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+          <span>AgentHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" data-nav-toggle>Menu</button>
+        <div class="site-menu" id="site-menu" data-site-menu>
+          <nav class="site-nav" aria-label="Main">
+            <a href="/en/" aria-current="page">Product</a>
+            <a href="/en/download/">Download</a>
+            <a href="/en/install/">Install</a>
+            <a href="/en/release/">Releases</a>
+            <a href="/en/press/">Press</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">Docs</a>
+          </nav>
+          <div class="site-actions">
+            <a class="lang-switch" href="/" hreflang="zh-CN" lang="zh-CN" data-locale-switch="zh">中文</a>
+            <a class="link-quiet" href="/en/app/?mode=login" data-app-entry="login" data-hosted-only>Sign in</a>
+            <a class="button button--primary button--small" href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Sign up</a>
+            <a class="button button--small" href="/en/app/" data-selfhost-only>Workbench entry</a>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero__inner">
+          <p class="hero__eyebrow">AgentHub · Team agent workbench</p>
+          <h1 class="hero__title" id="hero-title">
+            <span class="hero__line">Hand work to agents.</span>
+            <span class="hero__line"><em>See every step.</em></span>
+          </h1>
+          <p class="hero__lead">
+            Your team assigns work to Codex, Claude, Kimi and other agents in one workbench. Every step is kept as a session, and handoffs and local file access need explicit authorization. In hosted mode, a small cloud machine starts only after the first real task is sent, stops when idle and is reclaimed when its retention ends. You can also self-host everything.
+          </p>
+          <div class="hero__actions">
+            <a class="button button--primary button--large" href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Sign up and send your first task</a>
+            <a class="button button--large" href="/en/app/?mode=login" data-app-entry="login" data-hosted-only>Sign in</a>
+            <a class="button button--primary button--large" href="/en/download/" data-selfhost-only>Download a client</a>
+            <a class="button button--large" href="/en/install/" data-selfhost-only>Choose an install mode</a>
+          </div>
+          <p class="hero__note" data-hosted-only>Signing up, signing in and browsing never create a cloud machine. You can also <a href="/en/download/">download a client</a> or <a href="/en/install/">self-host</a>.</p>
+          <p class="hero__note" data-selfhost-only>This site currently offers the self-hosted edition: the server runs on your own computer or VM, and clients connect to your address.</p>
+
+          <div class="hero__stage">
+            <section class="stage" data-stage data-step="deleted" data-vm="deleted" data-grant="allow" aria-labelledby="stage-title">
+              <div class="stage__bar">
+                <span class="stage__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <h2 class="stage__title" id="stage-title">Workbench demo: from the first task to machine reclamation</h2>
+                <span class="stage__badge">Demo only. No cloud resources are created.</span>
+              </div>
+              <div class="stage__body">
+                <aside class="stage__queue" aria-label="Team work">
+                  <h3 class="stage__label">TEAM WORK</h3>
+                  <ul class="work-list">
+                    <li class="work work--active">
+                      <span class="work__title">Draft release notes</span>
+                      <span class="work__meta">Codex · cloud machine</span>
+                      <span
+                        class="chip"
+                        data-stage-chip
+                        data-tone="settled"
+                        data-label-start="Not sent"
+                        data-label-starting="Starting machine"
+                        data-label-running="Running"
+                        data-label-grant="Needs consent"
+                        data-label-settled="In review"
+                        data-label-settled-deny="Needs attention"
+                        >In review</span
+                      >
+                    </li>
+                    <li class="work">
+                      <span class="work__title">Review changes</span>
+                      <span class="work__meta">Claude · independent review</span>
+                      <span class="chip">Waiting for draft</span>
+                    </li>
+                    <li class="work">
+                      <span class="work__title">Check Android compatibility</span>
+                      <span class="work__meta">Kimi · member PC win-studio-01</span>
+                      <span class="chip" data-tone="running">Running</span>
+                    </li>
+                  </ul>
+                </aside>
+
+                <div class="stage__session">
+                  <div class="stage__session-head">
+                    <h3 class="stage__session-title">Draft release notes</h3>
+                    <span class="stage__session-meta">Session · Codex · every step stays here</span>
+                  </div>
+                  <div class="stage__log" data-stage-log role="log" aria-live="off" aria-label="Session log" tabindex="0">
+                    <div class="event event--system" data-stage-on="start">
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>Your space is ready. No cloud resources are running.</p></div>
+                    </div>
+                    <div class="event event--user" data-stage-on="provisioning">
+                      <span class="event__who">You</span>
+                      <div class="event__body"><p data-stage-echo="first">Turn the changes in the latest release into draft release notes.</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="provisioning">
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>This is your first task, so a cloud machine is starting for you. Your message is kept and continues automatically once the machine is ready. There is no need to resend it.</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="running">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body">
+                        <p>The machine is ready, so I am starting on the draft. I need to read the project's change log first.</p>
+                        <details>
+                          <summary>Tool call · read_remote_file</summary>
+                          <pre>path: CHANGELOG.md
+status: waiting for consent</pre>
+                        </details>
+                      </div>
+                    </div>
+                    <div class="event event--approval" data-stage-on="grant">
+                      <span class="event__who">Consent</span>
+                      <div class="event__body">
+                        <p>A cloud machine cannot read files on your computer. Codex is asking for read-only access to your connected project <code>AgentHub-OSS</code>.</p>
+                        <div class="event__actions js-only" data-stage-grant-actions>
+                          <button class="ink-button ink-button--primary" type="button" data-stage-grant="allow">Allow read-only</button>
+                          <button class="ink-button" type="button" data-stage-grant="deny">Deny</button>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="event event--system" data-stage-on="idle" data-stage-branch="allow">
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>Read-only access granted and recorded in the audit log. Codex cannot change or delete files.</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="idle" data-stage-branch="allow">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body"><p>The draft release notes are ready and have been sent to Claude for review.</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="idle" data-stage-branch="deny" hidden>
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>Denied. Codex read no local files, and the task is waiting for you.</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="stopped">
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>The idle limit passed, so the machine stopped automatically. Your session and results are still here.</p></div>
+                    </div>
+                    <div class="event event--user" data-stage-on="waking">
+                      <span class="event__who">You</span>
+                      <div class="event__body"><p data-stage-echo="second">Check the commands in the install guide once more.</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="waking">
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>New task received. Waking the machine.</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="running2">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body"><p>The machine is back. Starting the check.</p></div>
+                    </div>
+                    <div class="event event--agent" data-stage-on="idle2">
+                      <span class="event__who">Codex</span>
+                      <div class="event__body"><p>Check complete. The results are in this session.</p></div>
+                    </div>
+                    <div class="event event--system" data-stage-on="deleted">
+                      <span class="event__who">System</span>
+                      <div class="event__body"><p>The retention period ended, so the machine and its disk were deleted. The next task creates a new one.</p></div>
+                    </div>
+                  </div>
+                  <form class="stage__composer js-only" data-stage-form>
+                    <label class="sr-only" for="stage-input">Task</label>
+                    <input
+                      class="stage__input"
+                      id="stage-input"
+                      type="text"
+                      maxlength="120"
+                      autocomplete="off"
+                      data-stage-input
+                      data-sample-start="Turn the changes in the latest release into draft release notes."
+                      data-sample-stopped="Check the commands in the install guide once more."
+                    />
+                    <button class="ink-button ink-button--primary" type="submit" data-stage-send>Send</button>
+                  </form>
+                  <div class="stage__controls js-only">
+                    <button class="ink-button" type="button" data-stage-skip data-label-idle="Skip to idle timeout" data-label-idle2="Skip to end of retention" hidden>Skip ahead</button>
+                    <button class="ink-button ink-button--quiet" type="button" data-stage-reset>Restart demo</button>
+                  </div>
+                </div>
+
+                <aside class="stage__runtime" aria-label="Cloud machine status">
+                  <h3 class="stage__label">YOUR CLOUD MACHINE</h3>
+                  <ol class="vm">
+                    <li data-vm-state="none">Not created</li>
+                    <li data-vm-state="starting">Starting</li>
+                    <li data-vm-state="running">Running</li>
+                    <li data-vm-state="idle">Idle</li>
+                    <li data-vm-state="stopped">Stopped</li>
+                    <li data-vm-state="deleted">Deleted</li>
+                  </ol>
+                  <p class="stage__note" data-stage-note="start" hidden><strong>No machine yet</strong>Signing up, signing in and browsing never create cloud resources. A machine starts with your first task.</p>
+                  <p class="stage__note" data-stage-note="provisioning" hidden><strong>First start</strong>Creating the machine and waiting for it to come online. Clicking again does not start a second one.</p>
+                  <p class="stage__note" data-stage-note="running" hidden><strong>Running</strong>A task is in progress, so the machine stays up and is not stopped for being idle.</p>
+                  <p class="stage__note" data-stage-note="grant" hidden><strong>Waiting for your consent</strong>The task still holds the machine. Files on your computer are reached only with your explicit consent.</p>
+                  <p class="stage__note" data-stage-note="idle" hidden><strong>Idle</strong>The task has finished and the idle timer is running. The machine stops when the limit passes.</p>
+                  <p class="stage__note" data-stage-note="stopped" hidden><strong>Stopped</strong>The disk is kept and nothing is running. Without a new task it does not start by itself.</p>
+                  <p class="stage__note" data-stage-note="waking" hidden><strong>Waking</strong>A new task arrived, so the same machine is being resumed.</p>
+                  <p class="stage__note" data-stage-note="running2" hidden><strong>Running</strong>The machine is back and working on the new task.</p>
+                  <p class="stage__note" data-stage-note="idle2" hidden><strong>Idle</strong>The idle timer is running again. Once stopped, the machine is deleted when retention ends.</p>
+                  <p class="stage__note" data-stage-note="deleted"><strong>Deleted</strong>The machine and its disk are gone. A new task creates a fresh machine with a new identity.</p>
+                </aside>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <div class="rail" data-rail>
+        <span class="rail__line" aria-hidden="true"></span>
+        <span class="rail__fill" aria-hidden="true"></span>
+
+        <section class="section" id="lifecycle" aria-labelledby="lifecycle-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">01 · On-demand machine</p>
+              <h2 class="section__title" id="lifecycle-title">A machine exists only while there is work</h2>
+              <p class="section__lead">In hosted mode each member gets a small, isolated cloud machine in their workspace. It appears with a task and leaves when the work stops.</p>
+            </div>
+            <div class="lifecycle" data-tabs data-reveal>
+              <div class="lifecycle__list" data-tabs-list data-tabs-label="Cloud machine lifecycle">
+                <a href="#lc-signup" data-tab="signup"><span class="lifecycle__step">01</span>Sign-up and sign-in</a>
+                <a href="#lc-first" data-tab="first"><span class="lifecycle__step">02</span>First task</a>
+                <a href="#lc-run" data-tab="run"><span class="lifecycle__step">03</span>Running</a>
+                <a href="#lc-idle" data-tab="idle"><span class="lifecycle__step">04</span>Idle stop</a>
+                <a href="#lc-resume" data-tab="resume"><span class="lifecycle__step">05</span>Next use</a>
+                <a href="#lc-delete" data-tab="delete"><span class="lifecycle__step">06</span>Deletion</a>
+              </div>
+              <div class="lifecycle__panel" id="lc-signup">
+                <div>
+                  <span class="tag">Machine: not created</span>
+                  <h3>Signing up, signing in and browsing use no cloud resources</h3>
+                  <p>Opening the workbench, reading sessions and checking status only read existing data. No machine is running at this point.</p>
+                </div>
+                <ul class="facts">
+                  <li>A personal space is prepared for you after sign-up</li>
+                  <li>No task, no machine</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-first">
+                <div>
+                  <span class="tag tag--warn">Machine: starting</span>
+                  <h3>The machine starts with your first real task</h3>
+                  <p>After you send a task, the system creates a small cloud machine for you and waits for it to come online. Your message stays in progress and continues automatically once the machine is ready, so there is nothing to resend.</p>
+                </div>
+                <ul class="facts">
+                  <li>Each member has their own isolated machine</li>
+                  <li>Clicking again or retrying never starts a second one</li>
+                  <li>A failed start is cleaned up, so no unmanaged machine is left behind</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-run">
+                <div>
+                  <span class="tag tag--ok">Machine: running</span>
+                  <h3>While work is in progress, it is never stopped</h3>
+                  <p>Messages in progress and queued or running tasks all count as use. The idle timer cannot stop the machine during that time.</p>
+                </div>
+                <ul class="facts">
+                  <li>You can stop it yourself at any time</li>
+                  <li>A manual stop first cancels the tasks in progress on that machine</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-idle">
+                <div>
+                  <span class="tag">Machine: stopped</span>
+                  <h3>It stops automatically after the idle limit</h3>
+                  <p>The timer starts when the last task ends. When it runs out, the machine stops and its disk is kept. Your sessions and results stay in the workbench.</p>
+                </div>
+                <ul class="facts">
+                  <li>A stopped machine does not run</li>
+                  <li>Without a new task it never starts by itself</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-resume">
+                <div>
+                  <span class="tag tag--warn">Machine: waking or rebuilding</span>
+                  <h3>Send another task to resume or rebuild</h3>
+                  <p>A stopped machine is woken and continues with its disk. If it was already deleted, a new one is created.</p>
+                </div>
+                <ul class="facts">
+                  <li>Every rebuild uses a new identity, and the old credentials stop working immediately</li>
+                  <li>Only a new real task triggers a resume</li>
+                </ul>
+              </div>
+              <div class="lifecycle__panel" id="lc-delete">
+                <div>
+                  <span class="tag">Machine: deleted</span>
+                  <h3>After retention, it is deleted completely</h3>
+                  <p>Once a stopped machine passes its retention period, the machine and its disk are deleted together. Failed starts, cancelled tasks, service restarts and resources removed outside AgentHub are reclaimed the same way.</p>
+                </div>
+                <ul class="facts">
+                  <li>Deletion counts only when the cloud provider confirms nothing is left</li>
+                  <li>Without a task it never comes back by itself</li>
+                </ul>
+              </div>
+            </div>
+            <p class="section__foot">The idle limit and retention period are set by the hosting operator. Self-hosted deployments keep cloud machines off by default, and agents keep running on your own computers.</p>
+          </div>
+        </section>
+
+        <section class="section section--tint" id="team" aria-labelledby="team-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">02 · Team work</p>
+              <h2 class="section__title" id="team-title">Different agents, each doing the part they are good at</h2>
+              <p class="section__lead">Split a goal into tasks and give them to different agents to build, verify and review. Every step has an owner, acceptance criteria and evidence.</p>
+            </div>
+            <div class="feature feature--flip" data-reveal>
+              <div class="feature__copy">
+                <ul class="points">
+                  <li><strong>Models by role.</strong> Each agent profile can use the model that fits its role.</li>
+                  <li><strong>Parallel where possible.</strong> Independent steps run at the same time, within a concurrency limit.</li>
+                  <li><strong>Finished is not accepted.</strong> A delivery has to pass automated checks and an independent review, with evidence kept for each check.</li>
+                </ul>
+              </div>
+              <div class="feature__visual">
+                <div class="panel">
+                  <div class="panel__bar">
+                    <span class="panel__title">Goal · Publish AgentHub release notes</span>
+                    <span class="panel__tag">Sample data</span>
+                  </div>
+                  <div class="board" data-tabs="vertical">
+                    <div class="board__list" data-tabs-list data-tabs-label="Task steps">
+                      <a href="#team-exec" data-tab="exec"><span class="board__role">BUILD · CODEX</span><span class="board__name">Draft release notes</span></a>
+                      <a href="#team-review" data-tab="review"><span class="board__role">REVIEW · CLAUDE</span><span class="board__name">Review changes</span></a>
+                      <a href="#team-research" data-tab="research"><span class="board__role">RESEARCH · KIMI</span><span class="board__name">Android compatibility</span></a>
+                    </div>
+                    <div class="board__panels">
+                      <div class="board__panel" id="team-exec">
+                        <h3>Draft release notes <span class="chip" data-tone="settled">In review</span></h3>
+                        <dl>
+                          <div>
+                            <dt>Brief</dt>
+                            <dd>Turn the changes in the latest release into user-facing draft release notes.</dd>
+                          </div>
+                          <div>
+                            <dt>Acceptance</dt>
+                            <dd>Covers every user-facing change, and each item maps to the change log.</dd>
+                          </div>
+                          <div>
+                            <dt>Runs on</dt>
+                            <dd>The member's cloud machine</dd>
+                          </div>
+                          <div>
+                            <dt>Evidence</dt>
+                            <dd>1 draft file, 1 execution session</dd>
+                          </div>
+                        </dl>
+                      </div>
+                      <div class="board__panel" id="team-review">
+                        <h3>Review changes <span class="chip">Waiting for draft</span></h3>
+                        <dl>
+                          <div>
+                            <dt>Brief</dt>
+                            <dd>Independently check the draft against the change log.</dd>
+                          </div>
+                          <div>
+                            <dt>Acceptance</dt>
+                            <dd>Lists missing or inaccurate items and ends with pass or rework.</dd>
+                          </div>
+                          <div>
+                            <dt>Runs on</dt>
+                            <dd>A different agent profile and runtime from the builder</dd>
+                          </div>
+                          <div>
+                            <dt>Depends on</dt>
+                            <dd>Starts after “Draft release notes” is delivered</dd>
+                          </div>
+                        </dl>
+                      </div>
+                      <div class="board__panel" id="team-research">
+                        <h3>Android compatibility <span class="chip" data-tone="running">Running</span></h3>
+                        <dl>
+                          <div>
+                            <dt>Brief</dt>
+                            <dd>Check how the new version affects the Android client.</dd>
+                          </div>
+                          <div>
+                            <dt>Acceptance</dt>
+                            <dd>Lists the affected features and how each was verified.</dd>
+                          </div>
+                          <div>
+                            <dt>Runs on</dt>
+                            <dd>A worker on the member PC win-studio-01</dd>
+                          </div>
+                          <div>
+                            <dt>Parallel</dt>
+                            <dd>Independent of “Draft release notes”, so both run at once</dd>
+                          </div>
+                        </dl>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sessions" aria-labelledby="sessions-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">03 · Observable sessions</p>
+              <h2 class="section__title" id="sessions-title">Not a black box: a session you can read back</h2>
+              <p class="section__lead">Every task has a session. Messages, tool calls and execution records are kept in order, and the team can read them together once they are shared.</p>
+            </div>
+            <div class="feature" data-reveal>
+              <div class="feature__copy">
+                <ul class="points">
+                  <li><strong>Sharing is explicit.</strong> Members can share a goal's full sessions only after the goal turns on full transparency.</li>
+                  <li><strong>Seeing is not operating.</strong> Reading a shared session grants no right to control a computer, change files or send messages.</li>
+                  <li><strong>Private stays private.</strong> Personal conversations never enter a team goal automatically, and others lose access as soon as sharing is withdrawn.</li>
+                </ul>
+              </div>
+              <div class="feature__visual">
+                <div class="panel" data-state-scope data-state="private">
+                  <div class="panel__bar">
+                    <span class="panel__title">Session · Draft release notes</span>
+                    <div class="segmented js-only" role="group" aria-label="Session visibility">
+                      <button class="ink-button" type="button" data-state-set="private" aria-pressed="true">Owner only</button>
+                      <button class="ink-button" type="button" data-state-set="shared" aria-pressed="false">Full transparency</button>
+                    </div>
+                  </div>
+                  <div class="panel__body">
+                    <ol class="record">
+                      <li class="event event--user">
+                        <span class="event__who">Lin Xia</span>
+                        <div class="event__body"><p>Turn the changes in the latest release into draft release notes.</p></div>
+                      </li>
+                      <li class="event event--agent">
+                        <span class="event__who">Codex</span>
+                        <div class="event__body">
+                          <p>Reading the change log first.</p>
+                          <details>
+                            <summary>Tool call · read_remote_file</summary>
+                            <pre>path: CHANGELOG.md
+result: read, 55 lines</pre>
+                          </details>
+                        </div>
+                      </li>
+                      <li class="event event--agent">
+                        <span class="event__who">Codex</span>
+                        <div class="event__body"><p>The draft is ready, with 6 user-facing changes.</p></div>
+                      </li>
+                    </ol>
+                    <div class="viewer" aria-live="polite">
+                      <p class="viewer__label">What teammate Chen Mo sees</p>
+                      <p class="viewer__state" data-state-when="private">Task status “In review”. The session is not shared, so he cannot see the messages or tool records.</p>
+                      <p class="viewer__state" data-state-when="shared" hidden>The full session: messages, tool input and output, and execution records. It is read-only: he cannot control the computer, change files or send messages.</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section section--tint" id="handoff" aria-labelledby="handoff-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">04 · Authorized handoff</p>
+              <h2 class="section__title" id="handoff-title">Handoffs and access both need someone to say yes</h2>
+              <p class="section__lead">Who is responsible and what an agent may touch are decided by explicit authorization, and both are recorded.</p>
+            </div>
+            <div class="feature feature--flip" data-reveal>
+              <div class="feature__copy">
+                <ul class="points">
+                  <li><strong>The receiver confirms a handoff.</strong> Until then the current owner stays responsible. After that the previous owner's run authorization ends, and the new owner authorizes runs again.</li>
+                  <li><strong>Local files are out of reach by default.</strong> Workers and MCP reach local files only after you grant access, and a first connection is read-only.</li>
+                  <li><strong>A receipt comes before a write.</strong> Every change is recorded before it runs. After access is revoked, a request must be submitted again even if access is granted back.</li>
+                </ul>
+              </div>
+              <div class="feature__visual">
+                <div class="panel">
+                  <div class="panel__bar">
+                    <span class="panel__title">Goal · Publish AgentHub release notes</span>
+                    <span class="panel__tag">Sample data</span>
+                  </div>
+                  <div class="panel__body">
+                    <div class="grant" data-state-scope data-state="proposed">
+                      <h3 class="grant__title">Responsibility handoff</h3>
+                      <div class="handoff" aria-live="polite">
+                        <div class="handoff__person">
+                          <span class="handoff__name">Lin Xia</span>
+                          <span class="chip" data-tone="ok" data-state-when="proposed">Still the owner, run authorization active</span>
+                          <span class="chip" data-state-when="accepted" hidden>Handed over, run authorization ended</span>
+                        </div>
+                        <span class="handoff__arrow" aria-hidden="true">→</span>
+                        <div class="handoff__person">
+                          <span class="handoff__name">Chen Mo</span>
+                          <span class="chip" data-tone="wait" data-state-when="proposed">Waiting to confirm</span>
+                          <span class="chip" data-tone="ok" data-state-when="accepted" hidden>Now the owner, must authorize runs again</span>
+                        </div>
+                      </div>
+                      <div class="grant__actions js-only" role="group" aria-label="Handoff state">
+                        <button class="ink-button" type="button" data-state-set="proposed" aria-pressed="true">Lin Xia proposes</button>
+                        <button class="ink-button" type="button" data-state-set="accepted" aria-pressed="false">Chen Mo accepts</button>
+                      </div>
+                    </div>
+                    <div class="grant" data-state-scope data-state="none">
+                      <h3 class="grant__title">Local file access · AgentHub-OSS</h3>
+                      <div class="grant__actions js-only" role="group" aria-label="Access level">
+                        <button class="ink-button" type="button" data-state-set="none" aria-pressed="true">No access</button>
+                        <button class="ink-button" type="button" data-state-set="read" aria-pressed="false">Read-only</button>
+                        <button class="ink-button" type="button" data-state-set="write" aria-pressed="false">Allow changes</button>
+                      </div>
+                      <ul class="tools" aria-live="polite">
+                        <li>
+                          <code>read_remote_file</code>
+                          <span class="chip" data-state-when="none">Unavailable</span>
+                          <span class="chip" data-tone="ok" data-state-when="read write" hidden>Available</span>
+                        </li>
+                        <li>
+                          <code>apply_remote_patch</code>
+                          <span class="chip" data-state-when="none read">Unavailable</span>
+                          <span class="chip" data-tone="ok" data-state-when="write" hidden>Available, with a receipt before every write</span>
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="modes" aria-labelledby="modes-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">05 · Ways to run</p>
+              <h2 class="section__title" id="modes-title">Hosted for convenience, self-hosted for control</h2>
+              <p class="section__lead">Both use the same workbench, with the same collaboration, session and authorization rules.</p>
+            </div>
+            <div class="modes" data-reveal>
+              <div class="mode">
+                <p class="mode__kicker">HOSTED</p>
+                <h3>Sign up and send a task</h3>
+                <ul class="points">
+                  <li>Enter from the web or a client directly. There is no server address to fill in and no worker to install.</li>
+                  <li>A cloud machine starts with actual use, stops when idle and is reclaimed when retention ends.</li>
+                  <li>To work on a local project, connect your own computer and grant access explicitly.</li>
+                </ul>
+                <div class="mode__actions" data-hosted-only>
+                  <a class="button button--primary" href="/en/app/?mode=register" data-app-entry="register">Sign up</a>
+                  <a class="text-link" href="/en/app/?mode=login" data-app-entry="login">Already have an account? Sign in</a>
+                </div>
+                <p class="mode__note" data-selfhost-only>Hosted sign-up is not open on this site at the moment.</p>
+              </div>
+              <div class="mode">
+                <p class="mode__kicker">SELF-HOSTED</p>
+                <h3>Run it on your own machines</h3>
+                <ul class="points">
+                  <li>Install the server locally, with Docker or on a VM. Your data stays in your environment.</li>
+                  <li>Agents keep using the files, tools and runtime on your computers.</li>
+                  <li>Connect through a Tailscale private network or HTTPS. Workers need no ports open to the internet.</li>
+                </ul>
+                <div class="mode__actions">
+                  <a class="button" href="/en/install/">See install modes</a>
+                  <a class="text-link" href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">Self-host quickstart</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section section--tint" id="platforms" aria-labelledby="platforms-title">
+          <div class="container">
+            <div class="section__head" data-reveal>
+              <p class="section__index">06 · Clients</p>
+              <h2 class="section__title" id="platforms-title">Keep working from the browser, Windows and Android</h2>
+              <p class="section__lead">One account on every device: reply to agents, handle approvals, and check the state of machines and workers.</p>
+            </div>
+            <div class="table-wrap" role="region" aria-labelledby="platforms-title" tabindex="0" data-reveal>
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th scope="col">Client</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Web workbench</th>
+                    <td><span class="tag tag--ok">Supported</span></td>
+                    <td>Runs in the browser. Nothing to install.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Windows desktop</th>
+                    <td><span class="tag tag--ok">Supported</span></td>
+                    <td>x64 installer, published with every release.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Android</th>
+                    <td><span class="tag tag--ok">Supported</span></td>
+                    <td>Two channels: the native client (recommended) and the WebView compatibility build.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">macOS desktop</th>
+                    <td><span class="tag tag--warn">Candidate</span></td>
+                    <td>DMGs are built automatically. Public distribution still needs signing and notarization.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">iOS</th>
+                    <td><span class="tag">No installer yet</span></td>
+                    <td>The source compiles for the simulator. No signed build is available.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Worker</th>
+                    <td><span class="tag tag--ok">Supported</span></td>
+                    <td>Windows, Linux and macOS, to connect your own computers.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="shots" data-reveal>
+              <figure class="shot">
+                <img src="/assets/agenthub-web-codex-real.png" alt="The AgentHub web workbench, shown in Chinese: the session inbox on the left, a Codex session timeline in the middle and runtime status on the right" width="1600" height="1200" loading="lazy" decoding="async" />
+                <figcaption>Web workbench: session inbox, timeline and runtime status. Screenshot from a self-hosted demo environment, shown in Chinese.</figcaption>
+              </figure>
+              <figure class="shot shot--phone">
+                <img src="/assets/agenthub-android-approval-real.png" alt="The AgentHub Android client, shown in Chinese: handling an approval that is waiting for a choice" width="1080" height="2400" loading="lazy" decoding="async" />
+                <figcaption>Android: handling an approval on a phone.</figcaption>
+              </figure>
+            </div>
+            <div class="mode__actions">
+              <a class="button" href="/en/download/">Download a client</a>
+              <a class="text-link" href="/en/release/">Read the release notes</a>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="cta" id="start" aria-labelledby="start-title">
+        <div class="container">
+          <h2 class="cta__title" id="start-title">
+            <span data-hosted-only>Send your first task now</span>
+            <span data-selfhost-only>Start on your own machine first</span>
+          </h2>
+          <p class="cta__lead" data-hosted-only>Sign up and describe what you want done, right in the browser. After you send it, a machine starts on demand and gets to work.</p>
+          <p class="cta__lead" data-selfhost-only>Pick an install mode to start the server, then connect to it from the Web, Windows or Android client.</p>
+          <div class="cta__actions">
+            <a class="button button--primary button--large" href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Sign up and send your first task</a>
+            <a class="button button--large" href="/en/app/?mode=login" data-app-entry="login" data-hosted-only>Sign in</a>
+            <a class="button button--primary button--large" href="/en/install/" data-selfhost-only>See install modes</a>
+            <a class="button button--large" href="/en/download/" data-selfhost-only>Download a client</a>
+            <a class="text-link" href="/en/press/">Press kit</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <div class="site-footer__inner">
+          <div class="site-footer__brand">
+            <a class="brand" href="/en/" aria-label="AgentHub home">
+              <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+              <span>AgentHub</span>
+            </a>
+            <p>A workbench for teams working with agents. Open source under the MIT license, and self-hostable.</p>
+          </div>
+          <nav class="site-footer__nav" aria-label="Footer">
+            <div>
+              <h2>PRODUCT</h2>
+              <ul>
+                <li><a href="/en/">Overview</a></li>
+                <li><a href="/en/app/">Workbench entry</a></li>
+                <li><a href="/en/download/">Download</a></li>
+                <li><a href="/en/release/">Release notes</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>SELF-HOSTING</h2>
+              <ul>
+                <li><a href="/en/install/">Install modes</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">Self-host quickstart</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/DOCKER_SELFHOST_MODE.md">Docker mode</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/TAILSCALE_PRIVATE_MODE.md">Tailscale private mode</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>RESOURCES</h2>
+              <ul>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">Docs</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a></li>
+                <li><a href="/en/press/">Press kit</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SECURITY.md">Security</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/LICENSE">License</a></li>
+              </ul>
+            </div>
+          </nav>
+        </div>
+        <p class="site-footer__meta">AgentHub is an open-source project. Whether hosted sign-up is open depends on how this site is configured.</p>
+      </div>
+    </footer>
+  </body>
+</html>

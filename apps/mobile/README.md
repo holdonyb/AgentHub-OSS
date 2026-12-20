@@ -15,6 +15,23 @@ http://192.168.x.y:8019
 
 Public internet hosts must use HTTPS. Plain HTTP is only accepted for localhost, LAN, and Tailscale-style private addresses.
 
+## Hosted distribution
+
+A release can optionally embed one trusted hosted AgentHub origin. A fresh install then opens the hosted Web console directly (registration on the very first launch) instead of the server setup screen:
+
+```powershell
+$env:AGENTHUB_HOSTED_APP_URL = "https://<your-hosted-app-host>"
+npm run web:build
+npm run mobile:build:release
+```
+
+- `scripts/build-apk.mjs` validates the value before Gradle starts and `android/app/build.gradle` re-checks it. It must be a bare public HTTPS origin; reserved example, test, and local-only domains are rejected. An unset value ships no default.
+- A server the user already saved always wins. The setup screen offers both `使用 AgentHub 云端` and the self-hosted address form, and the console is reloaded when the choice changes.
+- When the console cannot be reached, the wrapper offers `重试` and `服务器设置`.
+- The Web console can call `window.AgentHubAndroid.distributionMode()` (`"hosted"` or `"self-hosted"`) and `window.AgentHubAndroid.openServerSetup()` to surface a server switch.
+
+See [`docs/HOSTED_CLIENTS.md`](../../docs/HOSTED_CLIENTS.md) for the full contract and caveats.
+
 Build APKs through GitHub Actions or locally with an Android SDK:
 
 ```powershell

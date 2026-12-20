@@ -443,3 +443,146 @@ describe('native profile settings', () => {
     }
   });
 });
+
+describe('native hosted first work hand-off', () => {
+  const hostedStatus = {
+    enabled: true,
+    registration_enabled: true,
+    cloud_enabled: true,
+    verification_required: true,
+  };
+
+  function hostedApi(status = hostedStatus) {
+    return {
+      getHostedStatus: jest.fn(async () => status),
+      getLatestRelease: jest.fn(async () => ({
+        version: 'v1.0.2',
+        publishedAt: null,
+        releaseUrl: 'https://cloud.agenthub-fixture.dev/updates/',
+        downloadUrl: 'https://cloud.agenthub-fixture.dev/downloads/agenthub-native-android-release.apk',
+        source: 'server' as const,
+      })),
+      listSessions: jest.fn(async () => ({ items: [] })),
+      listWorkers: jest.fn(async () => ({ items: [] })),
+      listTasks: jest.fn(async () => ({ items: [] })),
+      listPermissions: jest.fn(async () => ({ items: [] })),
+      listJobs: jest.fn(async () => ({ items: [] })),
+      listNotifications: jest.fn(async () => ({ items: [] })),
+      getSettings: jest.fn(async () => settings()),
+    };
+  }
+
+  async function renderTabs(api: ReturnType<typeof hostedApi>, hostedConsoleUrl?: string) {
+    const renderer = await render(
+      <MainTabs
+        api={api as never}
+        busy={false}
+        csrfToken="csrf-token"
+        error={null}
+        hostedConsoleUrl={hostedConsoleUrl}
+        onChangeServer={jest.fn(async () => undefined)}
+        onLogout={jest.fn(async () => undefined)}
+        onRequestError={jest.fn()}
+        serverUrl="https://cloud.agenthub-fixture.dev"
+        user={{ id: 'user-9', email: 'new@example.com', role: 'owner' } as never}
+      />,
+    );
+    await act(async () => {
+      for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
+    });
+    return renderer;
+  }
+
+  it('points a new hosted account to its first work without forwarding the session', async () => {
+    const SecureStore = jest.requireMock('expo-secure-store') as { setItemAsync: jest.Mock };
+    const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+
+    try {
+      const renderer = await renderTabs(hostedApi(), 'https://cloud.agenthub-fixture.dev');
+      expect(renderedText(renderer)).toContain('开始第一项工作');
+      expect(renderedText(renderer)).toContain('无需自建 Worker');
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '打开网页控制台' })));
+      expect(openSpy).toHaveBeenCalledWith('https://cloud.agenthub-fixture.dev/?mode=login');
+      expect(String(openSpy.mock.calls[0]?.[0])).not.toContain('csrf-token');
+
+      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '关闭首次工作提示' })));
+      expect(renderedText(renderer)).not.toContain('开始第一项工作');
+      expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
+        'agenthub.hosted-start-dismissed.v1',
+        '1',
+        expect.anything(),
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('stays out of the way for self-hosted servers and when cloud execution is not offered', async () => {
+    const selfHosted = hostedApi();
+    const selfHostedRenderer = await renderTabs(selfHosted);
+    expect(renderedText(selfHostedRenderer)).not.toContain('开始第一项工作');
+    expect(selfHosted.getHostedStatus).not.toHaveBeenCalled();
+
+    const withoutCloud = await renderTabs(hostedApi({ ...hostedStatus, cloud_enabled: false }), 'https://cloud.agenthub-fixture.dev');
+    expect(renderedText(withoutCloud)).not.toContain('开始第一项工作');
+  });
+
+  it('does not bring the card back after the user dismissed it', async () => {
+    const SecureStore = jest.requireMock('expo-secure-store') as { getItemAsync: jest.Mock };
+    SecureStore.getItemAsync.mockImplementation(async (key: string) => (
+      key === 'agenthub.hosted-start-dismissed.v1' ? '1' : null
+    ));
+
+    try {
+      const renderer = await renderTabs(hostedApi(), 'https://cloud.agenthub-fixture.dev');
+      expect(renderedText(renderer)).not.toContain('开始第一项工作');
+    } finally {
+      SecureStore.getItemAsync.mockImplementation(async () => null);
+    }
+  });
+
+  it('keeps the web console reachable from the profile of a hosted account', async () => {
+    const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    const api = {
+      dismissNotification: jest.fn(),
+      getLatestRelease: jest.fn(async () => ({ version: '1.0.2', source: 'github', downloadUrl: null })),
+      getSettings: jest.fn(async () => settings()),
+      listNotifications: jest.fn(async () => ({ items: [] })),
+      markAllNotificationsRead: jest.fn(),
+      markNotificationRead: jest.fn(),
+      patchPreferences: jest.fn(),
+    };
+    const profileProps = {
+      api: api as never,
+      busy: false,
+      csrfToken: 'csrf-token',
+      error: null,
+      notificationEnabled: true,
+      notificationPendingCount: 0,
+      notificationSyncing: false,
+      onChangeServer: jest.fn(async () => undefined),
+      onEnableNotifications: jest.fn(async () => undefined),
+      onLogout: jest.fn(async () => undefined),
+      onOpenSession: jest.fn(),
+      onOpenTask: jest.fn(),
+      onRefreshNotifications: jest.fn(async () => undefined),
+      serverUrl: 'https://cloud.agenthub-fixture.dev',
+      user: { email: 'new@example.com', role: 'owner' } as never,
+    };
+
+    try {
+      const hosted = await render(<ProfileScreen {...profileProps} hostedConsoleUrl="https://cloud.agenthub-fixture.dev" />);
+      await settle();
+      await act(async () => press(hosted.root.findByProps({ accessibilityLabel: '在浏览器打开网页控制台' })));
+      expect(openSpy).toHaveBeenCalledWith('https://cloud.agenthub-fixture.dev/?mode=login');
+      expect(renderedText(hosted)).toContain('更换服务器');
+
+      const selfHosted = await render(<ProfileScreen {...profileProps} />);
+      await settle();
+      expect(renderedText(selfHosted)).not.toContain('网页控制台');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+});

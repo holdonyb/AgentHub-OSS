@@ -9,11 +9,24 @@ export interface SecureKeyValueStore {
 const SERVER_CONFIG_KEY = 'agenthub.server-config.v1';
 
 export class ServerConfigRepository {
-  constructor(private readonly storage: SecureKeyValueStore) {}
+  constructor(
+    private readonly storage: SecureKeyValueStore,
+    private readonly hostedAppUrl: string | null = null,
+  ) {}
+
+  private hostedDefault(): ServerConfig | null {
+    return this.hostedAppUrl
+      ? { serverUrl: this.hostedAppUrl, allowPrivateHttp: false, hosted: true }
+      : null;
+  }
+
+  private describe(config: ServerConfig): ServerConfig {
+    return this.hostedAppUrl && config.serverUrl === this.hostedAppUrl ? { ...config, hosted: true } : config;
+  }
 
   async load(): Promise<ServerConfig | null> {
     const stored = await this.storage.getItem(SERVER_CONFIG_KEY);
-    if (!stored) return null;
+    if (!stored) return this.hostedDefault();
 
     try {
       const candidate = JSON.parse(stored) as Partial<ServerConfig>;
@@ -24,10 +37,10 @@ export class ServerConfigRepository {
         allowPrivateHttp: candidate.allowPrivateHttp,
       });
       if (!result.ok) throw new Error(result.reason);
-      return { serverUrl: result.url, allowPrivateHttp: candidate.allowPrivateHttp };
+      return this.describe({ serverUrl: result.url, allowPrivateHttp: candidate.allowPrivateHttp });
     } catch {
       await this.storage.deleteItem(SERVER_CONFIG_KEY);
-      return null;
+      return this.hostedDefault();
     }
   }
 
@@ -38,7 +51,7 @@ export class ServerConfigRepository {
     if (!result.ok) throw new Error(result.reason);
     const normalized = { serverUrl: result.url, allowPrivateHttp: config.allowPrivateHttp };
     await this.storage.setItem(SERVER_CONFIG_KEY, JSON.stringify(normalized));
-    return normalized;
+    return this.describe(normalized);
   }
 
   async clear(): Promise<void> {

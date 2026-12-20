@@ -1,6 +1,7 @@
 import { AgentHubApiError } from '@agenthub/client-core';
 import type { MobileApi, NativeAuthPayload } from '../api/mobileApi';
 import type { ServerConfig } from '../config/serverConfig';
+import { ServerConfigRepository } from '../config/serverConfigRepository';
 import { bootstrapSession } from './bootstrapSession';
 
 const config: ServerConfig = {
@@ -83,5 +84,58 @@ describe('bootstrapSession', () => {
       auth: null,
       error: 'Network request failed',
     });
+  });
+});
+
+describe('bootstrapSession in a hosted distribution', () => {
+  const hostedConfig: ServerConfig = {
+    serverUrl: 'https://cloud.agenthub-fixture.dev',
+    allowPrivateHttp: false,
+    hosted: true,
+  };
+  const emptyStore = {
+    getItem: async () => null,
+    setItem: async () => undefined,
+    deleteItem: async () => undefined,
+  };
+
+  it('takes a fresh install to hosted account entry without the server setup screen', async () => {
+    const unauthorized = new AgentHubApiError({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      message: 'Authentication required',
+    });
+    const createApi = jest.fn(() => apiWithMe(async () => Promise.reject(unauthorized)));
+    const repository = new ServerConfigRepository(emptyStore, 'https://cloud.agenthub-fixture.dev');
+
+    await expect(bootstrapSession(repository, createApi)).resolves.toEqual({
+      route: 'login',
+      config: hostedConfig,
+      auth: null,
+      error: null,
+    });
+    expect(createApi).toHaveBeenCalledWith('https://cloud.agenthub-fixture.dev');
+  });
+
+  it('restores a hosted session that is still signed in', async () => {
+    const createApi = jest.fn(() => apiWithMe(async () => authPayload));
+    const repository = new ServerConfigRepository(emptyStore, 'https://cloud.agenthub-fixture.dev');
+
+    await expect(bootstrapSession(repository, createApi)).resolves.toEqual({
+      route: 'main',
+      config: hostedConfig,
+      auth: authPayload,
+      error: null,
+    });
+  });
+
+  it('still asks for a server when the build embeds no hosted app', async () => {
+    const createApi = jest.fn();
+
+    await expect(bootstrapSession(new ServerConfigRepository(emptyStore), createApi)).resolves.toMatchObject({
+      route: 'server-setup',
+      config: null,
+    });
+    expect(createApi).not.toHaveBeenCalled();
   });
 });

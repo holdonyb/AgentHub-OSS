@@ -475,6 +475,54 @@ export interface NativeReleaseMetadata {
   source: 'github' | 'server';
 }
 
+export interface NativeHostedStatus {
+  enabled: boolean;
+  registration_enabled: boolean;
+  cloud_enabled: boolean;
+  verification_required: boolean;
+}
+
+export interface NativeRegistrationInput {
+  email: string;
+  password: string;
+  code?: string;
+}
+
+export interface NativeRegistrationReceipt {
+  resend_after_seconds: number | null;
+}
+
+const HOSTED_AUTH_PATH = '/api/auth/hosted';
+const REGISTRATION_REQUEST_PATH = '/api/auth/register/request';
+const REGISTRATION_PATH = '/api/auth/register';
+const ACCOUNT_ACTION_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/logout',
+  HOSTED_AUTH_PATH,
+  REGISTRATION_REQUEST_PATH,
+  REGISTRATION_PATH,
+]);
+
+function normalizeHostedStatus(payload: unknown): NativeHostedStatus {
+  const record = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+  const enabled = record.enabled === true;
+  return {
+    enabled,
+    registration_enabled: enabled && record.registration_enabled === true,
+    cloud_enabled: enabled && record.cloud_enabled === true,
+    verification_required: record.verification_required !== false,
+  };
+}
+
+function normalizeRegistrationReceipt(payload: unknown): NativeRegistrationReceipt {
+  const seconds = payload && typeof payload === 'object'
+    ? (payload as { resend_after_seconds?: unknown }).resend_after_seconds
+    : null;
+  return {
+    resend_after_seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : null,
+  };
+}
+
 export const NATIVE_ANDROID_APK_PATH = '/downloads/agenthub-native-android-release.apk';
 export const SERVER_RELEASE_MANIFEST_PATH = '/downloads/desktop/desktop-updates-manifest.json';
 export const AGENTHUB_LATEST_RELEASE_URL = 'https://github.com/holdonyb/AgentHub-OSS/releases/latest';
@@ -679,6 +727,9 @@ export interface MobileApi {
   getTeamSessionPage(objectiveId: string, session: NativeSharedSession, after?: number, signal?: AbortSignal): Promise<NativeSharedSessionPage>;
   acceptTeamAssignment(assignmentId: string, payload: { expected_version: number; request_key: string }, csrfToken: string): Promise<unknown>;
   login(email: string, password: string): Promise<NativeAuthPayload>;
+  getHostedStatus(signal?: AbortSignal): Promise<NativeHostedStatus>;
+  requestRegistrationCode(email: string): Promise<NativeRegistrationReceipt>;
+  register(input: NativeRegistrationInput): Promise<NativeAuthPayload>;
   me(): Promise<NativeAuthPayload>;
   logout(csrfToken: string, deviceId?: string): Promise<{ ok: boolean }>;
   listSessions(input?: { archived?: boolean; include_subagents?: boolean }): Promise<NativeListPayload<NativeSessionSummary>>;
@@ -901,7 +952,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
   };
   const client = createAgentHubClient({ baseUrl, fetcher: (input, init) => {
     const path = new URL(String(input), baseUrl).pathname;
-    const accountAction = path === '/api/auth/login' || path === '/api/auth/logout';
+    const accountAction = ACCOUNT_ACTION_PATHS.has(path);
     if (!accountAction && path !== '/api/auth/me' && spaceId === null) {
       return Promise.reject(new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
         message: '当前没有可访问的空间。请在网页端创建或加入空间后重新登录。' }));
@@ -952,6 +1003,29 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       spaceId = undefined;
       activeUserId = '';
       return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
+    },
+    getHostedStatus: async (signal) => {
+      try {
+        return normalizeHostedStatus(
+          await client.get<unknown>(HOSTED_AUTH_PATH, signal ? { signal } : undefined),
+        );
+      } catch (error) {
+        if (error instanceof AgentHubApiError && [404, 405, 410, 501].includes(error.status)) {
+          return normalizeHostedStatus(null);
+        }
+        throw error;
+      }
+    },
+    requestRegistrationCode: async (email) =>
+      normalizeRegistrationReceipt(await client.post<unknown>(REGISTRATION_REQUEST_PATH, { email })),
+    register: async ({ email, password, code }) => {
+      authEpoch += 1;
+      spaceId = undefined;
+      activeUserId = '';
+      return bindAuth(await client.post<NativeAuthPayload>(
+        REGISTRATION_PATH,
+        code ? { email, password, code } : { email, password },
+      ));
     },
     me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),
     logout: async (csrfToken, deviceId) => {

@@ -996,3 +996,127 @@ describe('mobile API', () => {
     await expect(api.createWorkspaceFileDownloadTicket('xfr-evil', 'csrf')).rejects.toThrow();
   });
 });
+
+describe('mobile API hosted account entry', () => {
+  const hostedAuth = {
+    user: { id: 'user-9', email: 'new@example.com', role: 'owner' },
+    csrf_token: 'csrf-new',
+    space: { space_id: 'personal-9', name: '个人空间', slug: 'personal-9', mode: 'personal', role: 'owner' },
+  };
+
+  it('reads the hosted capabilities of the configured server without an account', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>().mockResolvedValue(
+      jsonResponse({ enabled: true, registration_enabled: true, cloud_enabled: true, verification_required: false }),
+    );
+    const api = createMobileApi('https://cloud.agenthub-fixture.dev', fetcher, null);
+
+    await expect(api.getHostedStatus()).resolves.toEqual({
+      enabled: true,
+      registration_enabled: true,
+      cloud_enabled: true,
+      verification_required: false,
+    });
+    expect(fetcher).toHaveBeenCalledWith('https://cloud.agenthub-fixture.dev/api/auth/hosted', { credentials: 'include' });
+  });
+
+  it('treats older, self-hosted, or malformed servers as not offering hosted registration', async () => {
+    const disabled = {
+      enabled: false,
+      registration_enabled: false,
+      cloud_enabled: false,
+      verification_required: true,
+    };
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Not Found' }, 404))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Method Not Allowed' }, 405))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Not Implemented' }, 501))
+      .mockResolvedValueOnce(jsonResponse({ enabled: false, registration_enabled: true, cloud_enabled: true }))
+      .mockResolvedValueOnce(jsonResponse(['unexpected']))
+      .mockResolvedValueOnce(jsonResponse({ enabled: 'yes', registration_enabled: 1 }));
+    const api = createMobileApi('https://agenthub.example.com', fetcher);
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await expect(api.getHostedStatus()).resolves.toEqual(disabled);
+    }
+  });
+
+  it('surfaces hosted status failures instead of guessing', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({ detail: { code: 'UNAVAILABLE', message: 'down' } }, 503))
+      .mockRejectedValueOnce(new TypeError('fetch failed'));
+    const api = createMobileApi('https://cloud.agenthub-fixture.dev', fetcher);
+
+    await expect(api.getHostedStatus()).rejects.toMatchObject({ status: 503 });
+    await expect(api.getHostedStatus()).rejects.toThrow('无法连接服务器，请检查网络或服务器地址后重试。');
+  });
+
+  it('requests an email verification code with the address only in the request body', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({ ok: true, expires_in_seconds: 600, resend_after_seconds: 45 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+    const api = createMobileApi('https://cloud.agenthub-fixture.dev', fetcher);
+
+    await expect(api.requestRegistrationCode('new@example.com')).resolves.toEqual({ resend_after_seconds: 45 });
+    await expect(api.requestRegistrationCode('new@example.com')).resolves.toEqual({ resend_after_seconds: null });
+    expect(fetcher).toHaveBeenCalledWith(
+      'https://cloud.agenthub-fixture.dev/api/auth/register/request',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({ email: 'new@example.com' }),
+      }),
+    );
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has('X-AgentHub-Space')).toBe(false);
+  });
+
+  it('registers, adopts the new session like a login, and scopes later requests to the personal Space', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse(hostedAuth))
+      .mockResolvedValueOnce(jsonResponse({ items: [] }));
+    const api = createMobileApi('https://cloud.agenthub-fixture.dev', fetcher, 'stale-space');
+
+    await expect(
+      api.register({ email: 'new@example.com', password: 'correct horse battery', code: '482913' }),
+    ).resolves.toMatchObject({ csrf_token: 'csrf-new', user: { id: 'user-9', role: 'owner' } });
+    await api.listSessions();
+
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      'https://cloud.agenthub-fixture.dev/api/auth/register',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({ email: 'new@example.com', password: 'correct horse battery', code: '482913' }),
+      }),
+    );
+    expect(String(fetcher.mock.calls[0]?.[0])).not.toContain('?');
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has('X-AgentHub-Space')).toBe(false);
+    expect(new Headers(fetcher.mock.calls[1]?.[1]?.headers).get('X-AgentHub-Space')).toBe('personal-9');
+  });
+
+  it('omits the verification code when the server does not require one', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>().mockResolvedValue(jsonResponse(hostedAuth));
+    const api = createMobileApi('https://cloud.agenthub-fixture.dev', fetcher);
+
+    await api.register({ email: 'new@example.com', password: 'correct horse battery' });
+
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      email: 'new@example.com',
+      password: 'correct horse battery',
+    });
+  });
+
+  it('reports registration rejections and never treats them as a signed-in session', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>()
+      .mockResolvedValueOnce(jsonResponse({ detail: { code: 'INVALID_VERIFICATION_CODE', message: 'Invalid code' } }, 400))
+      .mockResolvedValueOnce(jsonResponse({ ...hostedAuth, space: null }));
+    const api = createMobileApi('https://cloud.agenthub-fixture.dev', fetcher);
+
+    await expect(
+      api.register({ email: 'new@example.com', password: 'correct horse battery', code: '000000' }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_VERIFICATION_CODE' });
+    await expect(
+      api.register({ email: 'new@example.com', password: 'correct horse battery', code: '482913' }),
+    ).rejects.toMatchObject({ status: 403, code: 'SPACE_REQUIRED' });
+  });
+});

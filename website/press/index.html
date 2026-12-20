@@ -3,155 +3,359 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AgentHub Press Kit | Launch Copy and Media</title>
+    <title>AgentHub 媒体资料｜定位、文案、品牌标识与产品截图</title>
     <meta
       name="description"
-      content="AgentHub press kit with launch copy, release positioning, screenshot assets, and channel-ready post variants."
+      content="对外介绍 AgentHub 时可以直接使用的一句话定位、中英文文案、事实核对表、品牌标识和真实产品截图。"
     />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f141c" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://myagenthub.dev/press/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/press/" />
+    <link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/press/" />
+    <link rel="alternate" hreflang="x-default" href="https://myagenthub.dev/press/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AgentHub" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:title" content="AgentHub 媒体资料" />
+    <meta property="og:description" content="一句话定位、中英文文案、品牌标识和真实产品截图。" />
+    <meta property="og:url" content="https://myagenthub.dev/press/" />
+    <meta property="og:image" content="https://myagenthub.dev/assets/agenthub-readme-hero.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="agenthub:hosted-app-url" content="__AGENTHUB_HOSTED_APP_URL__" />
+    <meta name="agenthub:github-repo" content="__AGENTHUB_GITHUB_REPO__" />
     <link rel="icon" type="image/svg+xml" href="/assets/agenthub-mark.svg" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/site.js"></script>
   </head>
   <body>
-    <div class="page">
-      <header class="hero">
-        <div class="brand">
-          <img src="/assets/agenthub-mark.svg" alt="AgentHub" class="brand-mark" />
-          <div>
-            <div class="eyebrow">Press Kit</div>
-            <h1>Launch copy, links, and assets</h1>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <div class="locale-hint" data-locale-hint="en" lang="en">
+      <span>This page is available in English.</span>
+      <a href="/en/press/" hreflang="en" data-locale-switch="en">Switch to English</a>
+      <button type="button" data-locale-dismiss>Dismiss</button>
+    </div>
+    <header class="site-header" data-site-header>
+      <div class="site-header__inner">
+        <a class="brand" href="/" aria-label="AgentHub 首页">
+          <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+          <span>AgentHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" data-nav-toggle>菜单</button>
+        <div class="site-menu" id="site-menu" data-site-menu>
+          <nav class="site-nav" aria-label="主导航">
+            <a href="/">产品</a>
+            <a href="/download/">下载</a>
+            <a href="/install/">安装</a>
+            <a href="/release/">版本</a>
+            <a href="/press/" aria-current="page">媒体</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a>
+          </nav>
+          <div class="site-actions">
+            <a class="lang-switch" href="/en/press/" hreflang="en" lang="en" data-locale-switch="en">English</a>
+            <a class="link-quiet" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+            <a class="button button--primary button--small" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册</a>
+            <a class="button button--small" href="/app/" data-selfhost-only>工作台入口</a>
           </div>
         </div>
-        <p class="lead">
-          这一页专门给对外分享用。它把官网链接、项目定位、可直接转发的中英文文案，以及当前可公开使用的截图素材收在一起，避免每次临时拼口径。
-        </p>
-        <div class="hero-actions">
-          <a class="button button-primary" href="/release/">版本说明</a>
-          <a class="button" href="/download/">下载页</a>
-          <a class="button" href="/install/">安装选择页</a>
-          <a class="button" href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="page-hero" aria-labelledby="page-title">
+        <div class="container">
+          <p class="page-hero__eyebrow" lang="en">Launch copy, links, and assets</p>
+          <h1 class="page-hero__title" id="page-title">媒体资料</h1>
+          <p class="page-hero__lead">对外介绍 AgentHub 时可以直接使用的定位、文案、品牌标识和产品截图。各端的实际可用范围，以版本说明页的当前状态为准。</p>
+          <div class="page-hero__actions">
+            <a class="button button--primary" href="/release/">查看版本说明</a>
+            <a class="button" href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a>
+          </div>
         </div>
-      </header>
+      </section>
 
-      <main>
-        <section class="band">
-          <div class="section-copy">
-            <h2>一句话定位</h2>
+      <section class="block" id="positioning" aria-labelledby="positioning-title">
+        <div class="container">
+          <h2 class="block__title" id="positioning-title">一句话定位</h2>
+          <div class="block__body">
+            <blockquote class="statement">
+              <span class="statement__label">中文</span>
+              AgentHub 是团队 Agent 工作台：在同一个工作台里给 Codex、Claude、Kimi、OpenCode 等 Agent 派工，过程以会话完整留痕，交接和本地文件访问都要明确授权。可以自托管在自己的电脑或 VM 上，通过 Web、Android 和 Windows 桌面端使用。
+            </blockquote>
+            <blockquote class="statement" lang="en">
+              <span class="statement__label">English</span>
+              AgentHub is a workbench for teams working with agents: assign work to Codex, Claude, Kimi, OpenCode and other agents in one place, keep every step as an observable session, and require explicit authorization for handoffs and local file access. Self-host it on your own computer or VM, and use it from Web, Android, and Windows desktop.
+            </blockquote>
           </div>
-          <div class="card-grid">
-            <article class="card">
-              <h3>中文</h3>
-              <p>AgentHub 是一个 self-hosted control plane，用来统一管理你自己机器上的 Codex、Claude、Kimi、OpenCode 等本地 agent session，并通过 Web、Android、Windows Desktop 远程接管。</p>
-            </article>
-            <article class="card">
-              <h3>English</h3>
-              <p>AgentHub is a self-hosted control plane for managing Codex, Claude, Kimi, OpenCode, and other local agent sessions across your own machines, with Web, Android, and Windows desktop access.</p>
-            </article>
-          </div>
-        </section>
+        </div>
+      </section>
 
-        <section class="band">
-          <div class="section-copy">
-            <h2>直接可发的文案</h2>
-            <p>下面这几段都可以直接用于群聊、朋友圈、X、开发者社区或 HN。口径已经和 README、官网、GitHub Release 对齐。</p>
-          </div>
-          <div class="download-grid">
-            <article class="download-card">
-              <div class="download-kicker">Chinese short</div>
+      <section class="block" id="copy" aria-labelledby="copy-title">
+        <div class="container">
+          <h2 class="block__title" id="copy-title">可以直接使用的文案</h2>
+          <p class="block__lead">下面几段可以直接用于群聊、社交媒体和开发者社区。更多版本保存在仓库的 <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/LAUNCH_COPY.md">docs/LAUNCH_COPY.md</a>。</p>
+          <div class="copy-grid">
+            <div>
               <h3>中文短版</h3>
-              <pre><code>开源了 AgentHub。
+              <div class="code code--wrap">
+                <div class="code__bar">
+                  <span>中文</span>
+                  <button class="code__copy js-only" type="button" data-copy="copy-zh-short">复制</button>
+                </div>
+                <pre tabindex="0"><code id="copy-zh-short">AgentHub 是开源的团队 Agent 工作台。
 
-一个 self-hosted AI agent 控制台，用来统一管理你自己机器上的 Codex / Claude / Kimi / OpenCode session。
+在同一个工作台里给 Codex / Claude / Kimi / OpenCode 派工，过程以会话完整留痕，交接和本地文件访问都要明确授权。
 
-支持本机、Docker、VM 三种 server 路径，也支持 Android、Windows Desktop 和 Windows/Linux worker。
+可以自托管：本机、Docker、VM 三种方式；客户端支持 Web、Android 和 Windows 桌面端。
 
 官网：https://myagenthub.dev</code></pre>
-            </article>
-            <article class="download-card">
-              <div class="download-kicker">English short</div>
-              <h3>English short</h3>
-              <pre><code>Open sourced AgentHub.
+              </div>
+            </div>
+            <div>
+              <h3 lang="en">English short</h3>
+              <div class="code code--wrap" lang="en">
+                <div class="code__bar">
+                  <span>English</span>
+                  <button class="code__copy js-only" type="button" data-copy="copy-en-short" lang="zh-CN">复制</button>
+                </div>
+                <pre tabindex="0"><code id="copy-en-short">AgentHub is an open-source workbench for teams working with agents.
 
-A self-hosted control plane for Codex, Claude, Kimi, and OpenCode sessions on your own machines.
+Assign work to Codex, Claude, Kimi, and OpenCode in one place. Every step stays in an observable session, and handoffs and local file access need explicit authorization.
 
-Supports Local / Docker / VM server modes plus Web, Android, Windows desktop, and Windows/Linux workers.
+Self-host it in Local, Docker, or VM mode. Clients: Web, Android, and Windows desktop.
 
 https://myagenthub.dev</code></pre>
-            </article>
-            <article class="download-card">
-              <div class="download-kicker">Chinese long</div>
+              </div>
+            </div>
+            <div>
               <h3>中文长版</h3>
-              <pre><code>开源了 AgentHub。
+              <div class="code code--wrap">
+                <div class="code__bar">
+                  <span>中文</span>
+                  <button class="code__copy js-only" type="button" data-copy="copy-zh-long">复制</button>
+                </div>
+                <pre tabindex="0"><code id="copy-zh-long">AgentHub 是开源的团队 Agent 工作台。
 
-它不是托管 SaaS，也不是远程 shell 平台，而是一个给自己机器用的 AI agent 控制台。
+团队把目标拆成任务，交给不同的 Agent 执行、验证和审查。每项任务都有一条可以回看的会话，消息、工具调用和执行记录按顺序留存。职责交接要接收者确认，Agent 访问本地文件要先得到明确授权。
 
-你可以把 server 跑在本机、Docker 或 VM 上，让 Windows / Linux worker 接入，然后通过 Web、Android、Windows Desktop 统一查看和控制多台机器上的 Codex、Claude、Kimi、OpenCode session。
+服务器可以自托管在本机、Docker 或 VM 上；Windows / Linux / macOS 的 Worker 接入后，Agent 继续使用你自己电脑上的文件、工具和环境。使用托管模式时，第一项真实任务发出后才启动云端执行机，空闲停机，到期回收。
+
+客户端支持 Web、Android 和 Windows 桌面端。
 
 官网：https://myagenthub.dev
 下载：https://myagenthub.dev/download/
 安装：https://myagenthub.dev/install/
 版本说明：https://myagenthub.dev/release/</code></pre>
-            </article>
-            <article class="download-card">
-              <div class="download-kicker">Hacker News</div>
-              <h3>HN seed</h3>
-              <pre><code>Show HN: AgentHub, a self-hosted control plane for local AI agent sessions</code></pre>
-              <div class="download-meta">更完整正文保存在仓库文档 `docs/LAUNCH_COPY.md`。</div>
-            </article>
-          </div>
-        </section>
+              </div>
+            </div>
+            <div>
+              <h3 lang="en">English long</h3>
+              <div class="code code--wrap" lang="en">
+                <div class="code__bar">
+                  <span>English</span>
+                  <button class="code__copy js-only" type="button" data-copy="copy-en-long" lang="zh-CN">复制</button>
+                </div>
+                <pre tabindex="0"><code id="copy-en-long">AgentHub is an open-source workbench for teams working with agents.
 
-        <section class="band">
-          <div class="section-copy">
-            <h2>可公开使用的素材</h2>
-            <p>这组素材已经满足第一轮开源发布，不需要再临时拼图。当前对外视觉重点是“真实工作台”和“真实多 runtime”，不是营销插画；Android 也已经换成真实模拟器截图。</p>
-          </div>
-          <div class="card-grid">
-            <article class="card">
-              <h3>Android 收件箱</h3>
-              <img src="/assets/agenthub-android-login-raw.png" alt="AgentHub Android inbox screenshot" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Android 审批页</h3>
-              <img src="/assets/agenthub-android-approval-real.png" alt="AgentHub Android approval screenshot" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Web 审批视图</h3>
-              <img src="/assets/agenthub-web-approval-real.png" alt="AgentHub web approval screenshot" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Web Codex 会话</h3>
-              <img src="/assets/agenthub-web-codex-real.png" alt="AgentHub web Codex session screenshot" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>节点健康</h3>
-              <img src="/assets/agenthub-web-worker-status-real.png" alt="AgentHub worker status screenshot" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Architecture overview</h3>
-              <img src="/assets/agenthub-architecture-overview.png" alt="AgentHub architecture overview" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>What this proves</h3>
-              <p>当前截图资产已经覆盖真实项目名、中英混合工作流、Claude / Codex / Kimi 混合 session、Android 真机壳，以及多机接入拓扑，足够支撑第一轮官网、README、Release 和社区发帖。</p>
-            </article>
-          </div>
-        </section>
+A team splits a goal into tasks and gives them to different agents to build, verify and review. Every task has a session you can read back, with messages, tool calls and execution records kept in order. A handoff needs the receiver's confirmation, and an agent needs explicit authorization before it reaches local files.
 
-        <section class="band">
-          <div class="section-copy">
-            <h2>稳定入口</h2>
-            <p>对外发帖时，优先发官网链接，再按需要补 GitHub Release。</p>
+Self-host the server in Local, Docker or VM mode. Once Windows, Linux or macOS workers are connected, agents keep using the files, tools and environment on your own computers. In hosted mode, a cloud machine starts only after the first real task is sent, stops when idle and is reclaimed when its retention ends.
+
+Clients: Web, Android and Windows desktop.
+
+Website: https://myagenthub.dev
+Download: https://myagenthub.dev/en/download/
+Install: https://myagenthub.dev/en/install/
+Release notes: https://myagenthub.dev/en/release/</code></pre>
+              </div>
+            </div>
+            <div>
+              <h3 lang="en">Hacker News</h3>
+              <div class="code code--wrap" lang="en">
+                <div class="code__bar">
+                  <span>Title</span>
+                  <button class="code__copy js-only" type="button" data-copy="copy-hn" lang="zh-CN">复制</button>
+                </div>
+                <pre tabindex="0"><code id="copy-hn">Show HN: AgentHub, an open-source workbench for teams working with agents</code></pre>
+              </div>
+            </div>
           </div>
-          <div class="link-grid">
-            <a class="link-card" href="/">官网首页</a>
-            <a class="link-card" href="/download/">下载页</a>
-            <a class="link-card" href="/install/">安装页</a>
-            <a class="link-card" href="/release/">版本说明</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/LAUNCH_COPY.md">Launch copy doc</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest">GitHub Release</a>
+        </div>
+      </section>
+
+      <section class="block" id="facts" aria-labelledby="facts-title">
+        <div class="container">
+          <h2 class="block__title" id="facts-title">事实核对</h2>
+          <p class="block__lead">引用时请以这张表为准。项目没有公布价格、套餐或用户数量，请不要在报道中补充这类信息。</p>
+          <div class="table-wrap" role="region" aria-labelledby="facts-title" tabindex="0">
+            <table class="table">
+              <tbody>
+                <tr>
+                  <th scope="row">名称</th>
+                  <td>AgentHub</td>
+                </tr>
+                <tr>
+                  <th scope="row">类型</th>
+                  <td>团队 Agent 工作台，开源项目</td>
+                </tr>
+                <tr>
+                  <th scope="row">许可</th>
+                  <td>MIT</td>
+                </tr>
+                <tr>
+                  <th scope="row">支持的 Agent</th>
+                  <td>Codex、Claude、Kimi、OpenCode 等运行在 Worker 上的 Agent</td>
+                </tr>
+                <tr>
+                  <th scope="row">客户端</th>
+                  <td>Web、Android、Windows 桌面端；macOS 桌面端为候选，iOS 暂无安装包</td>
+                </tr>
+                <tr>
+                  <th scope="row">Worker</th>
+                  <td>Windows、Linux、macOS</td>
+                </tr>
+                <tr>
+                  <th scope="row">运行方式</th>
+                  <td>自托管（本机、Docker、VM）；托管入口是否开放，以官网的实际配置为准</td>
+                </tr>
+                <tr>
+                  <th scope="row">官网</th>
+                  <td><a href="/">myagenthub.dev</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">源码</th>
+                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub 仓库</a></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-        </section>
-      </main>
-    </div>
+        </div>
+      </section>
+
+      <section class="block" id="brand" aria-labelledby="brand-title">
+        <div class="container">
+          <h2 class="block__title" id="brand-title">品牌标识</h2>
+          <p class="block__lead">蓝色标记用于白色或浅色背景。请保持原有的颜色和比例，不要拉伸、改色或添加特效。</p>
+          <div class="brand-assets">
+            <div class="brand-asset">
+              <div class="brand-asset__preview">
+                <img src="/assets/agenthub-mark.svg" alt="AgentHub 品牌标记" width="64" height="64" />
+              </div>
+              <div>
+                <h3>品牌标记</h3>
+                <p>用于官网、文档、演示稿和浏览器标签。矢量格式，可以任意缩放。</p>
+                <a class="text-link" href="/assets/agenthub-mark.svg" download>下载 SVG</a>
+              </div>
+            </div>
+            <div class="brand-asset">
+              <div class="brand-asset__preview">
+                <img src="/assets/agenthub-icon.png" alt="AgentHub 应用图标" width="64" height="64" loading="lazy" decoding="async" />
+              </div>
+              <div>
+                <h3>应用图标</h3>
+                <p>同一个标记加白色圆角底，用于 Android 和 Windows 的应用图标。1024 像素 PNG。</p>
+                <a class="text-link" href="/assets/agenthub-icon.png" download>下载 PNG</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="screens" aria-labelledby="screens-title">
+        <div class="container">
+          <h2 class="block__title" id="screens-title">产品截图</h2>
+          <p class="block__lead">全部是实际运行的界面，不是示意图：项目名中英文混合，同一个收件箱里有 Claude / Codex / Kimi 的会话。可以直接用于报道和分享。</p>
+          <div class="shots shots--three">
+            <figure class="shot">
+              <img src="/assets/agenthub-web-codex-real.png" alt="AgentHub Web 工作台中的一条 Codex 会话" width="1600" height="1200" loading="lazy" decoding="async" />
+              <figcaption>Web：Codex 会话。<a href="/assets/agenthub-web-codex-real.png" download>下载原图</a></figcaption>
+            </figure>
+            <figure class="shot">
+              <img src="/assets/agenthub-web-approval-real.png" alt="AgentHub Web 工作台中等待用户选择的审批请求" width="1600" height="1200" loading="lazy" decoding="async" />
+              <figcaption>Web：审批请求。<a href="/assets/agenthub-web-approval-real.png" download>下载原图</a></figcaption>
+            </figure>
+            <figure class="shot">
+              <img src="/assets/agenthub-web-worker-status-real.png" alt="AgentHub Web 工作台中的 Worker 在线状态" width="1600" height="1200" loading="lazy" decoding="async" />
+              <figcaption>Web：Worker 状态。<a href="/assets/agenthub-web-worker-status-real.png" download>下载原图</a></figcaption>
+            </figure>
+          </div>
+          <div class="shots shots--three">
+            <figure class="shot shot--phone">
+              <img src="/assets/agenthub-android-login-raw.png" alt="AgentHub Android 客户端的会话收件箱" width="1080" height="2400" loading="lazy" decoding="async" />
+              <figcaption>Android：会话收件箱。<a href="/assets/agenthub-android-login-raw.png" download>下载原图</a></figcaption>
+            </figure>
+            <figure class="shot shot--phone">
+              <img src="/assets/agenthub-android-approval-real.png" alt="AgentHub Android 客户端的审批页面" width="1080" height="2400" loading="lazy" decoding="async" />
+              <figcaption>Android：审批。<a href="/assets/agenthub-android-approval-real.png" download>下载原图</a></figcaption>
+            </figure>
+            <figure class="shot">
+              <img src="/assets/agenthub-architecture-overview.png" alt="AgentHub 自托管架构总览：服务器、Worker、客户端和两种接入方式" width="1693" height="929" loading="lazy" decoding="async" />
+              <figcaption>自托管架构总览。<a href="/assets/agenthub-architecture-overview.png" download>下载原图</a></figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="links" aria-labelledby="links-title">
+        <div class="container">
+          <h2 class="block__title" id="links-title">稳定入口</h2>
+          <p class="block__lead">对外分享时优先使用官网链接，需要时再补充 GitHub Release。</p>
+          <div class="link-list">
+            <a href="/">官网首页</a>
+            <a href="/download/">下载</a>
+            <a href="/install/">安装</a>
+            <a href="/release/">版本说明</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest">GitHub Release</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/ARCHITECTURE.md">架构说明</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <div class="site-footer__inner">
+          <div class="site-footer__brand">
+            <a class="brand" href="/" aria-label="AgentHub 首页">
+              <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+              <span>AgentHub</span>
+            </a>
+            <p>团队 Agent 工作台。以 MIT 许可开源，可以自托管。</p>
+          </div>
+          <nav class="site-footer__nav" aria-label="页脚导航">
+            <div>
+              <h2>产品</h2>
+              <ul>
+                <li><a href="/">产品介绍</a></li>
+                <li><a href="/app/">工作台入口</a></li>
+                <li><a href="/download/">下载</a></li>
+                <li><a href="/release/">版本说明</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>自托管</h2>
+              <ul>
+                <li><a href="/install/">安装方式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">自托管快速开始</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/DOCKER_SELFHOST_MODE.md">Docker 模式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/TAILSCALE_PRIVATE_MODE.md">Tailscale 私有模式</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>资源</h2>
+              <ul>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a></li>
+                <li><a href="/press/">媒体资料</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SECURITY.md">安全说明</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/LICENSE">许可证</a></li>
+              </ul>
+            </div>
+          </nav>
+        </div>
+        <p class="site-footer__meta">AgentHub 是开源项目。托管入口是否开放，以这个站点的实际配置为准。</p>
+      </div>
+    </footer>
   </body>
 </html>

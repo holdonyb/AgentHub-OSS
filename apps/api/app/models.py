@@ -2490,3 +2490,4 @@ from app.companion_models import AssistantCompanion, AssistantThreadCompanion, A
 from app.assistant_work_models import AssistantWorkScope, AssistantWorkLink  # noqa: E402,F401
 from app.shared_skill_models import SharedSkill, SharedSkillRevision, CompanionSkill  # noqa: E402,F401
 from app import organization_models as _organization_models  # noqa: E402,F401
+from app.hosted_models import HostedAccount, HostedEmailChallenge, HostedUsageLedger  # noqa: E402,F401

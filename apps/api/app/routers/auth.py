@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import hosted_identity, hosted_quota
 from app.core.audit import write_event
 from app.core.deps import CSRF_COOKIE, SESSION_COOKIE, SESSION_MAX_AGE_SECONDS, Actor, DbSession, require_account_user, require_min_role, require_space_user, require_user
 from app.core.json import dumps_json, loads_json
 from app.core.push_devices import disable_push_device
+from app.core.rate_limit import client_ip
 from app.core.security import constant_time_equal, dummy_verify_password, generate_token, hash_password, hash_token, verify_password
 from app.core.spaces import (
     actor_space_payload,
@@ -19,6 +22,7 @@ from app.core.spaces import (
     preferred_space_id,
     set_preferred_space,
 )
+from app.hosted_identity import RegisterIn, RegisterRequestIn
 from app.models import AccessToken, Invite, PushDevice, SessionToken, SettingEntry, Space, SpaceMembership, User, utcnow
 from app.schemas import BootstrapIn, InviteAcceptIn, InviteCreateIn, LoginIn, LogoutIn, TokenCreateIn
 from app.services import user_out
@@ -96,6 +100,11 @@ def _normalize_email(value: object) -> str:
 def bootstrap_owner(payload: BootstrapIn, request: Request, response: Response, db: DbSession):
     response.headers["Cache-Control"] = "no-store"
     normalized_email = _normalize_email(payload.email)
+    settings = request.app.state.settings
+    if settings.hosted_enabled and not (settings.bootstrap_token or "").strip():
+        # A public hosted deployment never accepts the per-process token that
+        # is only written to the service log.
+        raise HTTPException(status_code=403, detail={"message": "托管模式下需要先配置 AGENTHUB_BOOTSTRAP_TOKEN，才能初始化管理员。", "code": "BOOTSTRAP_TOKEN_REQUIRED"})
     if db.query(User).count() > 0:
         raise HTTPException(status_code=409, detail={"message": "Owner already exists", "code": "BOOTSTRAP_USED"})
     bootstrap_token = request.app.state.bootstrap_token
@@ -177,6 +186,73 @@ def login(payload: LoginIn, request: Request, response: Response, db: DbSession)
         raise HTTPException(status_code=401, detail={"message": "Invalid credentials", "code": "BAD_CREDENTIALS"})
     csrf_token = _issue_session(request, response, db, user)
     return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
+
+
+@router.get("/api/auth/hosted")
+def hosted_status(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return hosted_identity.public_status(
+        request.app.state.settings, getattr(request.app.state, "hosted_mailer", None)
+    )
+
+
+@router.post("/api/auth/register/request")
+def request_registration_code(
+    payload: RegisterRequestIn,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    db: DbSession,
+):
+    response.headers["Cache-Control"] = "no-store"
+    settings = request.app.state.settings
+    mailer = getattr(request.app.state, "hosted_mailer", None)
+    pending = hosted_identity.request_verification(
+        db,
+        settings,
+        email=payload.email,
+        client_ip=client_ip(request, settings.trusted_proxy_ips),
+        mailer=mailer,
+    )
+    if pending is not None:
+        background_tasks.add_task(
+            hosted_identity.deliver_verification, request.app.state.SessionLocal, mailer, settings, pending
+        )
+    return hosted_identity.verification_receipt(settings)
+
+
+@router.post("/api/auth/register")
+def register(payload: RegisterIn, request: Request, response: Response, db: DbSession):
+    response.headers["Cache-Control"] = "no-store"
+    user = hosted_identity.register_account(
+        db,
+        request.app.state.settings,
+        email=payload.email,
+        password=payload.password,
+        code=payload.code,
+        mailer=getattr(request.app.state, "hosted_mailer", None),
+    )
+    csrf_token = _issue_session(request, response, db, user)
+    return {"user": user_out(user), "csrf_token": csrf_token, "space": _space_payload(db, user)}
+
+
+@router.get("/api/auth/usage")
+def usage(request: Request, response: Response, db: DbSession, actor: Actor = Depends(require_space_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return hosted_quota.usage_summary(db, actor, request.app.state.settings)
+
+
+@router.get("/api/auth/usage/ledger")
+def usage_ledger(
+    request: Request,
+    response: Response,
+    db: DbSession,
+    scope: Literal["member", "space"] = "member",
+    limit: int = Query(default=50, ge=1, le=200),
+    actor: Actor = Depends(require_space_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return hosted_quota.usage_ledger(db, actor, request.app.state.settings, scope=scope, limit=limit)
 
 
 @router.post("/api/auth/logout")
@@ -294,6 +370,10 @@ def accept_invite(payload: InviteAcceptIn, request: Request, response: Response,
             raise HTTPException(status_code=401, detail={"message": "Sign in with the existing account password", "code": "BAD_CREDENTIALS"})
         if not verify_password(payload.password, user.password_hash):
             raise HTTPException(status_code=401, detail={"message": "Sign in with the existing account password", "code": "BAD_CREDENTIALS"})
+    elif request.app.state.settings.hosted_enabled:
+        # Hosted accounts exist only with a verified mailbox. An invitation
+        # adds a verified account to a Space; it never mints a new account.
+        raise HTTPException(status_code=403, detail={"message": "请先注册并验证邮箱，再接受邀请。", "code": "HOSTED_VERIFIED_ACCOUNT_REQUIRED"})
     event_space_id = invite.space_id or ensure_default_space(db).space_id
     space = db.get(Space, event_space_id)
     if space is None or space.archived_at is not None:

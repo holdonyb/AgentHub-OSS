@@ -22,10 +22,12 @@ import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
@@ -54,6 +56,9 @@ public class MainActivity extends BridgeActivity {
     );
     private PermissionRequest pendingAudioPermissionRequest;
     private volatile String currentWebViewUrl;
+    private String loadedServerUrl;
+    private boolean clearHistoryAfterLoad;
+    private boolean connectionDialogVisible;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -62,6 +67,12 @@ public class MainActivity extends BridgeActivity {
             startActivity(new Intent(this, ServerSetupActivity.class));
             finish();
         }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        reloadIfServerChanged();
     }
 
     @Override
@@ -82,8 +93,74 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         currentWebViewUrl = configuredUrl;
+        loadedServerUrl = configuredUrl;
         startNotificationServiceIfAllowed();
+        String hostedEntryUrl = AgentHubServerConfig.hostedEntryUrl(this, configuredUrl);
+        if (hostedEntryUrl != null) {
+            bridge.getWebView().loadUrl(hostedEntryUrl);
+            return;
+        }
         bridge.getWebView().loadUrl(configuredUrl);
+    }
+
+    private void reloadIfServerChanged() {
+        if (bridge == null || bridge.getWebView() == null || loadedServerUrl == null) return;
+        String configuredUrl = AgentHubServerConfig.loadServerUrl(this);
+        if (configuredUrl == null) {
+            startActivity(new Intent(this, ServerSetupActivity.class));
+            finish();
+            return;
+        }
+        if (configuredUrl.equals(loadedServerUrl)) return;
+        loadedServerUrl = configuredUrl;
+        clearHistoryAfterLoad = true;
+        loadConfiguredServer(configuredUrl);
+    }
+
+    private void loadConfiguredServer(String configuredUrl) {
+        currentWebViewUrl = configuredUrl;
+        String hostedEntryUrl = AgentHubServerConfig.hostedEntryUrl(this, configuredUrl);
+        bridge.getWebView().loadUrl(hostedEntryUrl != null ? hostedEntryUrl : configuredUrl);
+    }
+
+    private void onConsolePageLoaded(WebView view, String url) {
+        String configuredUrl = AgentHubServerConfig.loadServerUrl(this);
+        if (url == null || !isSameConfiguredOrigin(Uri.parse(url), configuredUrl)) return;
+        if (clearHistoryAfterLoad) {
+            clearHistoryAfterLoad = false;
+            view.clearHistory();
+        }
+        if (AgentHubServerConfig.hostedEntryUrl(this, configuredUrl) != null) {
+            AgentHubServerConfig.markHostedEntrySeen(this);
+        }
+    }
+
+    private void showConnectionFailureDialog() {
+        if (connectionDialogVisible || isFinishing() || isDestroyed()) return;
+        connectionDialogVisible = true;
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("暂时无法连接 AgentHub")
+            .setMessage("请检查网络连接后重试。如果你使用自托管服务器，也可以重新填写服务器地址。")
+            .setPositiveButton("重试", (dialog, which) -> {
+                String configuredUrl = AgentHubServerConfig.loadServerUrl(this);
+                if (configuredUrl != null && bridge != null && bridge.getWebView() != null) {
+                    loadConfiguredServer(configuredUrl);
+                }
+            })
+            .setNeutralButton("服务器设置", (dialog, which) ->
+                startActivity(new Intent(this, ServerSetupActivity.class))
+            )
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener(dialog -> connectionDialogVisible = false)
+            .show();
+    }
+
+    private static boolean isConnectionFailure(int errorCode) {
+        return errorCode == WebViewClient.ERROR_HOST_LOOKUP
+            || errorCode == WebViewClient.ERROR_CONNECT
+            || errorCode == WebViewClient.ERROR_TIMEOUT
+            || errorCode == WebViewClient.ERROR_IO
+            || errorCode == WebViewClient.ERROR_FAILED_SSL_HANDSHAKE;
     }
 
     private void configureWebViewCookies() {
@@ -321,6 +398,7 @@ public class MainActivity extends BridgeActivity {
 
     private static class AgentHubWebViewClient extends BridgeWebViewClient {
         private final MainActivity activity;
+        private boolean mainFrameFailed;
 
         AgentHubWebViewClient(Bridge bridge, MainActivity activity) {
             super(bridge);
@@ -329,6 +407,7 @@ public class MainActivity extends BridgeActivity {
 
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
+            mainFrameFailed = false;
             activity.currentWebViewUrl = url;
             super.onPageStarted(view, url, favicon);
         }
@@ -337,6 +416,23 @@ public class MainActivity extends BridgeActivity {
         public void onPageFinished(WebView view, String url) {
             activity.currentWebViewUrl = url;
             super.onPageFinished(view, url);
+            if (!mainFrameFailed) activity.onConsolePageLoaded(view, url);
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            super.onReceivedError(view, request, error);
+            if (request == null || !request.isForMainFrame()) return;
+            mainFrameFailed = true;
+            if (error != null && isConnectionFailure(error.getErrorCode())) {
+                activity.runOnUiThread(activity::showConnectionFailureDialog);
+            }
+        }
+
+        @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+            super.onReceivedHttpError(view, request, errorResponse);
+            if (request != null && request.isForMainFrame()) mainFrameFailed = true;
         }
 
         @Override
@@ -473,6 +569,12 @@ public class MainActivity extends BridgeActivity {
             if (!activity.isCurrentWebViewOnConfiguredOrigin()) return "";
             String serverUrl = AgentHubServerConfig.loadServerUrl(activity);
             return serverUrl == null ? "" : serverUrl;
+        }
+
+        @JavascriptInterface
+        public String distributionMode() {
+            if (!activity.isCurrentWebViewOnConfiguredOrigin()) return "";
+            return AgentHubServerConfig.isUsingHostedApp(activity) ? "hosted" : "self-hosted";
         }
 
         @JavascriptInterface

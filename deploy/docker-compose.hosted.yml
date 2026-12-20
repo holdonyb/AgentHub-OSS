@@ -1,0 +1,144 @@
+# Hosted AgentHub instance: one isolated control plane behind an HTTPS edge.
+#
+# Operate it with scripts/hosted-deploy.py. The tool validates the env file,
+# backs up and migrates the database, and keeps the public edge closed until the
+# new version passes its checks. Self-hosted installs keep using
+# docker-compose.selfhost.yml; nothing here changes that stack.
+#
+# The project name isolates containers, the network and volumes from any other
+# stack on the same host.
+name: agenthub-hosted
+
+x-logging: &bounded-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  api:
+    image: "${COMPOSE_PROJECT_NAME}-api"
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.api
+    restart: unless-stopped
+    init: true
+    # Only this container receives the hosted env file. The Web and TLS
+    # containers hold no credentials.
+    env_file:
+      - path: "${AGENTHUB_HOSTED_ENV_FILE:?run scripts/hosted-deploy.py or set AGENTHUB_HOSTED_ENV_FILE to the hosted env file}"
+        required: true
+    environment:
+      # Pinned for every hosted instance. `environment` wins over `env_file`, so
+      # the env file cannot weaken these values. Hosted mode is what enforces
+      # verified sign-up and per-member quotas; sign-up itself and cloud machines
+      # stay off until the env file turns them on.
+      AGENTHUB_ENVIRONMENT: production
+      AGENTHUB_HOSTED_ENABLED: "true"
+      AGENTHUB_COOKIE_SECURE: "true"
+      AGENTHUB_RATE_LIMIT_ENABLED: "true"
+      AGENTHUB_FILE_TRANSFER_DIR: /var/lib/agenthub/file-transfers
+      # Required. The stack refuses to start without them.
+      AGENTHUB_BOOTSTRAP_TOKEN: "${AGENTHUB_BOOTSTRAP_TOKEN:?set a random AGENTHUB_BOOTSTRAP_TOKEN}"
+      AGENTHUB_SECRET_ENCRYPTION_KEY: "${AGENTHUB_SECRET_ENCRYPTION_KEY:?set a random AGENTHUB_SECRET_ENCRYPTION_KEY of at least 32 characters}"
+      # One public origin. Cookies, CORS and the address cloud machines call
+      # back to all follow it, so they cannot drift apart.
+      AGENTHUB_HOSTED_APP_URL: "${AGENTHUB_HOSTED_APP_URL:?set AGENTHUB_HOSTED_APP_URL to the public https origin}"
+      AGENTHUB_PUBLIC_BASE_URL: "${AGENTHUB_HOSTED_APP_URL:?set AGENTHUB_HOSTED_APP_URL to the public https origin}"
+      AGENTHUB_CORS_ORIGINS: "${AGENTHUB_HOSTED_APP_URL:?set AGENTHUB_HOSTED_APP_URL to the public https origin}"
+      AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL: "${AGENTHUB_HOSTED_APP_URL:?set AGENTHUB_HOSTED_APP_URL to the public https origin}"
+      # Cloud machines are never created unless the operator turns this on.
+      AGENTHUB_CLOUD_RUNTIME_ENABLED: "${AGENTHUB_CLOUD_RUNTIME_ENABLED:-false}"
+      # The Web container is the only proxy the API trusts for client addresses.
+      AGENTHUB_TRUSTED_PROXY_IPS: '["${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.3"]'
+      AGENTHUB_DATABASE_URL: "${AGENTHUB_DATABASE_URL:-sqlite+pysqlite:////var/lib/agenthub/agenthub.db}"
+      # Same product surface as the self-hosted Docker stack.
+      AGENTHUB_RUNTIME_FABRIC_ENABLED: "${AGENTHUB_RUNTIME_FABRIC_ENABLED:-true}"
+      AGENTHUB_WORK_GRAPH_ENABLED: "${AGENTHUB_WORK_GRAPH_ENABLED:-true}"
+      AGENTHUB_WORK_GRAPH_V2_API_ENABLED: "${AGENTHUB_WORK_GRAPH_V2_API_ENABLED:-true}"
+      AGENTHUB_WORK_GRAPH_V2_CANONICAL_WRITES_ENABLED: "${AGENTHUB_WORK_GRAPH_V2_CANONICAL_WRITES_ENABLED:-true}"
+      AGENTHUB_ORGANIZATION_ENABLED: "${AGENTHUB_ORGANIZATION_ENABLED:-true}"
+      AGENTHUB_ORCHESTRATION_V1_API_ENABLED: "${AGENTHUB_ORCHESTRATION_V1_API_ENABLED:-true}"
+      AGENTHUB_ORCHESTRATION_V1_WRITES_ENABLED: "${AGENTHUB_ORCHESTRATION_V1_WRITES_ENABLED:-true}"
+      AGENTHUB_ORCHESTRATION_V1_SCHEDULER_ENABLED: "${AGENTHUB_ORCHESTRATION_V1_SCHEDULER_ENABLED:-false}"
+    volumes:
+      - hosted-data:/var/lib/agenthub
+    expose:
+      - "8019"
+    networks:
+      hosted:
+        ipv4_address: "${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.4"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    logging: *bounded-logs
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8019/healthz')",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    image: "${COMPOSE_PROJECT_NAME}-web"
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.web
+    restart: unless-stopped
+    init: true
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      AGENTHUB_API_HOST: api
+      AGENTHUB_API_PORT: "8019"
+      AGENTHUB_API_WAIT_ATTEMPTS: "60"
+    volumes:
+      # Hosted edge rules replace the self-host config baked into the image.
+      - ./docker/nginx-hosted.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      # Loopback only. The public entry is the HTTPS edge from
+      # docker-compose.hosted-tls.yml, or your own TLS proxy on this host.
+      - "127.0.0.1:${AGENTHUB_HTTP_PORT:-8090}:80"
+    networks:
+      hosted:
+        ipv4_address: "${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.3"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, NET_BIND_SERVICE, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+      - /var/cache/nginx:rw,nosuid,nodev,noexec,size=16m
+      - /var/run:rw,nosuid,nodev,noexec,size=1m
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  # Fixed addresses let the API trust exactly one proxy and let the host
+  # firewall single out the containers that must not reach the cloud metadata
+  # server. Change the prefix only if it collides with another network.
+  hosted:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.0/28"
+          gateway: "${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.1"
+
+volumes:
+  hosted-data:

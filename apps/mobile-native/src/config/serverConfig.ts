@@ -83,4 +83,5 @@ export function validateServerUrl(
 export interface ServerConfig {
   serverUrl: string;
   allowPrivateHttp: boolean;
+  hosted?: boolean;
 }

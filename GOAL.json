@@ -1,0 +1,119 @@
+{
+  "outcome": "官网注册或下载后直接发出第一项工作，按实际使用分配可回收的小型云机，保留现有团队协作和自托管能力。",
+  "routes": [
+    "complex-product"
+  ],
+  "source": "docs/HOSTED_ACCEPTANCE.md",
+  "sha256": "58215b45a5cd217238b8da3dce175e1caacf005483e078e04b7c91b980dfa75c",
+  "inputs": [
+    "docs/HOSTED_ACCEPTANCE.md",
+    "website/index.html",
+    "website/download/index.html",
+    "apps/web/src/App.tsx",
+    "apps/api/app/routers/auth.py",
+    "apps/api/app/routers/assistant.py",
+    "apps/api/app/cloud_runtime.py",
+    "apps/api/app/cloud_runtime_reaper.py",
+    "apps/api/app/assistant_execution.py",
+    "apps/api/tests/test_cloud_runtime.py"
+  ],
+  "requirements": [
+    {
+      "id": "web",
+      "anchor": "P1 官网与下载入口",
+      "level": "visual",
+      "needs": [],
+      "checks": [
+        "responsive-site",
+        "links-and-downloads"
+      ]
+    },
+    {
+      "id": "identity",
+      "anchor": "P2 托管注册与租户隔离",
+      "level": "integration",
+      "needs": [],
+      "checks": [
+        "signup-and-login",
+        "tenant-isolation"
+      ]
+    },
+    {
+      "id": "limits",
+      "anchor": "P3 配额和用量",
+      "level": "behavior",
+      "needs": [
+        "identity"
+      ],
+      "checks": [
+        "enforced-limits",
+        "usage-ledger"
+      ]
+    },
+    {
+      "id": "lease",
+      "anchor": "P4 弹性云机生命周期",
+      "level": "integration",
+      "needs": [
+        "limits"
+      ],
+      "checks": [
+        "first-use-and-retry",
+        "idle-wake-delete",
+        "failures-and-orphans"
+      ]
+    },
+    {
+      "id": "runtime",
+      "anchor": "P5 安全执行与可观察协作",
+      "level": "integration",
+      "needs": [
+        "lease"
+      ],
+      "checks": [
+        "scoped-runtime",
+        "sessions-and-grants"
+      ]
+    },
+    {
+      "id": "client",
+      "anchor": "P6 注册后首次任务",
+      "level": "integration",
+      "needs": [
+        "identity",
+        "lease"
+      ],
+      "checks": [
+        "client-entry",
+        "first-turn-flow"
+      ]
+    },
+    {
+      "id": "quality",
+      "anchor": "P7 验证与发布准备",
+      "level": "integration",
+      "needs": [
+        "web",
+        "runtime",
+        "client"
+      ],
+      "checks": [
+        "regression-and-build",
+        "deployment-and-rollback"
+      ]
+    },
+    {
+      "id": "live",
+      "anchor": "P8 外部验证",
+      "level": "external",
+      "needs": [
+        "quality"
+      ],
+      "checks": [
+        "live-https-signup",
+        "real-model-and-reclaim",
+        "installed-client"
+      ]
+    }
+  ]
+}

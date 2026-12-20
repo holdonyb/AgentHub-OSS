@@ -8,17 +8,61 @@ import java.util.Locale;
 final class AgentHubServerConfig {
     static final String PREFS_NAME = "agenthub-notifications";
     static final String PREF_SERVER_URL = "server_url";
+    static final String PREF_HOSTED_ENTRY_SEEN = "hosted_entry_seen";
+
+    private static volatile boolean hostedAppUrlResolved;
+    private static volatile String resolvedHostedAppUrl;
 
     private AgentHubServerConfig() {}
 
-    static String loadServerUrl(Context context) {
+    static String hostedAppUrl(Context context) {
+        if (!hostedAppUrlResolved) {
+            String resolved;
+            try {
+                resolved = AgentHubHostedUrl.normalize(context.getString(R.string.agenthub_hosted_app_url));
+            } catch (RuntimeException error) {
+                resolved = null;
+            }
+            resolvedHostedAppUrl = resolved;
+            hostedAppUrlResolved = true;
+        }
+        return resolvedHostedAppUrl;
+    }
+
+    static String loadStoredServerUrl(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         return normalizeServerUrl(prefs.getString(PREF_SERVER_URL, null));
     }
 
+    static String loadServerUrl(Context context) {
+        String stored = loadStoredServerUrl(context);
+        return stored != null ? stored : hostedAppUrl(context);
+    }
+
+    static boolean isUsingHostedApp(Context context) {
+        String hosted = hostedAppUrl(context);
+        return hosted != null && hosted.equals(loadServerUrl(context));
+    }
+
+    static String hostedEntryUrl(Context context, String configuredUrl) {
+        String hosted = hostedAppUrl(context);
+        if (hosted == null || !hosted.equals(configuredUrl)) return null;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_HOSTED_ENTRY_SEEN, false)) return null;
+        return AgentHubHostedUrl.entryUrl(hosted, AgentHubHostedUrl.ENTRY_MODE_REGISTER);
+    }
+
+    static void markHostedEntrySeen(Context context) {
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_HOSTED_ENTRY_SEEN, true)
+            .apply();
+    }
+
     static String saveServerUrl(Context context, String value) {
         String normalized = normalizeServerUrl(value);
-        if (normalized == null) throw new IllegalArgumentException("invalid-server-url");
+        if (normalized == null) throw new IllegalArgumentException("请填写完整的 AgentHub 地址");
         validateServerUrl(normalized);
         context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

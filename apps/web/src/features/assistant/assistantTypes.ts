@@ -30,7 +30,7 @@ export interface AssistantTurn {
   target_session_id: string | null;
   created_at: string;
   dispatches: AssistantDispatch[];
-  inference?: { source: AssistantRuntime; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
+  inference?: { source: AssistantRuntime & { cloud_runtime?: { profile?: string; backend?: string } | null }; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
   api_progress?: { stage: string; round: number; model: string; billing_source: string; cost: number | null; received_at: string; updated_at: string } | null;
   work_items?: AssistantWorkItem[];
 }

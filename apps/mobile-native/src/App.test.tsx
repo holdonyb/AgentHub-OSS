@@ -25,6 +25,7 @@ jest.mock('./notifications/pushRegistration', () => ({
   revokeCurrentPushDevice: jest.fn(async () => true),
 }));
 jest.mock('./ui/themePreference', () => ({ loadAndApplyThemePreference: jest.fn(async () => true) }));
+jest.mock('./config/hostedDistribution', () => ({ resolveHostedAppUrl: jest.fn(() => null) }));
 jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('react-native-safe-area-context', () => {
   const React = require('react');

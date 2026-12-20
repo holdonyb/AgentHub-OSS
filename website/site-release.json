@@ -1,0 +1,10 @@
+{
+  "schema": "agenthub.site-release.v1",
+  "hosted_app_url": "__AGENTHUB_HOSTED_APP_URL__",
+  "github_repo": "__AGENTHUB_GITHUB_REPO__",
+  "entry": {
+    "register": "/app/?mode=register",
+    "login": "/app/?mode=login"
+  },
+  "locales": ["zh-CN", "en"]
+}

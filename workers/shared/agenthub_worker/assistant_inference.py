@@ -2,6 +2,9 @@
 
 No credential extraction, runtime-session reuse, provider fallback or direct work tools.
 The server executes the returned structured tool requests after rechecking access.
+
+An elastic machine that the control plane enrolled for its model gateway holds no
+subscription. It hands each round to that gateway instead, see ``_execute_hosted_gateway``.
 """
 import json
 import os
@@ -9,9 +12,13 @@ from pathlib import Path
 import shutil
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime
+from urllib.parse import quote, urlsplit
+
+import httpx
 
 from agenthub_worker.adapters.gateways import GatewayProfile, discover_gateway_profiles
 from agenthub_worker.cli_resolver import (
@@ -361,11 +368,119 @@ def _normalize_tool_calls(calls: list) -> list[dict]:
     return normalized
 
 
+HOSTED_GATEWAY_ENV = "AGENTHUB_ASSISTANT_GATEWAY"
+HOSTED_GATEWAY_MODE = "hosted-v1"
+HOSTED_RUNTIME_ENV_PATH = "/etc/agenthub-cloud/runtime.env"
+HOSTED_GATEWAY_TIMEOUT_SECONDS = 110
+
+
+def _hosted_runtime_env_file() -> Path | None:
+    return Path(HOSTED_RUNTIME_ENV_PATH) if sys.platform.startswith("linux") else None
+
+
+def hosted_gateway_enabled() -> bool:
+    """True on an elastic machine that the control plane enrolled for its model gateway.
+
+    systemd passes the flag to the Worker service. The installer starts the first Worker
+    process before that service exists, and that process usually claims the first round,
+    so the flag is also read from the root-owned file the boot script wrote it to. An
+    explicit environment value always wins.
+    """
+    value = os.environ.get(HOSTED_GATEWAY_ENV)
+    path = _hosted_runtime_env_file() if value is None else None
+    if path is not None:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        value = next((line.partition("=")[2] for line in lines if line.partition("=")[0] == HOSTED_GATEWAY_ENV), None)
+    return (value or "").strip() == HOSTED_GATEWAY_MODE
+
+
+def _job_attempt(job) -> str:
+    claimed = datetime.fromisoformat(str(job.get("claimed_at", "")).replace("Z", "+00:00"))
+    return claimed.replace(tzinfo=None).isoformat(timespec="microseconds") + "Z"
+
+
+def _gateway_refusal(response) -> str:
+    """The control plane's stable error code for a refused round, or an empty string."""
+    try:
+        code = response.json()["detail"]["code"]
+    except (ValueError, TypeError, KeyError):
+        return ""
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else ""
+
+
+def _execute_hosted_gateway(job, client, raw_backend):
+    """Run one round on the control plane's model gateway. This machine holds no model credential.
+
+    Only the identity of the claimed job is sent. The control plane uses the round it queued,
+    so nothing here chooses the prompt, the model or the provider. There is no fallback to a
+    local CLI: a round the gateway does not complete fails.
+    """
+    payload = job.get("payload", {})
+    job_id = quote(str(job["job_id"]), safe="")
+    try:
+        base_url = str(client.base_url).rstrip("/")
+        path = client._worker_path(
+            f"/api/internal/jobs/{job_id}/assistant-gateway", f"/api/worker/jobs/{job_id}/assistant-gateway"
+        )
+        post, headers = client._client.post, client._headers()
+    except AttributeError:
+        raise RuntimeError("ASSISTANT_GATEWAY_UNAVAILABLE: This worker has no connection to the hosted model service") from None
+    target = urlsplit(base_url)
+    if not headers or (target.scheme != "https" and target.hostname not in {"127.0.0.1", "::1", "localhost"}):
+        raise RuntimeError("ASSISTANT_GATEWAY_UNAVAILABLE: The hosted model service requires an authenticated HTTPS connection")
+    timeout = min(HOSTED_GATEWAY_TIMEOUT_SECONDS, max(1, int(payload.get("timeout_seconds", 180))))
+    try:
+        response = post(base_url + path, json={"worker_id": job["worker_id"], "attempt": _job_attempt(job)},
+            headers=headers, timeout=timeout)
+    except httpx.HTTPError:
+        raise RuntimeError("ASSISTANT_GATEWAY_UNAVAILABLE: The hosted model service could not be reached") from None
+    code = _gateway_refusal(response) if response.status_code != 200 else ""
+    if response.status_code == 429:
+        raise RuntimeError("ASSISTANT_QUOTA_EXHAUSTED: The hosted model service is rate limited or this turn is out of budget")
+    if code and response.status_code in {403, 404, 409}:
+        raise RuntimeError(f"ASSISTANT_CANCELLED: Request is no longer authorized ({code})")
+    try:
+        if response.status_code != 200:
+            raise ValueError
+        reply = response.json()
+        message = reply["message"]
+        content, calls = message.get("content") or "", message.get("tool_calls") or []
+        if not isinstance(content, str) or not isinstance(calls, list) or len(content) > 20000 or len(calls) > 4:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise RuntimeError("ASSISTANT_GATEWAY_UNAVAILABLE: The hosted model service did not complete this round "
+            f"({code or response.status_code})") from None
+    model, usage = reply.get("model"), reply.get("usage")
+    return json.dumps(
+        {
+            "message": {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": _normalize_tool_calls(calls),
+            },
+            "source": {
+                "kind": "hosted_gateway",
+                "backend": raw_backend,
+                "worker_id": job["worker_id"],
+                "model": model if isinstance(model, str) else None,
+                "cost": None,
+            },
+            "usage": usage if isinstance(usage, dict) else None,
+        },
+        ensure_ascii=False,
+    )
+
+
 def execute(job, client):
     payload, raw_backend = job.get("payload", {}), str(job.get("backend") or "").strip().lower()
     base_backend, gateway = resolve_inference_target(raw_backend)
     if base_backend is None or payload.get("schema") != "assistant-inference.v1" or client is None:
         raise ValueError("Invalid assistant inference request")
+    if hosted_gateway_enabled():
+        return _execute_hosted_gateway(job, client, raw_backend)
     if base_backend == "codex":
         executable = resolve_codex_executable()
     elif base_backend == "claude":

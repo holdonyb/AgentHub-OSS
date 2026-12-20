@@ -1,3 +1,9 @@
+# AgentHub public website.
+#
+# Rendered by scripts/deploy-website.sh. Change this template and run the script
+# again instead of editing the rendered file. Lines between "# @section NAME"
+# and "# @end NAME" are kept only when the script enables that section.
+
 server {
     listen 80;
     listen [::]:80;
@@ -7,23 +13,53 @@ server {
         root /var/www/agenthub-certbot;
     }
 
-    return 301 https://__AGENTHUB_ROOT_DOMAIN__$request_uri;
+    location / {
+        return 301 https://__AGENTHUB_ROOT_DOMAIN__$request_uri;
+    }
 }
 
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
-    server_name __AGENTHUB_ROOT_DOMAIN__ www.__AGENTHUB_ROOT_DOMAIN__;
+    server_name www.__AGENTHUB_ROOT_DOMAIN__;
 
     ssl_certificate __AGENTHUB_TLS_CERT__;
     ssl_certificate_key __AGENTHUB_TLS_KEY__;
 
-    root __AGENTHUB_SITE_ROOT__;
-    index index.html;
+    location /.well-known/acme-challenge/ {
+        root /var/www/agenthub-certbot;
+    }
 
-    add_header X-Frame-Options SAMEORIGIN;
-    add_header X-Content-Type-Options nosniff;
-    add_header Referrer-Policy strict-origin-when-cross-origin;
+    location / {
+        return 301 https://__AGENTHUB_ROOT_DOMAIN__$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name __AGENTHUB_ROOT_DOMAIN__;
+
+    ssl_certificate __AGENTHUB_TLS_CERT__;
+    ssl_certificate_key __AGENTHUB_TLS_KEY__;
+
+    # "current" is a symbolic link that the deploy script switches in one step,
+    # so a visitor sees either the previous release or the new one, never a mix.
+    root __AGENTHUB_SITE_ROOT__/current;
+    index index.html;
+    charset utf-8;
+    server_tokens off;
+
+    # Pages and their assets are revalidated on every visit. File names carry no
+    # content hash, so this is what keeps a new page from loading old assets.
+    expires -1;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    error_page 404 /404.html;
 
     location /.well-known/acme-challenge/ {
         root /var/www/agenthub-certbot;
@@ -33,25 +69,72 @@ server {
         return 302 https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs;
     }
 
-    location = /download {
-        return 302 https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest;
+    location = /docs/ {
+        return 302 https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs;
+    }
+
+    # Install bootstraps open as text, so they can be read before they are piped
+    # to a shell.
+    location ~ ^/(?:install|install-docker)\.(?:sh|ps1)$ {
+        types { }
+        default_type text/plain;
+    }
+
+    # Release downloads live outside the site release and are published by
+    # scripts/sync-android-release-assets.sh. A file that is not there is a 404,
+    # never a page, and nothing here is cached.
+    location = /downloads/SHA256SUMS {
+        root __AGENTHUB_DOWNLOADS_PARENT__;
+        types { }
+        default_type text/plain;
+        expires off;
+        add_header Cache-Control "no-store" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    }
+
+    location /downloads/ {
+        root __AGENTHUB_DOWNLOADS_PARENT__;
+        types {
+            application/vnd.android.package-archive apk;
+            application/json json;
+            text/plain txt;
+        }
+        default_type application/octet-stream;
+        expires off;
+        add_header Cache-Control "no-store" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    }
+
+    # Hidden files are never served, including temporary download directories.
+    location ~ /\.(?!well-known/) {
+        return 404;
+    }
+
+    # A path that does not exist is a 404. It never falls back to the home page,
+    # so a missing script, style sheet or download cannot pass as a page.
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name docs.__AGENTHUB_ROOT_DOMAIN__;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/agenthub-certbot;
     }
 
     location / {
-        try_files $uri $uri/ /index.html;
+        return 301 https://docs.__AGENTHUB_ROOT_DOMAIN__$request_uri;
     }
-}
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name docs.__AGENTHUB_ROOT_DOMAIN__;
-
-    location /.well-known/acme-challenge/ {
-        root /var/www/agenthub-certbot;
-    }
-
-    return 301 https://docs.__AGENTHUB_ROOT_DOMAIN__$request_uri;
 }
 
 server {
@@ -66,9 +149,14 @@ server {
         root /var/www/agenthub-certbot;
     }
 
-    return 302 https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs;
+    location / {
+        return 302 https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs;
+    }
 }
 
+# @section app-placeholder
+# No hosted app is configured, so app.DOMAIN shows the site's own /app/ page.
+# This section is left out as soon as a hosted app owns that host name.
 server {
     listen 80;
     listen [::]:80;
@@ -78,7 +166,9 @@ server {
         root /var/www/agenthub-certbot;
     }
 
-    return 301 https://app.__AGENTHUB_ROOT_DOMAIN__$request_uri;
+    location / {
+        return 301 https://app.__AGENTHUB_ROOT_DOMAIN__$request_uri;
+    }
 }
 
 server {
@@ -89,14 +179,61 @@ server {
     ssl_certificate __AGENTHUB_TLS_CERT__;
     ssl_certificate_key __AGENTHUB_TLS_KEY__;
 
-    location /.well-known/acme-challenge/ {
-        root /var/www/agenthub-certbot;
-    }
-
-    root __AGENTHUB_SITE_ROOT__;
+    root __AGENTHUB_SITE_ROOT__/current;
     index app/index.html;
+    charset utf-8;
+    server_tokens off;
+    expires -1;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/agenthub-certbot;
+    }
+
+    location ~ /\.(?!well-known/) {
+        return 404;
+    }
 
     location / {
         try_files $uri $uri/ /app/index.html;
     }
 }
+# @end app-placeholder
+
+# @section app-redirect
+# The hosted app lives on another host, so app.DOMAIN forwards to it.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name app.__AGENTHUB_ROOT_DOMAIN__;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/agenthub-certbot;
+    }
+
+    location / {
+        return 302 __AGENTHUB_HOSTED_APP_URL__$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name app.__AGENTHUB_ROOT_DOMAIN__;
+
+    ssl_certificate __AGENTHUB_TLS_CERT__;
+    ssl_certificate_key __AGENTHUB_TLS_KEY__;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/agenthub-certbot;
+    }
+
+    location / {
+        return 302 __AGENTHUB_HOSTED_APP_URL__$request_uri;
+    }
+}
+# @end app-redirect

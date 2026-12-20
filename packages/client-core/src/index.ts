@@ -143,6 +143,60 @@ export function normalizeServerUrl(value: string | null | undefined, options: Se
   }
 }
 
+export type HostedAppUrlRejection =
+  | 'empty'
+  | 'invalid_url'
+  | 'https_required'
+  | 'origin_only'
+  | 'public_hostname_required'
+  | 'reserved_domain';
+
+export type HostedAppUrlInspection =
+  | { ok: true; url: string }
+  | { ok: false; reason: HostedAppUrlRejection };
+
+const HOSTED_HOSTNAME_PATTERN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const RESERVED_HOSTED_DOMAINS = ['example.com', 'example.net', 'example.org'];
+const RESERVED_HOSTED_TLDS = ['example', 'invalid', 'test', 'localhost', 'local', 'internal'];
+
+function isReservedHostedHostname(hostname: string): boolean {
+  const tld = hostname.slice(hostname.lastIndexOf('.') + 1);
+  if (RESERVED_HOSTED_TLDS.includes(tld)) return true;
+  return RESERVED_HOSTED_DOMAINS.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
+}
+
+export function inspectHostedAppUrl(value: unknown): HostedAppUrlInspection {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return { ok: false, reason: 'empty' };
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, reason: 'invalid_url' };
+  }
+  if (url.protocol !== 'https:') return { ok: false, reason: 'https_required' };
+  if (!/^https:\/\/[^/]/i.test(raw) || /[\s\\]/.test(raw)) return { ok: false, reason: 'invalid_url' };
+  if (
+    url.username ||
+    url.password ||
+    raw.includes('@') ||
+    raw.includes('?') ||
+    raw.includes('#') ||
+    (url.pathname !== '' && url.pathname !== '/')
+  ) {
+    return { ok: false, reason: 'origin_only' };
+  }
+  const hostname = url.hostname.toLowerCase();
+  if (!HOSTED_HOSTNAME_PATTERN.test(hostname)) return { ok: false, reason: 'public_hostname_required' };
+  if (isReservedHostedHostname(hostname)) return { ok: false, reason: 'reserved_domain' };
+  return { ok: true, url: `https://${hostname}${url.port ? `:${url.port}` : ''}` };
+}
+
+export function normalizeHostedAppUrl(value: unknown): string | null {
+  const result = inspectHostedAppUrl(value);
+  return result.ok ? result.url : null;
+}
+
 function endpointUrl(baseUrl: string, path: string): string {
   if (!path.startsWith('/') || path.startsWith('//')) {
     throw new Error('AgentHub API paths must be root-relative');

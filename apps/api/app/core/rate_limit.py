@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -12,6 +12,22 @@ from starlette.responses import JSONResponse
 from app.core.config import Settings
 
 MAX_RATE_LIMIT_BUCKETS = 4096
+
+
+def client_ip(request: Request, trusted_proxy_ips: Iterable[str]) -> str:
+    """Resolve the caller's address; X-Forwarded-For counts only behind a trusted proxy."""
+    direct_ip = request.client.host if request.client else "unknown"
+    trusted = {ip.strip() for ip in trusted_proxy_ips if ip and ip.strip()}
+    if direct_ip in trusted:
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        if forwarded_for:
+            hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+            for hop in reversed(hops):
+                if hop not in trusted:
+                    return hop
+            if hops:
+                return hops[0]
+    return direct_ip
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -92,18 +108,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     def _client_ip(self, request: Request) -> str:
-        direct_ip = request.client.host if request.client else "unknown"
-        trusted = {ip.strip() for ip in self.settings.trusted_proxy_ips if ip and ip.strip()}
-        if direct_ip in trusted:
-            forwarded_for = request.headers.get("x-forwarded-for", "")
-            if forwarded_for:
-                hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
-                for hop in reversed(hops):
-                    if hop not in trusted:
-                        return hop
-                if hops:
-                    return hops[0]
-        return direct_ip
+        return client_ip(request, self.settings.trusted_proxy_ips)
 
     def _limit_for(self, request: Request) -> tuple[str, int, int] | None:
         path = request.url.path
@@ -119,6 +124,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if method == "POST":
             login_rules = {
                 "/api/auth/login": "auth_login",
+                "/api/auth/register": "auth_register",
+                "/api/auth/register/request": "auth_register_request",
                 "/api/remote-assist/step-up": "remote_assist_step_up",
                 "/api/invites/accept": "invite_accept",
                 "/api/worker/enroll": "worker_enroll",
@@ -154,6 +161,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 mutation_rule = "session_input"
             elif path == "/api/auth/bootstrap":
                 mutation_rule = "auth_bootstrap"
+            elif self.settings.hosted_enabled and method == "POST" and path in {"/api/spaces", "/api/invites"}:
+                mutation_rule = "spaces_create" if path == "/api/spaces" else "invites_create"
             if mutation_rule is not None:
                 return (
                     mutation_rule,

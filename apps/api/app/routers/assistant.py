@@ -10,6 +10,7 @@ from app.assistant_work import WorkScopeIn
 from app import assistant_service as service
 from app.core.deps import Actor, DbSession, require_min_role
 from app.core.resource_access import load_delegated_actor
+from app.routers.cloud_runtime import router as cloud_runtime_router
 
 router = APIRouter(prefix="/api/assistant", tags=["assistant"])
 
@@ -55,10 +56,6 @@ class CloudRuntimeIn(StrictInput):
     backend: str = Field(default="", max_length=64, pattern=r"^([a-z0-9][a-z0-9._:-]{0,63})?$")
 
 
-class CloudRuntimeStopIn(StrictInput):
-    profile: str = Field(default="default", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
-
-
 TurnIn.model_rebuild()
 
 
@@ -98,56 +95,45 @@ async def turn(thread_id: str, payload: TurnIn, request: Request, response: Resp
     if not payload.text.strip():
         service.fail("ASSISTANT_TEXT_REQUIRED", "请输入问题或指令。", 422)
     settings = request.app.state.settings
+    cloud = None
     if payload.cloud_runtime:
         if not settings.cloud_runtime_enabled:
             service.fail("CLOUD_RUNTIME_DISABLED", "云端执行环境尚未启用，请联系空间管理员。", 503)
         if payload.runtime:
             service.fail("CLOUD_RUNTIME_ROUTE_CONFLICT", "云端执行环境和现有 Worker 不能同时指定。", 422)
-        from app.cloud_runtime import get_or_create_lease, reconcile_lease
-        backend = payload.cloud_runtime.backend or settings.cloud_runtime_backend
-        lease = get_or_create_lease(
-            db,
-            space_id=str(actor.space_id),
-            user_id=actor.actor_id,
-            profile=payload.cloud_runtime.profile,
-            backend=backend,
-            settings=settings,
-        )
-        db.commit()
-        if lease.lifecycle_state in {"ready", "idle"}:
-            from app.cloud_runtime import touch_lease
-            touch_lease(db, lease, settings=settings)
-            db.commit()
-        try:
-            reconcile_lease(db, lease, settings=settings, actor_id=actor.actor_id)
-        except Exception:
-            service.fail("CLOUD_RUNTIME_PROVISIONING", "云端执行环境启动失败，请检查云端配置后重试。", 503)
-        db.refresh(lease)
-        payload.runtime = RuntimeIn(worker_id=lease.worker_id, backend=backend)
-    if payload.runtime and not payload.cloud_runtime:
+        from app.cloud_runtime import resolve_request
+        cloud = resolve_request(settings, profile=payload.cloud_runtime.profile, backend=payload.cloud_runtime.backend)
+    elif payload.runtime:
         from app.assistant_execution import validate_route
         validate_route(db, actor, payload.runtime.model_dump())
-    elif not payload.runtime and not payload.cloud_runtime and not provider_ready(settings):
+    elif not provider_ready(settings):
         service.fail("ASSISTANT_PROVIDER_UNAVAILABLE", "管家模型尚未配置，请在服务器配置模型地址、名称及密钥。", 503)
     values = payload.model_dump()
-    if payload.cloud_runtime:
-        values["runtime"]["cloud_runtime"] = {"profile": payload.cloud_runtime.profile, "backend": backend}
     if not payload.work:
         values.pop("work")
     elif not payload.work.file_read_only:
         values["work"].pop("file_read_only")  # Preserve older request digests.
     if not payload.runtime:
         values.pop("runtime")  # Preserve idempotency hashes of pre-runtime requests.
-    if not payload.cloud_runtime:
+    if cloud:
+        values["cloud_runtime"] = cloud
+    else:
         values.pop("cloud_runtime", None)
+    if cloud:
+        from app.assistant_execution import start_cloud
+        from app.cloud_runtime import request_reconcile
+        claimed = service.begin_turn(db, actor, thread_id, values, commit=False)
+        if claimed:
+            start_cloud(db, actor, thread_id, *claimed, cloud, settings)
+        db.commit()
+        if claimed:
+            request_reconcile(request.app)
+        return service.detail(db, actor, thread_id, settings)
     claimed = service.begin_turn(db, actor, thread_id, values)
     if claimed:
         if payload.runtime:
             from app.assistant_execution import start
-            route = payload.runtime.model_dump()
-            if payload.cloud_runtime:
-                route["cloud_runtime"] = {"profile": payload.cloud_runtime.profile, "backend": backend}
-            start(db, actor, thread_id, *claimed, route)
+            start(db, actor, thread_id, *claimed, payload.runtime.model_dump())
         else:
             if "respond-async" in request.headers.get("prefer", "").lower():
                 from app.assistant_api_execution import start
@@ -167,10 +153,14 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
     from app.core.resource_access import visible_worker_ids, require_worker_inference
     from app.models import Worker, utcnow
     from fastapi import HTTPException
+    from app import cloud_runtime
     response.headers["Cache-Control"] = "no-store"
     result = []
+    managed = cloud_runtime.managed_worker_ids(db, str(actor.space_id))
     for worker in db.scalars(select(Worker).where(Worker.space_id == actor.space_id,
             Worker.worker_id.in_(visible_worker_ids(db, actor)))):
+        if worker.worker_id in managed or worker.transport_state == cloud_runtime.RETIRED_TRANSPORT:
+            continue
         try:
             require_worker_inference(db, actor, worker.worker_id)
         except HTTPException:
@@ -183,14 +173,8 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
                 "billing_source": "existing_subscription", "cost": None})
     settings = request.app.state.settings
     if settings.cloud_runtime_enabled and actor.user is not None:
-        from app.cloud_runtime import lease_summary
-        from app.models import CloudRuntimeLease
-        lease = db.scalar(select(CloudRuntimeLease).where(
-            CloudRuntimeLease.space_id == actor.space_id,
-            CloudRuntimeLease.user_id == actor.user.id,
-            CloudRuntimeLease.profile == "default",
-        ))
-        cloud = lease_summary(lease) if lease else {"profile": "default", "lifecycle_state": "available"}
+        lease = cloud_runtime.lease_for(db, str(actor.space_id), actor.user.id, "default")
+        cloud = cloud_runtime.lease_summary(lease) if lease else {"profile": "default", "lifecycle_state": "available"}
         worker_id = lease.worker_id if lease else "cloud:default"
         backend = lease.backend if lease else settings.cloud_runtime_backend
         cloud_status = ("online" if lease.lifecycle_state == "ready" else lease.lifecycle_state) if lease else "available"
@@ -208,50 +192,6 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
     return {"items": result, "api_available": provider_ready(request.app.state.settings),
         "work_available": available(request.app.state.settings),
         "cloud_runtime_available": request.app.state.settings.cloud_runtime_enabled}
-
-
-@router.get("/cloud-runtime")
-def cloud_runtime_status(request: Request, response: Response, db: DbSession,
-                         actor: Actor = Depends(require_min_role("viewer"))):
-    from app.cloud_runtime import lease_summary
-    from app.models import CloudRuntimeLease
-    response.headers["Cache-Control"] = "no-store"
-    lease = db.scalar(select(CloudRuntimeLease).where(
-        CloudRuntimeLease.space_id == actor.space_id,
-        CloudRuntimeLease.user_id == actor.actor_id,
-        CloudRuntimeLease.profile == "default",
-    ))
-    return {"enabled": request.app.state.settings.cloud_runtime_enabled, "lease": lease_summary(lease) if lease else None}
-
-
-@router.post("/cloud-runtime/stop")
-def stop_cloud_runtime(payload: CloudRuntimeStopIn, request: Request, response: Response, db: DbSession,
-                       actor: Actor = Depends(require_min_role("operator"))):
-    from app.cloud_runtime import _provider, lease_summary
-    from app.models import CloudRuntimeLease, utcnow
-    response.headers["Cache-Control"] = "no-store"
-    lease = db.scalar(select(CloudRuntimeLease).where(
-        CloudRuntimeLease.space_id == actor.space_id,
-        CloudRuntimeLease.user_id == actor.actor_id,
-        CloudRuntimeLease.profile == payload.profile,
-    ))
-    if lease is None:
-        return {"ok": True, "lease": None}
-    if lease.lifecycle_state in {"ready", "idle", "starting", "provisioning"}:
-        try:
-            instance = _provider(request.app.state.settings).stop(
-                name=lease.provider_instance_name,
-                settings=request.app.state.settings,
-            )
-            lease.lifecycle_state = "stopped"
-            lease.provider_state = instance.state
-            lease.stopped_at = utcnow()
-            lease.updated_at = lease.stopped_at
-            db.commit()
-        except Exception:
-            db.rollback()
-            service.fail("CLOUD_RUNTIME_STOP_FAILED", "云端执行环境暂时无法释放，请稍后重试。", 503)
-    return {"ok": True, "lease": lease_summary(lease)}
 
 
 @router.post("/threads/{thread_id}/turns/{turn_id}/cancel")
@@ -274,3 +214,6 @@ def cancel_turn(thread_id: str, turn_id: str, request: Request, response: Respon
                 Job.status.in_(["queued", "running"])).values(status="cancelled", completed_at=utcnow(), updated_at=utcnow()))
     db.commit()
     return service.detail(db, actor, thread_id, request.app.state.settings)
+
+
+router.include_router(cloud_runtime_router)

@@ -1,0 +1,13 @@
+{
+	# The edge serves one site and is never reconfigured at runtime.
+	admin off
+}
+
+{$AGENTHUB_DOMAIN} {
+	encode zstd gzip
+
+	# Caddy discards any X-Forwarded-For sent by the client and writes the
+	# address it accepted the connection from. The Web container trusts only
+	# that value, and the API uses it for per-client rate limits.
+	reverse_proxy web:80
+}

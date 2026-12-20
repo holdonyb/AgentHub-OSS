@@ -3,6 +3,10 @@ import appJson from './app.json';
 
 type PushBuildEnvironment = Record<string, string | undefined>;
 
+const { resolveHostedAppUrlFromEnv } = require('../../packages/client-core/hosted-app-url.cjs') as {
+  resolveHostedAppUrlFromEnv(environment: PushBuildEnvironment): string | null;
+};
+
 export function buildAppConfig(environment: PushBuildEnvironment): ExpoConfig {
   const projectId = (
     environment.EXPO_PUBLIC_EAS_PROJECT_ID
@@ -10,13 +14,14 @@ export function buildAppConfig(environment: PushBuildEnvironment): ExpoConfig {
     ?? ''
   ).trim();
   const googleServicesFile = (environment.GOOGLE_SERVICES_JSON ?? '').trim();
+  const hostedAppUrl = resolveHostedAppUrlFromEnv(environment);
+  const extra = {
+    ...(projectId ? { eas: { projectId } } : {}),
+    ...(hostedAppUrl ? { agenthub: { hostedAppUrl } } : {}),
+  };
   return {
     ...appJson.expo,
-    ...(projectId ? {
-      extra: {
-        eas: { projectId },
-      },
-    } : {}),
+    ...(Object.keys(extra).length > 0 ? { extra } : {}),
     ...(googleServicesFile ? {
       android: {
         ...appJson.expo.android,

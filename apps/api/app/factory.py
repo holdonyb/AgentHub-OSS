@@ -22,6 +22,7 @@ from app.core.space_changelog import ensure_sqlalchemy_commit_wakeup_listener, g
 from app.core.token_usage import TokenUsageRecorder
 from app.core.work_dispatch import work_dispatch_loop
 from app.external.router import router as external_router
+from app.hosted_mail import build_mailer
 from app.privacy_deletion import router as privacy_deletion_router
 from app.job_receipts import router as job_receipts_router
 from app.companions import router as companions_router
@@ -181,6 +182,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.file_transfer_cleanup = file_transfer_cleanup
     app.state.token_usage_recorder = token_usage_recorder
     app.state.remote_assist_hub = remote_assist_hub
+    app.state.hosted_mailer = build_mailer(settings)
     ensure_sqlalchemy_commit_wakeup_listener()
     app.state.space_changelog_hub = get_space_changelog_hub()
     if settings.external_mcp_enabled:

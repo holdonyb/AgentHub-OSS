@@ -3,13 +3,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   androidGradleExecutable,
+  describeHostedBuild,
   enforceAndroidRuntimeConfig,
   expectedAndroidRuntimeConfig,
   executable,
+  hostedAppUrlFromEnvironment,
+  hostedBuildEnvironment,
+  hostedVerificationArgs,
   nativeSpawnOptions,
 } from './native-build-config.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const hostedAppUrl = hostedAppUrlFromEnvironment();
+const debugApk = 'android/app/build/outputs/apk/debug/app-debug.apk';
+console.log(describeHostedBuild(hostedAppUrl));
 
 function run(command, args, cwd = appRoot) {
   const result = spawnSync(command, args, {
@@ -19,6 +26,7 @@ function run(command, args, cwd = appRoot) {
       ...process.env,
       EXPO_NO_GIT_STATUS: '1',
       NODE_ENV: process.env.NODE_ENV || 'development',
+      ...hostedBuildEnvironment(hostedAppUrl),
     },
     stdio: 'inherit',
   });
@@ -33,4 +41,5 @@ run(
   ['app:assembleDebug', '-PreactNativeArchitectures=arm64-v8a', '--no-daemon'],
   path.join(appRoot, 'android'),
 );
-run('python', ['scripts/verify_android_runtime.py', 'android/app/build/outputs/apk/debug/app-debug.apk']);
+run('python', ['scripts/verify_android_runtime.py', debugApk]);
+run('python', hostedVerificationArgs(debugApk, hostedAppUrl));

@@ -16,7 +16,6 @@ import {
   Image as ImageIcon,
   GitFork,
   Lock,
-  LogIn,
   LogOut,
   Menu,
   MessageCircle,
@@ -47,7 +46,7 @@ import {
   UsersRound,
 } from 'lucide-react';
 import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, lazy, memo, MouseEvent as ReactMouseEvent, PointerEvent, Suspense, UIEvent as ReactUIEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Dispatch, SetStateAction } from 'react';
+import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import { App as CapacitorApp } from '@capacitor/app';
 import type {
@@ -80,6 +79,19 @@ import { isInferenceOnlyWorker } from './features/remote-assist/remoteAssistApi'
 import { JobProgress } from './features/assistant/JobProgress';
 import { oauthAuthorizationResume } from './externalOAuth';
 import { MutationRecoveryNotice, useMutationRecovery } from './features/work-os/MutationRecoveryNotice';
+import { AuthEntry } from './features/hosted/AuthEntry';
+import { clearAuthMode, readAuthMode } from './features/hosted/authEntry';
+import { HostedAccountCard, HostedStart, HostedStartLink } from './features/hosted/HostedStart';
+import {
+  claimHostedWelcome,
+  hostedCloudReady,
+  hostedStatusOf,
+  probeHosted,
+  RegistrationLoadError,
+  submitRegistration,
+  type HostedProbe,
+  type HostedRegistration,
+} from './features/hosted/hostedApi';
 import {
   listenForNativeNotificationActions,
   notifyNativePendingPermission,
@@ -3816,6 +3828,14 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const [availableSpaces, setAvailableSpaces] = useState<SpaceSummary[] | undefined>();
   const [authError, setAuthError] = useState('');
   const [signingIn, setSigningIn] = useState(false);
+  const [hostedProbe, setHostedProbe] = useState<HostedProbe>({ state: 'idle' });
+  const hostedProbeRef = useRef(hostedProbe);
+  hostedProbeRef.current = hostedProbe;
+  const [hostedProbeAttempt, setHostedProbeAttempt] = useState(0);
+  const [requestedAuthMode] = useState(() => readAuthMode());
+  const hostedWelcomeRef = useRef<'pending' | 'registered' | 'done'>('pending');
+  const hostedStatus = hostedStatusOf(hostedProbe);
+  const hostedCloud = hostedCloudReady(hostedStatus);
   const [appMode, updateAppMode] = useState<AppMode>(() => initialAppMode());
   const [workOsBusy, setWorkOsBusy] = useState(false);
   const workOsBusyRef = useRef(false);
@@ -3833,6 +3853,11 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   const openAssistant = (reading?: ReadingContext) => {
     if (reading) setAssistantReading(reading);
     setAssistantVisited(true); setAssistantOpen(true); setMobileModeMenuOpen(false);
+  };
+  const [assistantDraftRequest, setAssistantDraftRequest] = useState<{ text: string; token: number } | null>(null);
+  const openHostedAssistant = (text?: string) => {
+    if (text) setAssistantDraftRequest((current) => ({ text, token: (current?.token ?? 0) + 1 }));
+    openAssistant();
   };
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
@@ -6314,6 +6339,40 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }, [loadState]);
 
   useEffect(() => {
+    if (loadState !== 'login' && loadState !== 'ready') return undefined;
+    if (hostedProbeRef.current.state === 'ready') return undefined;
+    // The sign-in page stays quiet while it only confirms a local sign-out or a
+    // selected space that can no longer be reached.
+    if (loadState === 'login' && (localSignOutReason() === 'failed' || Boolean(getStoredSpaceId()))) return undefined;
+    const controller = new AbortController();
+    setHostedProbe({ state: 'loading' });
+    void probeHosted(controller.signal).then((next) => {
+      if (!controller.signal.aborted) setHostedProbe(next);
+    });
+    return () => controller.abort();
+  }, [loadState, hostedProbeAttempt]);
+
+  useEffect(() => {
+    // One quiet retry keeps a brief hiccup from hiding the hosted workspace for the whole visit.
+    if (loadState !== 'ready' || hostedProbe.state !== 'unreachable' || hostedProbeAttempt >= 2) return undefined;
+    const timer = window.setTimeout(() => setHostedProbeAttempt((attempt) => attempt + 1), 5000);
+    return () => window.clearTimeout(timer);
+  }, [loadState, hostedProbe.state, hostedProbeAttempt]);
+
+  useEffect(() => {
+    if (loadState !== 'ready' || isIslandView || !hostedCloud || !user?.id || !activeSpace?.space_id) return;
+    if (hostedWelcomeRef.current === 'done') return;
+    const registered = hostedWelcomeRef.current === 'registered';
+    hostedWelcomeRef.current = 'done';
+    // A member with nothing in the workspace yet lands ready to hand over a first task.
+    // Opening the assistant only reads; a cloud machine starts when a task is sent.
+    if (!canOperate(user) || !(registered || (workers.length === 0 && sessions.length === 0))) return;
+    if (!claimHostedWelcome(user.id, activeSpace.space_id) && !registered) return;
+    setAssistantVisited(true);
+    setAssistantOpen(true);
+  }, [loadState, isIslandView, hostedCloud, user, activeSpace?.space_id, workers.length, sessions.length]);
+
+  useEffect(() => {
     let active = true;
     const signedOut = localSignOutReason();
     if (signedOut) {
@@ -6340,6 +6399,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         setActiveSpace(payload.space ?? null);
         setAvailableSpaces(payload.spaces);
         setCsrfToken(payload.csrf_token);
+        // A signed-in member following a website sign-up or sign-in link simply continues.
+        clearAuthMode();
         if (payload.space === null) {
           stopNativeNotificationService();
           setLoadState('spaces');
@@ -6820,6 +6881,32 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
 
 
 
+  // Signing in and signing up end in the same session, so they share one path into the workspace.
+  async function completeSignIn(payload: AuthPayload) {
+    flushNativeCookies();
+    clearLocalSignOut();
+    setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
+    setAuthenticatedUser(payload.user.id ?? null);
+    setAuthSessionEpoch((epoch) => epoch + 1);
+    const scopedUser = userForSpace(payload);
+    setUser(scopedUser);
+    setActiveSpace(payload.space ?? null);
+    setAvailableSpaces(payload.spaces);
+    setCsrfToken(payload.csrf_token);
+    clearAuthMode();
+    if (payload.space === null) {
+      stopNativeNotificationService();
+      setLoadState('spaces');
+      return;
+    }
+    const loadedSettings = await loadSettings();
+    if (!hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
+      setAppMode('workbench');
+    }
+    await loadData(payload.csrf_token, scopedUser);
+    setLoadState('ready');
+  }
+
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (signingIn) return;
@@ -6833,31 +6920,25 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         email: String(form.get('email')),
         password: String(form.get('password')),
       });
-      flushNativeCookies();
-      clearLocalSignOut();
-      setAuthenticatedSpace(payload.space?.space_id ?? null, !window.AgentHubAndroid);
-      setAuthenticatedUser(payload.user.id ?? null);
-      setAuthSessionEpoch((epoch) => epoch + 1);
-      const scopedUser = userForSpace(payload);
-      setUser(scopedUser);
-      setActiveSpace(payload.space ?? null);
-      setAvailableSpaces(payload.spaces);
-      setCsrfToken(payload.csrf_token);
-      if (payload.space === null) {
-        stopNativeNotificationService();
-        setLoadState('spaces');
-        return;
-      }
-      const loadedSettings = await loadSettings();
-      if (!hadStoredAppModeRef.current && payload.space && loadedSettings.features?.work_graph_v2_api_enabled) {
-        setAppMode('workbench');
-      }
-      await loadData(payload.csrf_token, scopedUser);
-      setLoadState('ready');
+      await completeSignIn(payload);
     } catch {
       setAuthError(pickLocale(locale, '登录失败，请检查账号和密码后重试。', 'Sign-in failed. Check your email and password and try again.'));
     } finally {
       setSigningIn(false);
+    }
+  }
+
+  async function handleHostedRegister(input: HostedRegistration) {
+    setAuthError('');
+    clearActiveSpace();
+    setAuthenticatedUser(null);
+    const payload = await submitRegistration<AuthPayload>(input);
+    try {
+      hostedWelcomeRef.current = 'registered';
+      await completeSignIn(payload);
+    } catch {
+      // The account exists and is signed in; only the first workspace load is unfinished.
+      throw new RegistrationLoadError();
     }
   }
 
@@ -6979,6 +7060,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
     if (user?.id) clearAssistantRecovery(user.id);
     clearAgentHubSessionStorage();
     setAssistantOpen(false); setAssistantVisited(false); setAssistantReading(null);
+    setAssistantDraftRequest(null);
+    hostedWelcomeRef.current = 'pending';
     setAuthenticatedUser(null, true);
     stopNativeNotificationService();
     rememberLocalSignOut('pending');
@@ -8742,7 +8825,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
   }
   if (loadState === 'spaces') {
     return (
-      <main className="login-shell text-ink bg-paper">
+      <main className="login-shell is-single text-ink bg-paper">
         <section className="login-panel">
           <div className="brand-row">AgentHub</div>
           <h1>{pickLocale(locale, '开始使用空间', 'Start with a space')}</h1>
@@ -8764,16 +8847,22 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
         && installedAndroidVersion?.name
         && isNewerClientSemver(loginLatestVersion, installedAndroidVersion.name),
     );
+    // The capability check starts right after this render, so a requested sign-up is
+    // shown as being confirmed from the first frame.
+    const probeSkipped = localSignOutReason() === 'failed' || Boolean(getStoredSpaceId());
+    const entryProbe: HostedProbe = hostedProbe.state === 'idle' && !probeSkipped ? { state: 'loading' } : hostedProbe;
     return (
-      <main className="login-shell">
-        <section className="login-intro"><div className="login-wordmark"><AgentHubBrandMark size={32} />AgentHub</div><span className="login-eyebrow">YOUR AGENTS. YOUR WORKSPACE.</span><h1>{pickLocale(locale, '让每一份工作，\n都有清晰的进展。', 'A clear view of\nevery agent at work.')}</h1><p>{pickLocale(locale, '连接你的机器，与 Agent 协作。会话、任务和交付物，在一个工作区里井然有序。', 'Connect your machines and work with your agents. Sessions, tasks and deliverables, together in one workspace.')}</p><div className="login-providers"><span>Codex</span><span>Claude</span><span>Antigravity</span><span>Grok</span><span>DeepSeek</span><span>Gemini</span><span>AOAP</span></div></section>
-        <form className="login-panel" onSubmit={handleLogin}>
-          <div className="brand-row">
-            <AgentHubBrandMark size={24} />
-            <span>AgentHub</span>
-          </div>
-          <div className="login-welcome"><h2>{pickLocale(locale, '欢迎回来', 'Welcome back')}</h2><p>{pickLocale(locale, '登录并继续你的工作', 'Sign in to continue your work')}</p></div>
-          {hasAndroidUpdate && loginLatestVersion ? (
+      <AuthEntry
+        locale={locale}
+        brandMark={(size) => <AgentHubBrandMark size={size} />}
+        probe={entryProbe}
+        onRetryProbe={() => setHostedProbeAttempt((attempt) => attempt + 1)}
+        requestedMode={requestedAuthMode}
+        signingIn={signingIn}
+        authError={authError}
+        onLogin={handleLogin}
+        onRegister={handleHostedRegister}
+        banner={hasAndroidUpdate && loginLatestVersion ? (
             <div className="login-update-banner" role="region" aria-label={pickLocale(locale, '客户端更新提示', 'Client update available')}>
               <div className="login-update-banner-copy">
                 <strong>{pickLocale(locale, `发现新版本 v${loginLatestVersion}`, `New version v${loginLatestVersion}`)}</strong>
@@ -8789,25 +8878,17 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               </button>
             </div>
           ) : null}
-          <label>
-            {pickLocale(locale, '邮箱', 'Email')}
-            <input name="email" type="email" autoComplete="email" required />
-          </label>
-          <label>
-            {pickLocale(locale, '密码', 'Password')}
-            <input name="password" type="password" autoComplete="current-password" required />
-          </label>
-          {authError ? <p className="login-error" role="alert">{authError}</p> : null}
+        extras={(
+          <>
           {isCapacitorAndroid && notice ? <p className="login-update-notice" role="status">{notice}</p> : null}
           {getStoredSpaceId() ? (
             <button type="button" onClick={() => { clearActiveSpace(); window.location.reload(); }}>
               {pickLocale(locale, '返回默认空间', 'Return to default space')}
             </button>
           ) : null}
-          <button type="submit" disabled={signingIn} aria-busy={signingIn}>
-            <LogIn size={17} />
-            {signingIn ? pickLocale(locale, '正在登录…', 'Signing in…') : pickLocale(locale, '登录', 'Sign in')}
-          </button>
+          </>
+        )}
+        footer={(
           <div className="login-update-footer">
             {isCapacitorAndroid ? (
               <>
@@ -8855,8 +8936,8 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               </a>
             )}
           </div>
-        </form>
-      </main>
+        )}
+      />
     );
   }
 
@@ -8907,6 +8988,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
       {assistantVisited && activeSpace && user?.id ? <Suspense fallback={assistantOpen ? <div className="fulltext-backdrop"><p role="status">{pickLocale(locale, '正在打开管家…', 'Opening assistant…')}</p></div> : null}><AssistantPanel
         key={`${user.id}:${activeSpace.space_id}`} userId={user.id} spaceId={activeSpace.space_id} csrfToken={csrfToken} locale={locale}
         open={assistantOpen} readingRequest={assistantReading} workRequest={assistantWorkRequest} sessions={sessions} canDispatch={canOperate(user)}
+        hostedCloud={hostedCloud} usageEnabled={Boolean(hostedStatus?.enabled)} draftRequest={assistantDraftRequest}
         onClose={() => { setAssistantOpen(false); setAssistantWorkRequest(null); }}
         onPrivacy={() => { setAssistantOpen(false); setPrivacySettingsOpen(true); }}
         onOpenSession={(sessionId) => { setAssistantOpen(false); setAppMode('session'); openSession(sessionId); }}
@@ -9115,7 +9197,7 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
               className="icon-button primary-top-action"
               type="button"
               aria-label={appMode === 'workbench' ? pickLocale(locale, '新建任务', 'New task') : text.newSession}
-              onClick={appMode === 'workbench' ? openTaskComposer : openStartSession}
+              onClick={appMode === 'workbench' ? openTaskComposer : hostedCloud && workers.length === 0 ? () => openHostedAssistant() : openStartSession}
               disabled={!canOperate(user)}
             >
               <Plus size={17} />
@@ -9418,6 +9500,9 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
           {filteredSessions.length === 0 && (
             <p className="empty">{sessionArchiveView === 'archived' ? t(locale, 'noArchivedSessions') : t(locale, 'noSessions')}</p>
           )}
+          {hostedCloud && sessions.length === 0 && sessionArchiveView === 'active' && user?.id && activeSpace ? (
+            <HostedStartLink locale={locale} canOperate={canOperate(user)} onStart={() => openHostedAssistant()} />
+          ) : null}
           {sessionVirtualWindow.virtualized && sessionVirtualWindow.topSpacerHeight > 0 && (
             <div
               className="session-list-virtual-spacer"
@@ -10007,6 +10092,16 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
                 onSubmitReply={stableSubmitComposerReply}
               />
             </>
+          ) : hostedCloud && user?.id && activeSpace ? (
+            <HostedStart
+              locale={locale}
+              spaceId={activeSpace.space_id}
+              csrfToken={csrfToken}
+              usageEnabled={Boolean(hostedStatus?.enabled)}
+              canOperate={canOperate(user)}
+              covered={assistantOpen}
+              onStart={openHostedAssistant}
+            />
           ) : (
             <div className="empty-detail">Select a session.</div>
           )}
@@ -10728,6 +10823,15 @@ function AppSession({ onAccessLoss }: { onAccessLoss: () => void }) {
             onDownloadApk={handleDownloadApk}
             onCopyApkUrl={(channel) => void copyTextToClipboard(apkDownloadUrl(channel), 'APK 地址已复制')}
             onLogout={handleLogout}
+            hostedCard={hostedCloud && user?.id && activeSpace ? (
+              <HostedAccountCard
+                locale={locale}
+                spaceId={activeSpace.space_id}
+                csrfToken={csrfToken}
+                usageEnabled={Boolean(hostedStatus?.enabled)}
+                canOperate={canOperate(user)}
+              />
+            ) : null}
           />
         )}
       </section>
@@ -12081,7 +12185,9 @@ function MobileMePane({
   onDownloadApk,
   onCopyApkUrl,
   onLogout,
+  hostedCard,
 }: {
+  hostedCard?: ReactNode;
   user: User | null;
   notificationPermission: NotificationState;
   secrets: AgentSecret[];
@@ -12151,6 +12257,8 @@ function MobileMePane({
           </button>
         </div>
       </div>
+
+      {hostedCard}
 
       <div className="mobile-panel-card me-theme-card">
         <strong>{t(locale, 'appearance')}</strong>

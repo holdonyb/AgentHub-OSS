@@ -1,4 +1,5 @@
 import { AgentHubApiError } from '@agenthub/client-core';
+import { isHostedQuotaCode } from './features/hosted/quotaCodes';
 
 let generation = 0;
 const listeners = new Set<() => void>();
@@ -8,6 +9,7 @@ const PURGED_SESSION_STORAGE_PREFIXES = [
   'agenthub.handoff.v1:',
   'agenthub.organization.accept.v1:',
   'agenthub.organization.request.v1:',
+  'agenthub.hosted.welcome.v1:',
 ] as const;
 
 const PURGED_SESSION_STORAGE_KEYS = new Set([
@@ -71,6 +73,8 @@ function accessWasLost(path: string, error: unknown): boolean {
     'SUBAGENT_DIRECT_MUTATION_FORBIDDEN',
     'SUBAGENT_PRIVILEGE_ESCALATION_FORBIDDEN',
   ].includes(error.code ?? '')) return false;
+  // A hosted usage limit rejects one request; the member still has access.
+  if (isHostedQuotaCode(error.code)) return false;
   if (error.code === 'SPACE_MISMATCH') return true;
   if ([401, 403, 410].includes(error.status)) return true;
   if (error.status !== 404) return false;

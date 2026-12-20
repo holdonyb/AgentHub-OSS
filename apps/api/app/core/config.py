@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from email.utils import parseaddr
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -138,6 +139,40 @@ class Settings(BaseSettings):
     cloud_runtime_retention_seconds: Annotated[int, Field(ge=3600, le=30 * 86400)] = 86400
     cloud_runtime_reaper_interval_seconds: Annotated[int, Field(ge=10, le=3600)] = 60
     cloud_runtime_request_timeout_seconds: Annotated[float, Field(ge=5, le=120)] = 30.0
+    # Hosted (managed, multi-tenant) mode. Off by default: a self-hosted install
+    # keeps owner bootstrap and invitations as its only sign-up paths.
+    hosted_enabled: bool = False
+    hosted_registration_enabled: bool = False
+    hosted_max_accounts: Annotated[int, Field(ge=0, le=10_000_000)] = 500
+    hosted_allowed_email_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    hosted_verification_code_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 600
+    hosted_verification_max_attempts: Annotated[int, Field(ge=1, le=10)] = 5
+    hosted_verification_resend_seconds: Annotated[int, Field(ge=10, le=3600)] = 60
+    hosted_verification_email_hourly_limit: Annotated[int, Field(ge=1, le=100)] = 5
+    hosted_verification_ip_hourly_limit: Annotated[int, Field(ge=1, le=10_000)] = 10
+    hosted_verification_daily_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 1000
+    smtp_host: str = ""
+    smtp_port: Annotated[int, Field(ge=1, le=65535)] = 587
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_timeout_seconds: Annotated[float, Field(ge=1, le=60)] = 10.0
+    # Hosted cloud quotas. The lowest applicable limit wins; 0 on a global
+    # limit pauses hosted cloud execution for everyone.
+    hosted_cloud_backends: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["codex"])
+    hosted_cloud_profiles: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["default"])
+    hosted_usage_period: Literal["day", "month"] = "month"
+    hosted_member_machine_limit: Annotated[int, Field(ge=0, le=16)] = 1
+    hosted_account_machine_limit: Annotated[int, Field(ge=0, le=64)] = 2
+    hosted_space_machine_limit: Annotated[int, Field(ge=0, le=1024)] = 5
+    hosted_global_machine_limit: Annotated[int, Field(ge=0, le=100_000)] = 20
+    hosted_member_turn_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 100
+    hosted_account_turn_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 200
+    hosted_space_turn_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 500
+    hosted_global_turn_limit: Annotated[int, Field(ge=0, le=100_000_000)] = 5000
+    hosted_member_concurrent_turns: Annotated[int, Field(ge=1, le=64)] = 2
+    hosted_space_concurrent_turns: Annotated[int, Field(ge=1, le=1024)] = 8
 
     @model_validator(mode="after")
     def validate_runtime_fabric_bounds(self) -> "Settings":
@@ -173,6 +208,23 @@ class Settings(BaseSettings):
                 raise ValueError("AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL is required when cloud runtime is enabled")
             if self.cloud_runtime_backend not in {"codex", "claude"}:
                 raise ValueError("AGENTHUB_CLOUD_RUNTIME_BACKEND must be codex or claude")
+        is_production = self.environment.strip().lower() == "production"
+        if self.hosted_registration_enabled:
+            if not self.hosted_enabled:
+                raise ValueError("AGENTHUB_HOSTED_ENABLED is required when hosted registration is enabled")
+            if not self.smtp_host.strip() or "@" not in parseaddr(self.smtp_from)[1]:
+                raise ValueError(
+                    "AGENTHUB_SMTP_HOST and a valid AGENTHUB_SMTP_FROM address are required when hosted registration is enabled"
+                )
+            if bool(self.smtp_username.strip()) != bool(self.smtp_password):
+                raise ValueError("AGENTHUB_SMTP_USERNAME and AGENTHUB_SMTP_PASSWORD must be configured together")
+            if is_production and self.smtp_security == "none":
+                raise ValueError("AGENTHUB_SMTP_SECURITY must be starttls or ssl in production")
+        if self.hosted_enabled:
+            if is_production and not self.cookie_secure:
+                raise ValueError("AGENTHUB_COOKIE_SECURE must stay enabled for hosted mode in production")
+            if self.cloud_runtime_enabled and self.cloud_runtime_backend not in self.hosted_cloud_backends:
+                raise ValueError("AGENTHUB_HOSTED_CLOUD_BACKENDS must include AGENTHUB_CLOUD_RUNTIME_BACKEND")
         return self
 
     @property
@@ -208,6 +260,20 @@ class Settings(BaseSettings):
                         items.append(cleaned)
             return frozenset(items)
         return normalized
+
+    @field_validator("hosted_allowed_email_domains", "hosted_cloud_backends", "hosted_cloud_profiles", mode="before")
+    @classmethod
+    def normalize_hosted_lists(cls, value: object) -> list[str] | object:
+        normalized = cls._normalize_string_list(value)
+        if not isinstance(normalized, list):
+            return normalized
+        parts = (part.strip().strip("'\"") for entry in normalized for part in str(entry).split(","))
+        return [part for part in parts if part]
+
+    @field_validator("hosted_allowed_email_domains")
+    @classmethod
+    def lowercase_hosted_email_domains(cls, value: list[str]) -> list[str]:
+        return [domain.lower().lstrip("@") for domain in value]
 
     @staticmethod
     def _normalize_string_list(value: object) -> list[str] | object:

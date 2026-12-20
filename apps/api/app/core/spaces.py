@@ -5,8 +5,10 @@ import json
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.hosted_models import HostedAccount
 from app.models import SettingEntry, Space, SpaceMembership, User, new_id, utcnow
 
 if TYPE_CHECKING:
@@ -82,7 +84,15 @@ def ensure_default_space(
     owner_user: User | None = None,
     name: str | None = None,
 ) -> Space:
-    existing = db.query(Space).order_by(Space.created_at.asc()).first()
+    # A hosted personal Space belongs to one registrant. It must never become the
+    # deployment default that owner bootstrap, legacy invites and global worker
+    # registration resolve to.
+    existing = (
+        db.query(Space)
+        .filter(Space.space_id.not_in(select(HostedAccount.space_id)))
+        .order_by(Space.created_at.asc())
+        .first()
+    )
     if existing is not None:
         if owner_user is not None:
             ensure_space_membership(db, existing.space_id, owner_user, role=owner_user.role)

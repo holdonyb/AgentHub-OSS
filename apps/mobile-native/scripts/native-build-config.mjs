@@ -1,5 +1,28 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+
+const { HOSTED_APP_URL_ENV, resolveHostedAppUrlFromEnv } = createRequire(import.meta.url)(
+  '../../../packages/client-core/hosted-app-url.cjs',
+);
+
+export function hostedAppUrlFromEnvironment(env = process.env) {
+  return resolveHostedAppUrlFromEnv(env);
+}
+
+export function hostedBuildEnvironment(hostedAppUrl) {
+  return hostedAppUrl ? { [HOSTED_APP_URL_ENV]: hostedAppUrl } : {};
+}
+
+export function describeHostedBuild(hostedAppUrl) {
+  return hostedAppUrl
+    ? `Embedding hosted app ${hostedAppUrl} (${HOSTED_APP_URL_ENV})`
+    : `No hosted app embedded (${HOSTED_APP_URL_ENV} is unset); first launch asks for a self-hosted server`;
+}
+
+export function hostedVerificationArgs(apkPath, hostedAppUrl) {
+  return ['scripts/verify_android_hosted.py', apkPath, `--expect-hosted-app-url=${hostedAppUrl ?? ''}`];
+}
 
 export const ANDROID_SIGNING_ENVIRONMENT = [
   'AGENTHUB_ANDROID_KEYSTORE_FILE',
