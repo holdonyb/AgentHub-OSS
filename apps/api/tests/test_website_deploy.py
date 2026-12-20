@@ -137,6 +137,7 @@ def build_site(
     hosted: str = "",
     downloads: str = "",
     require_downloads: bool = False,
+    registration_closed: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run the render exactly as the script does, without the shell around it."""
     return subprocess.run(
@@ -151,6 +152,7 @@ def build_site(
             downloads,
             "1" if require_downloads else "0",
             "synthetic-revision",
+            "1" if registration_closed else "0",
         ],
         input=embedded_program("AGENTHUB_WEBSITE_BUILD"),
         capture_output=True,
@@ -281,6 +283,9 @@ def test_render_publishes_the_whole_site_with_deploy_time_values(tmp_path: Path)
     assert f'href="https://github.com/{GITHUB_REPO}/releases/latest"' in index
     assert 'href="/app/?mode=register"' in index and 'href="/app/?mode=login"' in index
     assert "注册" in index
+    for asset in ("styles.css", "site.js"):
+        digest = hashlib.sha256((target / asset).read_bytes()).hexdigest()[:16]
+        assert f'"/{asset}?v={digest}"' in index
     for path in target.rglob("*"):
         if path.suffix in {".html", ".css", ".json"}:
             assert PLACEHOLDER not in path.read_text(encoding="utf-8"), path
@@ -452,6 +457,63 @@ def test_the_real_website_renders_and_passes_its_checks(tmp_path: Path, hosted: 
         if path.is_file() and path.suffix in {".html", ".css", ".js"} and ".test." not in path.name
     }
     assert website_files <= {entry["path"] for entry in manifest["files"]}
+
+
+def test_paused_signup_preserves_login_and_hosted_downloads(tmp_path: Path) -> None:
+    target = tmp_path / "paused"
+    result = build_site(REPO_ROOT, target, hosted=HOSTED_URL, registration_closed=True)
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((target / "site-release.json").read_bytes())
+    assert not manifest["registration_enabled"]
+    assert manifest["entry"] == {"register": None, "login": "/app/?mode=login"}
+    for lang, message in [("", "托管注册暂未开放"), ("en", "Hosted sign-ups are paused")]:
+        for page in ["", "app", "download", "install", "release"]:
+            body = (target / lang / page / "index.html").read_text(encoding="utf-8")
+            assert 'name="agenthub:registration" content="closed"' in body
+            assert 'data-app-entry="register"' not in body
+            assert 'data-app-entry="login"' in body
+            assert "data-paused-only" in body and message in body
+
+
+@pytest.mark.parametrize("damage", ["", "hash", "size", "origin", "channel", "duplicate", "missing", "tag"])
+def test_strict_hosted_release_checks_the_installers(tmp_path: Path, damage: str) -> None:
+    downloads = tmp_path / "downloads"
+    (downloads / "desktop").mkdir(parents=True)
+    packages = {}
+    sums = []
+    for platform, path in {
+        "win-x64": "desktop/AgentHub-1.5.0-x64.exe",
+        "android-native": "agenthub-native-android-release.apk",
+        "android-webview": "agenthub-android-release.apk",
+    }.items():
+        file = downloads / path
+        file.write_bytes(platform.encode())
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        packages[platform] = {"filename": file.name, "sha256": digest, "size": file.stat().st_size}
+        sums.append(f"{digest}  {file.name}\n")
+    manifest = {
+        "channel": "self-host" if damage == "channel" else "hosted",
+        "version": "1.5.0",
+        "tag": "v1.4.0" if damage == "tag" else "v1.5.0",
+        "hosted_app_url": "https://unrelated.example.org" if damage == "origin" else HOSTED_URL,
+        "packages": packages,
+    }
+    if damage == "hash":
+        file.write_bytes(b"x" * file.stat().st_size)
+    elif damage == "size":
+        packages["win-x64"]["size"] += 1
+    elif damage == "duplicate":
+        sums.append(sums[0])
+    elif damage == "missing":
+        (downloads / "agenthub-native-android-release.apk").unlink()
+    (downloads / "SHA256SUMS").write_bytes("".join(sums).encode())
+    (downloads / "desktop/desktop-updates-manifest.json").write_bytes(json.dumps(manifest).encode())
+    target = tmp_path / "release"
+    result = build_site(REPO_ROOT, target, hosted=HOSTED_URL, downloads=str(downloads), require_downloads=True)
+    assert result.returncode == int(bool(damage)), result.stderr
+    if damage:
+        assert "hosted download check failed" in result.stderr
+        assert not (target / "site-release.json").exists()
 
 
 # --- nginx: the website never claims the hosted app's host name ---------------

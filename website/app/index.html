@@ -82,7 +82,8 @@
 
             <div class="entry__panel" data-router-when="choose" hidden>
               <h2>使用托管工作台</h2>
-              <p>注册后会自动为你准备个人空间，可以直接发出第一项工作。注册、登录和浏览都不会创建云端执行机。</p>
+              <p data-signup-only>注册后会自动为你准备个人空间，可以直接发出第一项工作。注册、登录和浏览都不会创建云端执行机。</p>
+              <p data-paused-only>托管注册暂未开放。已有账号可登录，其他用户可连接自托管服务器。</p>
               <div class="entry__actions">
                 <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register">注册</a>
                 <a class="button button--large" href="/app/?mode=login" data-app-entry="login">登录</a>
@@ -127,7 +128,8 @@
           <div class="columns">
             <div>
               <h3>托管模式</h3>
-              <p>注册后直接在网页或客户端发任务，不用填写服务器地址，也不用自己安装 Worker。云端执行机在第一项真实任务发出后才启动，空闲停机，到期回收。</p>
+              <p data-signup-only>注册后直接在网页或客户端发任务，不用填写服务器地址，也不用自己安装 Worker。云端执行机在第一项真实任务发出后才启动，空闲停机，到期回收。</p>
+              <p data-paused-only>官网版已预设云端地址。托管注册暂未开放，已有账号可以直接登录。</p>
               <a class="text-link" href="/#lifecycle">执行机的生命周期</a>
             </div>
             <div>

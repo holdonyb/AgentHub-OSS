@@ -1,0 +1,18 @@
+[Unit]
+Description=AgentHub hosted model proxy
+BindsTo=agenthub-hosted-llm.service
+After=agenthub-hosted-llm.service
+
+[Service]
+ExecStart=/lib/systemd/systemd-socket-proxyd --connections-max=4 --exit-idle-time=90s 127.0.0.1:18466
+DynamicUser=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+LimitCORE=0

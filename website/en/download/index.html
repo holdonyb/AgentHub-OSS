@@ -67,10 +67,12 @@
         <div class="container">
           <p class="page-hero__eyebrow">Download</p>
           <h1 class="page-hero__title" id="page-title">Download AgentHub clients</h1>
-          <p class="page-hero__lead">The Windows desktop app and the Android clients are published with every release. This page checks this site's mirror and the latest GitHub release first, then shows the files that are actually available, with their checksums.</p>
+          <p class="page-hero__lead" data-hosted-only data-signup-only>Open the official build on Windows or Android and sign in or create an account. You can also switch to your own server.</p>
+          <p class="page-hero__lead" data-paused-only>Hosted sign-ups are paused. The official builds include the hosted address. Sign in with an existing account or switch to your own server.</p>
+          <p class="page-hero__lead" data-selfhost-only>The Windows desktop app and the Android clients are published with every release. This page checks this site's mirror and the latest GitHub release first, then shows the files that are actually available, with their checksums.</p>
           <div class="release-status" data-release-summary data-state="idle">
             <span class="release-status__dot" aria-hidden="true"></span>
-            <p data-release-status role="status">Versions and files follow the latest GitHub release.</p>
+            <p data-release-status role="status">Checking the current build and files.</p>
             <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-release-link>View the GitHub release</a>
           </div>
         </div>
@@ -79,7 +81,8 @@
       <section class="block" id="clients" aria-labelledby="clients-title">
         <div class="container">
           <h2 class="block__title" id="clients-title">Choose your platform</h2>
-          <p class="block__lead">The page preselects a platform for this device, and you can switch at any time. On first launch, builds that include the hosted entry let you sign up or sign in directly. Otherwise, enter your own server address and then sign in.</p>
+          <p class="block__lead" data-signup-only>The page preselects a platform for this device, and you can switch at any time. On first launch, builds that include the hosted entry let you sign up or sign in directly. Otherwise, enter your own server address and then sign in.</p>
+          <p class="block__lead" data-paused-only>Your platform is preselected. Switch platforms to download for another device.</p>
           <div class="block__body" data-tabs data-platform-tabs>
             <div class="tabs__list" data-tabs-list data-tabs-label="Platform">
               <a href="#windows" data-tab="windows">Windows</a>
@@ -100,6 +103,7 @@
                     <span data-asset-size hidden></span>
                     <span>File: <code data-asset-name>AgentHub-&lt;version&gt;-x64.exe</code></span>
                   </p>
+                  <p class="asset__desc" data-unsigned-notice hidden>This portable build is unsigned. Windows may show an unknown publisher. Check the SHA-256 below.</p>
                   <p class="asset__sha" data-asset-sha-row hidden>
                     <span>SHA-256</span>
                     <code id="sha-win-x64" data-asset-sha></code>
@@ -322,7 +326,8 @@ shasum -a 256 agenthub-native-android-release.apk</code></pre>
       <section class="block" id="next" aria-labelledby="next-title">
         <div class="container">
           <h2 class="block__title" id="next-title">Next steps</h2>
-          <p class="block__lead" data-hosted-only>After installing a client, sign up or sign in and send your first task. If you would rather run your own server, the full install paths are here too.</p>
+          <p class="block__lead" data-hosted-only data-signup-only>After installing a client, sign up or sign in and send your first task. If you would rather run your own server, the full install paths are here too.</p>
+          <p class="block__lead" data-paused-only>Open the client and sign in with your account, or select self-hosting to connect to your own server.</p>
           <p class="block__lead" data-selfhost-only>A client needs an AgentHub server to connect to. Pick an install mode to start the server, then enter its address in the client.</p>
           <div class="link-list">
             <a href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Sign up and send your first task</a>

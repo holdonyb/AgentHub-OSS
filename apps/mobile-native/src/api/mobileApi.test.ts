@@ -15,6 +15,35 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('mobile API', () => {
+  it('binds hosted tasks and stop to the signed-in space and never grants dispatch', async () => {
+    const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>().mockResolvedValue(jsonResponse({}));
+    const api = createMobileApi('https://agenthub.example.com', fetcher, 'personal-space');
+    const abort = new AbortController();
+    await api.getCloudUsage(abort.signal);
+    await api.getCloudRuntime(abort.signal);
+    await api.listCloudThreads(abort.signal);
+    await api.createCloudThread('云端任务', 'csrf');
+    await api.getCloudThread('one/two', abort.signal);
+    await api.sendCloudTurn('one/two', '项目列表', 'native-attempt-1', 'csrf');
+    await api.stopCloudRuntime('csrf');
+    expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/api/auth/usage', '/api/assistant/cloud-runtime', '/api/assistant/threads', '/api/assistant/threads',
+      '/api/assistant/threads/one%2Ftwo', '/api/assistant/threads/one%2Ftwo/turns', '/api/assistant/cloud-runtime/stop',
+    ]);
+    for (const [, options] of fetcher.mock.calls) {
+      const headers = new Headers(options?.headers);
+      expect(headers.get('X-AgentHub-Space')).toBe('personal-space');
+      if (options?.method === 'POST') expect(headers.get('X-CSRF-Token')).toBe('csrf');
+      else expect(options?.signal).toBe(abort.signal);
+    }
+    expect(JSON.parse(String(fetcher.mock.calls[5]?.[1]?.body))).toEqual({
+      request_key: 'native-attempt-1', text: '项目列表', allow_dispatch: false, cloud_runtime: { profile: 'default' },
+    });
+    const denied = createMobileApi('https://agenthub.example.com', fetcher, null);
+    await expect(denied.sendCloudTurn('id', '内容', 'key', 'csrf')).rejects.toMatchObject({ code: 'SPACE_REQUIRED' });
+    expect(fetcher).toHaveBeenCalledTimes(7);
+  });
+
   it('scopes team reads and versioned handoff acceptance to the authenticated Space', async () => {
     const fetcher = jest.fn<ReturnType<FetchLike>, Parameters<FetchLike>>().mockResolvedValue(jsonResponse({}));
     const api = createMobileApi('https://agenthub.example.com', fetcher, 'team-space');

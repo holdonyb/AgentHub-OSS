@@ -73,6 +73,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    # Keep the last lease check and destructive DDL in one write transaction.
+    # Losing a provider identifier can strand a stopped VM and its disk.
+    if bind.dialect.name == "sqlite" and not bind.connection.driver_connection.in_transaction:
+        bind.exec_driver_sql("BEGIN IMMEDIATE")
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql("LOCK TABLE cloud_runtime_leases IN ACCESS EXCLUSIVE MODE")
+    if bind.execute(sa.text("SELECT 1 FROM cloud_runtime_leases LIMIT 1")).first():
+        raise RuntimeError(
+            "refuses to downgrade while cloud runtime leases exist; "
+            "keep the reaper active and preserve the lease and reclamation history"
+        )
     op.drop_index("ix_cloud_runtime_reaper", table_name="cloud_runtime_leases")
     op.drop_index("ix_cloud_runtime_space_state", table_name="cloud_runtime_leases")
     op.drop_index("ix_cloud_runtime_leases_retention_deadline", table_name="cloud_runtime_leases")

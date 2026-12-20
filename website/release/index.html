@@ -67,10 +67,12 @@
         <div class="container">
           <p class="page-hero__eyebrow">版本</p>
           <h1 class="page-hero__title" id="page-title">AgentHub 当前稳定版</h1>
-          <p class="page-hero__lead">这一页跟随 GitHub 最新发布。版本号、发布日期和文件来源是打开页面时核对的结果；功能说明对应当前已经发布的稳定版本。</p>
+          <p class="page-hero__lead" data-hosted-only data-signup-only>官网版 Windows 和 Android 客户端预设云端地址，首次打开即可进入工作台。GitHub 同时提供自托管版本。下载和校验时，请选择同一渠道。</p>
+          <p class="page-hero__lead" data-paused-only>官网版已预设云端地址，托管注册暂未开放。GitHub 另有自托管版，请按下载渠道核对校验值。</p>
+          <p data-selfhost-only class="page-hero__lead">这一页跟随 GitHub 最新发布。版本号、发布日期和文件来源是打开页面时核对的结果；功能说明对应当前已经发布的稳定版本。</p>
           <div class="release-status" data-release-summary data-state="idle">
             <span class="release-status__dot" aria-hidden="true"></span>
-            <p data-release-status role="status">版本和文件以 GitHub 最新发布为准。</p>
+            <p data-release-status role="status">正在核对当前版本和文件。</p>
             <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-release-link>查看 GitHub Release</a>
           </div>
           <div class="page-hero__actions">
@@ -107,7 +109,7 @@
       <section class="block" id="notes" aria-labelledby="notes-title">
         <div class="container">
           <h2 class="block__title" id="notes-title">发布说明</h2>
-          <p class="block__lead">每个版本的完整说明写在 GitHub Release 里，更早的变更记录在仓库的 CHANGELOG 中。</p>
+          <p class="block__lead">托管模式下，首次发任务会启动独立的云端执行机，空闲自动停机，保留期结束后自动删除。会话仍保留在工作区。开源版本的变更可在 GitHub 查看。</p>
           <div class="code code--wrap" data-release-notes hidden>
             <div class="code__bar">
               <span>GitHub Release · <span data-release-version>最新发布</span></span>

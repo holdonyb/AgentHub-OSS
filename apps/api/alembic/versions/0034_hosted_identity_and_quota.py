@@ -123,7 +123,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    # Fence writers before checking for durable data. On SQLite, a SELECT
+    # alone would leave a window for a successful registration before DROP.
+    if bind.dialect.name == "sqlite" and not bind.connection.driver_connection.in_transaction:
+        bind.exec_driver_sql("BEGIN IMMEDIATE")
     inspector = sa.inspect(bind)
+    if bind.dialect.name == "postgresql":
+        for name in sorted(COLUMNS):
+            if inspector.has_table(name):
+                bind.exec_driver_sql(f'LOCK TABLE "{name}" IN ACCESS EXCLUSIVE MODE')
     for name in DURABLE_TABLES:
         if inspector.has_table(name) and bind.execute(sa.text(f"SELECT 1 FROM {name} LIMIT 1")).first():
             raise RuntimeError(

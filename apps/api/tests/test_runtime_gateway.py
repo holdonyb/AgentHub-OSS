@@ -450,6 +450,55 @@ def test_vertex_continuation_is_metered_and_kept_in_the_control_plane(hosted, mo
     assert opaque in json.dumps(followup["messages"]) and opaque not in json.dumps(opening)
 
 
+def test_dedicated_local_model_is_metered_and_never_exposes_its_key(hosted, monkeypatch):
+    from pydantic import SecretStr
+    from app.hosted_models import HostedUsageLedger
+
+    key = "8321" * 16
+    hosted.settings.hosted_enabled = True
+    hosted.settings.hosted_gateway_provider = "local"
+    hosted.settings.hosted_local_key = SecretStr(key)
+    hosted.provider.replies += [tool_call("list_projects"), answer("项目数为 0。")]
+    assert key not in repr(hosted.settings) + hosted.settings.model_dump_json()
+    assert not assistant_provider.provider_ready(hosted.settings)
+    thread = new_thread(hosted)
+    assert send_turn(hosted, thread).status_code == 200
+    machine, runtime_env = boot_machine(hosted)
+    assert runtime_env == {hosted_gateway.RUNTIME_ENV_FLAG: hosted_gateway.RUNTIME_ENV_MODE}
+    use_gateway_flag(monkeypatch)
+    for _ in range(2):
+        job = claim_round(hosted, machine)
+        result = inference.execute(job, machine)
+        assert key not in result + json.dumps(job)
+        machine.complete_job(job["job_id"], result)
+        assistant_execution.tick(hosted.app)
+    turn = first_turn(hosted, thread)
+    assert turn["status"] == "completed" and turn["answer"] == "项目数为 0。"
+    assert turn["inference"]["source"]["model"] == "Qwen3-8B"
+    assert turn["inference"]["billing_source"] == "team_cloud_runtime"
+    assert key not in json.dumps(turn) + "".join(event.payload_json for event in gateway_events(hosted))
+    assert len(hosted.provider.requests) == 2
+    for request in hosted.provider.requests:
+        assert str(request.url) == PUBLIC_URL + "/_agenthub/inference/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer " + key
+        body = json.loads(request.content)
+        assert body["model"] == "Qwen3-8B" and body["cache_prompt"] is False
+    with hosted.app.state.SessionLocal() as db:
+        assert db.query(HostedUsageLedger).one().units == 1
+
+
+def test_local_gateway_does_not_fall_back_to_a_configured_api_key(hosted):
+    hosted.settings.hosted_enabled = True
+    hosted.settings.hosted_gateway_provider = "local"
+    assert hosted.settings.voice_agent_api_key
+    assert not hosted_gateway.gateway_available(hosted.settings)
+    refused = send_turn(hosted, new_thread(hosted))
+    assert refused.status_code == 503
+    with hosted.app.state.SessionLocal() as db:
+        assert db.query(CloudRuntimeLease).count() == 0
+    assert not hosted.provider.requests
+
+
 def test_missing_gateway_refuses_hosted_turn_before_any_machine_is_requested(hosted):
     hosted.settings.hosted_enabled = True
     hosted.settings.voice_agent_api_key = ""

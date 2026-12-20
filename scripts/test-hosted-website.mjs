@@ -742,6 +742,41 @@ async function registerChecks() {
     const fresh = { [native]: digest('native 2.0.0'), [webview]: digest('webview 2.0.0'), [installer]: digest('installer 2.0.0') };
 
     {
+      const hosted = manifest('2.0.0');
+      hosted.channel = 'hosted';
+      hosted.hosted_app_url = SYNTHETIC_HOSTED_ORIGIN;
+      hosted.packages['win-x64'].size = 6;
+      hosted.packages['android-native'] = { filename: native, size: 6, sha256: fresh[native] };
+      hosted.packages['android-webview'] = { filename: webview, size: 6, sha256: fresh[webview] };
+      const app = { kind: 'origin', href: hosted.hosted_app_url + '/' };
+      const { fetchImpl, calls } = fakeFetch({
+        [MIRROR + '/downloads/SHA256SUMS']: sums(fresh),
+        [MIRROR + '/downloads/desktop/desktop-updates-manifest.json']: () => fakeResponse(200, 'application/json', hosted),
+        [MIRROR + '/downloads/' + native]: apk,
+        [MIRROR + '/downloads/' + webview]: apk,
+        [MIRROR + '/downloads/desktop/' + installer]: binary,
+      });
+      const resolve = () => site.resolveRelease({ fetchImpl, origin: MIRROR, repo: SYNTHETIC_REPO, app });
+      const current = await resolve();
+      assert.equal(current.source, 'hosted');
+      assert.equal(current.assets['win-x64'].url, '/downloads/desktop/' + installer);
+      assert.equal(current.assets['android-native'].url, '/downloads/' + native);
+      assert.equal(current.hashes.length, 3);
+      assert.equal(current.assets.sha256sums.url, '/downloads/SHA256SUMS');
+      hosted.packages['android-native'].sha256 = digest('different apk');
+      hosted.packages['win-x64'].size += 1;
+      const broken = await resolve();
+      assert.equal(broken.assets['android-native'].state, 'unavailable');
+      assert.equal(broken.assets['win-x64'].url, '');
+      assert.equal(broken.assets['android-webview'].state, 'hosted');
+      hosted.hosted_app_url = 'https://unrelated.invalid';
+      const other = await resolve();
+      assert.equal(other.version, '');
+      assert.equal(other.hashes.length, 0);
+      assert.ok(!calls.some((call) => call.includes('api.github.com')));
+    }
+
+    {
       const captured = [];
       const { fetchImpl, calls } = fakeFetch({
         [`${MIRROR}/downloads/SHA256SUMS`]: sums(fresh),

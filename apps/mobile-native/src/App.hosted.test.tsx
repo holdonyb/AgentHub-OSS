@@ -181,9 +181,11 @@ describe('native hosted distribution first use', () => {
     api.register.mockRejectedValueOnce(new Error('验证码不正确或已过期，请重新获取'));
     const renderer = await renderApp();
 
-    await expect(
-      hostedAccess(renderer).register({ email: 'new@example.com', password: 'correct horse battery', code: '000000' }),
-    ).rejects.toThrow('验证码不正确或已过期，请重新获取');
+    await act(async () => {
+      await expect(
+        hostedAccess(renderer).register({ email: 'new@example.com', password: 'correct horse battery', code: '000000' }),
+      ).rejects.toThrow('验证码不正确或已过期，请重新获取');
+    });
     await settle();
 
     expect(renderer.root.findAllByProps({ testID: 'main-tabs' })).toHaveLength(0);

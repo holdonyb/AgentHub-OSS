@@ -1,4 +1,14 @@
-# One-click small-server Docker candidate — 2026-12-18
+# Hosted onboarding and first-use runtime — 2026-12-20
+
+The active worktree is `feat/devin-hosted-20261220`. It contains the recovered website, onboarding, quota, model gateway and runtime work, including commits `e873dd7` and `d866a99`. See [the delivery contract](docs/HOSTED_ACCEPTANCE.md), [deployment](docs/HOSTED_DEPLOYMENT.md) and [provider setup](docs/HOSTED_GATEWAY.md). The earlier deployment notes below describe historical checkpoints.
+
+The 1.5.0 candidate includes the Web, Windows, native Android and Android compatibility entry points. Hosted registration uses either a username or verified email. The first submitted task requests a metered per-member machine. Opening the client, registering and reading history should allocate no machine. The public pilot uses a local, demand-loaded provider. Hosted inference is distinct from self-hosted subscriptions, team model policies and explicit local workspace grants. The pilot does not collect payments.
+
+Release checks in progress include Linux regression, production image and website verification, installed clients and removal of temporary access. Verify against the release record before claiming live availability.
+
+## Historical checkpoints
+
+## One-click small-server Docker candidate — 2026-12-18
 
 ## Elastic per-user cloud runtime — 2026-12-20
 

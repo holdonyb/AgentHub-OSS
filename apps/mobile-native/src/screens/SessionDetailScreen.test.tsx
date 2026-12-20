@@ -55,6 +55,7 @@ afterEach(async () => {
   await act(async () => {
     for (const renderer of mountedRenderers.splice(0)) renderer.unmount();
   });
+  jest.useRealTimers();
 });
 
 beforeEach(() => {
@@ -976,6 +977,7 @@ describe('native session detail', () => {
   });
 
   it('uses scroll hysteresis so the jump button does not flash near the bottom', async () => {
+    jest.useFakeTimers();
     const renderer = await render(
       <SessionDetailScreen
         api={createDetailApi()}
@@ -986,8 +988,9 @@ describe('native session detail', () => {
       />,
     );
     await settle();
+    // Advance through initial settle, animation frame and release without depending on CPU load.
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      jest.advanceTimersByTime(350);
     });
 
     const timeline = renderer.root.findByProps({ accessibilityLabel: '会话消息列表' });

@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect, text
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 from app import models  # noqa: F401
 from app.core.database import Base, create_db_engine
@@ -157,3 +159,71 @@ def test_downgrade_drops_empty_tables_but_refuses_to_discard_accounts(migration)
     assert revision(engine) == PREVIOUS
     with engine.connect() as connection:
         assert connection.execute(text("SELECT COUNT(*) FROM users")).scalar_one() == 1
+
+
+LEASE_ROW = (
+    "INSERT INTO cloud_runtime_leases(id,space_id,user_id,profile,provider,provider_instance_name,zone,machine_type,"
+    "worker_id,backend,lifecycle_state,last_activity_at,created_at,updated_at) VALUES "
+    "('lease-fixture','spc-owner','usr-owner','default','gcp','test-vm','test-zone','test-type','wrk-test','codex',"
+    "'stopped',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+)
+BEFORE_LEASES = "0032_verification_and_model_policy"
+
+
+def test_downgrade_never_loses_a_stopped_machine(migration) -> None:
+    config, engine = migration
+    command.upgrade(config, "head")
+    command.downgrade(config, PREVIOUS)
+    with engine.begin() as connection:
+        for statement in SELF_HOSTED_ROWS:
+            connection.execute(text(statement))
+        connection.execute(text(LEASE_ROW))
+    with pytest.raises(RuntimeError, match="while cloud runtime leases exist"):
+        command.downgrade(config, BEFORE_LEASES)
+    assert revision(engine) == PREVIOUS
+    with engine.connect() as connection:
+        row = connection.execute(text("SELECT provider_instance_name, lifecycle_state FROM cloud_runtime_leases")).one()
+        assert tuple(row) == ("test-vm", "stopped")
+
+
+@pytest.mark.parametrize("target", [PREVIOUS, BEFORE_LEASES])
+def test_downgrade_fences_late_writers_and_restores_dropped_tables_on_failure(migration, target) -> None:
+    config, engine = migration
+    command.upgrade(config, "head")
+    if target == BEFORE_LEASES:
+        command.downgrade(config, PREVIOUS)
+    before = revision(engine)
+    original_tables = tables(engine)
+    with engine.begin() as connection:
+        for statement in SELF_HOSTED_ROWS:
+            connection.execute(text(statement))
+    writer = create_engine(engine.url, connect_args={"timeout": 0.05})
+    inserted = LEASE_ROW if target == BEFORE_LEASES else (
+        "INSERT INTO hosted_accounts(user_id,space_id,email_key,email_verified_at,created_at) "
+        "VALUES ('usr-owner','spc-owner','owner@example.com',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+    )
+    drop = "cloud_runtime_leases" if target == BEFORE_LEASES else "hosted_accounts"
+    attempts = []
+
+    def try_write(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if statement.strip().lower() != f"drop table {drop}":
+            return
+        with pytest.raises(OperationalError, match="database is locked"):
+            with writer.begin() as other:
+                other.execute(text(inserted))
+        attempts.append(drop)
+        raise RuntimeError("injected final drop failure")
+
+    event.listen(Engine, "before_cursor_execute", try_write)
+    try:
+        with pytest.raises(RuntimeError, match="injected final drop failure"):
+            command.downgrade(config, target)
+    finally:
+        event.remove(Engine, "before_cursor_execute", try_write)
+        writer.dispose()
+    assert attempts == [drop]
+    assert revision(engine) == before
+    assert tables(engine) == original_tables
+    command.downgrade(config, target)
+    assert revision(engine) == target
+    assert drop not in tables(engine)

@@ -49,6 +49,9 @@ services:
       AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL: "${AGENTHUB_HOSTED_APP_URL:?set AGENTHUB_HOSTED_APP_URL to the public https origin}"
       # Cloud machines are never created unless the operator turns this on.
       AGENTHUB_CLOUD_RUNTIME_ENABLED: "${AGENTHUB_CLOUD_RUNTIME_ENABLED:-false}"
+      # The deploy tool measures the worker in the actual web image on each
+      # upgrade, restart and rollback. A configured digest must match it.
+      AGENTHUB_CLOUD_RUNTIME_WORKER_PACKAGE_SHA256: "${AGENTHUB_CLOUD_RUNTIME_WORKER_PACKAGE_SHA256:-}"
       # The Web container is the only proxy the API trusts for client addresses.
       AGENTHUB_TRUSTED_PROXY_IPS: '["${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.3"]'
       AGENTHUB_DATABASE_URL: "${AGENTHUB_DATABASE_URL:-sqlite+pysqlite:////var/lib/agenthub/agenthub.db}"

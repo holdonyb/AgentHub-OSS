@@ -422,6 +422,7 @@ def evaluate(
         "machine_type": values.get("AGENTHUB_CLOUD_RUNTIME_MACHINE_TYPE", "").strip() or "e2-small",
         "network": values.get("AGENTHUB_CLOUD_RUNTIME_NETWORK", "").strip() or "global/networks/default",
         "backend": values.get("AGENTHUB_CLOUD_RUNTIME_BACKEND", "").strip() or "codex",
+        "expected_worker_sha256": values.get("AGENTHUB_CLOUD_RUNTIME_WORKER_PACKAGE_SHA256", "").strip().lower(),
     }
     cloud_paused = any(
         values.get(key, "").strip() == "0"
@@ -430,6 +431,8 @@ def evaluate(
     if cloud_enabled is None:
         error("cloud.flag", "AGENTHUB_CLOUD_RUNTIME_ENABLED must be true or false.")
     elif cloud_enabled:
+        if cloud["expected_worker_sha256"] and not re.fullmatch(r"[0-9a-f]{64}", cloud["expected_worker_sha256"]):
+            error("cloud.digest", "The expected Linux worker SHA-256 must contain exactly 64 hexadecimal characters.")
         if cloud["provider"] != "gcp":
             error("cloud.provider", "AGENTHUB_CLOUD_RUNTIME_PROVIDER must be gcp.")
         if _GCP_PROJECT_ID.match(cloud["project_id"]) is None:
@@ -441,8 +444,16 @@ def evaluate(
         elif cloud["backend"] not in _string_list(values, "AGENTHUB_HOSTED_CLOUD_BACKENDS", ["codex"]):
             error("cloud.hosted_backend", "AGENTHUB_HOSTED_CLOUD_BACKENDS must include AGENTHUB_CLOUD_RUNTIME_BACKEND.")
         gateway = values.get("AGENTHUB_HOSTED_GATEWAY_PROVIDER", "configured")
-        if gateway not in {"configured", "vertex"}:
-            error("cloud.gateway", "AGENTHUB_HOSTED_GATEWAY_PROVIDER must be configured or vertex.")
+        if gateway not in {"configured", "vertex", "local"}:
+            error("cloud.gateway", "AGENTHUB_HOSTED_GATEWAY_PROVIDER must be configured, local or vertex.")
+        elif gateway == "local":
+            local_key = values.get("AGENTHUB_HOSTED_LOCAL_KEY", "")
+            if not re.fullmatch(r"[a-f0-9]{64}", local_key) or local_key in {
+                bootstrap_token, secret_key, *(values.get(name) for name in SHARED_PROVIDER_KEYS)
+            }:
+                error("cloud.local_key", "Local inference needs a separate 32-byte hex key.")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", values.get("AGENTHUB_HOSTED_LOCAL_MODEL", "Qwen3-8B")):
+                error("cloud.model", "Use the model alias configured on the local server.")
         elif gateway == "vertex":
             if not re.fullmatch(r"google/gemini-[a-z0-9.-]{1,80}", values.get("AGENTHUB_HOSTED_VERTEX_MODEL", "google/gemini-3.5-flash-lite")):
                 error("cloud.model", "The Vertex gateway needs a valid google/gemini model identifier.")
@@ -536,6 +547,7 @@ class Context:
         self.edge = str(args.edge)
         self.docker = str(args.docker)
         self.dry_run = bool(args.dry_run)
+        self.worker_pin: str | None = None
         if _PROJECT_NAME.match(self.project) is None:
             raise HostedDeployError("--project must contain only lowercase letters, numbers, hyphens, or underscores.")
 
@@ -621,6 +633,8 @@ def compose_env(ctx: Context) -> dict[str, str]:
         if not key.upper().startswith(("AGENTHUB_", "COMPOSE_"))
     }
     env["AGENTHUB_HOSTED_ENV_FILE"] = str(ctx.env_file)
+    if ctx.worker_pin:
+        env["AGENTHUB_CLOUD_RUNTIME_WORKER_PACKAGE_SHA256"] = ctx.worker_pin
     return env
 
 
@@ -1015,6 +1029,28 @@ def _retag(ctx: Context, runner: Runner, source: str, target: str) -> None:
 # --- Commands ------------------------------------------------------------------
 
 
+def bundled_worker_pin(ctx: Context, runner: Runner, plan: dict[str, Any], tag: str = "latest") -> str | None:
+    """Measure the release itself. Never trust a digest fetched from its public URL."""
+    cloud = plan["cloud_runtime"]
+    if not cloud["enabled"]:
+        return None
+    result = runner.run(
+        [ctx.docker, "run", "--rm", "--network", "none", "--read-only", "--cap-drop=ALL",
+         "--entrypoint", "sha256sum", f"{ctx.web_image}:{tag}",
+         "/usr/share/nginx/html/downloads/workers/agenthub-worker-linux.tar.gz"],
+        capture=True,
+    )
+    if runner.dry_run:
+        return None
+    pin = result.stdout.partition(" ")[0].strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise HostedDeployError("Could not measure the Linux worker in the web image.")
+    expected = cloud.get("expected_worker_sha256")
+    if expected and expected != pin:
+        raise HostedDeployError("The web image does not match the explicitly configured Linux worker SHA-256.")
+    return pin
+
+
 def run_deploy(
     ctx: Context,
     runner: Runner,
@@ -1030,7 +1066,14 @@ def run_deploy(
     if upgrading:
         _retag(ctx, runner, "latest", "rollback")
     runner.say("building images")
-    compose(ctx, runner, "build", *(["--pull"] if pull else []), "api", "web")
+    try:
+        compose(ctx, runner, "build", *(["--pull"] if pull else []), "api", "web")
+        ctx.worker_pin = bundled_worker_pin(ctx, runner, plan)
+    except (Exception, KeyboardInterrupt):
+        # An interrupted build can leave just one new :latest image.
+        if upgrading:
+            _retag(ctx, runner, "rollback", "latest")
+        raise
     if upgrading:
         runner.say("closing the public edge and stopping the running version")
         compose(ctx, runner, "stop", *ctx.edge_services, "web", "api")
@@ -1062,6 +1105,10 @@ def run_deploy(
         if backup is not None:
             restore_backup(ctx, runner, plan, backup, f"{ctx.api_image}:rollback")
         _retag(ctx, runner, "rollback", "latest")
+        # Restore the digest belonging to the last known good image, even
+        # when a new externally configured digest was part of this upgrade.
+        prior = {**plan, "cloud_runtime": {**plan["cloud_runtime"], "expected_worker_sha256": ""}}
+        ctx.worker_pin = bundled_worker_pin(ctx, runner, prior)
         compose(ctx, runner, "up", "-d", "--no-build")
         data_note = (
             f"The database was restored from backup {backup['id']}."
@@ -1111,10 +1158,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         "",
         "# Cloud machines stay off until a GCP project is configured.",
         "AGENTHUB_CLOUD_RUNTIME_ENABLED=false",
+        "# Leave empty to pin the Linux worker from each verified web image.",
+        "# AGENTHUB_CLOUD_RUNTIME_WORKER_PACKAGE_SHA256=",
         "# AGENTHUB_CLOUD_RUNTIME_PROJECT_ID=",
         "# AGENTHUB_CLOUD_RUNTIME_ZONE=us-central1-a",
         "# AGENTHUB_CLOUD_RUNTIME_NETWORK=global/networks/agenthub-runtime",
         "# AGENTHUB_CLOUD_RUNTIME_SUBNETWORK=regions/us-central1/subnetworks/agenthub-runtime-central",
+        "# Or select local with a dedicated key and the protected HTTPS edge.",
+        "# AGENTHUB_HOSTED_LOCAL_KEY=",
+        "# AGENTHUB_HOSTED_LOCAL_MODEL=Qwen3-8B",
         "# AGENTHUB_HOSTED_GATEWAY_PROVIDER=vertex",
         "# AGENTHUB_HOSTED_VERTEX_MODEL=google/gemini-3.5-flash-lite",
         "# AGENTHUB_HOSTED_GLOBAL_MACHINE_LIMIT=2",
@@ -1205,6 +1257,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         compose(ctx, runner, "config", "--quiet")
         if not _exists(ctx, runner, "image", f"{ctx.api_image}:latest"):
             raise HostedDeployError("This instance has not been deployed yet. Run deploy first.")
+        ctx.worker_pin = bundled_worker_pin(ctx, runner, plan)
         runner.say("applying the env file to the running version")
         compose(ctx, runner, "up", "-d", "--no-build", "api", "web")
         wait_for_local_health(ctx, runner, plan, args.health_timeout)
@@ -1251,6 +1304,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
                 if not backup_id:
                     raise HostedDeployError("No backup is recorded. Pass --backup-id, or use --data keep.")
                 backup = load_backup(ctx, str(backup_id))
+        ctx.worker_pin = bundled_worker_pin(ctx, runner, plan, "rollback")
         runner.say("closing the public edge and stopping the running version")
         compose(ctx, runner, "stop", *ctx.edge_services, "web", "api")
         if backup is not None:

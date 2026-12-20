@@ -14,6 +14,8 @@ keep_releases="5"
 render_only="0"
 rollback="0"
 require_downloads="0"
+registration_closed="0"
+source_revision=""
 script_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_root="$script_root"
 
@@ -45,7 +47,9 @@ Options:
   --site-root PATH                Site root, default /var/www/agenthub-site
   --downloads-dir PATH            Release downloads served at /downloads/, default
                                   SITE_ROOT/downloads. The directory must be named downloads
-  --require-downloads             Fail when a /downloads/ file linked by the site is missing
+  --require-downloads             Require linked files and verify hosted client hashes
+  --registration-closed           Keep login and downloads, hide sign-up while enrollment is paused
+  --source-revision SHA           Full Git revision when deploying a source archive
   --cert-dir PATH                 TLS cert directory, default /etc/letsencrypt/live/DOMAIN
   --nginx-available-dir PATH      Nginx sites-available dir, default /etc/nginx/sites-available
   --nginx-enabled-dir PATH        Nginx sites-enabled dir, default /etc/nginx/sites-enabled
@@ -88,7 +92,7 @@ trap cleanup EXIT
 # Renders website/ into one release directory and verifies it. Nothing is
 # published unless every check passes.
 build_release() {
-  python3 - "$source_root" "$1" "$release_id" "$github_repo" "$hosted_app_url" "$downloads_dir" "$require_downloads" "$source_revision" <<'AGENTHUB_WEBSITE_BUILD'
+  python3 - "$source_root" "$1" "$release_id" "$github_repo" "$hosted_app_url" "$downloads_dir" "$require_downloads" "$source_revision" "$registration_closed" <<'AGENTHUB_WEBSITE_BUILD'
 import hashlib
 import json
 import os
@@ -102,6 +106,7 @@ from urllib.parse import unquote, urlsplit
 source_root = Path(sys.argv[1])
 target = Path(sys.argv[2])
 release_id, github_repo, hosted_app_url, downloads_dir, require_downloads, source_revision = sys.argv[3:9]
+registration_closed = sys.argv[9:10] == ["1"]
 website = source_root / "website"
 PREFIX = "[agenthub-website]"
 
@@ -278,6 +283,10 @@ for directory, subdirectories, files in os.walk(website):
             hosted_token_uses += text.count("__AGENTHUB_HOSTED_APP_URL__")
             for token, value in SUBSTITUTIONS.items():
                 text = text.replace(token, value)
+            if registration_closed and suffix == ".html":
+                text = text.replace("<head>", '<head>\n    <meta name="agenthub:registration" content="closed" />', 1)
+                # Do not leave a working sign-up link in old or script-free browsers.
+                text = re.sub(r'<a\b[^>]*\bdata-app-entry="register"[^>]*>[^<]*</a>', "", text)
             unknown = sorted(set(PLACEHOLDER.findall(text)))
             if unknown:
                 problems.append(f"website/{relative} uses placeholders the deploy does not provide: {', '.join(unknown)}")
@@ -288,6 +297,20 @@ for directory, subdirectories, files in os.walk(website):
             publish(relative, path.read_bytes())
         else:
             problems.append(f"website/{relative} is not a published file type; move it out of website/ or add its type to scripts/deploy-website.sh")
+
+# Tie each document to its JS and CSS, even if a browser has the previous
+# release cached. Hash the published bytes, after deploy-time substitutions.
+for asset in ("styles.css", "site.js"):
+    if asset not in published:
+        continue
+    digest = hashlib.sha256(published[asset].read_bytes()).hexdigest()[:16]
+    for relative, document in list(pages.items()):
+        if not relative.endswith((".html", ".htm")):
+            continue
+        updated = document.replace(f'"/{asset}"', f'"/{asset}?v={digest}"')
+        if updated != document:
+            pages[relative] = updated
+            publish(relative, updated.encode("utf-8"))
 
 for source, name, mode in INSTALL_SCRIPTS:
     path = source_root / source
@@ -338,6 +361,45 @@ if downloads_dir:
             else:
                 notices.append(f"WARNING: {message}; publish it with scripts/sync-android-release-assets.sh")
 
+if hosted_app_url and require_downloads == "1":
+    # Hosted clients are selected at runtime. Static link checks cannot see
+    # these URLs, and a self-host build can have exactly the same version.
+    downloads = Path(downloads_dir)
+    try:
+        builds = json.loads((downloads / "desktop/desktop-updates-manifest.json").read_text(encoding="utf-8"))
+        if builds["channel"] != "hosted" or builds["hosted_app_url"] != hosted_app_url:
+            raise ValueError("client and website origins must match")
+        version = builds["version"]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
+            raise ValueError("invalid hosted build version")
+        if builds["tag"] != f"v{version}":
+            raise ValueError("invalid hosted build tag")
+        sums = (downloads / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+        if len(sums) != 3 or any(not re.fullmatch(r"[a-f0-9]{64}  [A-Za-z0-9._-]+", line) for line in sums):
+            raise ValueError("invalid hosted SHA256SUMS")
+        for platform, name in [
+            ("win-x64", f"desktop/AgentHub-{version}-x64.exe"),
+            ("android-native", "agenthub-native-android-release.apk"),
+            ("android-webview", "agenthub-android-release.apk"),
+        ]:
+            package = builds["packages"][platform]
+            path = downloads / name
+            if path.is_symlink() or not path.is_file() or package["filename"] != path.name:
+                raise ValueError(f"invalid or missing installer for {platform}")
+            size = path.stat().st_size
+            if size <= 0 or size != package["size"]:
+                raise ValueError(f"incorrect installer size for {platform}")
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            checksum = digest.hexdigest()
+            expected = [line for line in sums if line.endswith("  " + path.name)]
+            if checksum != package["sha256"] or expected != [f"{checksum}  {path.name}"]:
+                raise ValueError(f"incorrect installer SHA-256 for {platform}")
+    except (KeyError, OSError, ValueError, TypeError) as failure:
+        problems.append(f"hosted download check failed: {failure}")
+
 if problems:
     for problem in problems:
         print(f"{PREFIX} ERROR: {problem}", file=sys.stderr)
@@ -350,13 +412,14 @@ for relative in sorted(published):
     files.append({"path": relative, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 manifest = {
     "schema": "agenthub.site-release.v1",
-    "entry": {"register": "/app/?mode=register", "login": "/app/?mode=login"},
+    "entry": {"register": None if registration_closed else "/app/?mode=register", "login": "/app/?mode=login"},
     "locales": sorted({path.parts[0] for path in map(Path, published) if path.name == "index.html" and len(path.parts) == 2 and len(path.parts[0]) == 2} | {"zh-CN"}),
     "release": release_id,
     "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "source_revision": source_revision,
     "github_repo": github_repo,
     "hosted_app_url": hosted_app_url or None,
+    "registration_enabled": bool(hosted_app_url) and not registration_closed,
     "files": files,
 }
 publish("site-release.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
@@ -554,6 +617,16 @@ while [[ $# -gt 0 ]]; do
       hosted_app_url="$2"
       shift 2
       ;;
+    --source-revision)
+      require_value "$1" "${2:-}"
+      source_revision="$2"
+      [[ "$source_revision" =~ ^[a-f0-9]{40}$ ]] || fail "--source-revision must be a full commit SHA"
+      shift 2
+      ;;
+    --registration-closed)
+      registration_closed="1"
+      shift
+      ;;
     --app-vhost)
       require_value "$1" "${2:-}"
       app_vhost="$2"
@@ -678,6 +751,10 @@ else
   hosted_app_url=""
 fi
 
+if [[ "$registration_closed" == "1" && -z "$hosted_app_url" ]]; then
+  fail "--registration-closed requires --hosted-app-url"
+fi
+
 case "$app_vhost" in
   auto|none) ;;
   placeholder)
@@ -703,7 +780,9 @@ nginx_available_dir="$(cd "$nginx_available_dir" && pwd -P)"
 nginx_enabled_dir="$(cd "$nginx_enabled_dir" && pwd -P)"
 site_conf="$nginx_available_dir/agenthub-website.conf"
 
-source_revision="$(git -C "$source_root" rev-parse HEAD 2>/dev/null || true)"
+if [[ -z "$source_revision" ]]; then
+  source_revision="$(git -C "$source_root" rev-parse HEAD 2>/dev/null || true)"
+fi
 if [[ -z "$source_revision" ]]; then
   source_revision="unknown"
 fi

@@ -38,7 +38,7 @@ async function clearSessionLocalState(): Promise<void> {
 }
 
 function loginErrorMessage(error: unknown): string {
-  if (error instanceof AgentHubApiError && error.status === 401) return '邮箱或密码不正确';
+  if (error instanceof AgentHubApiError && error.status === 401) return '账号或密码不正确';
   return error instanceof Error ? error.message : '登录失败';
 }
 

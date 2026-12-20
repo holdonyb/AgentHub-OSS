@@ -1,0 +1,47 @@
+[Unit]
+Description=AgentHub hosted inference (local Qwen3, idle unload)
+After=network.target
+StopWhenUnneeded=yes
+StartLimitIntervalSec=180
+StartLimitBurst=8
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=model-key:/etc/agenthub-hosted-llm/api-key
+Environment=CUDA_VISIBLE_DEVICES=0 CUDA_CACHE_DISABLE=1
+ExecStartPre=/bin/sh -ec 'test "$$(/usr/bin/nvidia-smi --id=0 --query-gpu=memory.free --format=csv,noheader,nounits)" -ge 16384'
+ExecStart=/data/apps/llama.cpp/build/bin/llama-server \
+  --host 127.0.0.1 --port 18466 --api-key-file %d/model-key \
+  --model /data/agenthub-hosted/Qwen3-8B-Q4_K_M.gguf --alias Qwen3-8B \
+  --offline --no-ui --no-ui-mcp-proxy --no-slots --log-disable \
+  --no-cache-prompt --cache-ram 0 --no-context-shift --no-cache-idle-slots \
+  --reasoning off --jinja --parallel 1 --threads 3 --ctx-size 32768 \
+  --gpu-layers 99 --flash-attn on --fit off --sleep-idle-seconds 180
+ExecStartPost=/usr/bin/curl --fail --silent --max-time 2 --retry 40 --retry-delay 1 --retry-connrefused --retry-max-time 45 http://127.0.0.1:18466/health
+TimeoutStartSec=50
+TimeoutStopSec=25
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=12G
+TasksMax=96
+CPUQuota=300%
+Nice=10
+LimitCORE=0
+StandardOutput=null
+StandardError=null

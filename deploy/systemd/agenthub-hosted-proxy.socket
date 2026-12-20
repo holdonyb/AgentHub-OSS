@@ -1,0 +1,14 @@
+[Unit]
+Description=AgentHub hosted model socket
+
+[Socket]
+ListenStream=/run/agenthub-hosted-proxy.sock
+SocketUser=www-data
+SocketMode=0600
+RemoveOnStop=yes
+Backlog=4
+TriggerLimitIntervalSec=120
+TriggerLimitBurst=12
+
+[Install]
+WantedBy=sockets.target

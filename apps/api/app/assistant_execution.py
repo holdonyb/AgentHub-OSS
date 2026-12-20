@@ -192,7 +192,8 @@ def start_cloud(db, actor, thread_id, turn_id, token, cloud, settings):
         profile=cloud["profile"], backend=cloud["backend"])
     messages = service._messages(db, actor, thread_id, turn_id, token, commit=False)
     turn = service._lock_turn(db, actor, thread_id, turn_id, token)
-    route = {"worker_id": lease.worker_id, "backend": cloud["backend"], "model": "", "cloud_runtime": dict(cloud)}
+    route = {"worker_id": lease.worker_id, "backend": cloud["backend"],
+             "model": settings.hosted_gateway_model if settings.hosted_enabled else "", "cloud_runtime": dict(cloud)}
     now = utcnow()
     run = db.get(AssistantExecution, turn_id)
     if run:

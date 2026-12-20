@@ -82,29 +82,31 @@
     <main id="main">
       <section class="hero" aria-labelledby="hero-title">
         <div class="hero__inner">
-          <p class="hero__eyebrow">AgentHub · Team agent workbench</p>
-          <h1 class="hero__title" id="hero-title">
-            <span class="hero__line">Hand work to agents.</span>
-            <span class="hero__line"><em>See every step.</em></span>
-          </h1>
-          <p class="hero__lead">
-            Your team assigns work to Codex, Claude, Kimi and other agents in one workbench. Every step is kept as a session, and handoffs and local file access need explicit authorization. In hosted mode, a small cloud machine starts only after the first real task is sent, stops when idle and is reclaimed when its retention ends. You can also self-host everything.
-          </p>
-          <div class="hero__actions">
-            <a class="button button--primary button--large" href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Sign up and send your first task</a>
-            <a class="button button--large" href="/en/app/?mode=login" data-app-entry="login" data-hosted-only>Sign in</a>
-            <a class="button button--primary button--large" href="/en/download/" data-selfhost-only>Download a client</a>
-            <a class="button button--large" href="/en/install/" data-selfhost-only>Choose an install mode</a>
+          <div class="hero__copy">
+            <p class="hero__eyebrow">AgentHub · Team agent workbench</p>
+            <h1 class="hero__title" id="hero-title">
+              <span class="hero__line">Hand work to agents.</span>
+              <span class="hero__line"><em>See every step.</em></span>
+            </h1>
+            <p class="hero__lead">Assign tasks to different agents, follow the full conversation and let a teammate pick up where you left off.</p>
+            <div class="hero__actions">
+              <a class="button button--primary button--large" href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Create your workspace</a>
+              <a class="button button--primary button--large" href="/en/download/" data-paused-only>Download a client</a>
+              <a class="button button--large" href="/en/app/?mode=login" data-app-entry="login" data-hosted-only>Sign in</a>
+              <a class="button button--primary button--large" href="/en/download/" data-selfhost-only>Download a client</a>
+              <a class="button button--large" href="/en/install/" data-selfhost-only>Choose an install mode</a>
+            </div>
+            <p class="hero__note" data-hosted-only data-signup-only>Your first task starts a cloud machine. It stops when idle and is deleted after the retention period.<br />You can also <a href="/en/download/">download a client</a> or <a href="/en/install/">self-host</a>.</p>
+            <p class="hero__note" data-paused-only>Hosted sign-ups are paused. Sign in with an existing account or <a href="/en/install/">run your own server</a>.</p>
+            <p class="hero__note" data-selfhost-only>This site currently offers the self-hosted edition: the server runs on your own computer or VM, and clients connect to your address.</p>
           </div>
-          <p class="hero__note" data-hosted-only>Signing up, signing in and browsing never create a cloud machine. You can also <a href="/en/download/">download a client</a> or <a href="/en/install/">self-host</a>.</p>
-          <p class="hero__note" data-selfhost-only>This site currently offers the self-hosted edition: the server runs on your own computer or VM, and clients connect to your address.</p>
 
           <div class="hero__stage">
             <section class="stage" data-stage data-step="deleted" data-vm="deleted" data-grant="allow" aria-labelledby="stage-title">
               <div class="stage__bar">
                 <span class="stage__dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <h2 class="stage__title" id="stage-title">Workbench demo: from the first task to machine reclamation</h2>
-                <span class="stage__badge">Demo only. No cloud resources are created.</span>
+                <h2 class="stage__title" id="stage-title">Interactive demo</h2>
+                <span class="stage__badge">No cloud resources used</span>
               </div>
               <div class="stage__body">
                 <aside class="stage__queue" aria-label="Team work">
@@ -590,7 +592,8 @@ result: read, 55 lines</pre>
             <div class="modes" data-reveal>
               <div class="mode">
                 <p class="mode__kicker">HOSTED</p>
-                <h3>Sign up and send a task</h3>
+                <h3 data-signup-only>Sign up and send a task</h3>
+                <h3 data-paused-only>Hosted sign-ups are paused</h3>
                 <ul class="points">
                   <li>Enter from the web or a client directly. There is no server address to fill in and no worker to install.</li>
                   <li>A cloud machine starts with actual use, stops when idle and is reclaimed when retention ends.</li>
@@ -690,13 +693,16 @@ result: read, 55 lines</pre>
       <section class="cta" id="start" aria-labelledby="start-title">
         <div class="container">
           <h2 class="cta__title" id="start-title">
-            <span data-hosted-only>Send your first task now</span>
+            <span data-hosted-only data-signup-only>Send your first task now</span>
+            <span data-paused-only>Choose how to connect</span>
             <span data-selfhost-only>Start on your own machine first</span>
           </h2>
-          <p class="cta__lead" data-hosted-only>Sign up and describe what you want done, right in the browser. After you send it, a machine starts on demand and gets to work.</p>
+          <p class="cta__lead" data-hosted-only data-signup-only>Sign up and describe what you want done, right in the browser. After you send it, a machine starts on demand and gets to work.</p>
+          <p class="cta__lead" data-paused-only>Sign in with an existing account, or host AgentHub and invite your team.</p>
           <p class="cta__lead" data-selfhost-only>Pick an install mode to start the server, then connect to it from the Web, Windows or Android client.</p>
           <div class="cta__actions">
             <a class="button button--primary button--large" href="/en/app/?mode=register" data-app-entry="register" data-hosted-only>Sign up and send your first task</a>
+            <a class="button button--primary button--large" href="/en/install/" data-paused-only>See install modes</a>
             <a class="button button--large" href="/en/app/?mode=login" data-app-entry="login" data-hosted-only>Sign in</a>
             <a class="button button--primary button--large" href="/en/install/" data-selfhost-only>See install modes</a>
             <a class="button button--large" href="/en/download/" data-selfhost-only>Download a client</a>

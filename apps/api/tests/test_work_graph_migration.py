@@ -1363,7 +1363,9 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
 
     def race_and_fail(_connection, _cursor, statement, _parameters, _context, _executemany):
         nonlocal attempted_write, failed_drop
-        if "drop table" not in statement.lower():
+        # Head can include unrelated DROP statements before revision 0011.
+        # Probe the actual Work Graph DDL while its maintenance lock is held.
+        if "drop table work_steps" not in statement.lower():
             return
         if not attempted_write:
             attempted_write = True
@@ -1379,7 +1381,8 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
                                 created_at=datetime(2026, 8, 13), updated_at=datetime(2026, 8, 13),
                             )
                         )
-                    except OperationalError:
+                    except OperationalError as exc:
+                        assert "locked" in str(exc.orig).lower(), exc
                         write_outcomes.append("blocked")
                     else:
                         write_outcomes.append("accepted")
@@ -1387,7 +1390,7 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
                         transaction.rollback()
             finally:
                 competitor.dispose()
-        if not failed_drop and "drop table work_steps" in statement.lower():
+        if not failed_drop:
             failed_drop = True
             raise RuntimeError("injected drop work_steps failure")
 

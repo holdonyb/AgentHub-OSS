@@ -82,29 +82,31 @@
     <main id="main">
       <section class="hero" aria-labelledby="hero-title">
         <div class="hero__inner">
-          <p class="hero__eyebrow">AgentHub · 团队 Agent 工作台</p>
-          <h1 class="hero__title" id="hero-title">
-            <span class="hero__line">把工作交给 Agent，</span>
-            <span class="hero__line"><em>每一步都看得见。</em></span>
-          </h1>
-          <p class="hero__lead">
-            团队在同一个工作台里给 Codex、Claude、Kimi 等 Agent 派工。过程以会话完整留痕，交接和本地文件访问都要经过明确授权。使用托管模式时，第一项真实任务发出后才启动一台小型云端执行机，空闲即停，到期回收；也可以完全自托管。
-          </p>
-          <div class="hero__actions">
-            <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册并发出第一项工作</a>
-            <a class="button button--large" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
-            <a class="button button--primary button--large" href="/download/" data-selfhost-only>下载客户端</a>
-            <a class="button button--large" href="/install/" data-selfhost-only>先选安装模式</a>
+          <div class="hero__copy">
+            <p class="hero__eyebrow">AgentHub · 团队 Agent 工作台</p>
+            <h1 class="hero__title" id="hero-title">
+              <span class="hero__line">把工作交给 Agent，</span>
+              <span class="hero__line"><em>每一步都看得见。</em></span>
+            </h1>
+            <p class="hero__lead">在同一个工作台里给不同的 Agent 派工，查看完整会话，让获授权的队友随时接手。</p>
+            <div class="hero__actions">
+              <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register" data-hosted-only>创建个人空间</a>
+              <a class="button button--primary button--large" href="/download/" data-paused-only>下载客户端</a>
+              <a class="button button--large" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+              <a class="button button--primary button--large" href="/download/" data-selfhost-only>下载客户端</a>
+              <a class="button button--large" href="/install/" data-selfhost-only>先选安装模式</a>
+            </div>
+            <p class="hero__note" data-hosted-only data-signup-only>首次发任务时自动开机，空闲停机，到期回收。<br />也可以<a href="/download/">下载客户端</a>或<a href="/install/">自托管</a>。</p>
+            <p class="hero__note" data-paused-only>托管注册暂未开放。已有账号可登录，也可以<a href="/install/">部署自己的服务器</a>。</p>
+            <p class="hero__note" data-selfhost-only>把服务部署在自己的电脑或云端，团队使用同一个地址连接。</p>
           </div>
-          <p class="hero__note" data-hosted-only>注册、登录和浏览不会创建云端执行机。也可以<a href="/download/">下载客户端</a>，或者<a href="/install/">自托管</a>。</p>
-          <p class="hero__note" data-selfhost-only>这个站点目前提供自托管版本：服务器跑在你自己的电脑或 VM 上，客户端连接你的地址。</p>
 
           <div class="hero__stage">
             <section class="stage" data-stage data-step="deleted" data-vm="deleted" data-grant="allow" aria-labelledby="stage-title">
               <div class="stage__bar">
                 <span class="stage__dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <h2 class="stage__title" id="stage-title">工作台演示：从第一项任务到执行机回收</h2>
-                <span class="stage__badge">示例演示，不会创建任何云资源</span>
+                <h2 class="stage__title" id="stage-title">工作台演示</h2>
+                <span class="stage__badge">演示不会创建云机</span>
               </div>
               <div class="stage__body">
                 <aside class="stage__queue" aria-label="团队工作">
@@ -142,7 +144,7 @@
                 <div class="stage__session">
                   <div class="stage__session-head">
                     <h3 class="stage__session-title">整理发布说明</h3>
-                    <span class="stage__session-meta">会话 · Codex · 每一步都留在这里</span>
+                    <span class="stage__session-meta">Codex · 会话记录</span>
                   </div>
                   <div class="stage__log" data-stage-log role="log" aria-live="off" aria-label="会话记录" tabindex="0">
                     <div class="event event--system" data-stage-on="start">
@@ -590,7 +592,8 @@ result: 已读取，共 55 行</pre>
             <div class="modes" data-reveal>
               <div class="mode">
                 <p class="mode__kicker">托管模式</p>
-                <h3>注册后直接发任务</h3>
+                <h3 data-signup-only>注册后直接发任务</h3>
+                <h3 data-paused-only>托管注册暂未开放</h3>
                 <ul class="points">
                   <li>网页和客户端都可以直接进入，不用填写服务器地址，也不用自己安装 Worker。</li>
                   <li>云端执行机按实际使用启动，空闲停机，到期回收。</li>
@@ -690,13 +693,16 @@ result: 已读取，共 55 行</pre>
       <section class="cta" id="start" aria-labelledby="start-title">
         <div class="container">
           <h2 class="cta__title" id="start-title">
-            <span data-hosted-only>现在就发出第一项工作</span>
+            <span data-hosted-only data-signup-only>现在就发出第一项工作</span>
+            <span data-paused-only>选择你的工作方式</span>
             <span data-selfhost-only>先在自己的机器上跑起来</span>
           </h2>
-          <p class="cta__lead" data-hosted-only>注册后直接在网页里描述要做的事。发送之后，执行机按需启动并开始处理。</p>
+          <p class="cta__lead" data-hosted-only data-signup-only>注册后直接在网页里描述要做的事。发送之后，执行机按需启动并开始处理。</p>
+          <p class="cta__lead" data-paused-only>已有账号可直接登录。也可以在自己的电脑或云端部署，邀请团队成员加入。</p>
           <p class="cta__lead" data-selfhost-only>选一种安装方式启动服务器，再用 Web、Windows 或 Android 客户端连接它。</p>
           <div class="cta__actions">
             <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册并发出第一项工作</a>
+            <a class="button button--primary button--large" href="/install/" data-paused-only>查看安装方式</a>
             <a class="button button--large" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
             <a class="button button--primary button--large" href="/install/" data-selfhost-only>查看安装方式</a>
             <a class="button button--large" href="/download/" data-selfhost-only>下载客户端</a>

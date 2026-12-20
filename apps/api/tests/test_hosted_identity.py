@@ -141,6 +141,21 @@ def test_hosted_status_is_public_and_reflects_configuration(hosted) -> None:
     }
 
 
+@pytest.mark.parametrize("url,key", [
+    ("http://agenthub.example.com", "ad" * 32),
+    ("https://other.test@agenthub.example.com", "ad" * 32),
+    ("https://agenthub.example.com/test", "ad" * 32),
+    ("https://agenthub.example.com", ""),
+    ("https://agenthub.example.com", "bad"),
+    ("https://agenthub.example.com", "bb" * 32),
+])
+def test_local_gateway_rejects_invalid_destinations_and_reused_keys(tmp_path: Path, url: str, key: str) -> None:
+    with pytest.raises(ValueError, match="Local inference"):
+        hosted_settings(tmp_path, cloud_runtime_enabled=True, cloud_runtime_project_id="project-test",
+                        cloud_runtime_public_base_url=url, hosted_gateway_provider="local",
+                        secret_encryption_key="bb" * 32, hosted_local_key=key)
+
+
 def test_hosted_status_reports_cloud_only_while_it_can_be_used(tmp_path: Path) -> None:
     from app.hosted_identity import public_status
 

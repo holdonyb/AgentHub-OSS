@@ -5,7 +5,7 @@ from email.utils import parseaddr
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -148,7 +148,9 @@ class Settings(BaseSettings):
     # Hosted (managed, multi-tenant) mode. Off by default: a self-hosted install
     # keeps owner bootstrap and invitations as its only sign-up paths.
     hosted_enabled: bool = False
-    hosted_gateway_provider: Literal["configured", "vertex"] = "configured"
+    hosted_gateway_provider: Literal["configured", "vertex", "local"] = "configured"
+    hosted_local_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    hosted_local_model: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")] = "Qwen3-8B"
     hosted_vertex_model: Annotated[str, Field(pattern=r"^google/gemini-[a-z0-9.-]{1,80}$")] = "google/gemini-3.5-flash-lite"
     hosted_registration_enabled: bool = False
     hosted_registration_method: Literal["email_code", "username"] = "email_code"
@@ -233,6 +235,17 @@ class Settings(BaseSettings):
             if is_production and self.smtp_security == "none":
                 raise ValueError("AGENTHUB_SMTP_SECURITY must be starttls or ssl in production")
         if self.hosted_enabled:
+            if self.cloud_runtime_enabled and self.hosted_gateway_provider == "local":
+                import re
+                from urllib.parse import urlsplit
+                origin = self.cloud_runtime_public_base_url
+                if not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", origin) or not urlsplit(origin).hostname:
+                    raise ValueError("Local inference requires the trusted HTTPS control-plane origin")
+                key = self.hosted_local_key.get_secret_value()
+                if not re.fullmatch(r"[a-f0-9]{64}", key) or key in {
+                    self.secret_encryption_key, self.bootstrap_token, self.openai_api_key, self.voice_agent_api_key
+                }:
+                    raise ValueError("Local inference requires a distinct 32-byte hex key")
             if self.cloud_runtime_enabled and self.hosted_gateway_provider == "vertex":
                 import re
                 if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", self.cloud_runtime_project_id):
@@ -242,6 +255,15 @@ class Settings(BaseSettings):
             if self.cloud_runtime_enabled and self.cloud_runtime_backend not in self.hosted_cloud_backends:
                 raise ValueError("AGENTHUB_HOSTED_CLOUD_BACKENDS must include AGENTHUB_CLOUD_RUNTIME_BACKEND")
         return self
+
+    @property
+    def hosted_gateway_model(self) -> str:
+        """The model is chosen by the control plane, independently of worker enrollment."""
+        if self.hosted_gateway_provider == "vertex":
+            return self.hosted_vertex_model
+        if self.hosted_gateway_provider == "local":
+            return self.hosted_local_model
+        return self.voice_agent_model.strip()
 
     @property
     def work_graph_canonical_projection_enabled(self) -> bool:

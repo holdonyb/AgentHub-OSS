@@ -91,6 +91,12 @@ def _reject(status: int, code: str, message: str) -> NoReturn:
 
 def gateway_available(settings: Settings) -> bool:
     """True when elastic machines can be served by the server-side provider."""
+    if settings.hosted_gateway_provider == "local":
+        return bool(
+            settings.hosted_enabled and settings.cloud_runtime_enabled
+            and re.fullmatch(r"[a-f0-9]{64}", settings.hosted_local_key.get_secret_value())
+            and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", settings.cloud_runtime_public_base_url)
+        )
     if settings.hosted_gateway_provider == "vertex":
         return bool(
             settings.hosted_enabled and settings.cloud_runtime_enabled
@@ -207,7 +213,7 @@ def _provider_request(settings: Settings, payload: Any) -> tuple[str, list[dict[
             raise ValueError
     except (KeyError, TypeError, ValueError):
         _reject(409, "HOSTED_GATEWAY_REQUEST_INVALID", "这一轮推理的内容不可用，请重新发送消息。")
-    model = settings.hosted_vertex_model if settings.hosted_gateway_provider == "vertex" else settings.voice_agent_model.strip()
+    model = settings.hosted_gateway_model
     if str(payload.get("model") or model) != model:
         _reject(403, "HOSTED_GATEWAY_MODEL_NOT_ALLOWED", "云端模型服务不提供所选模型。")
     return model, messages, tools
@@ -390,6 +396,14 @@ async def _complete(
         body.update(tools=round_.tools, tool_choice="auto", parallel_tool_calls=False)
     url = (settings.voice_agent_base_url or "https://api.openai.com/v1").strip().rstrip("/") + "/chat/completions"
     key = (settings.voice_agent_api_key or settings.openai_api_key).strip()
+    if settings.hosted_gateway_provider == "local":
+        # Only the control plane can reach this authenticated edge route. Do not
+        # reuse a voice key, a member's provider, or a destination from the job.
+        if not gateway_available(settings):
+            raise _RoundFailed(*PROVIDER_FAILED)
+        url = settings.cloud_runtime_public_base_url + "/_agenthub/inference/v1/chat/completions"
+        key = settings.hosted_local_key.get_secret_value()
+        body.update(temperature=0.2, cache_prompt=False)
     budget = min(float(settings.voice_agent_timeout_seconds), PROVIDER_TIMEOUT_SECONDS)
     try:
         async with asyncio.timeout(budget):

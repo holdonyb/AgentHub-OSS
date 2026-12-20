@@ -54,7 +54,10 @@
       copyFailed: '复制失败，请手动选择文本',
       releaseLatest: '最新发布 {version}',
       releasePublished: '{date} 发布',
+      releaseSource_hosted: '官网版 · 已预设云端地址',
       releaseSource_mirror: '本站镜像已核对',
+      asset_hosted: '官网直下',
+      asset_unavailable: '安装包暂不可用，请先使用网页版',
       releaseSource_github: '信息来自 GitHub Release',
       releaseSource_mixed: '本站镜像与 GitHub Release',
       releaseUnknown: '暂时无法自动确认最新版本，下载链接指向 GitHub 最新发布。',
@@ -78,7 +81,10 @@
       copyFailed: 'Copy failed. Select the text manually.',
       releaseLatest: 'Latest release {version}',
       releasePublished: 'published {date}',
+      releaseSource_hosted: 'official build · hosted address included',
       releaseSource_mirror: 'verified against this site’s mirror',
+      asset_hosted: 'Official build',
+      asset_unavailable: 'Download unavailable. Open the web app instead.',
       releaseSource_github: 'from GitHub Releases',
       releaseSource_mixed: 'this site’s mirror and GitHub Releases',
       releaseUnknown: 'The latest version could not be confirmed automatically. Download links point to the latest GitHub release.',
@@ -335,6 +341,37 @@
    * mirror whose checksums agree with the latest GitHub release, then the
    * GitHub release itself, then the static "latest" links already in the page.
    */
+  async function hostedRelease(request, origin, target, manifest, sums) {
+    if (!target || target.kind !== 'origin' || !manifest || manifest.channel !== 'hosted') return null;
+    // An installed app must open the same console as the site. A GitHub
+    // build may have the same version but be built for self-hosting.
+    const parsed = parseDesktopManifest(manifest);
+    const matches = target.href === manifest.hosted_app_url + '/';
+    const version = matches && parsed ? parsed.version : '';
+    const result = {
+      source: 'hosted', version, tag: version ? 'v' + version : '', pageUrl: '', notes: '',
+      publishedAt: version && typeof manifest.published_at === 'string' ? manifest.published_at : '',
+      drift: false, assets: {}, hashes: [],
+    };
+    const unavailable = { state: 'unavailable', url: '', name: '', sha256: '', size: 0 };
+    const desktop = 'AgentHub-' + version + '-x64.exe';
+    const specs = { ...ANDROID_ASSETS, 'win-x64': { name: desktop, mirror: DESKTOP_MIRROR + desktop } };
+    await Promise.all(Object.entries(specs).map(async ([key, spec]) => {
+      const pkg = version && manifest.packages && manifest.packages[key];
+      result.assets[key] = unavailable;
+      if (!pkg || pkg.filename !== spec.name || !SHA256.test(pkg.sha256) || sums[spec.name] !== pkg.sha256 ||
+          !Number.isSafeInteger(pkg.size) || pkg.size <= 0) return;
+      const probe = await probeFile(request, origin + spec.mirror);
+      if (!probe || probe.size !== pkg.size) return;
+      result.assets[key] = { state: 'hosted', name: spec.name, url: spec.mirror, size: pkg.size, sha256: pkg.sha256 };
+      result.hashes.push({ name: spec.name, sha256: pkg.sha256, source: 'hosted' });
+    }));
+    result.assets.sha256sums = result.hashes.length
+      ? { state: 'hosted', url: SUMS_MIRROR, name: 'SHA256SUMS', sha256: '', size: 0 }
+      : unavailable;
+    return result;
+  }
+
   async function resolveRelease(options) {
     const fetchImpl = options.fetchImpl;
     const origin = options.origin || '';
@@ -343,17 +380,20 @@
     const request = (url, init) => fetchImpl(url, Object.assign({ cache: 'no-store' }, timeoutInit(timeoutMs), init || {}));
 
     let githubData = options.githubData || null;
-    const pending = [fetchText(request, origin + SUMS_MIRROR), fetchJson(request, origin + DESKTOP_MANIFEST)];
-    if (repo && !githubData) {
-      pending.push(fetchJson(request, GITHUB_API + repo + '/releases/latest', { headers: { Accept: 'application/vnd.github+json' } }));
-    }
-    const [sumsText, manifestData, fetched] = await Promise.all(pending);
+    const [sumsText, manifestData] = await Promise.all([
+      fetchText(request, origin + SUMS_MIRROR), fetchJson(request, origin + DESKTOP_MANIFEST),
+    ]);
+    const sums = parseSha256Sums(sumsText);
+    const hosted = await hostedRelease(request, origin, options.app, manifestData, sums);
+    if (hosted) return hosted;
+    const fetched = repo && !githubData && await fetchJson(request, GITHUB_API + repo + '/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' },
+    });
     if (fetched) {
       githubData = trimGithubRelease(fetched);
       if (typeof options.onGithubData === 'function' && parseGithubRelease(githubData, repo)) options.onGithubData(githubData);
     }
 
-    const sums = parseSha256Sums(sumsText);
     const manifest = parseDesktopManifest(manifestData);
     const github = parseGithubRelease(githubData, repo);
     const result = { version: '', tag: '', publishedAt: '', pageUrl: '', notes: '', source: 'none', drift: false, assets: {}, hashes: [] };
@@ -504,6 +544,7 @@
   };
   const config = {
     app: resolveAppUrl(metaContent('agenthub:hosted-app-url'), root.location.href),
+    registrationClosed: metaContent('agenthub:registration') === 'closed',
     repo: parseRepo(metaContent('agenthub:github-repo')),
   };
   const store = {
@@ -528,6 +569,7 @@
 
   html.classList.add('js');
   html.dataset.hosted = config.app ? 'on' : 'off';
+  if (config.app && config.registrationClosed) html.dataset.registration = 'closed';
   if (localeSuggestion(locale, root.navigator.languages || [root.navigator.language], store.get(LOCALE_KEY))) {
     html.dataset.localeHint = 'on';
   }
@@ -916,7 +958,8 @@
     const router = document.querySelector('[data-app-router]');
     if (!router) return;
     const mode = normalizeMode(new URLSearchParams(root.location.search).get('mode'));
-    const state = config.app ? (mode ? 'forwarding' : 'choose') : 'selfhost';
+    const forward = mode && !(config.registrationClosed && mode === 'register');
+    const state = config.app ? (forward ? 'forwarding' : 'choose') : 'selfhost';
     router.dataset.state = state;
     router.dataset.mode = mode || 'none';
     router.querySelectorAll('[data-router-when]').forEach((element) => {
@@ -964,7 +1007,7 @@
     if (summary) summary.dataset.state = release.drift ? 'drift' : known ? 'ready' : 'unknown';
     if (status) {
       if (!known) {
-        status.textContent = text.releaseUnknown;
+        status.textContent = release.source === 'hosted' ? text.asset_unavailable : text.releaseUnknown;
       } else {
         const date = formatDate(release.publishedAt, locale);
         const parts = [
@@ -989,9 +1032,16 @@
       const entry = release.assets[row.dataset.releaseAsset];
       if (!entry) return;
       row.dataset.assetState = entry.state;
+      const notice = row.querySelector('[data-unsigned-notice]');
+      if (notice) notice.hidden = entry.state !== 'hosted';
       const link = row.querySelector('a[data-asset-link]');
       if (link) {
-        if (entry.url) link.href = entry.url;
+        link.removeAttribute('aria-disabled');
+        if (entry.state === 'unavailable') {
+          link.removeAttribute('href');
+          link.setAttribute('aria-disabled', 'true');
+          link.textContent = text.asset_unavailable;
+        } else if (entry.url) link.href = entry.url;
         else if (entry.state === 'missing' && release.pageUrl) link.href = release.pageUrl;
         const linkLabel = link.querySelector('[data-asset-label="named"]');
         if (linkLabel && entry.url && entry.name) linkLabel.textContent = text.downloadNamed.replace('{name}', entry.name);
@@ -1025,10 +1075,17 @@
     if (!summary && !document.querySelector('[data-release-asset]')) return;
     if (typeof root.fetch !== 'function') return;
     if (summary) summary.dataset.state = 'checking';
+    document.querySelectorAll('a[data-asset-link]').forEach((link) => {
+      link.setAttribute('aria-disabled', 'true');
+      link.addEventListener('click', (event) => {
+        if (link.getAttribute('aria-disabled') === 'true') event.preventDefault();
+      });
+    });
     resolveRelease({
       fetchImpl: root.fetch.bind(root),
       origin: root.location.origin,
       repo: config.repo,
+      app: config.app,
       githubData: readReleaseCache(),
       onGithubData: writeReleaseCache,
     })
@@ -1038,6 +1095,16 @@
       })
       .catch(() => {
         if (summary) summary.dataset.state = 'unknown';
+        if (config.app) {
+          document.querySelectorAll('a[data-asset-link]').forEach((link) => {
+            link.removeAttribute('href');
+            link.textContent = text.asset_unavailable;
+          });
+        } else {
+          document.querySelectorAll('a[data-asset-link]').forEach((link) => link.removeAttribute('aria-disabled'));
+        }
+        const status = document.querySelector('[data-release-status]');
+        if (status) status.textContent = config.app ? text.asset_unavailable : text.releaseUnknown;
       });
   }
 

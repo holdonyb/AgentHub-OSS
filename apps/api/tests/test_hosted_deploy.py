@@ -332,6 +332,23 @@ def test_complete_settings_for_real_usage_are_accepted(tool: Any, tmp_path: Path
     assert plan["cloud_runtime"]["project_id"] == "agenthub-runtime-test"
 
 
+@pytest.mark.parametrize("key", [None, "short", "ab" * 32, "cc" * 32])
+def test_local_gateway_needs_a_separate_key(tool: Any, tmp_path: Path, key: str | None) -> None:
+    plan, findings = evaluate(
+        tool, tmp_path, AGENTHUB_CLOUD_RUNTIME_ENABLED="true",
+        AGENTHUB_CLOUD_RUNTIME_PROJECT_ID="agenthub-runtime-test",
+        AGENTHUB_CLOUD_RUNTIME_NETWORK="global/networks/agenthub-runtime",
+        AGENTHUB_HOSTED_GATEWAY_PROVIDER="local", AGENTHUB_HOSTED_LOCAL_KEY=key,
+        AGENTHUB_SECRET_ENCRYPTION_KEY="ab" * 32,
+    )
+    if key == "cc" * 32:
+        assert "error" not in findings.values(), findings
+        assert "credentials.shared" not in findings
+        assert key not in str(plan)
+    else:
+        assert findings["cloud.local_key"] == "error"
+
+
 def test_operator_is_warned_about_risky_but_valid_choices(tool: Any, tmp_path: Path) -> None:
     _, findings = evaluate(
         tool,
@@ -412,6 +429,42 @@ def test_compose_never_inherits_ambient_settings(tool: Any, tmp_path: Path, monk
 
 
 # --- Upgrade, backup, rollback and retirement ---------------------------------
+
+
+def test_worker_digest_is_measured_before_switch_and_on_rollback(tmp_path: Path) -> None:
+    env_file = write_env(tmp_path, AGENTHUB_CLOUD_RUNTIME_ENABLED="true",
+                         AGENTHUB_CLOUD_RUNTIME_PROJECT_ID="agenthub-runtime-test")
+    for action, extra, tag in (("deploy", [], "latest"), ("apply", [], "latest"),
+                               ("rollback", ["--data", "keep"], "rollback")):
+        result = run_tool(action, "--dry-run", *extra, *paths(env_file, tmp_path / "state"))
+        assert result.returncode == 0, result.stdout + result.stderr
+        steps = planned_steps(result)
+        pin = position(steps, f"--entrypoint sha256sum agenthub-hosted-web:{tag}")
+        assert "--network none" in steps[pin] and "--read-only" in steps[pin]
+        assert pin < position(steps, " up -d --no-build api web")
+        if action != "apply":
+            assert pin < position(steps, " stop caddy web api")
+
+
+def test_worker_digest_rejects_mismatch_and_ignores_shell_values(
+    tool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "AGENTHUB_CLOUD_RUNTIME_WORKER_PACKAGE_SHA256"
+    monkeypatch.setenv(name, "b" * 64)
+    ctx = tool.Context(tool.build_parser().parse_args(["apply", "--env-file", str(write_env(tmp_path))]))
+    runner = tool.Runner(False)
+    observed = "a" * 64
+    monkeypatch.setattr(runner, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, observed + "  path", ""))
+    plan = {"cloud_runtime": {"enabled": True}}
+    assert name not in tool.compose_env(ctx)
+    ctx.worker_pin = tool.bundled_worker_pin(ctx, runner, plan)
+    assert tool.compose_env(ctx)[name] == observed
+    plan["cloud_runtime"]["expected_worker_sha256"] = "b" * 64
+    with pytest.raises(tool.HostedDeployError, match="explicitly configured"):
+        tool.bundled_worker_pin(ctx, runner, plan)
+    observed = "not-a-checksum"
+    with pytest.raises(tool.HostedDeployError, match="Could not measure"):
+        tool.bundled_worker_pin(ctx, runner, plan)
 
 
 def test_deploy_keeps_the_public_edge_closed_until_the_new_version_passes(tmp_path: Path) -> None:

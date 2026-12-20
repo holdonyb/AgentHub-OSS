@@ -715,7 +715,47 @@ export interface NativeSharedSessionPage {
   has_more: boolean;
 }
 
-export interface MobileApi {
+export interface NativeCloudTurn {
+  turn_id: string;
+  request_key: string;
+  text: string;
+  answer: string;
+  error?: string | null;
+  context_available?: boolean;
+  status: 'processing' | 'completed' | 'failed' | 'cancelled';
+  inference?: { source?: { model?: string; cloud_runtime?: unknown } } | null;
+}
+
+export interface NativeCloudThreadSummary {
+  thread_id: string;
+  title: string;
+}
+
+export interface NativeCloudThread extends NativeCloudThreadSummary {
+  turns: NativeCloudTurn[];
+}
+
+export interface NativeCloudRuntime {
+  enabled: boolean;
+  lease: { lifecycle_state: string; idle_deadline?: string | null; retention_deadline?: string | null } | null;
+}
+
+export interface NativeCloudUsage {
+  turns_used: number;
+  turn_limit: number;
+}
+
+export interface NativeCloudApi {
+  listCloudThreads(signal?: AbortSignal): Promise<{ threads: NativeCloudThreadSummary[] }>;
+  getCloudThread(threadId: string, signal?: AbortSignal): Promise<NativeCloudThread>;
+  createCloudThread(title: string, csrfToken: string): Promise<NativeCloudThreadSummary>;
+  sendCloudTurn(threadId: string, text: string, requestKey: string, csrfToken: string): Promise<NativeCloudThread>;
+  getCloudRuntime(signal?: AbortSignal): Promise<NativeCloudRuntime>;
+  stopCloudRuntime(csrfToken: string): Promise<NativeCloudRuntime>;
+  getCloudUsage(signal?: AbortSignal): Promise<NativeCloudUsage>;
+}
+
+export interface MobileApi extends NativeCloudApi {
   getTeamOverview(signal?: AbortSignal): Promise<NativeTeamOverview>;
   getTeamObjective(objectiveId: string, signal?: AbortSignal): Promise<NativeTeamObjectiveDetail>;
   getTeamWork(taskId: string, signal?: AbortSignal, runId?: string): Promise<WorkTaskDetailV2>;
@@ -980,10 +1020,26 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     const role = auth.space.role;
     return { ...auth, user: { ...auth.user, role: role === 'owner' || role === 'admin' || role === 'operator' ? role : 'viewer' } };
   };
+  const assistantThreads = '/api/assistant/threads';
+  const cloudRuntime = '/api/assistant/cloud-runtime';
   const sessionPath = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessionId)}`;
   const absoluteServerUrl = (path: string) => resolveAbsoluteServerUrl(baseUrl, path);
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
+    listCloudThreads: (signal) => client.get<{ threads: NativeCloudThreadSummary[] }>(assistantThreads, { signal }),
+    getCloudThread: (id, signal) => client.get<NativeCloudThread>(assistantThreads + '/' + encodeURIComponent(id), { signal }),
+    createCloudThread: (title, csrfToken) => client.post<NativeCloudThreadSummary>(assistantThreads, { title }, { csrfToken }),
+    sendCloudTurn: (id, text, requestKey, csrfToken) => client.post<NativeCloudThread>(
+      assistantThreads + '/' + encodeURIComponent(id) + '/turns',
+      { request_key: requestKey, text, allow_dispatch: false, cloud_runtime: { profile: 'default' } },
+      { csrfToken },
+    ),
+    getCloudRuntime: (signal) => client.get<NativeCloudRuntime>(cloudRuntime, { signal }),
+    stopCloudRuntime: async (csrfToken) => {
+      const { lease } = await client.post<Pick<NativeCloudRuntime, 'lease'>>(cloudRuntime + '/stop', { profile: 'default' }, { csrfToken });
+      return { enabled: true, lease };
+    },
+    getCloudUsage: (signal) => client.get<NativeCloudUsage>('/api/auth/usage', { signal }),
     getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),
     getTeamObjective: (objectiveId, signal) => client.get<NativeTeamObjectiveDetail>(
       `/api/organization/objectives/${encodeURIComponent(objectiveId)}`, { signal }),

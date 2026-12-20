@@ -55,6 +55,31 @@ def test_windows_capabilities_find_commands_from_custom_npm_prefix_when_service_
     assert discover_capabilities()["codex"] is True
 
 
+def test_cli_probe_skips_unreadable_path_entries(tmp_path: Path, monkeypatch) -> None:
+    from agenthub_worker import cli_resolver
+
+    blocked, valid = tmp_path / "restricted", tmp_path / "installed"
+    target = valid / "node_modules/@deepseek-ai/dsh/lib/bin.js"
+    target.parent.mkdir(parents=True)
+    target.write_text("fixture", encoding="utf-8")
+    original = Path.is_file
+    attempts = []
+
+    def limited(path: Path) -> bool:
+        if blocked in path.parents:
+            attempts.append(path)
+            raise PermissionError("not accessible to this worker")
+        return original(path)
+
+    monkeypatch.setattr(Path, "is_file", limited)
+    monkeypatch.setattr(cli_resolver, "find_npm_and_user_bin_dirs", lambda **kw: [blocked, valid])
+    assert cli_resolver.resolve_dsh_bin_js(base_env={}) == target.resolve()
+    assert attempts
+    assert cli_resolver._search_additional_cli_locations("missing-backend", home=tmp_path, base_env={}) is None
+    target.unlink()
+    assert cli_resolver.resolve_dsh_bin_js(base_env={}) is None
+
+
 def test_workers_advertise_streamed_file_transfer_capability() -> None:
     assert discover_capabilities()["file_transfer_v2"] is True
     assert discover_linux_capabilities()["file_transfer_v2"] is True

@@ -159,6 +159,7 @@ describe('Phase 1 Mobile Native Background Guard & Inbox Sync', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
     Object.defineProperty(AppState, 'currentState', {
       configurable: true,
@@ -274,6 +275,8 @@ describe('Phase 1 Mobile Native Background Guard & Inbox Sync', () => {
     ]);
   });
 
+  // The first SessionsScreen render also loads the native dependencies on a
+  // cold Jest worker. Keep poll cadence assertions on the fake clock.
   it('drains dual-server /api/sync/inbox pages, reconciles tombstones + revocations + newly-granted older sessions, isolates scope cursors, and falls back only on 404/405/501', async () => {
     jest.useFakeTimers();
     const addListenerSpy = jest
@@ -459,7 +462,7 @@ describe('Phase 1 Mobile Native Background Guard & Inbox Sync', () => {
       renderer.unmount();
     });
     addListenerSpy.mockRestore();
-  });
+  }, 90_000);
 
   it('drains >200 pages with final-page revocation filtering, retries transient 503 grant catch-up, and applies catch-up latest authorized_session_ids', async () => {
     jest.useFakeTimers();

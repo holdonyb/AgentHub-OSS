@@ -67,10 +67,12 @@
         <div class="container">
           <p class="page-hero__eyebrow">下载</p>
           <h1 class="page-hero__title" id="page-title">下载 AgentHub 客户端</h1>
-          <p class="page-hero__lead">Windows 桌面端和 Android 客户端随每个版本发布。页面会先核对本站镜像和 GitHub 最新发布，再给出当前真正可用的文件和校验值。</p>
+          <p class="page-hero__lead" data-hosted-only data-signup-only>在 Windows 或 Android 上打开官网版，注册或登录后即可开始。已有自托管服务也可以切换地址。</p>
+          <p class="page-hero__lead" data-paused-only>托管注册暂未开放。官网版已预设云端地址，已有账号可直接登录，也可以切换到自己的服务器。</p>
+          <p class="page-hero__lead" data-selfhost-only>Windows 桌面端和 Android 客户端随每个版本发布。页面会先核对本站镜像和 GitHub 最新发布，再给出当前真正可用的文件和校验值。</p>
           <div class="release-status" data-release-summary data-state="idle">
             <span class="release-status__dot" aria-hidden="true"></span>
-            <p data-release-status role="status">版本和文件以 GitHub 最新发布为准。</p>
+            <p data-release-status role="status">正在核对当前版本和文件。</p>
             <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-release-link>查看 GitHub Release</a>
           </div>
         </div>
@@ -79,7 +81,8 @@
       <section class="block" id="clients" aria-labelledby="clients-title">
         <div class="container">
           <h2 class="block__title" id="clients-title">选择你的平台</h2>
-          <p class="block__lead">页面会按当前设备预选平台，你也可以手动切换。首次启动时，内置托管入口的版本可以直接注册或登录；其他情况下，填写你自己的服务器地址后再登录。</p>
+          <p class="block__lead" data-signup-only>页面会按当前设备预选平台，你也可以手动切换。首次启动时，内置托管入口的版本可以直接注册或登录；其他情况下，填写你自己的服务器地址后再登录。</p>
+          <p class="block__lead" data-paused-only>已为你预选当前平台。需要在其他设备上使用时，可以手动切换。</p>
           <div class="block__body" data-tabs data-platform-tabs>
             <div class="tabs__list" data-tabs-list data-tabs-label="选择平台">
               <a href="#windows" data-tab="windows">Windows</a>
@@ -100,6 +103,7 @@
                     <span data-asset-size hidden></span>
                     <span>文件：<code data-asset-name>AgentHub-&lt;版本号&gt;-x64.exe</code></span>
                   </p>
+                  <p class="asset__desc" data-unsigned-notice hidden>这个便携版未使用 Windows 代码签名，系统可能提示未知发布者。请核对下方的 SHA-256。</p>
                   <p class="asset__sha" data-asset-sha-row hidden>
                     <span>SHA-256</span>
                     <code id="sha-win-x64" data-asset-sha></code>
@@ -322,7 +326,8 @@ shasum -a 256 agenthub-native-android-release.apk</code></pre>
       <section class="block" id="next" aria-labelledby="next-title">
         <div class="container">
           <h2 class="block__title" id="next-title">下一步</h2>
-          <p class="block__lead" data-hosted-only>装好客户端后直接注册或登录，就可以发出第一项工作。想自己部署服务器，也有完整的安装路径。</p>
+          <p class="block__lead" data-hosted-only data-signup-only>装好客户端后直接注册或登录，就可以发出第一项工作。想自己部署服务器，也有完整的安装路径。</p>
+          <p class="block__lead" data-paused-only>打开客户端，登录已有账号，或选择「自托管」连接自己的服务器。</p>
           <p class="block__lead" data-selfhost-only>客户端需要连接一台 AgentHub 服务器。先选一种安装方式把服务器跑起来，再在客户端里填写它的地址。</p>
           <div class="link-list">
             <a href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册并发出第一项工作</a>

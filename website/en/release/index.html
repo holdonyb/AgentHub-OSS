@@ -67,10 +67,12 @@
         <div class="container">
           <p class="page-hero__eyebrow">Releases</p>
           <h1 class="page-hero__title" id="page-title">AgentHub current stable release</h1>
-          <p class="page-hero__lead">This page follows the latest GitHub release. The version, publish date and file sources are checked when the page opens. The feature notes describe the stable version that has already been published.</p>
+          <p class="page-hero__lead" data-hosted-only data-signup-only>The official Windows and Android clients open the hosted workbench on first launch. GitHub also provides builds for self-hosting. Check the version and checksum for your chosen channel.</p>
+          <p class="page-hero__lead" data-paused-only>Official builds include the hosted address. Hosted sign-ups are paused. For self-hosted releases on GitHub, use the checksums provided there.</p>
+          <p data-selfhost-only class="page-hero__lead">This page follows the latest GitHub release. The version, publish date and file sources are checked when the page opens. The feature notes describe the stable version that has already been published.</p>
           <div class="release-status" data-release-summary data-state="idle">
             <span class="release-status__dot" aria-hidden="true"></span>
-            <p data-release-status role="status">Versions and files follow the latest GitHub release.</p>
+            <p data-release-status role="status">Checking the current build and files.</p>
             <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-release-link>View the GitHub release</a>
           </div>
           <div class="page-hero__actions">
@@ -107,7 +109,7 @@
       <section class="block" id="notes" aria-labelledby="notes-title">
         <div class="container">
           <h2 class="block__title" id="notes-title">Release notes</h2>
-          <p class="block__lead">The full notes for each version are written in its GitHub release. Earlier changes are recorded in the repository's CHANGELOG.</p>
+          <p class="block__lead">Your first hosted task starts an isolated machine. Idle machines stop automatically and are deleted after the retention period. Conversations stay in the workspace. See GitHub for open-source release notes.</p>
           <div class="code code--wrap" data-release-notes hidden>
             <div class="code__bar">
               <span>GitHub Release · <span data-release-version>latest</span></span>

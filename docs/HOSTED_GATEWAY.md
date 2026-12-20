@@ -8,14 +8,18 @@
 
 1. 成员发出第一条云端消息，运行时创建云机。云机完成启动证明后，注册响应里只多出一个不含机密的标志 `AGENTHUB_ASSISTANT_GATEWAY=hosted-v1`。
 2. 云机上的 Worker 领取 `assistant_inference` 任务后不启动本机 CLI，而是用自己的 Worker 令牌请求网关。请求体只有 `worker_id` 和本次领取的 `attempt`。
-3. 控制面核对身份和归属，取出自己排入这个任务的上下文与工具列表，调用 `voice_agent_*` 配置的 OpenAI 兼容服务，校验回复后返回给 Worker。
+3. 控制面核对身份和归属，取出自己排入这个任务的上下文与工具列表，调用运营方配置的模型服务，校验回复后返回给 Worker。
 4. Worker 把回复作为任务结果提交。工具调用、多轮推进、取消和结果展示沿用现有流程。
 
 整个过程中，模型密钥只存在于控制面进程内。云机拿不到密钥，也无法决定发给模型的内容、模型名称或服务地址。
 
 ## 启用条件
 
-网关没有新增配置项，满足以下条件即自动生效。
+在托管模式中，云机必须通过模型网关。没有可用模型配置会在分配机器前拒绝任务。控制面逐轮检查原任务、权限、领取次数和额度记录。
+
+`AGENTHUB_HOSTED_GATEWAY_PROVIDER=vertex` 使用控制服务附加身份的短期令牌，仅向固定的 Google 全球兼容接口发送请求。模型由 `AGENTHUB_HOSTED_VERTEX_MODEL` 指定。令牌不发送到执行机。工具调用续接所需的不透明签名只保存在该轮所属的加密记录，下一轮由网关补回，在最终回答或调用失败时清空。客户端和 Worker 均无法指定目标模型或请求地址。
+
+`AGENTHUB_HOSTED_GATEWAY_PROVIDER=configured` 使用下表中的 OpenAI 兼容服务配置。
 
 | 配置 | 要求 |
 | --- | --- |
@@ -27,6 +31,24 @@
 | `AGENTHUB_VOICE_AGENT_TIMEOUT_SECONDS` | 单次调用的时限，网关最多取 90 秒 |
 
 任何一项不满足时：新注册的云机不会收到标志，Worker 保持原有行为；网关接口返回 `503 HOSTED_GATEWAY_UNAVAILABLE`，不会调用模型，也不会消耗这一轮的调用机会。
+
+## 按需推理
+
+本地模式面向已有 GPU 的小规模团队。控制服务需配置 `AGENTHUB_HOSTED_GATEWAY_PROVIDER=local`、`AGENTHUB_HOSTED_LOCAL_MODEL=Qwen3-8B` 和独立的 `AGENTHUB_HOSTED_LOCAL_KEY`。密钥为随机生成的 32 字节小写十六进制值，只保存在控制服务的受限环境文件和模型主机的 `/etc/agenthub-hosted-llm/api-key`。两处文件由 root 持有，权限 0600。模型请求仅发送到应用公开 HTTPS 源下的固定路径，客户端、任务和 Worker 不能改变目标。
+
+1. 先准备独立的模型文件与 [llama.cpp 服务](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)。验证过的组合为构建 `3f545be` 和 [Qwen3-8B-Q4_K_M.gguf](https://huggingface.co/Qwen/Qwen3-8B-GGUF/tree/7c41481f57cb95916b40956ab2f0b139b296d974)（Apache-2.0），SHA-256 为 `d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785`。模型和推理程序单独安装，客户端包中不包含权重。
+2. 检查 `deploy/systemd/agenthub-hosted-*` 中的二进制、模型路径和设备。模型只在 GPU 0 空闲显存至少 16 GiB 时尝试启动，并发槽位为 1，采用独立动态用户和回环监听。将三个单元安装到 `/etc/systemd/system`，执行 `systemctl daemon-reload` 与 `systemctl enable --now agenthub-hosted-proxy.socket`。只启用套接字。代理最后一个连接关闭后 90 秒退出，模型服务随之退出。这里只回收推理进程，成员云机有独立的停机和删除期限。
+3. 仅在应用的 HTTPS 虚拟主机引入 `deploy/nginx/agenthub-hosted-local-inference.conf.template`。将占位符换成控制服务的固定出口地址，直接检查连接来源，确保套接字属主与反向代理用户相同。禁止通配来源和来自浏览器的模型访问。先运行 `nginx -t`，再重载。外网请求应被拒绝，受信来源无密钥请求也应被拒绝。
+4. 在控制机上用发布镜像运行下方验证。脚本从标准输入读取模型密钥，使用临时数据库、合成账号和内存云机，通过真实网关完成两轮工具调用、幂等重放与超额拒绝。它不会创建 GCP 资源。镜像不要挂载生产数据库或应用环境文件。
+
+```bash
+sudo cat /run/agenthub-hosted-local/api-key | sudo docker run --rm -i \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --memory=768m --pids-limit=128 --cpus=1 --tmpfs /tmp:rw,nosuid,nodev,noexec,size=96m \
+  agenthub-hosted-api:latest python scripts/smoke-hosted-local.py --origin https://app.myagenthub.dev
+```
+
+上例使用发布时临时传入的根用户密钥文件，校验后移除临时副本。轮换时同步更新两端密钥，在无进行中任务时重启套接字和模型服务，并重新验证冷启动和空闲退出。网关不可用时保留错误和重试入口，禁止回退到成员订阅或未获授权的云端模型。
 
 ## 安全边界
 
@@ -127,36 +149,9 @@ revoke_runtime_environment(db, lease, settings) -> None
 - `revoke_runtime_environment` 只写数据库，在调用方的事务内写入一条撤销标记，随事务提交或回滚。同一代重复调用不会重复写入，也不会影响调用方的事务。
 - 网关在每次调用时依据实时状态授权，不依赖注册时的记录。因此没有下发标志的云机即使自行设置环境变量，也只能在满足启用条件时得到与正常云机相同的服务。
 
-## 接入清单
+## 应用集成
 
-以下改动位于其他负责方的文件中。第 1 项是网关生效的前提，其余为建议。
-
-1. **挂载路由（必需）**。在 `apps/api/app/factory.py` 中加入：
-
-   ```python
-   from app.routers.hosted_gateway import router as hosted_gateway_router
-   ```
-
-   并在 `app.include_router(job_receipts_router)` 之后加入：
-
-   ```python
-   app.include_router(hosted_gateway_router)
-   ```
-
-   未挂载时接口返回 404，已下发标志的云机会以 `ASSISTANT_GATEWAY_UNAVAILABLE` 结束每一轮。`apps/api/tests/test_runtime_gateway.py` 中的 `test_application_mounts_the_gateway_route` 在挂载后由预期失败转为通过。
-2. **面向成员的提示（建议）**。`app/assistant_execution.py` 的 `consume_result` 目前把未识别的任务错误统一显示为“所选执行端未能完成推理。请检查电脑连接、登录状态和订阅额度。”。建议为网关增加一个分支，并把 `ASSISTANT_GATEWAY_UNAVAILABLE` 加入 `advance` 中可直接展示的错误码集合：
-
-   ```python
-   if full_err.startswith("ASSISTANT_GATEWAY_UNAVAILABLE"):
-       service.fail("ASSISTANT_GATEWAY_UNAVAILABLE", "云端模型服务暂时不可用，本轮已停止。请稍后重试。")
-   ```
-
-3. **启动脚本中的文件路径（约定）**。Worker 读取的 `/etc/agenthub-cloud/runtime.env` 与 `app/cloud_runtime_gcp.py` 启动脚本中的 `RUNTIME_ENV` 必须一致，测试 `test_worker_and_control_plane_agree_on_the_flag_and_where_the_boot_script_stores_it` 会在两者不一致时失败。如果启动脚本改为在调用安装脚本前导出这些变量，Worker 无需改动。
-4. **反向代理时限（部署）**。`/api/worker/` 的读超时需不小于 120 秒，`deploy/docker/nginx-hosted.conf` 已满足。网关在 90 秒内返回，Worker 等待 110 秒。
-5. **Worker 客户端（可选）**。网关请求目前复用 `AgentHubClient` 的连接、请求头与路径选择。客户端负责方可以增加一个公开方法承接这次请求，行为不变。
-6. **界面文案（可选）**。对话详情目前把所有经由 Worker 的推理标注为 `existing_subscription`。经由网关完成的任务结果带有 `source.kind = "hosted_gateway"`，可据此区分来源。
-
-本地联调时可在应用启动前设置 `app.state.hosted_gateway_transport`（一个 `httpx.AsyncBaseTransport`）代替真实的模型服务，用法与 `app.state.cloud_runtime_provider` 相同。
+FastAPI 在应用工厂中注册了中继和内网两条网关路由，托管代理屏蔽内网入口。Worker 的登录配置不参与托管网关推理。托管部署关闭未计入配额的管家直连调用和语音模型执行入口。云端执行回执的 billing_source 为 team_cloud_runtime。
 
 ## 本地验证
 
@@ -176,5 +171,4 @@ revoke_runtime_environment(db, lease, settings) -> None
 - 只支持 OpenAI 兼容的非流式对话补全接口，且只使用一个模型。
 - 用量按消息计入托管配额，token 数量只进入审计记录，不参与配额判断，也不是计费依据。
 - 中途停止最迟在 2 秒内中断请求，模型服务可能已经对这次调用计量。
-- 网关与管家的 API 路径共用同一组服务端密钥。[托管注册文档](HOSTED_IDENTITY.md#已知限制) 中关于这组密钥的说明同样适用：经网关的云端消息受托管配额约束，直接走 API 路径的消息不受约束。
 - 接口没有独立的请求频率限制。无效请求只做数据库查询，不会触达模型服务；公网部署仍建议在反向代理上按来源限流。

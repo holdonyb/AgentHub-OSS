@@ -444,7 +444,7 @@ describe('native profile settings', () => {
   });
 });
 
-describe('native hosted first work hand-off', () => {
+describe('native hosted work', () => {
   const hostedStatus = {
     enabled: true,
     registration_enabled: true,
@@ -455,6 +455,14 @@ describe('native hosted first work hand-off', () => {
   function hostedApi(status = hostedStatus) {
     return {
       getHostedStatus: jest.fn(async () => status),
+      getCloudUsage: jest.fn(async () => ({ turns_used: 1, turn_limit: 10 })),
+      getCloudRuntime: jest.fn(async () => ({ enabled: true, lease: null })),
+      listCloudThreads: jest.fn(async () => ({ threads: [] })),
+      getCloudThread: jest.fn(async () => ({ thread_id: 'th1', title: '工作', turns: [] as unknown[] })),
+      createCloudThread: jest.fn(async () => ({ thread_id: 'th1', title: '工作' })),
+      sendCloudTurn: jest.fn(async (_id: string, _text: string, _key: string, _csrf: string) => ({
+        thread_id: 'th1', title: '工作', turns: [] as unknown[],
+      })),
       getLatestRelease: jest.fn(async () => ({
         version: 'v1.0.2',
         publishedAt: null,
@@ -493,20 +501,40 @@ describe('native hosted first work hand-off', () => {
     return renderer;
   }
 
-  it('points a new hosted account to its first work without forwarding the session', async () => {
+  it('starts a native cloud task only on Send and continues in the same thread without a browser', async () => {
     const SecureStore = jest.requireMock('expo-secure-store') as { setItemAsync: jest.Mock };
     const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
 
     try {
-      const renderer = await renderTabs(hostedApi(), 'https://cloud.agenthub-fixture.dev');
+      const api = hostedApi();
+      const completed = { thread_id: 'th1', title: '工作', turns: [
+        { turn_id: 'first', request_key: 'first', text: '查项目', status: 'completed', answer: '暂无项目', context_available: true,
+          inference: { source: { model: 'Qwen3-8B' } } },
+      ] };
+      api.getCloudThread.mockResolvedValue(completed);
+      api.sendCloudTurn.mockResolvedValue(completed);
+      const renderer = await renderTabs(api, 'https://cloud.agenthub-fixture.dev');
       expect(renderedText(renderer)).toContain('开始第一项工作');
       expect(renderedText(renderer)).toContain('无需自建 Worker');
 
-      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '打开网页控制台' })));
-      expect(openSpy).toHaveBeenCalledWith('https://cloud.agenthub-fixture.dev/?mode=login');
-      expect(String(openSpy.mock.calls[0]?.[0])).not.toContain('csrf-token');
-
-      await act(async () => press(renderer.root.findByProps({ accessibilityLabel: '关闭首次工作提示' })));
+      const button = (accessibilityLabel: string) => renderer.root.findByProps({ accessibilityLabel });
+      await act(async () => press(button('发起云端任务')));
+      expect(renderedText(renderer)).toContain('本期已用 1 / 10 轮');
+      await act(async () => changeText(button('描述云端任务'), '查项目'));
+      expect(api.createCloudThread).not.toHaveBeenCalled();
+      expect(api.sendCloudTurn).not.toHaveBeenCalled();
+      await act(async () => { press(button('发送')); press(button('发送')); });
+      expect(api.sendCloudTurn).toHaveBeenCalledTimes(1);
+      expect(api.sendCloudTurn).toHaveBeenCalledWith('th1', '查项目', expect.stringMatching(/^native-cloud-/), 'csrf-token');
+      expect(renderedText(renderer)).toContain('暂无项目');
+      expect(renderedText(renderer)).toContain('Qwen3-8B');
+      await act(async () => changeText(button('描述云端任务'), '再查一次'));
+      await act(async () => press(button('发送')));
+      expect(api.createCloudThread).toHaveBeenCalledTimes(1);
+      expect(api.sendCloudTurn).toHaveBeenCalledTimes(2);
+      expect(api.sendCloudTurn.mock.calls[0]?.[2]).not.toEqual(api.sendCloudTurn.mock.calls[1]?.[2]);
+      expect(openSpy).not.toHaveBeenCalled();
+      await act(async () => press(button('关闭')));
       expect(renderedText(renderer)).not.toContain('开始第一项工作');
       expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
         'agenthub.hosted-start-dismissed.v1',
@@ -516,6 +544,27 @@ describe('native hosted first work hand-off', () => {
     } finally {
       openSpy.mockRestore();
     }
+  });
+
+  it('reuses the key after a lost response and hides data on revoked access', async () => {
+    const api = hostedApi();
+    api.sendCloudTurn.mockRejectedValueOnce(new Error('offline'));
+    const renderer = await renderTabs(api, 'https://cloud.agenthub-fixture.dev');
+    const button = (accessibilityLabel: string) => renderer.root.findByProps({ accessibilityLabel });
+    await act(async () => press(button('发起云端任务')));
+    await act(async () => changeText(button('描述云端任务'), '任务'));
+    await act(async () => press(button('发送')));
+    expect(renderedText(renderer)).toContain('检查网络');
+    const hidden = { thread_id: 'th1', title: '工作', turns: [
+      { turn_id: '1', request_key: '1', status: 'completed', text: 'private question', answer: 'private answer', context_available: false },
+    ] };
+    api.sendCloudTurn.mockResolvedValue(hidden);
+    api.getCloudThread.mockResolvedValue(hidden);
+    await act(async () => press(button('发送')));
+    expect(api.sendCloudTurn.mock.calls[1]).toEqual(api.sendCloudTurn.mock.calls[0]);
+    expect(api.createCloudThread).toHaveBeenCalledTimes(1);
+    expect(renderedText(renderer)).toContain('回答已隐藏');
+    expect(renderedText(renderer)).not.toContain('private');
   });
 
   it('stays out of the way for self-hosted servers and when cloud execution is not offered', async () => {

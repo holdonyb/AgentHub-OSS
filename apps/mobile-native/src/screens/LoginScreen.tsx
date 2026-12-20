@@ -57,7 +57,7 @@ export function LoginScreen({
   const mountedRef = useRef(true);
   const checkSeqRef = useRef(0);
 
-  const currentVersion = (Constants.expoConfig?.version ?? '1.4.1').replace(/^v/i, '');
+  const currentVersion = (Constants.expoConfig?.version ?? '1.5.0').replace(/^v/i, '');
   const trimmedServerUrl = serverUrl.trim().replace(/\/+$/, '');
   const serverApkUrl = trimmedServerUrl ? `${trimmedServerUrl}${NATIVE_ANDROID_APK_PATH}` : '';
   const apkOrUpdatesUrl = resolveClientDownloadUrl(trimmedServerUrl);
