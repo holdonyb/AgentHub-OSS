@@ -109,12 +109,12 @@ describe('AgentPoolPanel', () => {
     await screen.findByRole('button', { name: 'Retry same operation' });
     expect(within(form).getByLabelText('Name')).toBeDisabled();
     expect(within(form).getByLabelText('Name')).toHaveValue('My Codex');
-    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(true));
     fireEvent.click(screen.getByRole('button', { name: 'Retry same operation' }));
     await screen.findByRole('article', { name: 'My Codex' });
     expect(mockedPost.mock.calls[1]).toEqual(mockedPost.mock.calls[0]);
     expect(screen.queryByRole('form', { name: 'Add Agent' })).not.toBeInTheDocument();
-    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
     unmount();
     expect(onBusyChange).toHaveBeenLastCalledWith(false);
   });

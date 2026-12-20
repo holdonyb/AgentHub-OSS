@@ -314,8 +314,8 @@ describe('WorkDeliveryPanel', () => {
     const onBusyChange = vi.fn();
     render(<WorkDeliveryPanel detail={fixture()} spaceId="s1" locale="en-US" writable onChanged={vi.fn()} onBusyChange={onBusyChange} />);
     fireEvent.click(screen.getByRole('button', { name: 'Accept delivery' }));
-    await screen.findByRole('alert');
-    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(await screen.findByRole('alert')).toHaveTextContent('The Work or evidence changed');
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
     expect(screen.getByRole('button', { name: 'Accept delivery' })).toBeDisabled();
   });
 

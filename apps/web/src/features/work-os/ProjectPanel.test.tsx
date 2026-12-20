@@ -28,7 +28,7 @@ describe('ProjectPanel', () => {
     const onOpenWork = vi.fn();
     render(<ProjectPanel spaceId="space-1" locale="en-US" onBack={vi.fn()} onOpenWork={onOpenWork} />);
     expect(await screen.findByRole('heading', { name: 'Projects' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Release/ })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Release/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Archived/ })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: /Run release verification/ })).toBeInTheDocument();
     expect(get).toHaveBeenCalledWith('/api/work-graph/v2/projects/p1/graph?limit=200', expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-1' } }));

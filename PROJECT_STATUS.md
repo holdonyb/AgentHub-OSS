@@ -4,7 +4,7 @@ The active worktree is `feat/devin-hosted-20261220`. It contains the recovered w
 
 The 1.5.0 pilot includes the Web, Windows, native Android and Android compatibility entry points. Hosted registration uses either a username or verified email. The first submitted task requests a metered per-member machine. Opening the client, registering and reading history should allocate no machine. The public pilot uses a local, demand-loaded provider. Hosted inference is distinct from self-hosted subscriptions, team model policies and explicit local workspace grants. The pilot does not collect payments.
 
-The bilingual website, downloads and hosted application went live from `59306a4` on 2026-12-20. The [pilot record](docs/HOSTED_PILOT_150.md) separates the GCP machine exercise, provider exercise, installed-client observations and deployment boundaries. Subsequent application changes keep the 1.5.0 client downloads intact. Recheck the current release marker, active deployment state and cloud inventory for operational decisions.
+The bilingual website, downloads and hosted application went live from `59306a4` on 2026-12-20. The [pilot record](docs/HOSTED_PILOT_150.md) separates the GCP machine exercise, provider exercise, installed-client observations and deployment boundaries. The application and API advanced to `fe75a67` at 16:31 UTC with a pre-upgrade backup. All 13 public deployment checks passed. The running image was verified against the actual HTTPS inference provider with a synthetic machine. The 1.5.0 client downloads are unchanged. Recheck the current release marker, active deployment state and cloud inventory for operational decisions.
 
 ## Historical checkpoints
 

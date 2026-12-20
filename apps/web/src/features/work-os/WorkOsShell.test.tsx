@@ -444,6 +444,9 @@ describe('WorkOsShell', () => {
   });
 
   it('shares Step selection and command impact between Canvas and Inspector', async () => {
+    // Load the real graph module before timing the selection interaction.
+    // Transforming its dependencies on a cold runner can outlast findByRole.
+    await import('./WorkCanvas');
     const detail = workDetail();
     detail.steps.splice(1, 0, {
       step_id: 'step-implement', key: 'implement', kind: 'implement', title: 'Implement release',
