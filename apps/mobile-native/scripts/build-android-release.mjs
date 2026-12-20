@@ -3,9 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   androidGradleExecutable,
+  describeHostedBuild,
   enforceAndroidRuntimeConfig,
   expectedAndroidRuntimeConfig,
   executable,
+  hostedAppUrlFromEnvironment,
+  hostedBuildEnvironment,
+  hostedVerificationArgs,
   missingAndroidSigningEnvironment,
   nativeSpawnOptions,
 } from './native-build-config.mjs';
@@ -15,12 +19,15 @@ const missing = missingAndroidSigningEnvironment();
 if (missing.length > 0) {
   throw new Error(`Native Android release signing is missing: ${missing.join(', ')}`);
 }
+const hostedAppUrl = hostedAppUrlFromEnvironment();
+const releaseApk = 'android/app/build/outputs/apk/release/app-release.apk';
+console.log(describeHostedBuild(hostedAppUrl));
 
 function run(command, args, cwd = appRoot) {
   const result = spawnSync(command, args, {
     ...nativeSpawnOptions(),
     cwd,
-    env: { ...process.env, EXPO_NO_GIT_STATUS: '1' },
+    env: { ...process.env, EXPO_NO_GIT_STATUS: '1', ...hostedBuildEnvironment(hostedAppUrl) },
     stdio: 'inherit',
   });
   if (result.error) throw result.error;
@@ -34,4 +41,5 @@ run(
   ['app:assembleRelease', 'app:bundleRelease', '--no-daemon'],
   path.join(appRoot, 'android'),
 );
-run('python', ['scripts/verify_android_runtime.py', 'android/app/build/outputs/apk/release/app-release.apk']);
+run('python', ['scripts/verify_android_runtime.py', releaseApk]);
+run('python', hostedVerificationArgs(releaseApk, hostedAppUrl));

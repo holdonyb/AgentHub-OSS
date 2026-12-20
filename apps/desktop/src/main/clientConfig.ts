@@ -1,9 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { normalizeHostedAppUrl } from './hostedDistribution.js';
 
 const CONFIG_FILENAME = 'agenthub-desktop.json';
 
-export type StartupConsoleSource = 'stored' | 'argv' | 'desktop_env' | 'public_env' | 'setup';
+export type StartupConsoleSource = 'stored' | 'argv' | 'desktop_env' | 'public_env' | 'hosted' | 'setup';
+
+type DesktopConfigFile = {
+  serverUrl?: unknown;
+  hostedOnboardingSeen?: unknown;
+};
 
 export type StartupConsoleTarget = {
   source: StartupConsoleSource;
@@ -67,10 +73,12 @@ export function resolveStartupConsoleTarget({
   argv = process.argv,
   env = process.env,
   storedUrl,
+  hostedUrl,
 }: {
   argv?: string[];
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
   storedUrl?: string | null;
+  hostedUrl?: string | null;
 } = {}): StartupConsoleTarget {
   const candidates: Array<[StartupConsoleSource, string | null | undefined, boolean]> = [
     ['argv', argvUrl(argv), true],
@@ -84,6 +92,9 @@ export function resolveStartupConsoleTarget({
     if (consoleUrl) return { source, consoleUrl, locked };
   }
 
+  const hostedConsoleUrl = normalizeHostedAppUrl(hostedUrl);
+  if (hostedConsoleUrl) return { source: 'hosted', consoleUrl: hostedConsoleUrl, locked: false };
+
   return { source: 'setup', consoleUrl: null, locked: false };
 }
 
@@ -91,26 +102,54 @@ export function desktopConfigPath(userDataPath: string): string {
   return path.join(userDataPath, CONFIG_FILENAME);
 }
 
-export function readStoredServerUrl(userDataPath: string): string | null {
+function readDesktopConfig(userDataPath: string): DesktopConfigFile {
   const filePath = desktopConfigPath(userDataPath);
-  if (!existsSync(filePath)) return null;
+  if (!existsSync(filePath)) return {};
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as { serverUrl?: unknown };
-    return typeof parsed.serverUrl === 'string' ? normalizeServerUrl(parsed.serverUrl) : null;
+    const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf-8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as DesktopConfigFile) : {};
   } catch {
-    return null;
+    return {};
   }
+}
+
+function writeDesktopConfig(userDataPath: string, config: DesktopConfigFile): void {
+  const filePath = desktopConfigPath(userDataPath);
+  if (Object.keys(config).length === 0) {
+    if (existsSync(filePath)) rmSync(filePath);
+    return;
+  }
+  mkdirSync(userDataPath, { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
+}
+
+export function readStoredServerUrl(userDataPath: string): string | null {
+  const { serverUrl } = readDesktopConfig(userDataPath);
+  return typeof serverUrl === 'string' ? normalizeServerUrl(serverUrl) : null;
 }
 
 export function writeStoredServerUrl(userDataPath: string, serverUrl: string): string {
   const normalized = normalizeServerUrl(serverUrl);
   if (!normalized) throw new Error('Invalid AgentHub server URL');
-  mkdirSync(userDataPath, { recursive: true });
-  writeFileSync(desktopConfigPath(userDataPath), `${JSON.stringify({ serverUrl: normalized }, null, 2)}\n`, 'utf-8');
+  writeDesktopConfig(userDataPath, { ...readDesktopConfig(userDataPath), serverUrl: normalized });
   return normalized;
 }
 
 export function clearStoredServerUrl(userDataPath: string): void {
-  const filePath = desktopConfigPath(userDataPath);
-  if (existsSync(filePath)) rmSync(filePath);
+  const config = readDesktopConfig(userDataPath);
+  delete config.serverUrl;
+  writeDesktopConfig(userDataPath, config);
+}
+
+export function hasSeenHostedOnboarding(userDataPath: string): boolean {
+  return readDesktopConfig(userDataPath).hostedOnboardingSeen === true;
+}
+
+export function markHostedOnboardingSeen(userDataPath: string): boolean {
+  try {
+    writeDesktopConfig(userDataPath, { ...readDesktopConfig(userDataPath), hostedOnboardingSeen: true });
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -1,7 +1,8 @@
 import path from 'node:path';
 import type { BrowserWindowConstructorOptions } from 'electron';
+import type { HostedEntryMode } from './hostedDistribution.js';
 
-export const DEFAULT_CONSOLE_URL = 'https://agenthub.example.com';
+const ERR_ABORTED = -3;
 
 const ALLOWED_CONSOLE_PERMISSIONS = new Set([
   'media',
@@ -13,27 +14,28 @@ const ALLOWED_CONSOLE_PERMISSIONS = new Set([
   'keyboardLock',
 ]);
 
-export function resolveConsoleUrl({
-  env = process.env,
-  argv = process.argv,
-}: {
-  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  argv?: string[];
-} = {}): string {
-  const argValue = argv
-    .map((value) => value.trim())
-    .find((value) => value.startsWith('--url='))
-    ?.slice('--url='.length);
-  const value = (argValue || env.AGENTHUB_DESKTOP_URL || DEFAULT_CONSOLE_URL).trim();
-  return value.replace(/\/$/, '');
-}
-
-export function buildConsoleUrl(baseUrl: string, view: 'main' | 'island'): string {
+export function buildConsoleUrl(
+  baseUrl: string,
+  view: 'main' | 'island',
+  entryMode: HostedEntryMode | null = null,
+): string {
   const url = new URL(baseUrl);
   if (view === 'island') {
     url.searchParams.set('view', 'island');
+  } else if (entryMode) {
+    url.searchParams.set('mode', entryMode);
   }
   return url.toString().replace(/\/$/, '');
+}
+
+export function shouldShowConnectionError(
+  errorCode: number,
+  failedUrl: string,
+  isMainFrame: boolean,
+  consoleUrl: string | null,
+): boolean {
+  if (!isMainFrame || errorCode === ERR_ABORTED || !consoleUrl) return false;
+  return isTrustedConsoleNavigation(failedUrl, consoleUrl);
 }
 
 export function isTrustedConsoleNavigation(targetUrl: string, consoleUrl: string): boolean {
@@ -93,10 +95,12 @@ export function createWindowOptions({
   kind,
   preloadPath,
   darkMode = false,
+  hostedChoice = false,
 }: {
   kind: 'main' | 'island' | 'setup';
   preloadPath: string;
   darkMode?: boolean;
+  hostedChoice?: boolean;
 }): BrowserWindowConstructorOptions {
   const effectivePreload = selectWindowPreloadPath(kind, preloadPath);
   const common: BrowserWindowConstructorOptions = {
@@ -129,7 +133,7 @@ export function createWindowOptions({
     return {
       ...common,
       width: 520,
-      height: 420,
+      height: hostedChoice ? 520 : 420,
       minWidth: 420,
       minHeight: 360,
       title: 'AgentHub Setup',

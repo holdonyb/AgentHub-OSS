@@ -2,11 +2,16 @@ import path from 'node:path';
 import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, session, shell } from 'electron';
 import {
   clearStoredServerUrl,
+  hasSeenHostedOnboarding,
+  markHostedOnboardingSeen,
   normalizeServerUrl,
   readStoredServerUrl,
   resolveStartupConsoleTarget,
   writeStoredServerUrl,
+  type StartupConsoleSource,
 } from './clientConfig.js';
+import { connectionErrorDataUrl } from './connectionErrorPage.js';
+import { resolveHostedAppUrl, resolveHostedEntryMode } from './hostedDistribution.js';
 import {
   buildConsoleUrl,
   createWindowOptions,
@@ -14,8 +19,8 @@ import {
   isAllowedConsolePermissionRequest,
   isTrustedConsoleNavigation,
   isTrustedSetupNavigation,
-  resolveConsoleUrl,
   resolvePreloadFilename,
+  shouldShowConnectionError,
 } from './windowConfig.js';
 import { probeAgentHubServer } from './serverConnection.js';
 import { runDesktopUpdateFlow } from './updateChecker.js';
@@ -70,9 +75,11 @@ function revealWindow(window: BrowserWindow): void {
   window.once('ready-to-show', revealNow);
 }
 
-let consoleUrl: string | null = resolveConsoleUrl();
+let consoleUrl: string | null = null;
 let configLocked = false;
-let configSource = 'setup';
+let configSource: StartupConsoleSource = 'setup';
+let hostedAppUrl: string | null = null;
+let hostedOnboardingSeen = false;
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) {
@@ -107,12 +114,63 @@ function isTrustedSetupSender(sender: Electron.WebContents): boolean {
   return Boolean(setupWindow && !setupWindow.isDestroyed() && sender === setupWindow.webContents);
 }
 
+function isConsoleWindowSender(sender: Electron.WebContents): boolean {
+  return [mainWindow, islandWindow].some(
+    (window) => Boolean(window && !window.isDestroyed() && sender === window.webContents),
+  );
+}
+
+function applyStartupTarget(storedUrl: string | null): void {
+  const target = resolveStartupConsoleTarget({
+    argv: process.argv,
+    env: process.env,
+    storedUrl,
+    hostedUrl: hostedAppUrl,
+  });
+  consoleUrl = target.consoleUrl;
+  configLocked = target.locked;
+  configSource = target.source;
+}
+
+function consoleEntryUrl(view: 'main' | 'island'): string | null {
+  if (!consoleUrl) return null;
+  const entryMode = resolveHostedEntryMode({ source: configSource, onboardingSeen: hostedOnboardingSeen });
+  return buildConsoleUrl(consoleUrl, view, entryMode);
+}
+
+function rememberHostedOnboarding(): void {
+  if (hostedOnboardingSeen) return;
+  hostedOnboardingSeen = true;
+  markHostedOnboardingSeen(app.getPath('userData'));
+}
+
 function loadConsole(window: BrowserWindow, view: 'main' | 'island'): void {
-  if (!consoleUrl) {
+  const entryUrl = consoleEntryUrl(view);
+  if (!entryUrl) {
     showSetup();
     return;
   }
-  void window.loadURL(buildConsoleUrl(consoleUrl, view));
+  void window.loadURL(entryUrl).catch(() => undefined);
+}
+
+function watchConsoleLoad(window: BrowserWindow, view: 'main' | 'island'): void {
+  window.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+    if (!shouldShowConnectionError(errorCode, validatedURL, isMainFrame, consoleUrl)) return;
+    const retryUrl = consoleEntryUrl(view);
+    if (!retryUrl) return;
+    void window
+      .loadURL(connectionErrorDataUrl({ retryUrl, hosted: configSource === 'hosted' }))
+      .catch(() => undefined);
+  });
+  if (view !== 'main') return;
+  let consoleStatus = 0;
+  window.webContents.on('did-navigate', (_event, _url, httpResponseCode) => {
+    consoleStatus = httpResponseCode;
+  });
+  window.webContents.on('did-finish-load', () => {
+    if (configSource !== 'hosted' || !consoleUrl || consoleStatus >= 400) return;
+    if (isTrustedConsoleNavigation(window.webContents.getURL(), consoleUrl)) rememberHostedOnboarding();
+  });
 }
 
 function openExternalUrl(url: string): void {
@@ -203,12 +261,22 @@ function setupHtml(): string {
     button:active:not(:disabled) { transform: scale(0.99); }
     button:disabled { opacity: 0.65; cursor: wait; }
     .error { min-height: 20px; margin-top: 10px; color: var(--danger); font-size: 13px; line-height: 1.45; }
+    .hosted { margin: 0 0 20px; padding: 0 0 20px; border-bottom: 1px solid var(--border); }
+    .hosted[hidden] { display: none; }
+    .hosted p { margin: 0; }
+    .hosted button { margin-top: 12px; border: 1px solid var(--border); background: transparent; color: var(--ink); }
+    .hosted button[hidden] { display: none; }
+    .hosted button:hover:not(:disabled) { background: transparent; border-color: var(--accent); }
   </style>
 </head>
 <body>
   <main>
     <h1>AgentHub</h1>
-    <p>连接到你的自托管 AgentHub 服务器。</p>
+    <p id="summary">连接到你的自托管 AgentHub 服务器。</p>
+    <section id="hosted" class="hosted" hidden>
+      <p id="hosted-status"></p>
+      <button id="use-hosted" type="button" hidden>改用 AgentHub 云端</button>
+    </section>
     <form id="form">
       <label for="server">服务器地址</label>
       <input id="server" type="url" placeholder="https://agenthub.example.com" autocomplete="url" autofocus />
@@ -221,6 +289,28 @@ function setupHtml(): string {
     const input = document.getElementById('server');
     const error = document.getElementById('error');
     const submit = document.getElementById('submit');
+    const summary = document.getElementById('summary');
+    const hosted = document.getElementById('hosted');
+    const hostedStatus = document.getElementById('hosted-status');
+    const useHosted = document.getElementById('use-hosted');
+    window.agentHubDesktop.getConfig().then((config) => {
+      if (!config.hostedAvailable) return;
+      const usingHosted = config.configSource === 'hosted';
+      summary.textContent = '默认连接 AgentHub 云端，无需填写服务器地址。如果你有自托管服务器，也可以在这里连接。';
+      hostedStatus.textContent = usingHosted ? '当前正在使用 AgentHub 云端。' : '当前连接的是自托管服务器。';
+      useHosted.hidden = usingHosted || config.configLocked;
+      hosted.hidden = false;
+    }).catch(() => undefined);
+    useHosted.addEventListener('click', async () => {
+      error.textContent = '';
+      useHosted.disabled = true;
+      try {
+        const switched = await window.agentHubDesktop.clearServerUrl();
+        if (!switched) error.textContent = '当前地址由启动参数或环境变量锁定';
+      } finally {
+        useHosted.disabled = false;
+      }
+    });
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       error.textContent = '';
@@ -245,6 +335,7 @@ function createMainWindow(): BrowserWindow {
   );
   trackWindowReadiness(window);
   protectConsoleNavigation(window);
+  watchConsoleLoad(window, 'main');
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
@@ -264,6 +355,7 @@ function createIslandWindow(): BrowserWindow {
   );
   trackWindowReadiness(window);
   protectConsoleNavigation(window);
+  watchConsoleLoad(window, 'island');
   window.on('closed', () => {
     if (islandWindow === window) islandWindow = null;
   });
@@ -294,7 +386,12 @@ function ensureIslandWindow(): BrowserWindow {
 function ensureSetupWindow(): BrowserWindow {
   if (!setupWindow || setupWindow.isDestroyed()) {
     const window = new BrowserWindow(
-      createWindowOptions({ kind: 'setup', preloadPath: preloadPathForKind('setup'), darkMode: nativeTheme.shouldUseDarkColors }),
+      createWindowOptions({
+        kind: 'setup',
+        preloadPath: preloadPathForKind('setup'),
+        darkMode: nativeTheme.shouldUseDarkColors,
+        hostedChoice: Boolean(hostedAppUrl),
+      }),
     );
     const setupDocumentUrl = `data:text/html;charset=utf-8,${encodeURIComponent(setupHtml())}`;
     trackWindowReadiness(window);
@@ -429,14 +526,9 @@ async function boot(): Promise<void> {
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
     callback(isAllowedConsolePermissionRequest(permission, details?.requestingUrl, consoleUrl));
   });
-  const target = resolveStartupConsoleTarget({
-    argv: process.argv,
-    env: process.env,
-    storedUrl: readStoredServerUrl(app.getPath('userData')),
-  });
-  consoleUrl = target.consoleUrl;
-  configLocked = target.locked;
-  configSource = target.source;
+  hostedAppUrl = resolveHostedAppUrl({ appPath: app.getAppPath(), isPackaged: app.isPackaged });
+  hostedOnboardingSeen = hasSeenHostedOnboarding(app.getPath('userData'));
+  applyStartupTarget(readStoredServerUrl(app.getPath('userData')));
   updateMenu();
   tray = new Tray(createIcon());
   tray.setToolTip('AgentHub');
@@ -468,6 +560,7 @@ ipcMain.handle('agenthub:getConfig', (event) => {
     configSource,
     configLocked,
     requiresSetup: !consoleUrl,
+    hostedAvailable: Boolean(hostedAppUrl),
   };
 });
 ipcMain.handle('agenthub:saveServerUrl', async (event, value: string) => {
@@ -499,14 +592,7 @@ ipcMain.handle('agenthub:clearServerUrl', (event) => {
   if (!isTrustedSetupSender(event.sender)) return false;
   if (configLocked) return false;
   clearStoredServerUrl(app.getPath('userData'));
-  const target = resolveStartupConsoleTarget({
-    argv: process.argv,
-    env: process.env,
-    storedUrl: null,
-  });
-  consoleUrl = target.consoleUrl;
-  configLocked = target.locked;
-  configSource = target.source;
+  applyStartupTarget(null);
   setupWindow?.close();
   setupWindow = null;
   if (consoleUrl) {
@@ -525,3 +611,8 @@ ipcMain.handle('agenthub:clearServerUrl', (event) => {
 ipcMain.handle('agenthub:showMain', () => showMain());
 ipcMain.handle('agenthub:showIsland', () => showIsland());
 ipcMain.handle('agenthub:openExternalConsole', () => (consoleUrl ? openExternalUrl(consoleUrl) : showSetup()));
+ipcMain.handle('agenthub:openServerSetup', (event) => {
+  if (!isConsoleWindowSender(event.sender)) return false;
+  showSetup();
+  return true;
+});

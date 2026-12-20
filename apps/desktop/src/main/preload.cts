@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('agentHubDesktop', {
       configSource: string;
       configLocked: boolean;
       requiresSetup: boolean;
+      hostedAvailable: boolean;
     }>,
   saveServerUrl: (value: string) =>
     ipcRenderer.invoke('agenthub:saveServerUrl', value) as Promise<{ ok: boolean; error?: string }>,

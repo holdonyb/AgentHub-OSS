@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { applyResolvedAndroidHome } from './android-home.mjs';
+import { applyHostedAppUrl, describeHostedBuild } from './hosted-app-url.mjs';
 import { applyResolvedJavaHome } from './java-home.mjs';
 
 const variant = (process.argv[2] || 'debug').toLowerCase();
@@ -35,6 +36,13 @@ if (javaHome) {
 const androidHome = applyResolvedAndroidHome(buildEnv);
 if (androidHome) {
   console.log(`Using ANDROID_HOME=${androidHome}`);
+}
+
+try {
+  console.log(describeHostedBuild(applyHostedAppUrl(buildEnv)));
+} catch (error) {
+  console.error(error instanceof Error ? error.message : 'Invalid hosted console configuration.');
+  process.exit(1);
 }
 
 const signed = Boolean(

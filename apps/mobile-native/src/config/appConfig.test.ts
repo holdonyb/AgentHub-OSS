@@ -112,6 +112,35 @@ describe('Expo push configuration', () => {
     expect(buildAppConfig({}).android?.googleServicesFile).toBeUndefined();
   });
 
+  it('embeds a trusted hosted app URL at release time next to the push project id', () => {
+    const configured = buildAppConfig({
+      EXPO_PUBLIC_EAS_PROJECT_ID: 'self-host-project',
+      AGENTHUB_HOSTED_APP_URL: ' https://Cloud.AgentHub-Fixture.dev/ ',
+    });
+
+    expect(configured.extra).toEqual({
+      eas: { projectId: 'self-host-project' },
+      agenthub: { hostedAppUrl: 'https://cloud.agenthub-fixture.dev' },
+    });
+    expect(buildAppConfig({ AGENTHUB_HOSTED_APP_URL: 'https://cloud.agenthub-fixture.dev' }).extra).toEqual({
+      agenthub: { hostedAppUrl: 'https://cloud.agenthub-fixture.dev' },
+    });
+  });
+
+  it('ships no hosted default and fails the build on an untrusted hosted app URL', () => {
+    expect(buildAppConfig({ AGENTHUB_HOSTED_APP_URL: '  ' }).extra).toBeUndefined();
+    expect(JSON.stringify(appConfig)).not.toContain('hostedAppUrl');
+    for (const value of [
+      'http://cloud.agenthub-fixture.dev',
+      'https://agenthub.example.com',
+      'https://cloud.agenthub-fixture.dev/console',
+      'https://cloud.agenthub-fixture.dev?token=secret',
+      'https://127.0.0.1',
+    ]) {
+      expect(() => buildAppConfig({ AGENTHUB_HOSTED_APP_URL: value })).toThrow(/AGENTHUB_HOSTED_APP_URL/);
+    }
+  });
+
   it('passes the repository EAS project id into Android and release builds', () => {
     const workflowRoot = `${process.cwd().replace(/\\/g, '/')}/../../.github/workflows`;
     for (const workflow of ['android-apk.yml', 'release.yml']) {

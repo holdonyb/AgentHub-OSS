@@ -30,7 +30,7 @@ export interface AssistantTurn {
   target_session_id: string | null;
   created_at: string;
   dispatches: AssistantDispatch[];
-  inference?: { source: AssistantRuntime; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
+  inference?: { source: AssistantRuntime & { cloud_runtime?: { profile?: string; backend?: string } | null }; billing_source: string; cost: number | null; receipt: import('./JobProgress').CommandReceipt } | null;
   api_progress?: { stage: string; round: number; model: string; billing_source: string; cost: number | null; received_at: string; updated_at: string } | null;
   work_items?: AssistantWorkItem[];
 }
@@ -43,7 +43,13 @@ export interface AssistantWorkItem {
 }
 
 export interface AssistantRuntime { worker_id: string; backend: string; model?: string }
-export interface AssistantRuntimeOption extends AssistantRuntime { worker_name: string; status: string; supported: boolean }
+export interface AssistantRuntimeOption extends AssistantRuntime {
+  worker_name: string;
+  status: string;
+  supported: boolean;
+  billing_source?: string;
+  cloud_runtime?: { lease_id?: string; profile?: string; lifecycle_state: string; idle_deadline?: string | null; retention_deadline?: string | null; last_error?: string | null };
+}
 
 export interface AssistantCompanion {
   companion_id: string; name: string; instructions: string; memory: string; project_ids: string[];
@@ -70,6 +76,7 @@ export interface AssistantTurnInput {
   target_session_id?: string;
   allow_dispatch: boolean;
   runtime?: AssistantRuntime;
+  cloud_runtime?: { profile?: string; backend?: string };
   work?: AssistantWorkScope;
 }
 

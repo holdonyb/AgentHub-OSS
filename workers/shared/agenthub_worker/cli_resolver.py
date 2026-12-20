@@ -118,19 +118,25 @@ def _version_from_ancestors(node_path: Path) -> tuple[int, int, int] | None:
     return None
 
 
+def _candidate_file(path: Path) -> bool:
+    """Skip inaccessible optional installs, including Windows PATH entries inherited by WSL."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _iter_version_manager_nodes(home: Path, env: Mapping[str, str]) -> list[tuple[tuple[int, int, int], Path]]:
     candidates: list[tuple[tuple[int, int, int], Path]] = []
     seen: set[str] = set()
 
     def add_glob(base: Path, pattern: str, fallback_ver: tuple[int, int, int] = (0, 0, 0)) -> None:
-        if not base.exists():
-            return
         try:
             matched = list(base.glob(pattern))
         except OSError:
             return
         for item in matched:
-            if not item.is_file():
+            if not _candidate_file(item):
                 continue
             key = str(item).replace("\\", "/").lower()
             if key in seen:
@@ -179,7 +185,7 @@ def _iter_version_manager_nodes(home: Path, env: Mapping[str, str]) -> list[tupl
 
     if os.name != "nt":
         for sys_node in (Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")):
-            if sys_node.is_file():
+            if _candidate_file(sys_node):
                 key = str(sys_node)
                 if key not in seen:
                     seen.add(key)
@@ -386,14 +392,14 @@ def _find_native_exe_on_path(exe_name: str, *, env: Mapping[str, str] | None = N
     candidate_name = exe_name if exe_name.lower().endswith(".exe") else f"{exe_name}.exe"
     if env is None:
         found = _STDLIB_WHICH(candidate_name)
-        if found and Path(found).suffix.lower() == ".exe" and Path(found).is_file():
+        if found and Path(found).suffix.lower() == ".exe" and _candidate_file(Path(found)):
             return found
     for raw_dir in source.get("PATH", "").split(os.pathsep):
         entry = raw_dir.strip().strip('"')
         if not entry:
             continue
         candidate = Path(entry) / candidate_name
-        if candidate.is_file():
+        if _candidate_file(candidate):
             return str(candidate)
     return None
 
@@ -407,11 +413,11 @@ def _resolve_known_vendor_exe(shim_path: Path) -> str | None:
             "node_modules/@openai/codex-win32-*/vendor/**/codex.exe",
         ):
             for candidate in npm_dir.glob(pattern):
-                if candidate.is_file():
+                if _candidate_file(candidate):
                     return str(candidate)
     elif stem == "claude":
         candidate = npm_dir / "node_modules/@anthropic-ai/claude-code/bin/claude.exe"
-        if candidate.is_file():
+        if _candidate_file(candidate):
             return str(candidate)
     elif stem == "opencode":
         for pattern in (
@@ -420,18 +426,18 @@ def _resolve_known_vendor_exe(shim_path: Path) -> str | None:
             "node_modules/opencode-ai/node_modules/opencode-windows-*/bin/opencode.exe",
         ):
             for candidate in npm_dir.glob(pattern):
-                if candidate.is_file():
+                if _candidate_file(candidate):
                     return str(candidate)
     elif stem == "grok":
         home_grok = _effective_home() / ".grok" / "bin" / "grok.exe"
-        if home_grok.is_file():
+        if _candidate_file(home_grok):
             return str(home_grok)
         for pattern in (
             "node_modules/@xai-official/grok*/vendor/**/grok.exe",
             "node_modules/@xai-official/grok-win32-*/**/grok.exe",
         ):
             for candidate in npm_dir.glob(pattern):
-                if candidate.is_file():
+                if _candidate_file(candidate):
                     return str(candidate)
     return None
 
@@ -444,7 +450,7 @@ def _select_node_for_js_target(npm_dir: Path, js_target: Path, *, require_node22
         # Check package.json engines.node if nearby
         for parent in js_target.parents:
             pkg = parent / "package.json"
-            if pkg.is_file():
+            if _candidate_file(pkg):
                 try:
                     data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
                     node_engine = str(((data.get("engines") or {}).get("node")) or "")
@@ -460,7 +466,7 @@ def _select_node_for_js_target(npm_dir: Path, js_target: Path, *, require_node22
     if node22:
         return node22
     local_node = npm_dir / ("node.exe" if os.name == "nt" else "node")
-    if local_node.is_file():
+    if _candidate_file(local_node):
         return str(local_node.resolve())
     if os.name == "nt":
         return _find_native_exe_on_path("node.exe")
@@ -531,9 +537,9 @@ def resolve_dsh_bin_js(
         ):
             try:
                 candidate = (directory / rel).resolve()
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
-            if candidate.is_file():
+            if _candidate_file(candidate):
                 return candidate
     return None
 
@@ -547,7 +553,7 @@ def resolve_windows_shim_command(executable_path: str, *, require_node22: bool =
         return [executable_path]
 
     sibling_exe = shim_path.with_suffix(".exe")
-    if sibling_exe.is_file():
+    if _candidate_file(sibling_exe):
         return [str(sibling_exe)]
 
     vendor_exe = _resolve_known_vendor_exe(shim_path)
@@ -583,7 +589,7 @@ def _search_additional_cli_locations(
     use_windows = (os.name == "nt") if windows is None else windows
 
     for native in _known_native_candidates(binary_name, home=eff_home, env=env):
-        if native.is_file():
+        if _candidate_file(native):
             if stem == "agy" and _is_vscode_antigravity_launcher(native):
                 continue
             return str(native)
@@ -593,7 +599,7 @@ def _search_additional_cli_locations(
     for directory in find_npm_and_user_bin_dirs(home=eff_home, base_env=env):
         for suffix in suffixes:
             candidate = directory / f"{base_name}{suffix}"
-            if candidate.is_file():
+            if _candidate_file(candidate):
                 if stem == "agy" and _is_vscode_antigravity_launcher(candidate):
                     continue
                 return str(candidate)
@@ -637,7 +643,7 @@ def resolve_backend_executable(
     # Prefer known standalone native binaries for `agy` and `grok` before shell shims.
     if stem in {"agy", "grok"}:
         for native in _known_native_candidates(binary_name, home=eff_home, env=env):
-            if native.is_file():
+            if _candidate_file(native):
                 if stem == "agy" and _is_vscode_antigravity_launcher(native):
                     continue
                 return [str(native)]
@@ -688,6 +694,9 @@ def is_cli_command_available(
         resolved = resolve_backend_executable(binary_name, which=which, home=home, base_env=base_env)
         if resolved is not None:
             return True
+    except OSError:
+        # A missing mount or unreadable shim cannot disable other providers.
+        return False
     except RuntimeError:
         # On Windows, synthetic `.cmd` stubs in unit tests (e.g. `@echo off` in `.npmrc` prefix)
         # indicate the command shim is present in capability probes unless it is a rejected launcher.

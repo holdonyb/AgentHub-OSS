@@ -20,13 +20,14 @@ public class ServerSetupActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setTitle("配置 AgentHub 服务器");
         setContentView(buildContentView());
-        String existing = AgentHubServerConfig.loadServerUrl(this);
+        String existing = AgentHubServerConfig.loadStoredServerUrl(this);
         if (existing != null) serverUrlInput.setText(existing);
     }
 
     private ScrollView buildContentView() {
         int spacing = dp(16);
         int inset = dp(20);
+        boolean hostedAvailable = AgentHubServerConfig.hostedAppUrl(this) != null;
 
         ScrollView scrollView = new ScrollView(this);
         LinearLayout container = new LinearLayout(this);
@@ -38,16 +39,40 @@ public class ServerSetupActivity extends AppCompatActivity {
         ));
 
         TextView title = new TextView(this);
-        title.setText("先连接到你的 AgentHub");
+        title.setText(hostedAvailable ? "选择连接方式" : "先连接到你的 AgentHub");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
         container.addView(title);
 
         TextView summary = new TextView(this);
-        summary.setText("先填写 AgentHub server URL，保存后再进入登录页面。你可以连接自己的本机、Tailscale 地址或 HTTPS 域名。");
+        summary.setText(
+            hostedAvailable
+                ? "使用 AgentHub 云端无需填写服务器地址，注册或登录后即可开始。你也可以连接自己的自托管服务器。"
+                : "先填写 AgentHub server URL，保存后再进入登录页面。你可以连接自己的本机、Tailscale 地址或 HTTPS 域名。"
+        );
         summary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         summary.setPadding(0, dp(10), 0, 0);
         container.addView(summary);
+
+        if (hostedAvailable) {
+            Button hostedButton = new Button(this);
+            hostedButton.setText("使用 AgentHub 云端");
+            LinearLayout.LayoutParams hostedParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            hostedParams.topMargin = spacing;
+            hostedButton.setLayoutParams(hostedParams);
+            hostedButton.setOnClickListener(view -> useHostedAndContinue());
+            container.addView(hostedButton);
+
+            TextView selfHostedLabel = new TextView(this);
+            selfHostedLabel.setText("自托管服务器");
+            selfHostedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            selfHostedLabel.setTypeface(selfHostedLabel.getTypeface(), android.graphics.Typeface.BOLD);
+            selfHostedLabel.setPadding(0, dp(28), 0, 0);
+            container.addView(selfHostedLabel);
+        }
 
         serverUrlInput = new EditText(this);
         serverUrlInput.setHint("https://agenthub.example.com");
@@ -57,7 +82,7 @@ public class ServerSetupActivity extends AppCompatActivity {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        inputParams.topMargin = spacing;
+        inputParams.topMargin = hostedAvailable ? dp(8) : spacing;
         serverUrlInput.setLayoutParams(inputParams);
         container.addView(serverUrlInput);
 
@@ -105,6 +130,15 @@ public class ServerSetupActivity extends AppCompatActivity {
             serverUrlInput.requestFocus();
             return;
         }
+        openConsole();
+    }
+
+    private void useHostedAndContinue() {
+        AgentHubServerConfig.clearServerUrl(this);
+        openConsole();
+    }
+
+    private void openConsole() {
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(intent);

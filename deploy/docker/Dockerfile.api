@@ -2,6 +2,8 @@ FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app/apps/api:/app/packages/protocol
+ENV HOME=/home/agenthub
 
 WORKDIR /app
 
@@ -9,6 +11,16 @@ COPY apps/api/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 COPY . /app
+
+# The API only needs to write the mounted data volume. Running the process as a
+# dedicated user makes an accidental path traversal or dependency compromise
+# less damaging to the image and host.
+RUN addgroup --system agenthub \
+    && adduser --system --ingroup agenthub --home /home/agenthub --no-create-home agenthub \
+    && mkdir -p /home/agenthub /var/lib/agenthub \
+    && chown -R agenthub:agenthub /home/agenthub /var/lib/agenthub
+
+USER agenthub
 
 EXPOSE 8019
 

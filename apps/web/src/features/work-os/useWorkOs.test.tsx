@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import type { WorkInboxV2, WorkTaskDetailV2 } from '@agenthub/protocol';
+import type { WorkInboxStateFilter, WorkInboxV2, WorkTaskDetailV2 } from '@agenthub/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { apiGet } from '../../api';
@@ -266,6 +266,21 @@ describe('useWorkOs', () => {
       '/api/work-graph/v2/tasks/alpha-1',
       expect.objectContaining({ headers: { 'X-AgentHub-Space': 'space-alpha' } }),
     );
+  });
+
+  it('sends team search filters and clears the old selection while the filtered queue loads', async () => {
+    mockedApiGet.mockImplementation(async (url) => url.includes('/inbox') ? inbox('alpha', ['filtered']) : detail('filtered'));
+    const { result, rerender } = renderHook(
+      ({ query, state, projectId }: { query: string; state: WorkInboxStateFilter; projectId: string }) => useWorkOs({
+        spaceId: 'space-alpha', lens: 'team_queue', query, state, projectId,
+      }),
+      { initialProps: { query: '', state: 'all' as WorkInboxStateFilter, projectId: '' } },
+    );
+    await waitFor(() => expect(result.current.selectedTaskHeadId).toBe('filtered'));
+    rerender({ query: 'payment', state: 'running', projectId: 'payments' });
+    expect(result.current.selectedTaskHeadId).toBeNull();
+    await waitFor(() => expect(mockedApiGet.mock.calls.some(([url]) => url ===
+      '/api/work-graph/v2/inbox?lens=team_queue&q=payment&state=running&project_id=payments')).toBe(true));
   });
 
   it('clears the prior selection and ignores a late response after the Space changes', async () => {

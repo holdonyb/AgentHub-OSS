@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://myagenthub.dev/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/download/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/download/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/download/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/install/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/install/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/install/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/release/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/release/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/release/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/press/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/press/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/press/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/app/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/app/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/app/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/en/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/en/download/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/download/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/download/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/en/install/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/install/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/install/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/en/release/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/release/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/release/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/en/press/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/press/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/press/" />
+  </url>
+  <url>
+    <loc>https://myagenthub.dev/en/app/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/app/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/app/" />
+  </url>
+</urlset>

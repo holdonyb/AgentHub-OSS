@@ -57,7 +57,7 @@ export function InviteAccept({ token, navigate = () => window.location.replace('
   }
 
   return (
-    <main className="login-shell text-ink bg-paper">
+    <main className="login-shell is-single text-ink bg-paper">
       <form className="login-panel" onSubmit={accept}>
         <div className="brand-row">AgentHub</div>
         <h1>{copy('加入空间', 'Join a space')}</h1>

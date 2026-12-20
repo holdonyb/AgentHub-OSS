@@ -53,7 +53,7 @@ AgentHub 不是托管 SaaS，也不是任意远程 shell。agent 继续运行在
 | 模式 | 适合谁 | 默认入口 | 第一步 |
 | --- | --- | --- | --- |
 | **本机模式** | 只有一台主力电脑，先把自己的 agent 跑起来 | `http://localhost:43073` | `npm run local:dev` |
-| **Docker 模式** | 已有 Docker，希望少碰 Python/Node 运维细节 | `http://localhost:8080` | `docker compose -f deploy/docker-compose.selfhost.yml up -d --build` |
+| **Docker 模式** | 已有 Docker，希望少碰 Python/Node 运维细节 | `http://localhost:8080` | `curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash` |
 | **VM 模式** | 需要长期在线、HTTPS 和公网入口 | `https://agenthub.example.com` | `curl -fsSL https://myagenthub.dev/install.sh | bash` |
 
 完整对比见：
@@ -123,8 +123,8 @@ npm run local:dev
 适合想要统一容器化，但暂时不想自己手装 Python、Node.js、nginx 或 systemd 的场景。
 
 ```bash
-cp .env.example .env
-docker compose -f deploy/docker-compose.selfhost.yml up -d --build
+curl -fsSL https://myagenthub.dev/install-docker.sh | sudo bash -s -- \
+  --install-root /opt/agenthub
 ```
 
 默认入口：
@@ -134,6 +134,22 @@ http://localhost:8080
 ```
 
 指南：[Docker self-host mode](docs/DOCKER_SELFHOST_MODE.md)
+
+这条一键路径会安装 Docker（Ubuntu/Debian）、生成一次性的稳定密钥、启动
+API/Web、等待健康检查，并保留 SQLite 数据卷。已经有源码 checkout 时也可以
+直接执行 `sudo bash scripts/install-docker-selfhost.sh`。需要访问本地文件时，
+在 Web 的 **Add Worker** 中安装并授权对应电脑的 Worker，服务器不会默认挂载
+任何人的 home 目录。
+
+Windows 用户先安装 Docker Desktop，再在 PowerShell 执行：
+
+```powershell
+Invoke-WebRequest https://myagenthub.dev/install-docker.ps1 -OutFile .\install-docker.ps1
+powershell -ExecutionPolicy Bypass -File .\install-docker.ps1
+```
+
+它会把 AgentHub 安装到 `%USERPROFILE%\AgentHub`，默认入口仍是
+`http://localhost:8080`。
 
 ### 有公网入口：用 HTTPS 自托管到 VM
 

@@ -20,12 +20,20 @@ import { isSafeExternalUrl, openSafeExternalUrl, resolveClientDownloadUrl } from
 import { presentReleaseStatus } from '../navigation/releasePresentation';
 import { BrandHeader } from '../ui/BrandHeader';
 import { createThemedStyles } from '../ui/theme';
+import {
+  HostedAccessNotice,
+  HostedModeSwitch,
+  HostedRegisterForm,
+  useHostedAccess,
+  type HostedAccess,
+} from './HostedRegisterForm';
 
 interface LoginScreenProps {
   serverUrl: string;
   busy: boolean;
   error: string | null;
   fetcher?: FetchLike;
+  hosted?: HostedAccess;
   onLogin(email: string, password: string): Promise<void>;
   onChangeServer(): Promise<void>;
 }
@@ -35,10 +43,13 @@ export function LoginScreen({
   busy,
   error,
   fetcher,
+  hosted,
   onLogin,
   onChangeServer,
 }: LoginScreenProps) {
   const styles = useStyles();
+  const hostedAccess = useHostedAccess(hosted);
+  const registering = Boolean(hosted) && hostedAccess.mode === 'register';
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [release, setRelease] = useState<NativeReleaseMetadata | null>(null);
@@ -46,7 +57,7 @@ export function LoginScreen({
   const mountedRef = useRef(true);
   const checkSeqRef = useRef(0);
 
-  const currentVersion = (Constants.expoConfig?.version ?? '1.4.1').replace(/^v/i, '');
+  const currentVersion = (Constants.expoConfig?.version ?? '1.5.0').replace(/^v/i, '');
   const trimmedServerUrl = serverUrl.trim().replace(/\/+$/, '');
   const serverApkUrl = trimmedServerUrl ? `${trimmedServerUrl}${NATIVE_ANDROID_APK_PATH}` : '';
   const apkOrUpdatesUrl = resolveClientDownloadUrl(trimmedServerUrl);
@@ -137,16 +148,28 @@ export function LoginScreen({
       style={styles.keyboard}
     >
       <ScrollView contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
-        <BrandHeader subtitle="登录你的控制平面" />
+        <BrandHeader
+          subtitle={hosted
+            ? (registering ? '创建账号，开始第一项工作' : '登录后继续你的工作')
+            : '登录你的控制平面'}
+        />
         <View style={styles.serverRow}>
           <View style={styles.serverCopy}>
-            <Text style={styles.serverLabel}>当前服务器</Text>
+            <Text style={styles.serverLabel}>{hosted ? 'AgentHub 云端' : '当前服务器'}</Text>
             <Text numberOfLines={1} style={styles.serverUrl}>{serverUrl}</Text>
           </View>
-          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void onChangeServer()}>
-            <Text style={styles.link}>更换</Text>
+          <Pressable
+            accessibilityLabel={hosted ? '改用自托管服务器' : undefined}
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={() => void onChangeServer()}
+          >
+            <Text style={styles.link}>{hosted ? '自托管' : '更换'}</Text>
           </Pressable>
         </View>
+        {hosted && (hostedAccess.phase !== 'ready' || hostedAccess.registrationOpen) ? (
+          <HostedModeSwitch disabled={busy} mode={hostedAccess.mode} onChange={hostedAccess.setMode} />
+        ) : null}
         {hasNewVersion && release?.version ? (
           <View accessibilityRole="summary" style={styles.updateBanner}>
             <View style={styles.updateBannerCopy}>
@@ -169,41 +192,65 @@ export function LoginScreen({
           </View>
         ) : null}
         <View style={styles.form}>
-          <View style={styles.field}>
-            <Text style={styles.label}>邮箱</Text>
-            <TextInput
-              autoCapitalize="none"
-              autoComplete="email"
-              autoCorrect={false}
-              keyboardType="email-address"
-              onChangeText={setEmail}
-              style={styles.input}
-              value={email}
-            />
-          </View>
-          <View style={styles.field}>
-            <Text style={styles.label}>密码</Text>
-            <TextInput
-              autoComplete="current-password"
-              onChangeText={setPassword}
-              secureTextEntry
-              style={styles.input}
-              value={password}
-            />
-          </View>
-          {error ? <Text style={styles.error}>{error}</Text> : null}
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy || !email.trim() || !password}
-            onPress={() => void onLogin(email.trim(), password)}
-            style={({ pressed }) => [
-              styles.primaryButton,
-              pressed && styles.primaryButtonPressed,
-              (busy || !email.trim() || !password) && styles.disabled,
-            ]}
-          >
-            <Text style={styles.primaryButtonText}>{busy ? '正在登录…' : '登录'}</Text>
-          </Pressable>
+          {hosted && registering ? (
+            <>
+              {error ? <Text style={styles.error}>{error}</Text> : null}
+              {hostedAccess.phase === 'ready' && hostedAccess.status ? (
+                <HostedRegisterForm
+                  busy={busy}
+                  onRegister={hosted.register}
+                  onRequestCode={hosted.requestCode}
+                  status={hostedAccess.status}
+                />
+              ) : (
+                <HostedAccessNotice
+                  onRetry={hostedAccess.retry}
+                  phase={hostedAccess.phase === 'ready' ? 'unavailable' : hostedAccess.phase}
+                />
+              )}
+            </>
+          ) : (
+            <>
+              <View style={styles.field}>
+                <Text style={styles.label}>{hostedAccess.status?.username_registration ? '用户名或邮箱' : '邮箱'}</Text>
+                <TextInput
+                  autoCapitalize="none"
+                  autoComplete={hostedAccess.status?.username_registration ? 'username' : 'email'}
+                  autoCorrect={false}
+                  keyboardType={hostedAccess.status?.username_registration ? 'default' : 'email-address'}
+                  onChangeText={setEmail}
+                  style={styles.input}
+                  value={email}
+                />
+              </View>
+              <View style={styles.field}>
+                <Text style={styles.label}>密码</Text>
+                <TextInput
+                  autoComplete="current-password"
+                  onChangeText={setPassword}
+                  secureTextEntry
+                  style={styles.input}
+                  value={password}
+                />
+              </View>
+              {error ? <Text style={styles.error}>{error}</Text> : null}
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy || !email.trim() || !password}
+                onPress={() => void onLogin(email.trim(), password)}
+                style={({ pressed }) => [
+                  styles.primaryButton,
+                  pressed && styles.primaryButtonPressed,
+                  (busy || !email.trim() || !password) && styles.disabled,
+                ]}
+              >
+                <Text style={styles.primaryButtonText}>{busy ? '正在登录…' : '登录'}</Text>
+              </Pressable>
+              {hosted && hostedAccess.phase === 'ready' && !hostedAccess.registrationOpen ? (
+                <Text style={styles.hostedHint}>当前暂未开放注册，已有账号可直接登录。</Text>
+              ) : null}
+            </>
+          )}
           <View style={styles.updateFooter}>
             <Text style={styles.updateFooterMeta}>{`当前版本 v${currentVersion} · ${statusText}`}</Text>
             <View style={styles.updateFooterActions}>
@@ -296,6 +343,7 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
     paddingHorizontal: 14,
   },
   error: { color: colors.danger, fontSize: 14, lineHeight: 20 },
+  hostedHint: { color: colors.muted, fontSize: 13, lineHeight: 18, textAlign: 'center' },
   primaryButton: {
     alignItems: 'center',
     backgroundColor: colors.accent,

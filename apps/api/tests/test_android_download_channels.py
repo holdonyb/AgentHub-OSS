@@ -74,16 +74,27 @@ def test_android_release_sync_script_has_versioned_verified_atomic_contract() ->
 def test_native_android_is_the_recommended_download_and_release_asset() -> None:
     page = DOWNLOAD_PAGE.read_text(encoding="utf-8")
     workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-    download_section = page.split('<div class="download-grid">', 1)[1]
-
-    native_heading = "AgentHub 原生客户端"
-    webview_heading = "WebView 兼容版"
-    assert native_heading in page
-    assert webview_heading in page
-    assert download_section.index(native_heading) < download_section.index(webview_heading)
-    assert "Android · Native · Recommended" in page
-    assert 'href="/downloads/agenthub-native-android-release.apk"' in page
-    assert 'href="/downloads/agenthub-android-release.apk"' in page
+    # The site offers the verified mirror after checking the hosted release.
+    # Without JavaScript each button must still point to the correct GitHub asset.
+    script = (REPO_ROOT / "website" / "site.js").read_text(encoding="utf-8")
+    english = (REPO_ROOT / "website" / "en" / "download" / "index.html").read_text(encoding="utf-8")
+    for markup, native_heading, webview_heading, recommended in (
+        (page, "AgentHub 原生客户端", "WebView 兼容版", "ANDROID · 原生 · 推荐"),
+        (english, "AgentHub native client", "WebView compatibility build", "ANDROID · NATIVE · RECOMMENDED"),
+    ):
+        _, native, rest = markup.partition('data-release-asset="android-native"')
+        assert native
+        first, compat, remainder = rest.partition('data-release-asset="android-webview"')
+        assert compat and native_heading in first and recommended in first
+        assert webview_heading in remainder
+        for section, platform, name in (
+            (first, "android-native", "agenthub-native-android-release.apk"),
+            (remainder.split("</section>", 1)[0], "android-webview", "agenthub-android-release.apk"),
+        ):
+            button = re.search(r'<a\b[^>]*\bhref="([^"]+)"[^>]*\bdata-asset-link\b', section)
+            assert button is not None
+            assert button.group(1) == f"https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/{name}"
+            assert f"'{platform}': {{ name: '{name}', mirror: '/downloads/{name}' }}" in script
     assert "查看 GitHub Release" in page
 
     assert "npm run mobile:build:release" in workflow

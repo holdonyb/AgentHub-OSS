@@ -163,9 +163,9 @@ install_packages() {
   apt-get update
   apt-get install -y ca-certificates curl git nginx certbot python3-certbot-nginx python3-venv python3-pip rsync unzip tar openssl
 
-  if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' >/dev/null 2>&1; then
-    log "installing Node.js 20 from NodeSource"
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+  if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' >/dev/null 2>&1; then
+    log "installing Node.js 22 from NodeSource"
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     apt-get install -y nodejs
   fi
 }

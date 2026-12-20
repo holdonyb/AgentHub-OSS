@@ -1,0 +1,163 @@
+{
+  "outcome": "官网注册或下载后直接发出第一项工作，按实际使用分配可回收的小型云机，保留现有团队协作和自托管能力。",
+  "routes": [
+    "complex-product"
+  ],
+  "source": "docs/HOSTED_ACCEPTANCE.md",
+  "sha256": "01284139936401c5e1ea2d3b7f1acd5d01bffa69afa8008fbeb80eae8345cf29",
+  "inputs": [
+    "docs/HOSTED_ACCEPTANCE.md",
+    "website/index.html",
+    "website/download/index.html",
+    "apps/web/src/App.tsx",
+    "apps/api/app/routers/auth.py",
+    "apps/api/app/routers/assistant.py",
+    "apps/api/app/cloud_runtime.py",
+    "apps/api/app/cloud_runtime_reaper.py",
+    "apps/api/app/assistant_execution.py",
+    "apps/api/tests/test_cloud_runtime.py",
+    "website/site.js",
+    "website/en/index.html",
+    "website/en/download/index.html",
+    "website/styles.css",
+    "scripts/stage-hosted-clients.py",
+    "scripts/deploy-website.sh",
+    "scripts/hosted-deploy.py",
+    "scripts/smoke-hosted-local.py",
+    "deploy/docker-compose.hosted.yml",
+    "deploy/nginx/agenthub-hosted-downloads.conf.template",
+    "deploy/nginx/agenthub-hosted-local-inference.conf.template",
+    "deploy/systemd/agenthub-hosted-llm.service",
+    "deploy/systemd/agenthub-hosted-proxy.socket",
+    "deploy/systemd/agenthub-hosted-proxy.service",
+    "apps/api/app/hosted_gateway.py",
+    "apps/api/app/core/config.py",
+    "apps/api/tests/test_runtime_gateway.py",
+    "apps/api/tests/test_hosted_identity.py",
+    "apps/api/tests/test_hosted_deploy.py",
+    "apps/api/tests/test_website_deploy.py",
+    "apps/mobile-native/src/App.tsx",
+    "apps/mobile-native/src/api/mobileApi.ts",
+    "apps/mobile-native/src/screens/HostedWorkScreen.tsx",
+    "apps/mobile-native/src/App.hosted.test.tsx",
+    "apps/desktop/package.json",
+    "package.json",
+    "apps/api/alembic/versions/0032_verification_and_model_policy.py",
+    "apps/api/alembic/versions/0033_cloud_runtime_leases.py",
+    "apps/api/alembic/versions/0034_hosted_identity_and_quota.py",
+    "apps/api/tests/test_hosted_migration.py",
+    "apps/api/app/hosted_identity.py",
+    "docs/HOSTED_DEPLOYMENT.md",
+    "docs/HOSTED_GATEWAY.md",
+    "apps/web/src/features/hosted/CloudRuntimeBar.tsx",
+    "apps/web/src/features/hosted/useHostedRuntime.ts",
+    "apps/web/src/features/hosted/hostedApi.ts",
+    "apps/web/src/features/assistant/AssistantPanel.tsx",
+    "apps/api/app/cloud_runtime_gcp.py",
+    "apps/api/app/hosted_quota.py",
+    "apps/api/tests/test_hosted_quota.py",
+    "apps/api/tests/test_android_download_channels.py",
+    "apps/mobile/android/app/build.gradle",
+    "apps/mobile-native/app.json",
+    "package-lock.json"
+  ],
+  "requirements": [
+    {
+      "id": "web",
+      "anchor": "P1 官网与下载入口",
+      "level": "visual",
+      "needs": [],
+      "checks": [
+        "responsive-site",
+        "links-and-downloads"
+      ]
+    },
+    {
+      "id": "identity",
+      "anchor": "P2 托管注册与租户隔离",
+      "level": "integration",
+      "needs": [],
+      "checks": [
+        "signup-and-login",
+        "tenant-isolation"
+      ]
+    },
+    {
+      "id": "limits",
+      "anchor": "P3 配额和用量",
+      "level": "behavior",
+      "needs": [
+        "identity"
+      ],
+      "checks": [
+        "enforced-limits",
+        "usage-ledger"
+      ]
+    },
+    {
+      "id": "lease",
+      "anchor": "P4 弹性云机生命周期",
+      "level": "integration",
+      "needs": [
+        "limits"
+      ],
+      "checks": [
+        "first-use-and-retry",
+        "idle-wake-delete",
+        "failures-and-orphans"
+      ]
+    },
+    {
+      "id": "runtime",
+      "anchor": "P5 安全执行与可观察协作",
+      "level": "integration",
+      "needs": [
+        "lease"
+      ],
+      "checks": [
+        "scoped-runtime",
+        "sessions-and-grants"
+      ]
+    },
+    {
+      "id": "client",
+      "anchor": "P6 注册后首次任务",
+      "level": "integration",
+      "needs": [
+        "identity",
+        "lease"
+      ],
+      "checks": [
+        "client-entry",
+        "first-turn-flow"
+      ]
+    },
+    {
+      "id": "quality",
+      "anchor": "P7 验证与发布准备",
+      "level": "integration",
+      "needs": [
+        "web",
+        "runtime",
+        "client"
+      ],
+      "checks": [
+        "regression-and-build",
+        "deployment-and-rollback"
+      ]
+    },
+    {
+      "id": "live",
+      "anchor": "P8 外部验证",
+      "level": "external",
+      "needs": [
+        "quality"
+      ],
+      "checks": [
+        "live-https-signup",
+        "real-model-and-reclaim",
+        "installed-client"
+      ]
+    }
+  ]
+}

@@ -27,9 +27,10 @@ interface ServerSetupScreenProps {
   busy: boolean;
   initialError?: string | null;
   onSave(config: ServerConfig): Promise<void>;
+  onUseHosted?(): Promise<void>;
 }
 
-export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerSetupScreenProps) {
+export function ServerSetupScreen({ busy, initialError = null, onSave, onUseHosted }: ServerSetupScreenProps) {
   const styles = useStyles();
   const colors = useThemeColors();
   const [serverUrl, setServerUrl] = useState('');
@@ -60,6 +61,27 @@ export function ServerSetupScreen({ busy, initialError = null, onSave }: ServerS
     >
       <ScrollView contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
         <BrandHeader subtitle="连接你的自托管服务器" />
+        {onUseHosted ? (
+          <View style={styles.hostedOption}>
+            <View style={styles.hostedCopy}>
+              <Text style={styles.label}>AgentHub 云端</Text>
+              <Text style={styles.help}>无需填写服务器地址，注册或登录后即可开始。</Text>
+            </View>
+            <Pressable
+              accessibilityLabel="使用 AgentHub 云端"
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void onUseHosted()}
+              style={({ pressed }) => [
+                styles.secondaryButton,
+                pressed && styles.secondaryButtonPressed,
+                busy && styles.disabled,
+              ]}
+            >
+              <Text style={styles.secondaryButtonText}>使用 AgentHub 云端</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <View style={styles.form}>
           <View style={styles.field}>
             <Text style={styles.label}>服务器 URL</Text>
@@ -130,6 +152,13 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
     paddingHorizontal: 24,
     paddingVertical: 44,
   },
+  hostedOption: {
+    borderBottomColor: colors.border,
+    borderBottomWidth: 1,
+    gap: 14,
+    paddingBottom: 24,
+  },
+  hostedCopy: { gap: 4 },
   form: { gap: 22 },
   field: { gap: 8 },
   label: { color: colors.text, fontSize: 15, fontWeight: '600' },

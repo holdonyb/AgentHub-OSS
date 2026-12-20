@@ -1,5 +1,6 @@
 import { AgentHubApiError, createAgentHubClient, type FetchLike } from '@agenthub/client-core';
 import type { NativeAuthPayload, NativeWorkerSummary } from './api/mobileApi';
+import { resolveHostedAppUrl } from './config/hostedDistribution';
 import { ServerConfigRepository } from './config/serverConfigRepository';
 import { expoSecureStore } from './storage/expoSecureStore';
 
@@ -113,7 +114,7 @@ export function createMobileRemoteAssistClient(options: {
 
   const resolveServerUrl = async (): Promise<string> => {
     if (cachedServerUrl) return cachedServerUrl;
-    const config = await new ServerConfigRepository(expoSecureStore).load();
+    const config = await new ServerConfigRepository(expoSecureStore, resolveHostedAppUrl()).load();
     if (!config?.serverUrl) {
       throw new AgentHubApiError({
         status: 400,

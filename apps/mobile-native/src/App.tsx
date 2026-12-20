@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { AgentHubApiError } from '@agenthub/client-core';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { createMobileApi, type NativeAuthPayload } from './api/mobileApi';
+import { createMobileApi, type NativeAuthPayload, type NativeRegistrationInput } from './api/mobileApi';
 import { bootstrapSession } from './auth/bootstrapSession';
 import type { AuthRoute } from './auth/authRoute';
+import { resolveHostedAppUrl, type HostedEntryMode } from './config/hostedDistribution';
+import { loadHostedEntryMode, rememberHostedSignIn } from './config/hostedPreferences';
 import type { ServerConfig } from './config/serverConfig';
 import { ServerConfigRepository } from './config/serverConfigRepository';
 import { clearRecentFiles } from './features/files/recentFiles';
@@ -24,7 +26,8 @@ interface RuntimeState {
   error: string | null;
 }
 
-const repository = new ServerConfigRepository(expoSecureStore);
+const hostedAppUrl = resolveHostedAppUrl();
+const repository = new ServerConfigRepository(expoSecureStore, hostedAppUrl);
 
 async function clearSessionLocalState(): Promise<void> {
   await Promise.allSettled([
@@ -35,7 +38,7 @@ async function clearSessionLocalState(): Promise<void> {
 }
 
 function loginErrorMessage(error: unknown): string {
-  if (error instanceof AgentHubApiError && error.status === 401) return '邮箱或密码不正确';
+  if (error instanceof AgentHubApiError && error.status === 401) return '账号或密码不正确';
   return error instanceof Error ? error.message : '登录失败';
 }
 
@@ -47,6 +50,7 @@ export default function App() {
     error: null,
   });
   const [busy, setBusy] = useState(false);
+  const [hostedEntryMode, setHostedEntryMode] = useState<HostedEntryMode>('register');
   const api = useMemo(
     () => runtime.config ? createMobileApi(runtime.config.serverUrl, undefined,
       runtime.auth?.space === null ? null : runtime.auth?.space?.space_id) : null,
@@ -58,6 +62,11 @@ export default function App() {
     void bootstrapSession(repository).then((result) => {
       if (active) setRuntime(result);
     });
+    if (hostedAppUrl) {
+      void loadHostedEntryMode(expoSecureStore).then((entryMode) => {
+        if (active) setHostedEntryMode(entryMode);
+      });
+    }
     return () => {
       active = false;
     };
@@ -76,11 +85,27 @@ export default function App() {
     };
   }, [api, runtime.route]);
 
+  function rememberHostedAccount(config: ServerConfig) {
+    if (!config.hosted) return;
+    setHostedEntryMode('login');
+    void rememberHostedSignIn(expoSecureStore);
+  }
+
   async function handleServerSave(config: ServerConfig) {
     setBusy(true);
     try {
       const saved = await repository.save(config);
       setRuntime({ route: 'login', config: saved, auth: null, error: null });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUseHosted() {
+    setBusy(true);
+    try {
+      await repository.clear().catch(() => undefined);
+      setRuntime(await bootstrapSession(repository));
     } finally {
       setBusy(false);
     }
@@ -92,12 +117,21 @@ export default function App() {
     setRuntime((current) => ({ ...current, error: null }));
     try {
       const auth = await api.login(email, password);
+      rememberHostedAccount(runtime.config);
       setRuntime({ route: 'main', config: runtime.config, auth, error: null });
     } catch (error) {
       setRuntime((current) => ({ ...current, route: 'login', error: loginErrorMessage(error) }));
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleRegister(input: NativeRegistrationInput) {
+    if (!api || !runtime.config) return;
+    setRuntime((current) => ({ ...current, error: null }));
+    const auth = await api.register(input);
+    rememberHostedAccount(runtime.config);
+    setRuntime({ route: 'main', config: runtime.config, auth, error: null });
   }
 
   function handleRequestError(error: unknown) {
@@ -152,12 +186,26 @@ export default function App() {
 
   let content;
   if (runtime.route === 'server-setup') {
-    content = <ServerSetupScreen busy={busy} initialError={runtime.error} onSave={handleServerSave} />;
+    content = (
+      <ServerSetupScreen
+        busy={busy}
+        initialError={runtime.error}
+        onSave={handleServerSave}
+        onUseHosted={hostedAppUrl ? handleUseHosted : undefined}
+      />
+    );
   } else if (runtime.route === 'login' && runtime.config) {
     content = (
       <LoginScreen
+        key={hostedEntryMode}
         busy={busy}
         error={runtime.error}
+        hosted={runtime.config.hosted && api ? {
+          initialMode: hostedEntryMode,
+          loadStatus: () => api.getHostedStatus(),
+          requestCode: (email) => api.requestRegistrationCode(email),
+          register: handleRegister,
+        } : undefined}
         onChangeServer={handleChangeServer}
         onLogin={handleLogin}
         serverUrl={runtime.config.serverUrl}
@@ -171,6 +219,7 @@ export default function App() {
         busy={busy}
         csrfToken={runtime.auth.csrf_token}
         error={runtime.error}
+        hostedConsoleUrl={runtime.config.hosted ? runtime.config.serverUrl : undefined}
         onChangeServer={handleChangeServer}
         onLogout={handleLogout}
         onRequestError={handleRequestError}

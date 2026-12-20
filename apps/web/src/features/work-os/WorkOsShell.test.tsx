@@ -233,6 +233,8 @@ describe('WorkOsShell', () => {
     mockedUseWorkOs.mockReset();
     mockedUseStepOrchestration.mockReset();
     mockedUseRunOrchestration.mockReset();
+    vi.mocked(apiGet).mockReset();
+    vi.mocked(apiPost).mockReset();
     mockedUseStepOrchestration.mockReturnValue(orchestrationState());
     mockedUseRunOrchestration.mockReturnValue(runOrchestrationState());
   });
@@ -253,7 +255,10 @@ describe('WorkOsShell', () => {
     expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-label', 'My Work · 2');
     expect(screen.getByRole('button', { name: /Needs attention/ })).toHaveTextContent('1');
-    expect(screen.getByRole('button', { name: 'Projects' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Projects' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Knowledge' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Projects' })).not.toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: /My Work/ })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('heading', { name: 'Release Work Graph' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Freeze release plan' })).toBeInTheDocument();
 
@@ -262,6 +267,66 @@ describe('WorkOsShell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Sessions' }));
     expect(onOpenSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the existing team knowledge catalog without entering a Work run', async () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    vi.mocked(apiGet).mockResolvedValueOnce({ items: [] });
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" locale="en-US" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Knowledge' }));
+    expect(await screen.findByRole('heading', { name: 'Team knowledge' })).toBeInTheDocument();
+    expect(screen.getByText('No team skills yet')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Knowledge' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('saves, restores, and deletes a personal queue view without sending its contents to the server', async () => {
+    localStorage.clear();
+    mockedUseWorkOs.mockReturnValue(dataState());
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" userId="member-1" locale="en-US" />);
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search Work' }), { target: { value: 'lease' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter state' }), { target: { value: 'failed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save current view' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'View name' }), { target: { value: 'Release failures' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const savedLabel = await screen.findByText('Release failures');
+    const saved = savedLabel.closest('button');
+    expect(saved).not.toBeNull();
+    expect(saved!).toHaveTextContent('Failed');
+    expect(localStorage.getItem('agenthub.work-os.views.v1:member-1:space-1')).toContain('Release failures');
+
+    fireEvent.click(saved!);
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({
+      spaceId: 'space-1', lens: 'my_work', query: 'lease', state: 'failed', freezeSelection: false,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Release failures' }));
+    expect(screen.queryByText('Release failures')).not.toBeInTheDocument();
+  });
+
+  it('allows saving an unfiltered team queue as a personal view', async () => {
+    localStorage.clear();
+    mockedUseWorkOs.mockReturnValue(dataState());
+    render(<WorkOsShell spaceId="space-1" spaceName="Team" userId="member-1" locale="en-US" />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Team queue/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save current view' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'View name' }), { target: { value: 'All team work' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('All team work')).toBeInTheDocument();
+    expect(localStorage.getItem('agenthub.work-os.views.v1:member-1:space-1')).toContain('team_queue');
+  });
+
+  it('clears queue filters before opening a Work from Project Center', async () => {
+    mockedUseWorkOs.mockReturnValue(dataState());
+    vi.mocked(apiGet).mockResolvedValueOnce({ items: [{ project_id: 'project-1', name: 'AgentHub', description_markdown: '', version: 1, graph_version: 1, archived: false }] });
+    vi.mocked(apiGet).mockResolvedValueOnce({ schema: 'work-graph.project-graph.v2', project: { project_id: 'project-1', name: 'AgentHub', description_markdown: '', version: 1, graph_version: 1, archived: false }, graph_version: 1, items: [{ ...workDetail().task, title: 'Release Work Graph' }], relations: [], next_cursor: null });
+    render(<WorkOsShell spaceId="space-1" spaceName="Design partners" locale="en-US" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    expect(await screen.findByRole('heading', { name: 'Projects' })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /Release Work Graph/ }));
+    expect(mockedUseWorkOs).toHaveBeenLastCalledWith({ spaceId: 'space-1', lens: 'team_queue', projectId: 'project-1', freezeSelection: false });
   });
 
   it('exposes the complete execution and evidence snapshot in the overview', () => {
@@ -379,6 +444,9 @@ describe('WorkOsShell', () => {
   });
 
   it('shares Step selection and command impact between Canvas and Inspector', async () => {
+    // Load the real graph module before timing the selection interaction.
+    // Transforming its dependencies on a cold runner can outlast findByRole.
+    await import('./WorkCanvas');
     const detail = workDetail();
     detail.steps.splice(1, 0, {
       step_id: 'step-implement', key: 'implement', kind: 'implement', title: 'Implement release',
@@ -538,7 +606,7 @@ describe('WorkOsShell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Start Run' }));
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    expect(screen.getByText('Not started')).toBeInTheDocument();
+    expect(screen.getByText('Not started', { selector: 'strong' })).toBeInTheDocument();
   });
 
   it('dispatches ready Steps and shares readiness with Canvas and Inspector', async () => {

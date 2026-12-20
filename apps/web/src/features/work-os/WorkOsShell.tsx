@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type {
   ReassignmentCandidateV1,
   WorkInboxLens,
+  WorkInboxStateFilter,
   WorkRunReadinessV1,
   WorkStepReadinessV1,
   WorkStepV2,
@@ -9,6 +10,7 @@ import type {
 } from '@agenthub/protocol';
 import {
   ArrowLeft,
+  Bookmark,
   Bot,
   Brain,
   BriefcaseBusiness,
@@ -29,11 +31,13 @@ import {
   Rocket,
   RotateCcw,
   Search,
+  Save,
   ShieldCheck,
   SlidersHorizontal,
   TerminalSquare,
   UsersRound,
   X,
+  Trash2,
 } from 'lucide-react';
 
 import { pickLocale, type LocaleCode } from '../../i18n';
@@ -44,9 +48,18 @@ import { AgentPoolPanel } from './AgentPoolPanel';
 import { ExecutionEnvironmentsPanel } from './ExecutionEnvironmentsPanel';
 import { MutationRecoveryNotice, useMutationRecovery } from './MutationRecoveryNotice';
 import { ResourceAccessPanel } from './ResourceAccessPanel';
+import { ProjectPanel } from './ProjectPanel';
+import { KnowledgePanel } from './KnowledgePanel';
 import { WorkDeliveryPanel } from './WorkDeliveryPanel';
 import { TransparencyPanel } from './TransparencyPanel';
 import { attentionLabel, orderSteps, shortHash, workLabel } from './workOsModel';
+import {
+  createSavedWorkViewId,
+  readSavedWorkViews,
+  savedWorkViewLimits,
+  writeSavedWorkViews,
+  type SavedWorkView,
+} from './savedWorkViews';
 import { useWorkOs } from './useWorkOs';
 import {
   useStepOrchestration,
@@ -66,6 +79,7 @@ type WorkView = 'overview' | 'canvas' | 'evidence';
 interface WorkOsShellProps {
   spaceId: string;
   spaceName: string;
+  userId?: string;
   locale: LocaleCode;
   onOpenSessions?: () => void;
   onOpenSession?: (sessionId: string) => void;
@@ -95,6 +109,30 @@ function LensIcon({ lens }: { lens: WorkInboxLens }) {
   if (lens === 'needs_review') return <ClipboardCheck aria-hidden="true" />;
   if (lens === 'team_queue') return <UsersRound aria-hidden="true" />;
   return <Inbox aria-hidden="true" />;
+}
+
+const stateFilters: WorkInboxStateFilter[] = [
+  'all', 'not_started', 'queued', 'running', 'blocked', 'succeeded', 'failed',
+  'cancelled', 'review', 'accepted', 'changes_requested', 'rejected', 'attention',
+];
+
+function stateFilterLabel(state: WorkInboxStateFilter, locale: LocaleCode) {
+  const labels: Record<WorkInboxStateFilter, [string, string, string]> = {
+    all: ['全部状态', 'All states', '全部狀態'],
+    not_started: ['未开始', 'Not started', '未開始'],
+    queued: ['排队中', 'Queued', '排隊中'],
+    running: ['运行中', 'Running', '執行中'],
+    blocked: ['已阻塞', 'Blocked', '已阻塞'],
+    succeeded: ['执行完成', 'Succeeded', '執行完成'],
+    failed: ['执行失败', 'Failed', '執行失敗'],
+    cancelled: ['已取消', 'Cancelled', '已取消'],
+    review: ['等待验收', 'Needs review', '等待驗收'],
+    accepted: ['已验收', 'Accepted', '已驗收'],
+    changes_requested: ['需要返工', 'Changes requested', '需要返工'],
+    rejected: ['已拒绝', 'Rejected', '已拒絕'],
+    attention: ['需要关注', 'Needs attention', '需要關注'],
+  };
+  return pickLocale(locale, ...labels[state]);
 }
 
 function stateTone(state: string) {
@@ -159,9 +197,13 @@ function Navigation({
   onOpenAgentPool,
   onOpenEnvironments,
   onOpenResourceAccess,
+  onOpenProjects,
+  onOpenKnowledge,
   agentPoolSelected = false,
   environmentsSelected = false,
   resourceAccessSelected = false,
+  projectsSelected = false,
+  knowledgeSelected = false,
   navigationLocked = false,
 }: {
   locale: LocaleCode;
@@ -172,9 +214,13 @@ function Navigation({
   onOpenAgentPool?: () => void;
   onOpenEnvironments?: () => void;
   onOpenResourceAccess?: () => void;
+  onOpenProjects?: () => void;
+  onOpenKnowledge?: () => void;
   agentPoolSelected?: boolean;
   environmentsSelected?: boolean;
   resourceAccessSelected?: boolean;
+  projectsSelected?: boolean;
+  knowledgeSelected?: boolean;
   navigationLocked?: boolean;
 }) {
   return (
@@ -190,7 +236,7 @@ function Navigation({
             key={item}
             disabled={navigationLocked}
             aria-label={`${lensLabel(item, locale)} · ${counts?.[item] ?? 0}`}
-            aria-current={!agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
+            aria-current={!projectsSelected && !knowledgeSelected && !agentPoolSelected && !environmentsSelected && !resourceAccessSelected && item === lens ? 'page' : undefined}
             onClick={() => onLens(item)}
           >
             <LensIcon lens={item} />
@@ -200,7 +246,7 @@ function Navigation({
         ))}
       </div>
       <div className="work-os-nav__secondary">
-        <button type="button" aria-label={pickLocale(locale, '项目', 'Projects', '項目')} disabled title={pickLocale(locale, '项目中心即将开放', 'Project center is coming soon', '項目中心即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, '项目', 'Projects', '項目')} disabled={navigationLocked || !onOpenProjects} onClick={onOpenProjects} aria-current={projectsSelected ? 'page' : undefined}>
           <FolderKanban aria-hidden="true" /><span>{pickLocale(locale, '项目', 'Projects', '項目')}</span>
         </button>
         <button type="button" aria-label={pickLocale(locale, 'Agent 池', 'Agent Pool', 'Agent 池')} disabled={navigationLocked || !onOpenAgentPool} onClick={onOpenAgentPool} aria-current={agentPoolSelected ? 'page' : undefined}>
@@ -212,7 +258,7 @@ function Navigation({
         {onOpenResourceAccess ? <button type="button" aria-label={pickLocale(locale, '成员资源权限', 'Member resource access', '成員資源權限')} disabled={navigationLocked} onClick={onOpenResourceAccess} aria-current={resourceAccessSelected ? 'page' : undefined}>
           <ShieldCheck aria-hidden="true" /><span>{pickLocale(locale, '成员资源权限', 'Member resource access', '成員資源權限')}</span>
         </button> : null}
-        <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled title={pickLocale(locale, '知识中心即将开放', 'Knowledge is coming soon', '知識中心即將開放')}>
+        <button type="button" aria-label={pickLocale(locale, '知识', 'Knowledge', '知識')} disabled={navigationLocked || !onOpenKnowledge} onClick={onOpenKnowledge} aria-current={knowledgeSelected ? 'page' : undefined}>
           <Brain aria-hidden="true" /><span>{pickLocale(locale, '知识', 'Knowledge', '知識')}</span>
         </button>
         <button type="button" aria-label={pickLocale(locale, '会话', 'Sessions', '工作階段')} disabled={navigationLocked || !onOpenSessions} onClick={onOpenSessions}>
@@ -229,17 +275,48 @@ function WorkQueue({
   data,
   onOpenWork,
   onCreate,
+  query,
+  onQuery,
+  state,
+  onState,
+  projectId,
+  onProject,
   compact,
   navigationLocked = false,
+  savedViews,
+  onApplySavedView,
+  onSaveView,
+  onDeleteSavedView,
 }: {
   locale: LocaleCode;
   lens: WorkInboxLens;
   data: ReturnType<typeof useWorkOs>;
   onOpenWork?: (taskHeadId: string) => void;
   onCreate?: () => void;
+  query: string;
+  onQuery: (query: string) => void;
+  state: WorkInboxStateFilter;
+  onState: (state: WorkInboxStateFilter) => void;
+  projectId: string;
+  onProject: (projectId: string) => void;
   compact: boolean;
   navigationLocked?: boolean;
+  savedViews: SavedWorkView[];
+  onApplySavedView: (view: SavedWorkView) => void;
+  onSaveView: (name: string) => void;
+  onDeleteSavedView: (id: string) => void;
 }) {
+  const filtersActive = Boolean(query.trim() || projectId || state !== 'all');
+  const unfilteredTeamCount = data.inbox?.unfiltered_counts?.team_queue ?? data.inbox?.counts.team_queue ?? 0;
+  const [viewName, setViewName] = useState('');
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const saveView = () => {
+    const name = viewName.trim();
+    if (!name) return;
+    onSaveView(name);
+    setViewName('');
+    setViewMenuOpen(false);
+  };
   return (
     <aside className="work-os-queue" aria-label={pickLocale(locale, '工作队列', 'Work queue', '工作佇列')}>
       <header>
@@ -247,10 +324,28 @@ function WorkQueue({
           <span>{pickLocale(locale, '当前视图', 'Current view', '目前檢視')}</span>
           <h2>{lensLabel(lens, locale)}</h2>
         </div>
-        {compact && onCreate ? <button type="button" onClick={onCreate} aria-label={pickLocale(locale, '新建工作', 'Create Work', '建立工作')}><Plus aria-hidden="true" /></button> : <button type="button" aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} disabled>
-          <Search aria-hidden="true" />
-        </button>}
+        {compact && onCreate ? <button type="button" onClick={onCreate} aria-label={pickLocale(locale, '新建工作', 'Create Work', '建立工作')}><Plus aria-hidden="true" /></button> : null}
       </header>
+      <div className="work-os-queue__filters" aria-label={pickLocale(locale, '筛选团队工作', 'Filter team Work', '篩選團隊工作')}>
+        <label className="work-os-queue__search"><Search aria-hidden="true" /><input value={query} maxLength={savedWorkViewLimits.maxQueryLength} onChange={(event) => onQuery(event.target.value)} placeholder={pickLocale(locale, '搜索工作或项目', 'Search Work or project', '搜尋工作或項目')} aria-label={pickLocale(locale, '搜索工作', 'Search Work', '搜尋工作')} /></label>
+        <select value={projectId} onChange={(event) => onProject(event.target.value)} aria-label={pickLocale(locale, '筛选项目', 'Filter project', '篩選項目')}>
+          <option value="">{pickLocale(locale, '全部项目', 'All projects', '全部項目')}</option>
+          {data.inbox?.projects?.map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
+        </select>
+        <select value={state} onChange={(event) => onState(event.target.value as WorkInboxStateFilter)} aria-label={pickLocale(locale, '筛选状态', 'Filter state', '篩選狀態')}>
+          {stateFilters.map((item) => <option key={item} value={item}>{stateFilterLabel(item, locale)}</option>)}
+        </select>
+        <div className="work-os-queue__views">
+          <div className="work-os-queue__views-head"><span><Bookmark aria-hidden="true" />{pickLocale(locale, '我的视图', 'My views', '我的檢視')}</span><button type="button" disabled={navigationLocked || savedViews.length >= savedWorkViewLimits.maxViews} onClick={() => setViewMenuOpen((value) => !value)} aria-expanded={viewMenuOpen} aria-label={pickLocale(locale, '保存当前视图', 'Save current view', '儲存目前檢視')}><Save aria-hidden="true" /></button></div>
+          {viewMenuOpen ? <form className="work-os-queue__view-form" onSubmit={(event) => { event.preventDefault(); saveView(); }}>
+            <input autoFocus value={viewName} maxLength={savedWorkViewLimits.maxNameLength} onChange={(event) => setViewName(event.target.value)} placeholder={pickLocale(locale, '例如：待验收发布', 'For example: Release reviews', '例如：待驗收發布')} aria-label={pickLocale(locale, '视图名称', 'View name', '檢視名稱')} />
+            <button type="submit" disabled={!viewName.trim()}>{pickLocale(locale, '保存', 'Save', '儲存')}</button>
+          </form> : null}
+          {savedViews.length ? <ul className="work-os-queue__view-list">
+            {savedViews.map((view) => <li key={view.id}><button type="button" disabled={navigationLocked} onClick={() => onApplySavedView(view)}><strong>{view.name}</strong><small>{lensLabel(view.lens, locale)} · {view.state === 'all' ? pickLocale(locale, '全部状态', 'All states', '全部狀態') : stateFilterLabel(view.state, locale)}{view.query ? ` · ${view.query}` : ''}</small></button><button type="button" disabled={navigationLocked} onClick={() => onDeleteSavedView(view.id)} aria-label={`${pickLocale(locale, '删除', 'Delete', '刪除')} ${view.name}`}><Trash2 aria-hidden="true" /></button></li>)}
+          </ul> : <small className="work-os-queue__views-empty">{pickLocale(locale, '保存当前视图后，可快速回到常用队列。', 'Save the current view to return to common queues quickly.', '儲存目前檢視後，可快速回到常用佇列。')}</small>}
+        </div>
+      </div>
       {data.inboxLoading ? (
         <div className="work-os-state" role="status">
           <RotateCcw className="is-spinning" aria-hidden="true" />
@@ -266,13 +361,13 @@ function WorkQueue({
       ) : data.inbox && data.inbox.items.length === 0 ? (
         <div className="work-os-state">
           <CheckCircle2 aria-hidden="true" />
-          {data.inbox.counts.team_queue === 0 && onCreate ? <>
+          {data.inbox.counts.team_queue === 0 && onCreate && !filtersActive && unfilteredTeamCount === 0 ? <>
             <strong>{pickLocale(locale, '从一项明确的工作开始', 'Start with a clear outcome', '從一項明確的工作開始')}</strong>
             <span>{pickLocale(locale, '写下目标和验收条件，建立第一项工作。', 'Define the objective and acceptance criteria for your first Work.', '寫下目標和驗收條件，建立第一項工作。')}</span>
             <button type="button" className="work-os-create-button" onClick={onCreate}>{pickLocale(locale, '创建第一项工作', 'Create your first Work', '建立第一項工作')}</button>
           </> : <>
-            <strong>{pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
-            <span>{pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
+            <strong>{filtersActive ? pickLocale(locale, '没有符合筛选条件的工作。', 'No Work matches these filters.', '沒有符合篩選條件的工作。') : pickLocale(locale, '这个视图里没有需要你处理的工作。', 'Nothing needs you in this view.', '這個檢視裡沒有需要你處理的工作。')}</strong>
+            <span>{filtersActive ? pickLocale(locale, '可以放宽关键词、项目或状态后再看。', 'Try a broader search, project, or state.', '可以放寬關鍵字、項目或狀態後再看。') : pickLocale(locale, '切换视图可查看团队中的其他工作。', 'Switch views to see other Work in the team.', '切換檢視可查看團隊中的其他工作。')}</span>
           </>}
         </div>
       ) : (
@@ -742,10 +837,12 @@ function Overview({ spaceId, detail, selectedStepId, onSelectStep, locale, readi
   );
 }
 
-export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpenSession, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange, requestedTaskHeadId, onTaskRequestOpened }: WorkOsShellProps) {
+export function WorkOsShell({ spaceId, spaceName, userId = 'anonymous', locale, onOpenSessions, onOpenSession, compact: compactOverride, csrfToken, orchestrationEnabled = false, orchestrationWritable = false, agentPoolWritable = orchestrationWritable, workGraphWritable = false, canManageTeam = false, onBusyChange, requestedTaskHeadId, onTaskRequestOpened }: WorkOsShellProps) {
   const mutationRecovery = useMutationRecovery(spaceId, csrfToken);
   const [creatingSpaceId, setCreatingSpaceId] = useState<string | null>(null);
   const [showAgentPool, setShowAgentPool] = useState(false);
+  const [showProjects, setShowProjects] = useState(false);
+  const [showKnowledge, setShowKnowledge] = useState(false);
   const [showEnvironments, setShowEnvironments] = useState(false);
   const [showResourceAccess, setShowResourceAccess] = useState(false);
   const [resourceAccessBusy, setResourceAccessBusy] = useState(false);
@@ -766,11 +863,16 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     return () => window.removeEventListener('beforeunload', guard);
   }, [navigationLocked]);
   const [lens, setLens] = useState<WorkInboxLens>('my_work');
+  const [query, setQuery] = useState('');
+  const [state, setState] = useState<WorkInboxStateFilter>('all');
+  const [projectId, setProjectId] = useState('');
+  const [savedViews, setSavedViews] = useState<SavedWorkView[]>([]);
   const [view, setView] = useState<WorkView>('overview');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [command, setCommand] = useState('');
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
-  const liveData = useWorkOs({ spaceId, lens, freezeSelection: navigationLocked });
+  const liveData = useWorkOs({ spaceId, lens, freezeSelection: navigationLocked,
+    ...(query ? { query } : {}), ...(state !== 'all' ? { state } : {}), ...(projectId ? { projectId } : {}) });
   const openedTaskRequest = useRef<string | null>(null);
   useEffect(() => {
     if (!requestedTaskHeadId) { openedTaskRequest.current = null; return; }
@@ -778,12 +880,13 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     if (navigationLocked || openedTaskRequest.current === request) return;
     openedTaskRequest.current = request;
     liveData.retryInbox(requestedTaskHeadId);
-    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false);
+    setMobilePane('detail'); setView('overview'); setShowAgentPool(false); setShowProjects(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false);
     onTaskRequestOpened?.();
   }, [requestedTaskHeadId, spaceId, navigationLocked, liveData.retryInbox, onTaskRequestOpened]);
   const accessUnavailable = !liveData.detail && Boolean(liveData.retainedDetail);
   const data = { ...liveData, detail: liveData.detail ?? liveData.retainedDetail ?? null };
   const compact = useCompactLayout(compactOverride);
+  useEffect(() => setSavedViews(readSavedWorkViews(spaceId, userId)), [spaceId, userId]);
   const contractOnly = Boolean(data.detail && !data.detail.steps.length
     && !data.detail.task.current_run_id && data.detail.task.execution_state === 'not_started');
 
@@ -808,23 +911,23 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
     spaceId,
     run: selectedRun,
     csrfToken,
-    enabled: orchestrationEnabled && !showAgentPool && !showEnvironments && !showResourceAccess,
+    enabled: orchestrationEnabled && !showProjects && !showKnowledge && !showAgentPool && !showEnvironments && !showResourceAccess,
     writable: orchestrationWritable && !mutationRecovery.pending && !accessUnavailable && !deliveryBusy && !poolBusy && !planBusy,
     onChanged: handleRunChanged,
     onBusyChange: setRunBusy,
   });
   const hasActiveSteps = Boolean(data.detail?.steps.some((step) => step.execution_state === 'running' || step.execution_state === 'queued'));
   useEffect(() => {
-    if (!hasActiveSteps || navigationLocked || showAgentPool || showEnvironments || showResourceAccess) return;
+    if (!hasActiveSteps || navigationLocked || showProjects || showKnowledge || showAgentPool || showEnvironments || showResourceAccess) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       handleRunChanged(); runOrchestration.retry();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [hasActiveSteps, navigationLocked, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
+  }, [hasActiveSteps, navigationLocked, showProjects, showKnowledge, showAgentPool, showEnvironments, showResourceAccess, handleRunChanged, runOrchestration.retry]);
   const orchestration = useStepOrchestration({
     spaceId,
-    stepId: orchestrationEnabled && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
+    stepId: orchestrationEnabled && !showProjects && !showKnowledge && !showAgentPool && !showEnvironments && !showResourceAccess ? selectedStepId : null,
     csrfToken,
     onReassigned: data.retryDetail,
   });
@@ -832,16 +935,42 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
   const openLens = (nextLens: WorkInboxLens) => {
     if (navigationLocked) return;
     setShowAgentPool(false);
+    setShowProjects(false);
+    setShowKnowledge(false);
     setShowEnvironments(false);
     setShowResourceAccess(false);
     setLens(nextLens);
     if (compact) setMobilePane('list');
   };
 
-  const openAgentPool = () => { if (!navigationLocked) { setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
-  const openEnvironments = () => { if (!navigationLocked) { setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
-  const openResourceAccess = () => { if (!navigationLocked) { setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
+  const openProjects = () => { if (!navigationLocked) { setShowAgentPool(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false); setShowProjects(true); } };
+  const openKnowledge = () => { if (!navigationLocked) { setShowProjects(false); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(false); setShowKnowledge(true); } };
+  const openAgentPool = () => { if (!navigationLocked) { setShowProjects(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false); setShowAgentPool(true); } };
+  const openEnvironments = () => { if (!navigationLocked) { setShowProjects(false); setShowKnowledge(false); setShowAgentPool(false); setShowResourceAccess(false); setShowEnvironments(true); } };
+  const openResourceAccess = () => { if (!navigationLocked) { setShowProjects(false); setShowKnowledge(false); setShowAgentPool(false); setShowEnvironments(false); setShowResourceAccess(true); } };
+  const applySavedView = (saved: SavedWorkView) => {
+    if (navigationLocked) return;
+    setShowAgentPool(false); setShowProjects(false); setShowKnowledge(false); setShowEnvironments(false); setShowResourceAccess(false);
+    setLens(saved.lens); setQuery(saved.query); setState(saved.state); setProjectId(saved.projectId);
+    if (compact) setMobilePane('list');
+  };
+  const saveCurrentView = (name: string) => {
+    const next: SavedWorkView = { id: createSavedWorkViewId(), name: name.trim(), lens, query: query.trim(), state, projectId };
+    setSavedViews((current) => {
+      const updated = [next, ...current.filter((item) => item.name.toLocaleLowerCase() !== next.name.toLocaleLowerCase())].slice(0, savedWorkViewLimits.maxViews);
+      writeSavedWorkViews(spaceId, updated, userId);
+      return updated;
+    });
+  };
+  const deleteSavedView = (id: string) => {
+    setSavedViews((current) => {
+      const updated = current.filter((item) => item.id !== id);
+      writeSavedWorkViews(spaceId, updated, userId);
+      return updated;
+    });
+  };
   const navigation = <Navigation locale={locale} lens={lens} counts={data.inbox?.counts} onLens={openLens} onOpenSessions={onOpenSessions}
+    onOpenProjects={openProjects} projectsSelected={showProjects} onOpenKnowledge={openKnowledge} knowledgeSelected={showKnowledge}
     onOpenAgentPool={orchestrationEnabled ? openAgentPool : undefined} agentPoolSelected={showAgentPool && orchestrationEnabled}
     onOpenEnvironments={orchestrationEnabled ? openEnvironments : undefined} environmentsSelected={showEnvironments && orchestrationEnabled}
     onOpenResourceAccess={canManageTeam ? openResourceAccess : undefined} resourceAccessSelected={showResourceAccess} navigationLocked={navigationLocked} />;
@@ -857,6 +986,32 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
       {navigation}<main className="work-os-pool-main"><ResourceAccessPanel key={spaceId} spaceId={spaceId} locale={locale}
         csrfToken={csrfToken} canManage={canManageTeam} onBusyChange={setResourceAccessBusy}
         onBack={() => { if (!navigationLocked) setShowResourceAccess(false); }} /></main>
+    </div>;
+  }
+
+  if (showProjects) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}
+      <main className="work-os-pool-main"><ProjectPanel key={spaceId} spaceId={spaceId} locale={locale}
+        onBack={() => { if (!navigationLocked) setShowProjects(false); }}
+        onOpenWork={(taskHeadId, selectedProjectId) => {
+          if (navigationLocked) return;
+          setShowProjects(false);
+          setProjectId(selectedProjectId);
+          setQuery('');
+          setState('all');
+          setLens('team_queue');
+          liveData.retryInbox(taskHeadId);
+          setMobilePane('detail');
+        }}
+        onCreateWork={workGraphWritable && !navigationLocked ? () => { setShowProjects(false); setCreatingSpaceId(spaceId); } : undefined}
+      /></main>
+    </div>;
+  }
+
+  if (showKnowledge) {
+    return <div className={`work-os-shell is-pool-view${compact ? ' is-compact' : ''}`}>
+      {navigation}<main className="work-os-pool-main"><KnowledgePanel key={spaceId} spaceId={spaceId} locale={locale} onBack={() => { if (!navigationLocked) setShowKnowledge(false); }} /></main>
     </div>;
   }
 
@@ -881,7 +1036,7 @@ export function WorkOsShell({ spaceId, spaceName, locale, onOpenSessions, onOpen
   return (
     <div className={`work-os-shell${compact ? ' is-compact' : ''}${compact && mobilePane === 'list' ? ' is-mobile-list' : ''}${view === 'canvas' ? ' is-canvas-view' : ''}`}>
       {navigation}
-      <WorkQueue locale={locale} lens={lens} data={accessUnavailable ? { ...data, inbox: null, detail: null } : data} compact={compact} navigationLocked={navigationLocked} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
+      <WorkQueue locale={locale} lens={lens} data={accessUnavailable ? { ...data, inbox: null, detail: null } : data} compact={compact} navigationLocked={navigationLocked} query={query} onQuery={setQuery} state={state} onState={setState} projectId={projectId} onProject={setProjectId} savedViews={savedViews} onApplySavedView={applySavedView} onSaveView={saveCurrentView} onDeleteSavedView={deleteSavedView} onCreate={workGraphWritable && !navigationLocked ? () => setCreatingSpaceId(spaceId) : undefined} onOpenWork={() => setMobilePane('detail')} />
       {accessUnavailable ? <main className="work-os-main"><div className="work-os-detail-state" role="alert"><CircleAlert /><strong>{pickLocale(locale, '暂时无法访问这项工作，原操作仍待确认。', 'Work access is unavailable. The original action is still pending confirmation.', '暫時無法存取這項工作，原操作仍待確認。')}</strong><button type="button" disabled={liveData.detailLoading} onClick={data.retryDetail}>{pickLocale(locale, '重新检查访问权限', 'Recheck Work access', '重新檢查存取權限')}</button></div></main> : null}
       <main className="work-os-main" style={accessUnavailable ? { display: 'none' } : undefined}>
         <header className="work-os-topbar">

@@ -36,6 +36,22 @@ AgentHub 1.0.x keeps the Android native client on the conservative runtime path:
 
 This is intentional. A July 2026 regression shipped an APK that contained `libjsc.so` while Android startup still entered the Hermes runtime path, which caused an immediate native crash (`SoLoaderDSONotFoundError`, missing `libhermestooling.so`). Do not re-enable the new architecture for Android 1.0.x without rebuilding and verifying the actual release APK on a physical device.
 
+## Hosted Distribution
+
+A release can optionally embed one trusted hosted AgentHub origin so a fresh install opens account registration or sign-in directly, with no server setup screen:
+
+```bash
+export AGENTHUB_HOSTED_APP_URL=https://<your-hosted-app-host>
+npm run mobile:native:build:android
+```
+
+- The value is validated at build time (HTTPS, bare public origin, no credentials/path/query, no reserved example or local-only domains). An invalid value fails the build; an unset value ships no default and keeps the self-hosted first-launch flow unchanged.
+- The origin is embedded as `extra.agenthub.hostedAppUrl` in the Expo config. `scripts/verify_android_hosted.py` inspects the built APK and fails the build if the embedded value disagrees with the build environment, including a self-hosted build that would ship a hosted default.
+- A server the user already saved always wins over the embedded origin. The login screen keeps a `自托管` switch, and server setup offers `使用 AgentHub 云端` to return.
+- Registration uses `GET /api/auth/hosted`, `POST /api/auth/register/request`, and `POST /api/auth/register`. When the hosted service reports cloud execution, the app points new accounts to the web console in the system browser for their first work; the native session is never forwarded.
+
+See [`docs/HOSTED_CLIENTS.md`](../../docs/HOSTED_CLIENTS.md) for the full contract and caveats.
+
 ## Background Push
 
 Create or link an Expo project, then build the native app with its project id:

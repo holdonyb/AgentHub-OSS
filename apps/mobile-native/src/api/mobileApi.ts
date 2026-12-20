@@ -475,6 +475,55 @@ export interface NativeReleaseMetadata {
   source: 'github' | 'server';
 }
 
+export interface NativeHostedStatus {
+  enabled: boolean;
+  registration_enabled: boolean;
+  cloud_enabled: boolean;
+  verification_required: boolean;
+  username_registration?: boolean;
+}
+
+export type NativeRegistrationInput =
+  | { email: string; password: string; code?: string }
+  | { username: string; password: string };
+
+export interface NativeRegistrationReceipt {
+  resend_after_seconds: number | null;
+}
+
+const HOSTED_AUTH_PATH = '/api/auth/hosted';
+const REGISTRATION_REQUEST_PATH = '/api/auth/register/request';
+const REGISTRATION_PATH = '/api/auth/register';
+const ACCOUNT_ACTION_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/logout',
+  HOSTED_AUTH_PATH,
+  REGISTRATION_REQUEST_PATH,
+  REGISTRATION_PATH,
+]);
+
+function normalizeHostedStatus(payload: unknown): NativeHostedStatus {
+  const record = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+  const enabled = record.enabled === true;
+  return {
+    enabled,
+    registration_enabled: enabled && record.registration_enabled === true,
+    cloud_enabled: enabled && record.cloud_enabled === true,
+    verification_required: record.verification_required !== false,
+    ...(enabled && record.username_registration === true && record.verification_required === false
+      ? { username_registration: true } : {}),
+  };
+}
+
+function normalizeRegistrationReceipt(payload: unknown): NativeRegistrationReceipt {
+  const seconds = payload && typeof payload === 'object'
+    ? (payload as { resend_after_seconds?: unknown }).resend_after_seconds
+    : null;
+  return {
+    resend_after_seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : null,
+  };
+}
+
 export const NATIVE_ANDROID_APK_PATH = '/downloads/agenthub-native-android-release.apk';
 export const SERVER_RELEASE_MANIFEST_PATH = '/downloads/desktop/desktop-updates-manifest.json';
 export const AGENTHUB_LATEST_RELEASE_URL = 'https://github.com/holdonyb/AgentHub-OSS/releases/latest';
@@ -666,7 +715,47 @@ export interface NativeSharedSessionPage {
   has_more: boolean;
 }
 
-export interface MobileApi {
+export interface NativeCloudTurn {
+  turn_id: string;
+  request_key: string;
+  text: string;
+  answer: string;
+  error?: string | null;
+  context_available?: boolean;
+  status: 'processing' | 'completed' | 'failed' | 'cancelled';
+  inference?: { source?: { model?: string; cloud_runtime?: unknown } } | null;
+}
+
+export interface NativeCloudThreadSummary {
+  thread_id: string;
+  title: string;
+}
+
+export interface NativeCloudThread extends NativeCloudThreadSummary {
+  turns: NativeCloudTurn[];
+}
+
+export interface NativeCloudRuntime {
+  enabled: boolean;
+  lease: { lifecycle_state: string; idle_deadline?: string | null; retention_deadline?: string | null } | null;
+}
+
+export interface NativeCloudUsage {
+  turns_used: number;
+  turn_limit: number;
+}
+
+export interface NativeCloudApi {
+  listCloudThreads(signal?: AbortSignal): Promise<{ threads: NativeCloudThreadSummary[] }>;
+  getCloudThread(threadId: string, signal?: AbortSignal): Promise<NativeCloudThread>;
+  createCloudThread(title: string, csrfToken: string): Promise<NativeCloudThreadSummary>;
+  sendCloudTurn(threadId: string, text: string, requestKey: string, csrfToken: string): Promise<NativeCloudThread>;
+  getCloudRuntime(signal?: AbortSignal): Promise<NativeCloudRuntime>;
+  stopCloudRuntime(csrfToken: string): Promise<NativeCloudRuntime>;
+  getCloudUsage(signal?: AbortSignal): Promise<NativeCloudUsage>;
+}
+
+export interface MobileApi extends NativeCloudApi {
   getTeamOverview(signal?: AbortSignal): Promise<NativeTeamOverview>;
   getTeamObjective(objectiveId: string, signal?: AbortSignal): Promise<NativeTeamObjectiveDetail>;
   getTeamWork(taskId: string, signal?: AbortSignal, runId?: string): Promise<WorkTaskDetailV2>;
@@ -679,6 +768,9 @@ export interface MobileApi {
   getTeamSessionPage(objectiveId: string, session: NativeSharedSession, after?: number, signal?: AbortSignal): Promise<NativeSharedSessionPage>;
   acceptTeamAssignment(assignmentId: string, payload: { expected_version: number; request_key: string }, csrfToken: string): Promise<unknown>;
   login(email: string, password: string): Promise<NativeAuthPayload>;
+  getHostedStatus(signal?: AbortSignal): Promise<NativeHostedStatus>;
+  requestRegistrationCode(email: string): Promise<NativeRegistrationReceipt>;
+  register(input: NativeRegistrationInput): Promise<NativeAuthPayload>;
   me(): Promise<NativeAuthPayload>;
   logout(csrfToken: string, deviceId?: string): Promise<{ ok: boolean }>;
   listSessions(input?: { archived?: boolean; include_subagents?: boolean }): Promise<NativeListPayload<NativeSessionSummary>>;
@@ -901,7 +993,7 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
   };
   const client = createAgentHubClient({ baseUrl, fetcher: (input, init) => {
     const path = new URL(String(input), baseUrl).pathname;
-    const accountAction = path === '/api/auth/login' || path === '/api/auth/logout';
+    const accountAction = ACCOUNT_ACTION_PATHS.has(path);
     if (!accountAction && path !== '/api/auth/me' && spaceId === null) {
       return Promise.reject(new AgentHubApiError({ status: 403, code: 'SPACE_REQUIRED',
         message: '当前没有可访问的空间。请在网页端创建或加入空间后重新登录。' }));
@@ -928,10 +1020,26 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
     const role = auth.space.role;
     return { ...auth, user: { ...auth.user, role: role === 'owner' || role === 'admin' || role === 'operator' ? role : 'viewer' } };
   };
+  const assistantThreads = '/api/assistant/threads';
+  const cloudRuntime = '/api/assistant/cloud-runtime';
   const sessionPath = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessionId)}`;
   const absoluteServerUrl = (path: string) => resolveAbsoluteServerUrl(baseUrl, path);
   const nativeAndroidApkUrl = absoluteServerUrl(NATIVE_ANDROID_APK_PATH);
   return {
+    listCloudThreads: (signal) => client.get<{ threads: NativeCloudThreadSummary[] }>(assistantThreads, { signal }),
+    getCloudThread: (id, signal) => client.get<NativeCloudThread>(assistantThreads + '/' + encodeURIComponent(id), { signal }),
+    createCloudThread: (title, csrfToken) => client.post<NativeCloudThreadSummary>(assistantThreads, { title }, { csrfToken }),
+    sendCloudTurn: (id, text, requestKey, csrfToken) => client.post<NativeCloudThread>(
+      assistantThreads + '/' + encodeURIComponent(id) + '/turns',
+      { request_key: requestKey, text, allow_dispatch: false, cloud_runtime: { profile: 'default' } },
+      { csrfToken },
+    ),
+    getCloudRuntime: (signal) => client.get<NativeCloudRuntime>(cloudRuntime, { signal }),
+    stopCloudRuntime: async (csrfToken) => {
+      const { lease } = await client.post<Pick<NativeCloudRuntime, 'lease'>>(cloudRuntime + '/stop', { profile: 'default' }, { csrfToken });
+      return { enabled: true, lease };
+    },
+    getCloudUsage: (signal) => client.get<NativeCloudUsage>('/api/auth/usage', { signal }),
     getTeamOverview: (signal) => client.get<NativeTeamOverview>('/api/organization', { signal }),
     getTeamObjective: (objectiveId, signal) => client.get<NativeTeamObjectiveDetail>(
       `/api/organization/objectives/${encodeURIComponent(objectiveId)}`, { signal }),
@@ -951,7 +1059,33 @@ export function createMobileApi(baseUrl: string, fetcher?: FetchLike, initialSpa
       authEpoch += 1;
       spaceId = undefined;
       activeUserId = '';
-      return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', { email, password }));
+      const body = email.includes('@') ? { email, password } : { username: email, password };
+      return bindAuth(await client.post<NativeAuthPayload>('/api/auth/login', body));
+    },
+    getHostedStatus: async (signal) => {
+      try {
+        return normalizeHostedStatus(
+          await client.get<unknown>(HOSTED_AUTH_PATH, signal ? { signal } : undefined),
+        );
+      } catch (error) {
+        if (error instanceof AgentHubApiError && [404, 405, 410, 501].includes(error.status)) {
+          return normalizeHostedStatus(null);
+        }
+        throw error;
+      }
+    },
+    requestRegistrationCode: async (email) =>
+      normalizeRegistrationReceipt(await client.post<unknown>(REGISTRATION_REQUEST_PATH, { email })),
+    register: async (input) => {
+      authEpoch += 1;
+      spaceId = undefined;
+      activeUserId = '';
+      return bindAuth(await client.post<NativeAuthPayload>(
+        REGISTRATION_PATH,
+        'username' in input
+          ? { username: input.username, password: input.password }
+          : { email: input.email, password: input.password, ...(input.code ? { code: input.code } : {}) },
+      ));
     },
     me: async () => bindAuth(await client.get<NativeAuthPayload>('/api/auth/me')),
     logout: async (csrfToken, deviceId) => {

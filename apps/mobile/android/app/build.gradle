@@ -6,15 +6,30 @@ def agentHubKeyAlias = System.getenv("AGENTHUB_ANDROID_KEY_ALIAS")
 def agentHubKeyPassword = System.getenv("AGENTHUB_ANDROID_KEY_PASSWORD")
 def agentHubSigningReady = agentHubKeystoreFile && agentHubKeystorePassword && agentHubKeyAlias && agentHubKeyPassword
 
+def agentHubHostedAppUrl = (System.getenv("AGENTHUB_HOSTED_APP_URL") ?: "").trim()
+if (agentHubHostedAppUrl) {
+    def agentHubHostedHost = agentHubHostedAppUrl.replaceFirst('^https://', '').replaceFirst(':[0-9]+$', '')
+    def agentHubHostedOriginValid = agentHubHostedAppUrl ==~ /https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[0-9]{1,5})?/
+    def agentHubHostedHostReserved = agentHubHostedHost ==~ /(?:.+\.)?example\.(?:com|net|org)/ ||
+        agentHubHostedHost ==~ /.+\.(?:example|invalid|test|localhost|local|internal)/
+    if (!agentHubHostedOriginValid || agentHubHostedHostReserved) {
+        throw new GradleException("AGENTHUB_HOSTED_APP_URL must be a canonical public https:// origin: lowercase host, no path, query, credentials, or reserved example, test, or local-only domain.")
+    }
+}
+
 android {
     namespace "xin.ifix.agenthub"
     compileSdk rootProject.ext.compileSdkVersion
+    buildFeatures {
+        resValues true
+    }
     defaultConfig {
         applicationId "xin.ifix.agenthub"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 31
-        versionName "1.4.1"
+        versionCode 32
+        versionName "1.5.0"
+        resValue "string", "agenthub_hosted_app_url", agentHubHostedAppUrl
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

@@ -30,7 +30,12 @@ def test_selfhost_onboarding_assets_are_present_and_linked() -> None:
         "scripts/check-worker-package-version.mjs",
         "scripts/install-hooks.ps1",
         "scripts/install.sh",
+        "scripts/install-docker.sh",
+        "scripts/install-docker.ps1",
+        "scripts/install-docker-selfhost.sh",
+        "scripts/install-docker-selfhost.ps1",
         "scripts/install-selfhost-linux.sh",
+        "scripts/check-docker-selfhost.sh",
         "scripts/run-local-dev.mjs",
         "scripts/check-selfhost.sh",
         "scripts/check-selfhost.ps1",
@@ -40,6 +45,7 @@ def test_selfhost_onboarding_assets_are_present_and_linked() -> None:
         "deploy/docker-compose.selfhost.yml",
         "deploy/docker/Dockerfile.api",
         "deploy/docker/Dockerfile.web",
+        "deploy/docker/nginx-wait-for-api.sh",
         "deploy/docker/nginx-selfhost.conf",
         "deploy/nginx/agenthub-selfhost.conf.template",
         "website/download/index.html",
@@ -346,10 +352,12 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     docker_compose = (REPO_ROOT / "deploy" / "docker-compose.selfhost.yml").read_text(encoding="utf-8")
     docker_api = (REPO_ROOT / "deploy" / "docker" / "Dockerfile.api").read_text(encoding="utf-8")
     docker_web = (REPO_ROOT / "deploy" / "docker" / "Dockerfile.web").read_text(encoding="utf-8")
+    docker_web_wait = (REPO_ROOT / "deploy" / "docker" / "nginx-wait-for-api.sh").read_text(encoding="utf-8")
     docker_nginx = (REPO_ROOT / "deploy" / "docker" / "nginx-selfhost.conf").read_text(encoding="utf-8")
     workflow = (REPO_ROOT / ".github" / "workflows" / "selfhost-smoke.yml").read_text(encoding="utf-8")
     publish_workflow = (REPO_ROOT / ".github" / "workflows" / "npm-worker-publish.yml").read_text(encoding="utf-8")
     nginx_template = (REPO_ROOT / "deploy" / "nginx" / "agenthub-selfhost.conf.template").read_text(encoding="utf-8")
+    docker_mode = (REPO_ROOT / "docs" / "DOCKER_SELFHOST_MODE.md").read_text(encoding="utf-8")
 
     assert "private-domain" in export_audit
     assert ("agenthub" + ".ifix.xin") in export_audit
@@ -362,6 +370,7 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
 
     assert "set -Eeuo pipefail" in wrapper_script
     assert "install-selfhost-linux.sh" in wrapper_script
+    assert "bash \"$source_root/scripts/install-selfhost-linux.sh\"" in wrapper_script
 
     assert "Usage: install-selfhost-linux.sh" in install_script
     assert "--domain" in install_script
@@ -373,6 +382,8 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "--render-only" in install_script
     assert "AGENTHUB_SELFHOST_SYSTEMD_DIR" in install_script
     assert "AGENTHUB_SELFHOST_NGINX_CONF_DIR" in install_script
+    assert "setup_22.x" in install_script
+    assert "Node.js 22" in install_script
 
     assert "Usage: check-selfhost.sh" in check_sh
     assert "/healthz" in check_sh
@@ -424,23 +435,61 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
     assert "services:" in docker_compose
     assert "api:" in docker_compose
     assert "web:" in docker_compose
-    assert "8080:80" in docker_compose
+    assert "AGENTHUB_HTTP_PORT" in docker_compose
+    assert "AGENTHUB_RUNTIME_FABRIC_ENABLED" in docker_compose
+    assert "AGENTHUB_WORK_GRAPH_V2_CANONICAL_WRITES_ENABLED" in docker_compose
+    assert "caddy:" in docker_compose
+    assert "profiles: [public]" in docker_compose
+    assert "cap_add: [CHOWN, NET_BIND_SERVICE, SETGID, SETUID]" in docker_compose
     assert "docker/Dockerfile.api" in docker_compose
     assert "docker/Dockerfile.web" in docker_compose
-    assert "AGENTHUB_DATABASE_URL=sqlite+pysqlite:////var/lib/agenthub/agenthub.db" in docker_compose
+    assert "AGENTHUB_DATABASE_URL: ${AGENTHUB_DATABASE_URL:-sqlite+pysqlite:////var/lib/agenthub/agenthub.db}" in docker_compose
 
     assert "FROM python:" in docker_api
     assert "uvicorn" in docker_api
     assert "apps/api/requirements.txt" in docker_api
+    assert "PYTHONPATH=/app/apps/api:/app/packages/protocol" in docker_api
 
     assert "FROM node:" in docker_web
+    assert "apps/mobile-native/package.json" in docker_web
+    assert "packages/client-core/package.json" in docker_web
     assert "FROM nginx:" in docker_web
     assert "build-worker-bundle.py" in docker_web
     assert "npm run web:build" in docker_web
+    assert "/docker-entrypoint.d/05-agenthub-wait-for-api.sh" in docker_web
+    assert "AGENTHUB_API_WAIT_ATTEMPTS" in docker_web_wait
+    assert "healthz" in docker_web_wait
+    assert "agenthub web startup timed out" in docker_web_wait
 
     assert "location /api/" in docker_nginx
     assert "proxy_pass http://api:8019" in docker_nginx
     assert "try_files $uri /index.html" in docker_nginx
+
+    docker_installer = (REPO_ROOT / "scripts" / "install-docker-selfhost.sh").read_text(encoding="utf-8")
+    docker_bootstrap = (REPO_ROOT / "scripts" / "install-docker.sh").read_text(encoding="utf-8")
+    docker_check = (REPO_ROOT / "scripts" / "check-docker-selfhost.sh").read_text(encoding="utf-8")
+    docker_windows = (REPO_ROOT / "scripts" / "install-docker-selfhost.ps1").read_text(encoding="utf-8")
+    docker_windows_bootstrap = (REPO_ROOT / "scripts" / "install-docker.ps1").read_text(encoding="utf-8")
+    assert "docker compose" in docker_installer
+    assert "AGENTHUB_SECRET_ENCRYPTION_KEY" in docker_installer
+    assert "--profile public" in docker_installer
+    assert "-z \"$public_base_url\"" in docker_installer
+    assert 'docker compose -p "$project_name"' in docker_installer
+    assert "install-docker-selfhost.sh" in docker_bootstrap
+    assert "bash \"$source_root/scripts/install-docker-selfhost.sh\"" in docker_bootstrap
+    assert "/downloads/workers/worker-bundles-manifest.json" in docker_check
+    assert "Preserve unrelated files" in docker_installer
+    assert "project_name" in docker_installer
+    assert "docker compose" in docker_windows
+    assert "RandomNumberGenerator" in docker_windows
+    assert '"-p", $ProjectName' in docker_windows
+    assert 'http://127.0.0.1:$HttpPort/healthz' in docker_windows
+    assert "Expand-Archive" in docker_windows_bootstrap
+    assert "EndsWith(\".git\")" in docker_windows_bootstrap
+    assert "ValueFromRemainingArguments" in docker_windows_bootstrap
+    assert 'InstallRoot = ""' in docker_windows_bootstrap
+    assert "forwardedArgs" in docker_windows_bootstrap
+    assert "https://myagenthub.dev/install-docker.ps1" in docker_mode
 
     assert "workflow_dispatch" in workflow
     assert "AGENTHUB_SELFHOST_SMOKE_HOST" in workflow
@@ -464,13 +513,13 @@ def test_selfhost_scripts_expose_safe_help_and_required_checks() -> None:
 
 def test_selfhost_shell_scripts_parse_with_bash_help() -> None:
     if os.name == "nt" or shutil.which("bash") is None:
-        for script_name in ["install-selfhost-linux.sh", "check-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
+        for script_name in ["install-selfhost-linux.sh", "install-docker-selfhost.sh", "check-selfhost.sh", "check-docker-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
             content = (REPO_ROOT / "scripts" / script_name).read_text(encoding="utf-8")
             assert "set -Eeuo pipefail" in content
             assert "-h|--help" in content
         pytest.skip("bash shell execution is not reliable in this environment")
 
-    for script_name in ["install-selfhost-linux.sh", "check-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
+    for script_name in ["install-selfhost-linux.sh", "install-docker-selfhost.sh", "check-selfhost.sh", "check-docker-selfhost.sh", "smoke-selfhost-vm.sh", "smoke-worker-onboarding.sh"]:
         result = subprocess.run(
             ["bash", f"scripts/{script_name}", "--help"],
             cwd=REPO_ROOT,

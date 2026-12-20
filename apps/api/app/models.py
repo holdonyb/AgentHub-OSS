@@ -170,6 +170,47 @@ class Worker(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
+class CloudRuntimeLease(Base):
+    """A user-scoped lease for an elastic execution VM.
+
+    This is deliberately separate from ``RuntimeInstance``. RuntimeInstance is
+    the protocol session lifecycle, while this row owns the cloud machine and
+    its cost/reclamation policy.
+    """
+
+    __tablename__ = "cloud_runtime_leases"
+    __table_args__ = (
+        UniqueConstraint("space_id", "user_id", "profile", name="uq_cloud_runtime_space_user_profile"),
+        UniqueConstraint("provider_instance_name", name="uq_cloud_runtime_provider_instance"),
+        Index("ix_cloud_runtime_space_state", "space_id", "lifecycle_state", "updated_at"),
+        Index("ix_cloud_runtime_reaper", "lifecycle_state", "last_activity_at", "retention_deadline"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("cld"))
+    space_id: Mapped[str] = mapped_column(ForeignKey("spaces.space_id"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    profile: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), default="gcp", nullable=False)
+    provider_instance_name: Mapped[str] = mapped_column(String(63), nullable=False)
+    provider_instance_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    zone: Mapped[str] = mapped_column(String(80), nullable=False)
+    machine_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
+    backend: Mapped[str] = mapped_column(String(64), nullable=False)
+    lifecycle_state: Mapped[str] = mapped_column(String(24), default="requested", nullable=False)
+    provider_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+    idle_deadline: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    retention_deadline: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    provisioned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class AgentSession(Base):
     __tablename__ = "agent_sessions"
     __table_args__ = (
@@ -2449,3 +2490,4 @@ from app.companion_models import AssistantCompanion, AssistantThreadCompanion, A
 from app.assistant_work_models import AssistantWorkScope, AssistantWorkLink  # noqa: E402,F401
 from app.shared_skill_models import SharedSkill, SharedSkillRevision, CompanionSkill  # noqa: E402,F401
 from app import organization_models as _organization_models  # noqa: E402,F401
+from app.hosted_models import HostedAccount, HostedEmailChallenge, HostedUsageLedger  # noqa: E402,F401

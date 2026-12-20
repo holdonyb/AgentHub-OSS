@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDesktopPackagingEnv } from './package-win-config.mjs';
 import { prewarmElectronDistCache } from './electron-dist-cache.mjs';
+import { describeHostedDistribution, syncHostedDistribution } from './hosted-distribution.mjs';
 import { assertDesktopPackagingNodeVersion, resolveElectronBuilderCli } from './package-runtime.mjs';
 
 assertDesktopPackagingNodeVersion();
@@ -19,6 +20,7 @@ if (!electronVersion) {
   throw new Error('apps/desktop/package.json build.electronVersion is required for deterministic packaging');
 }
 
+console.log(describeHostedDistribution(syncHostedDistribution({ desktopRoot, env })));
 console.log(`Using ELECTRON_MIRROR=${env.ELECTRON_MIRROR}`);
 console.log(`Using ELECTRON_BUILDER_BINARIES_MIRROR=${env.ELECTRON_BUILDER_BINARIES_MIRROR}`);
 

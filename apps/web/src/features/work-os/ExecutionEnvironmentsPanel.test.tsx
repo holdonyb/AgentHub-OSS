@@ -47,7 +47,7 @@ describe('ExecutionEnvironmentsPanel', () => {
     expect(screen.getByLabelText('Project')).toBeDisabled();
     expect(screen.getByLabelText('Execution session')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Back to Work' })).toBeDisabled();
-    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(true));
     const request = post.mock.calls[0];
     expect(request).toEqual(['/api/work-graph/v2/projects/p1/execution-environments/prepare', {
       mutation_id: expect.stringMatching(/^web-environment-/), session_id: 'session-1',
@@ -55,7 +55,7 @@ describe('ExecutionEnvironmentsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry same action' }));
     await screen.findByText('Waiting for Worker');
     expect(post.mock.calls[1]).toEqual(request);
-    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
     expect(screen.getByRole('button', { name: 'Preparing…' })).toBeDisabled();
   });
 

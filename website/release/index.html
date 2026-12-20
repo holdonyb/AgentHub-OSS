@@ -3,153 +3,258 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AgentHub 当前稳定版 | Release Notes</title>
+    <title>AgentHub 当前稳定版｜版本说明与发布文件</title>
     <meta
       name="description"
-      content="AgentHub current stable release notes: self-hosted AI agent control plane with Session Mode, Workbench, native Android, desktop clients, and cross-platform workers."
+      content="AgentHub 当前稳定版的版本说明：会话控制台与 Workbench、Web 和 Android 客户端、Windows 桌面端、跨平台 Worker，以及每个发布文件的用途和 SHA256SUMS 校验。"
     />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f141c" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://myagenthub.dev/release/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/release/" />
+    <link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/release/" />
+    <link rel="alternate" hreflang="x-default" href="https://myagenthub.dev/release/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AgentHub" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:title" content="AgentHub 当前稳定版" />
+    <meta property="og:description" content="版本说明、发布文件和校验方式，跟随 GitHub 最新发布。" />
+    <meta property="og:url" content="https://myagenthub.dev/release/" />
+    <meta property="og:image" content="https://myagenthub.dev/assets/agenthub-readme-hero.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="agenthub:hosted-app-url" content="__AGENTHUB_HOSTED_APP_URL__" />
+    <meta name="agenthub:github-repo" content="__AGENTHUB_GITHUB_REPO__" />
     <link rel="icon" type="image/svg+xml" href="/assets/agenthub-mark.svg" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/site.js"></script>
   </head>
   <body>
-    <div class="page">
-      <header class="hero">
-        <div class="brand">
-          <img src="/assets/agenthub-mark.svg" alt="AgentHub" class="brand-mark" />
-          <div>
-            <div class="eyebrow">Public Release Notes</div>
-            <h1>AgentHub 当前稳定版</h1>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <div class="locale-hint" data-locale-hint="en" lang="en">
+      <span>This page is available in English.</span>
+      <a href="/en/release/" hreflang="en" data-locale-switch="en">Switch to English</a>
+      <button type="button" data-locale-dismiss>Dismiss</button>
+    </div>
+    <header class="site-header" data-site-header>
+      <div class="site-header__inner">
+        <a class="brand" href="/" aria-label="AgentHub 首页">
+          <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+          <span>AgentHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" data-nav-toggle>菜单</button>
+        <div class="site-menu" id="site-menu" data-site-menu>
+          <nav class="site-nav" aria-label="主导航">
+            <a href="/">产品</a>
+            <a href="/download/">下载</a>
+            <a href="/install/">安装</a>
+            <a href="/release/" aria-current="page">版本</a>
+            <a href="/press/">媒体</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a>
+          </nav>
+          <div class="site-actions">
+            <a class="lang-switch" href="/en/release/" hreflang="en" lang="en" data-locale-switch="en">English</a>
+            <a class="link-quiet" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+            <a class="button button--primary button--small" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册</a>
+            <a class="button button--small" href="/app/" data-selfhost-only>工作台入口</a>
           </div>
         </div>
-        <p class="lead">
-          AgentHub 保留 Session 控制台并加入 Workbench，统一发布 Web、两条 Android 渠道、Windows / macOS Desktop，以及 Windows / Linux / macOS worker。当前官网文案默认跟随 GitHub latest release。
-        </p>
-        <div class="hero-actions">
-          <a class="button button-primary" href="/download/">下载当前版本</a>
-          <a class="button" href="/install/">安装模式选择页</a>
-          <a class="button" href="/press/">分享文案</a>
-          <a class="button" href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest">GitHub Release</a>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="page-hero" aria-labelledby="page-title">
+        <div class="container">
+          <p class="page-hero__eyebrow">版本</p>
+          <h1 class="page-hero__title" id="page-title">AgentHub 当前稳定版</h1>
+          <p class="page-hero__lead" data-hosted-only data-signup-only>官网版 Windows 和 Android 客户端预设云端地址，首次打开即可进入工作台。GitHub 同时提供自托管版本。下载和校验时，请选择同一渠道。</p>
+          <p class="page-hero__lead" data-paused-only>官网版已预设云端地址，托管注册暂未开放。GitHub 另有自托管版，请按下载渠道核对校验值。</p>
+          <p data-selfhost-only class="page-hero__lead">这一页跟随 GitHub 最新发布。版本号、发布日期和文件来源是打开页面时核对的结果；功能说明对应当前已经发布的稳定版本。</p>
+          <div class="release-status" data-release-summary data-state="idle">
+            <span class="release-status__dot" aria-hidden="true"></span>
+            <p data-release-status role="status">正在核对当前版本和文件。</p>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-release-link>查看 GitHub Release</a>
+          </div>
+          <div class="page-hero__actions">
+            <a class="button button--primary" href="/download/">下载当前版本</a>
+            <a class="button" href="/install/">查看安装方式</a>
+          </div>
         </div>
-      </header>
+      </section>
 
-      <main>
-        <section class="band">
-          <div class="section-copy">
-            <h2>这个版本交付了什么</h2>
+      <section class="block" id="included" aria-labelledby="included-title">
+        <div class="container">
+          <h2 class="block__title" id="included-title">这个版本包含什么</h2>
+          <div class="columns">
+            <div>
+              <h3>会话控制台和 Workbench</h3>
+              <p>统一查看多台电脑上的 Agent 会话，随时回复和审批；也可以在 Workbench 里写任务书、派发给 Worker、跟踪交付物，再验收或要求返工。</p>
+            </div>
+            <div>
+              <h3>多端使用同一个账号</h3>
+              <p>Web 工作台、Android 的两个渠道和 Windows 桌面端都已支持；macOS 桌面端随版本自动构建，仍是候选。</p>
+            </div>
+            <div>
+              <h3>跨平台 Worker</h3>
+              <p>Windows、Linux、macOS 都可以用 <code>npx agenthub-worker</code> 安装，手动安装包继续保留。</p>
+            </div>
+            <div>
+              <h3>三种自托管方式</h3>
+              <p>本机、Docker、VM 三种安装方式都有可以重复执行的路径，支持 Tailscale 私有网络和 HTTPS 入口。</p>
+            </div>
           </div>
-          <div class="card-grid">
-            <article class="card">
-              <h3>三种 server 安装路径</h3>
-              <p>Local / Docker / VM 三条路径都已经有真实 smoke，不再只是脚本和文档存在。</p>
-            </article>
-            <article class="card">
-              <h3>多端入口</h3>
-              <p>Web、Android、Windows / macOS Desktop 都能接入同一个 self-host server，worker 继续跑在你自己的机器上。</p>
-            </article>
-            <article class="card">
-              <h3>公开下载面</h3>
-              <p>官网已经有自己的 `/download/` 和 `/install/` 页面，不再只是把人直接甩到 GitHub。</p>
-            </article>
-            <article class="card">
-              <h3>worker 安装收敛</h3>
-              <p>优先走 `npx agenthub-worker`，手工 bundle 路径继续保留，Windows / Linux / macOS 都覆盖。</p>
-            </article>
-          </div>
-        </section>
+        </div>
+      </section>
 
-        <section class="band">
-          <div class="section-copy">
-            <h2>当前 release 资产</h2>
-            <p>这里保留稳定下载名和用途说明。Android 与 worker 资产使用 latest release 的稳定文件名；桌面端资产文件名带版本号，所以统一跳 GitHub Release 页面。校验请以 latest release 的 <code>SHA256SUMS</code> 为准。</p>
+      <section class="block" id="notes" aria-labelledby="notes-title">
+        <div class="container">
+          <h2 class="block__title" id="notes-title">发布说明</h2>
+          <p class="block__lead">托管模式下，首次发任务会启动独立的云端执行机，空闲自动停机，保留期结束后自动删除。会话仍保留在工作区。开源版本的变更可在 GitHub 查看。</p>
+          <div class="code code--wrap" data-release-notes hidden>
+            <div class="code__bar">
+              <span>GitHub Release · <span data-release-version>最新发布</span></span>
+            </div>
+            <pre tabindex="0" data-release-notes-body></pre>
           </div>
-          <div class="release-table-wrap">
-            <table class="release-table">
+          <div class="link-list">
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-release-link>GitHub Release 完整说明</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/CHANGELOG.md">CHANGELOG</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases">全部历史版本</a>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="assets" aria-labelledby="assets-title">
+        <div class="container">
+          <h2 class="block__title" id="assets-title">当前 release 资产</h2>
+          <p class="block__lead">Android 和 Worker 的文件名每个版本都相同；Windows 安装包的文件名带版本号。校验请以这个版本的 <code>SHA256SUMS</code> 为准。</p>
+          <div class="table-wrap" role="region" aria-labelledby="assets-title" tabindex="0">
+            <table class="table">
               <thead>
                 <tr>
-                  <th>资产</th>
-                  <th>用途</th>
-                  <th>SHA256</th>
+                  <th scope="col">文件</th>
+                  <th scope="col">用途</th>
+                  <th scope="col">当前来源</th>
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-android-release.apk"><code>agenthub-android-release.apk</code></a></td>
-                  <td>WebView 覆盖更新（<code>xin.ifix.agenthub</code>）</td>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td>
+                <tr data-release-asset="android-native" data-asset-state="unknown">
+                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-native-android-release.apk" data-asset-link><code>agenthub-native-android-release.apk</code></a></td>
+                  <td>Android 原生客户端（<code>dev.myagenthub.mobile</code>），可与当前版共存</td>
+                  <td data-asset-source>GitHub Release</td>
                 </tr>
-                <tr>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-native-android-release.apk"><code>agenthub-native-android-release.apk</code></a></td>
-                  <td>原生 Workbench（<code>dev.myagenthub.mobile</code>），可与当前版共存</td>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td>
+                <tr data-release-asset="android-webview" data-asset-state="unknown">
+                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-android-release.apk" data-asset-link><code>agenthub-android-release.apk</code></a></td>
+                  <td>Android WebView 兼容版（<code>xin.ifix.agenthub</code>），用于覆盖更新</td>
+                  <td data-asset-source>GitHub Release</td>
                 </tr>
-                <tr>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest"><code>AgentHub-&lt;version&gt;-x64.exe</code></a></td>
-                  <td>Windows Desktop</td>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td>
+                <tr data-release-asset="win-x64" data-asset-state="unknown">
+                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest" data-asset-link><code data-asset-name>AgentHub-&lt;版本号&gt;-x64.exe</code></a></td>
+                  <td>Windows 桌面端安装包</td>
+                  <td data-asset-source>GitHub Release</td>
                 </tr>
                 <tr>
                   <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-worker-windows.zip"><code>agenthub-worker-windows.zip</code></a></td>
-                  <td>Windows worker bundle</td>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td>
+                  <td>Windows Worker 安装包</td>
+                  <td>GitHub Release</td>
                 </tr>
                 <tr>
                   <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-worker-linux.tar.gz"><code>agenthub-worker-linux.tar.gz</code></a></td>
-                  <td>Linux worker bundle</td>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td>
+                  <td>Linux Worker 安装包</td>
+                  <td>GitHub Release</td>
                 </tr>
                 <tr>
-                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS"><code>SHA256SUMS</code></a></td>
-                  <td>全量校验文件</td>
-                  <td>以 Release 中下载的文本内容为准</td>
+                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/agenthub-worker-macos.tar.gz"><code>agenthub-worker-macos.tar.gz</code></a></td>
+                  <td>macOS Worker 安装包</td>
+                  <td>GitHub Release</td>
+                </tr>
+                <tr data-release-asset="sha256sums" data-asset-state="unknown">
+                  <td><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/releases/latest/download/SHA256SUMS" data-asset-link><code>SHA256SUMS</code></a></td>
+                  <td>这个版本全部文件的 SHA-256 校验值</td>
+                  <td data-asset-source>GitHub Release</td>
                 </tr>
               </tbody>
             </table>
           </div>
-        </section>
+          <a class="text-link" href="/download/#verify">如何校验下载的文件</a>
+        </div>
+      </section>
 
-        <section class="band">
-          <div class="section-copy">
-            <h2>真实界面</h2>
-            <p>当前对外展示坚持用真实产品截图，而不是营销插画。下面这组素材都来自实际跑起来的 demo，明确带了中英项目名和 Claude / Codex / Kimi 混合 session。</p>
+      <section class="block" id="screens" aria-labelledby="screens-title">
+        <div class="container">
+          <h2 class="block__title" id="screens-title">真实界面</h2>
+          <p class="block__lead">对外展示只用实际运行的产品截图。下面两张来自演示环境，同一套系统里有 Claude / Codex / Kimi 的会话。</p>
+          <div class="shots">
+            <figure class="shot">
+              <img src="/assets/agenthub-web-worker-status-real.png" alt="AgentHub Web 工作台：右侧面板展开了节点健康，显示 Worker win-studio-01 在线" width="1600" height="1200" loading="lazy" decoding="async" />
+              <figcaption>Web 工作台：会话和 Worker 的在线状态在同一个界面。</figcaption>
+            </figure>
+            <figure class="shot shot--phone">
+              <img src="/assets/agenthub-android-approval-real.png" alt="AgentHub Android 客户端：一条 Kimi 会话的审批选项" width="1080" height="2400" loading="lazy" decoding="async" />
+              <figcaption>Android：在手机上处理审批。</figcaption>
+            </figure>
           </div>
-          <div class="card-grid">
-            <article class="card">
-              <h3>Android 收件箱</h3>
-              <img src="/assets/agenthub-android-login-raw.png" alt="AgentHub Android inbox with real bilingual sessions" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Android 审批会话</h3>
-              <img src="/assets/agenthub-android-approval-real.png" alt="AgentHub Android approval workflow for Kimi" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Web 审批视图</h3>
-              <img src="/assets/agenthub-web-approval-real.png" alt="AgentHub web approval thread with bilingual sessions" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>Web 节点健康</h3>
-              <img src="/assets/agenthub-web-worker-status-real.png" alt="AgentHub web worker status and node health view" class="architecture" />
-            </article>
-            <article class="card">
-              <h3>接入关系</h3>
-              <img src="/assets/agenthub-architecture-overview.png" alt="AgentHub architecture overview" class="architecture" />
-            </article>
-          </div>
-        </section>
+        </div>
+      </section>
 
-        <section class="band">
-          <div class="section-copy">
-            <h2>接下来怎么走</h2>
-            <p>如果你只是想试用，先去 `/download/` 和 `/install/`。如果你要对外分享，这一页、README 和 GitHub Release 正文现在使用同一套对外表述。</p>
+      <section class="block" id="next" aria-labelledby="next-title">
+        <div class="container">
+          <h2 class="block__title" id="next-title">接下来</h2>
+          <div class="link-list">
+            <a href="/download/">下载客户端</a>
+            <a href="/install/">先选安装模式</a>
+            <a href="/app/">工作台入口</a>
+            <a href="/press/">媒体资料</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">自托管快速开始</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/ARCHITECTURE.md">架构说明</a>
           </div>
-          <div class="link-grid">
-            <a class="link-card" href="/download/">下载页</a>
-            <a class="link-card" href="/install/">安装模式选择页</a>
-            <a class="link-card" href="/press/">Press kit / 分享文案</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/SELF_HOST_QUICKSTART.md">Self-host quickstart</a>
-            <a class="link-card" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/OPEN_SOURCE_LAUNCH.md">Open-source launch checklist</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <div class="site-footer__inner">
+          <div class="site-footer__brand">
+            <a class="brand" href="/" aria-label="AgentHub 首页">
+              <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+              <span>AgentHub</span>
+            </a>
+            <p>团队 Agent 工作台。以 MIT 许可开源，可以自托管。</p>
           </div>
-        </section>
-      </main>
-    </div>
+          <nav class="site-footer__nav" aria-label="页脚导航">
+            <div>
+              <h2>产品</h2>
+              <ul>
+                <li><a href="/">产品介绍</a></li>
+                <li><a href="/app/">工作台入口</a></li>
+                <li><a href="/download/">下载</a></li>
+                <li><a href="/release/">版本说明</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>自托管</h2>
+              <ul>
+                <li><a href="/install/">安装方式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">自托管快速开始</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/DOCKER_SELFHOST_MODE.md">Docker 模式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/TAILSCALE_PRIVATE_MODE.md">Tailscale 私有模式</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>资源</h2>
+              <ul>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a></li>
+                <li><a href="/press/">媒体资料</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SECURITY.md">安全说明</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/LICENSE">许可证</a></li>
+              </ul>
+            </div>
+          </nav>
+        </div>
+        <p class="site-footer__meta">AgentHub 是开源项目。托管入口是否开放，以这个站点的实际配置为准。</p>
+      </div>
+    </footer>
   </body>
 </html>

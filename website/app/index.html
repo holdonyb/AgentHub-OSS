@@ -3,31 +3,188 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AgentHub App Entry</title>
+    <title>进入 AgentHub 工作台｜注册、登录与自托管入口</title>
+    <meta
+      name="description"
+      content="AgentHub 工作台的统一入口：站点开放托管时，从这里注册或登录；自托管用户从这里找到连接自己服务器的方式。"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f141c" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://myagenthub.dev/app/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://myagenthub.dev/app/" />
+    <link rel="alternate" hreflang="en" href="https://myagenthub.dev/en/app/" />
+    <link rel="alternate" hreflang="x-default" href="https://myagenthub.dev/app/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AgentHub" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:title" content="进入 AgentHub 工作台" />
+    <meta property="og:description" content="注册、登录，或者连接你自托管的 AgentHub 服务器。" />
+    <meta property="og:url" content="https://myagenthub.dev/app/" />
+    <meta property="og:image" content="https://myagenthub.dev/assets/agenthub-readme-hero.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="agenthub:hosted-app-url" content="__AGENTHUB_HOSTED_APP_URL__" />
+    <meta name="agenthub:github-repo" content="__AGENTHUB_GITHUB_REPO__" />
     <link rel="icon" type="image/svg+xml" href="/assets/agenthub-mark.svg" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/site.js"></script>
   </head>
   <body>
-    <div class="page page-narrow">
-      <header class="hero hero-compact">
-        <div class="brand">
-          <img src="/assets/agenthub-mark.svg" alt="AgentHub" class="brand-mark" />
-          <div>
-            <div class="eyebrow">App placeholder</div>
-            <h1>AgentHub App</h1>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <div class="locale-hint" data-locale-hint="en" lang="en">
+      <span>This page is available in English.</span>
+      <a href="/en/app/" hreflang="en" data-locale-switch="en">Switch to English</a>
+      <button type="button" data-locale-dismiss>Dismiss</button>
+    </div>
+    <header class="site-header" data-site-header>
+      <div class="site-header__inner">
+        <a class="brand" href="/" aria-label="AgentHub 首页">
+          <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+          <span>AgentHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" data-nav-toggle>菜单</button>
+        <div class="site-menu" id="site-menu" data-site-menu>
+          <nav class="site-nav" aria-label="主导航">
+            <a href="/">产品</a>
+            <a href="/download/">下载</a>
+            <a href="/install/">安装</a>
+            <a href="/release/">版本</a>
+            <a href="/press/">媒体</a>
+            <a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a>
+          </nav>
+          <div class="site-actions">
+            <a class="lang-switch" href="/en/app/" hreflang="en" lang="en" data-locale-switch="en">English</a>
+            <a class="link-quiet" href="/app/?mode=login" data-app-entry="login" data-hosted-only>登录</a>
+            <a class="button button--primary button--small" href="/app/?mode=register" data-app-entry="register" data-hosted-only>注册</a>
+            <a class="button button--small" href="/download/" data-selfhost-only>下载客户端</a>
           </div>
         </div>
-        <p class="lead">
-          这里先作为公开入口占位页。当前开源版推荐的正式控制台路径仍然是你自己 self-host 的 Web/API 站点，而不是共享 hosted 登录页。
-        </p>
-        <div class="hero-actions">
-          <a class="button button-primary" href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs/SELF_HOST_QUICKSTART.md">部署自己的 AgentHub server</a>
-          <a class="button" href="/download/">下载客户端</a>
-          <a class="button" href="/install/">安装模式选择页</a>
-          <a class="button" href="/release/">版本说明</a>
-          <a class="button" href="/press/">分享文案</a>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="page-hero" aria-labelledby="page-title">
+        <div class="container">
+          <div class="entry" data-app-router data-state="selfhost" data-mode="none">
+            <p class="page-hero__eyebrow">工作台入口</p>
+            <h1 class="page-hero__title" id="page-title">进入 AgentHub 工作台</h1>
+
+            <div class="entry__panel" data-router-when="forwarding" hidden>
+              <p class="entry__progress" role="status">
+                <span data-router-mode="register">正在前往注册页面…</span>
+                <span data-router-mode="login">正在前往登录页面…</span>
+              </p>
+              <p>如果页面没有自动跳转，请点击下面的按钮继续。</p>
+              <div class="entry__actions">
+                <a class="button button--primary" href="/app/" data-router-continue>继续前往工作台</a>
+              </div>
+            </div>
+
+            <div class="entry__panel" data-router-when="choose" hidden>
+              <h2>使用托管工作台</h2>
+              <p data-signup-only>注册后会自动为你准备个人空间，可以直接发出第一项工作。注册、登录和浏览都不会创建云端执行机。</p>
+              <p data-paused-only>托管注册暂未开放。已有账号可登录，其他用户可连接自托管服务器。</p>
+              <div class="entry__actions">
+                <a class="button button--primary button--large" href="/app/?mode=register" data-app-entry="register">注册</a>
+                <a class="button button--large" href="/app/?mode=login" data-app-entry="login">登录</a>
+              </div>
+            </div>
+
+            <div class="entry__panel" data-router-when="selfhost">
+              <h2>这个站点目前提供自托管版本</h2>
+              <p data-router-mode="register" hidden>这里没有开放托管注册。自托管服务器的第一个账号由管理员初始化，其他成员通过邀请链接加入。</p>
+              <p data-router-mode="login" hidden>这里没有托管登录入口。请直接打开你自己的 AgentHub 服务器地址登录。</p>
+              <p>自托管时，工作台运行在你自己的服务器上。打开部署时设置的地址就能登录，例如本机模式默认是 <code>http://localhost:43073</code>。</p>
+              <ol class="steps">
+                <li>
+                  <strong>已经有服务器</strong>
+                  <span>在浏览器里打开它的地址。Windows 和 Android 客户端首次启动时，填写同一个地址。</span>
+                </li>
+                <li>
+                  <strong>还没有服务器</strong>
+                  <span>先选一种安装方式，在本机、Docker 或 VM 上把服务器跑起来。</span>
+                </li>
+                <li>
+                  <strong>加入别人的团队</strong>
+                  <span>向团队管理员索取邀请链接，用它创建自己的账号。</span>
+                </li>
+              </ol>
+              <div class="entry__actions">
+                <a class="button button--primary" href="/install/">查看安装方式</a>
+                <a class="button" href="/download/">下载客户端</a>
+              </div>
+            </div>
+
+            <noscript>
+              <p class="hero__note">进入托管工作台需要启用 JavaScript。自托管用户可以直接打开自己的服务器地址。</p>
+            </noscript>
+          </div>
         </div>
-      </header>
-    </div>
+      </section>
+
+      <section class="block" id="ways" aria-labelledby="ways-title">
+        <div class="container">
+          <h2 class="block__title" id="ways-title">两种方式，同一套工作台</h2>
+          <div class="columns">
+            <div>
+              <h3>托管模式</h3>
+              <p data-signup-only>注册后直接在网页或客户端发任务，不用填写服务器地址，也不用自己安装 Worker。云端执行机在第一项真实任务发出后才启动，空闲停机，到期回收。</p>
+              <p data-paused-only>官网版已预设云端地址。托管注册暂未开放，已有账号可以直接登录。</p>
+              <a class="text-link" href="/#lifecycle">执行机的生命周期</a>
+            </div>
+            <div>
+              <h3>自托管</h3>
+              <p>服务器跑在你自己的电脑或 VM 上，Agent 继续使用你电脑上的文件、工具和环境。团队协作、会话和授权规则与托管模式相同。</p>
+              <a class="text-link" href="/install/">三种安装方式</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <div class="site-footer__inner">
+          <div class="site-footer__brand">
+            <a class="brand" href="/" aria-label="AgentHub 首页">
+              <img src="/assets/agenthub-mark.svg" alt="" width="28" height="28" />
+              <span>AgentHub</span>
+            </a>
+            <p>团队 Agent 工作台。以 MIT 许可开源，可以自托管。</p>
+          </div>
+          <nav class="site-footer__nav" aria-label="页脚导航">
+            <div>
+              <h2>产品</h2>
+              <ul>
+                <li><a href="/">产品介绍</a></li>
+                <li><a href="/app/">工作台入口</a></li>
+                <li><a href="/download/">下载</a></li>
+                <li><a href="/release/">版本说明</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>自托管</h2>
+              <ul>
+                <li><a href="/install/">安装方式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SELF_HOST_QUICKSTART.md">自托管快速开始</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/DOCKER_SELFHOST_MODE.md">Docker 模式</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/TAILSCALE_PRIVATE_MODE.md">Tailscale 私有模式</a></li>
+              </ul>
+            </div>
+            <div>
+              <h2>资源</h2>
+              <ul>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/tree/main/docs">文档</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__">GitHub</a></li>
+                <li><a href="/press/">媒体资料</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/docs/SECURITY.md">安全说明</a></li>
+                <li><a href="https://github.com/__AGENTHUB_GITHUB_REPO__/blob/main/LICENSE">许可证</a></li>
+              </ul>
+            </div>
+          </nav>
+        </div>
+        <p class="site-footer__meta">AgentHub 是开源项目。托管入口是否开放，以这个站点的实际配置为准。</p>
+      </div>
+    </footer>
   </body>
 </html>

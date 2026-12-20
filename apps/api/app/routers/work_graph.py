@@ -241,11 +241,19 @@ def get_work_inbox(
         pattern="^(my_work|needs_attention|needs_review|team_queue)$",
     ),
     limit: int = Query(default=100, ge=1, le=500),
+    q: str = Query(default="", max_length=160),
+    project_id: str | None = Query(default=None, min_length=1, max_length=64),
+    state: str = Query(
+        default="all",
+        pattern="^(all|not_started|queued|running|blocked|succeeded|failed|cancelled|review|accepted|changes_requested|rejected|attention)$",
+    ),
     actor: Actor = Depends(require_min_role("viewer")),
 ):
     _require_api(request)
+    search = q.strip()
+    visible_projects = set(visible_project_ids(db, actor))
     base_query = (
-        db.query(WorkTaskHead, WorkTaskRevision, WorkProject).filter(WorkTaskHead.project_id.in_(visible_project_ids(db, actor)))
+        db.query(WorkTaskHead, WorkTaskRevision, WorkProject).filter(WorkTaskHead.project_id.in_(visible_projects))
         .join(
             WorkTaskRevision,
             and_(
@@ -265,6 +273,48 @@ def get_work_inbox(
             WorkTaskHead.lifecycle_state == "active",
         )
     )
+    unfiltered_base_query = base_query
+    if project_id:
+        # An inaccessible project behaves like an empty filter result. This keeps
+        # the endpoint useful for saved views without turning it into a project
+        # existence oracle.
+        base_query = base_query.filter(WorkTaskHead.project_id == project_id)
+    if search:
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        base_query = base_query.filter(
+            or_(
+                WorkTaskRevision.canonical_title.ilike(pattern, escape="\\"),
+                WorkTaskRevision.canonical_brief_markdown.ilike(pattern, escape="\\"),
+                WorkProject.name.ilike(pattern, escape="\\"),
+            )
+        )
+    if state != "all":
+        if state == "review":
+            base_query = base_query.filter(
+                or_(
+                    WorkTaskHead.review_state == "pending",
+                    WorkTaskHead.attention_state == "review_required",
+                )
+            )
+        elif state == "accepted":
+            base_query = base_query.filter(WorkTaskHead.review_state == "accepted")
+        elif state == "changes_requested":
+            base_query = base_query.filter(WorkTaskHead.review_state == "changes_requested")
+        elif state == "rejected":
+            base_query = base_query.filter(WorkTaskHead.review_state == "rejected")
+        elif state == "attention":
+            # Failed execution is actionable even when the projection did not
+            # persist a separate attention state. Keep this filter aligned with
+            # the Project Center's attention count and the needs-attention lens.
+            base_query = base_query.filter(
+                or_(
+                    WorkTaskHead.attention_state != "none",
+                    WorkTaskHead.execution_state == "failed",
+                )
+            )
+        else:
+            base_query = base_query.filter(WorkTaskHead.execution_state == state)
 
     def filtered_query(selected_lens: str):
         if selected_lens == "my_work":
@@ -273,7 +323,12 @@ def get_work_inbox(
                 WorkTaskRevision.created_by_actor_id == actor.actor_id,
             )
         if selected_lens == "needs_attention":
-            return base_query.filter(WorkTaskHead.attention_state != "none")
+            return base_query.filter(
+                or_(
+                    WorkTaskHead.attention_state != "none",
+                    WorkTaskHead.execution_state == "failed",
+                )
+            )
         if selected_lens == "needs_review":
             return base_query.filter(
                 or_(
@@ -283,8 +338,39 @@ def get_work_inbox(
             )
         return base_query
 
+    def unfiltered_query(selected_lens: str):
+        if selected_lens == "my_work":
+            return unfiltered_base_query.filter(
+                WorkTaskRevision.created_by_actor_class == "user",
+                WorkTaskRevision.created_by_actor_id == actor.actor_id,
+            )
+        if selected_lens == "needs_attention":
+            return unfiltered_base_query.filter(
+                or_(
+                    WorkTaskHead.attention_state != "none",
+                    WorkTaskHead.execution_state == "failed",
+                )
+            )
+        if selected_lens == "needs_review":
+            return unfiltered_base_query.filter(
+                or_(
+                    WorkTaskHead.review_state == "pending",
+                    WorkTaskHead.attention_state == "review_required",
+                )
+            )
+        return unfiltered_base_query
+
     counts = {
         selected_lens: filtered_query(selected_lens).count()
+        for selected_lens in (
+            "my_work",
+            "needs_attention",
+            "needs_review",
+            "team_queue",
+        )
+    }
+    unfiltered_counts = {
+        selected_lens: unfiltered_query(selected_lens).count()
         for selected_lens in (
             "my_work",
             "needs_attention",
@@ -312,6 +398,19 @@ def get_work_inbox(
     return {
         "schema": "work-graph.inbox.v2",
         "lens": lens,
+        "filters": {
+            "q": search,
+            "project_id": project_id,
+            "state": state,
+        },
+        "projects": [
+            {"project_id": project.project_id, "name": project.name}
+            for project in db.query(WorkProject)
+            .filter(WorkProject.space_id == actor.space_id, WorkProject.project_id.in_(visible_projects))
+            .order_by(WorkProject.name.asc(), WorkProject.project_id.asc())
+            .all()
+        ],
+        "unfiltered_counts": unfiltered_counts,
         "counts": counts,
         "items": [
             {

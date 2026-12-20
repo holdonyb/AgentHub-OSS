@@ -1,33 +1,58 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import * as windowConfig from './windowConfig';
 import {
   buildConsoleUrl,
   createWindowOptions,
-  DEFAULT_CONSOLE_URL,
   isAllowedConsolePermissionCheck,
   isAllowedConsolePermissionRequest,
   isTrustedConsoleNavigation,
   isTrustedSetupNavigation,
-  resolveConsoleUrl,
   resolvePreloadFilename,
+  shouldShowConnectionError,
 } from './windowConfig';
 
 describe('AgentHub desktop window config', () => {
-  it('defaults to the public HTTPS console', () => {
-    expect(DEFAULT_CONSOLE_URL).toBe('https://agenthub.example.com');
-    expect(resolveConsoleUrl({ env: {}, argv: ['node', 'agenthub'] })).toBe(DEFAULT_CONSOLE_URL);
+  it('ships no built-in console address and starts without a trusted origin', () => {
+    const mainSource = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+
+    expect(windowConfig).not.toHaveProperty('DEFAULT_CONSOLE_URL');
+    expect(windowConfig).not.toHaveProperty('resolveConsoleUrl');
+    expect(mainSource).toContain('let consoleUrl: string | null = null;');
+    expect(mainSource).not.toContain('resolveConsoleUrl');
+    expect(mainSource.match(/https:\/\/[a-z0-9.-]+/gi) ?? []).toEqual(['https://agenthub.example.com']);
+    expect(mainSource).toContain('placeholder="https://agenthub.example.com"');
   });
 
-  it('allows local or Tailscale console override without query loss', () => {
-    expect(
-      resolveConsoleUrl({
-        env: { AGENTHUB_DESKTOP_URL: 'http://100.99.254.119:8019/base?token=kept' },
-        argv: ['node', 'agenthub'],
-      }),
-    ).toBe('http://100.99.254.119:8019/base?token=kept');
+  it('keeps existing console query parameters when opening the island view', () => {
     expect(buildConsoleUrl('https://agenthub.example.com/app?x=1', 'island')).toBe(
       'https://agenthub.example.com/app?x=1&view=island',
     );
+    expect(buildConsoleUrl('http://100.99.254.119:8019', 'main')).toBe('http://100.99.254.119:8019');
+  });
+
+  it('hands the first hosted launch to the console sign-up view without touching the island view', () => {
+    expect(buildConsoleUrl('https://cloud.agenthub-fixture.dev', 'main', 'register')).toBe(
+      'https://cloud.agenthub-fixture.dev/?mode=register',
+    );
+    expect(buildConsoleUrl('https://cloud.agenthub-fixture.dev', 'main', 'login')).toBe(
+      'https://cloud.agenthub-fixture.dev/?mode=login',
+    );
+    expect(buildConsoleUrl('https://cloud.agenthub-fixture.dev', 'main', null)).toBe('https://cloud.agenthub-fixture.dev');
+    expect(buildConsoleUrl('https://cloud.agenthub-fixture.dev', 'island', 'register')).toBe(
+      'https://cloud.agenthub-fixture.dev/?view=island',
+    );
+  });
+
+  it('shows the retry page only for real main-frame failures on the configured console', () => {
+    const consoleUrl = 'https://cloud.agenthub-fixture.dev';
+
+    expect(shouldShowConnectionError(-106, 'https://cloud.agenthub-fixture.dev/?mode=register', true, consoleUrl)).toBe(true);
+    expect(shouldShowConnectionError(-3, 'https://cloud.agenthub-fixture.dev/', true, consoleUrl)).toBe(false);
+    expect(shouldShowConnectionError(-106, 'https://cloud.agenthub-fixture.dev/', false, consoleUrl)).toBe(false);
+    expect(shouldShowConnectionError(-106, 'https://cdn.agenthub-fixture.dev/app.js', true, consoleUrl)).toBe(false);
+    expect(shouldShowConnectionError(-106, 'data:text/html,retry', true, consoleUrl)).toBe(false);
+    expect(shouldShowConnectionError(-106, 'https://cloud.agenthub-fixture.dev/', true, null)).toBe(false);
   });
 
   it('uses isolated browser windows with dedicated console preload and no Node integration', () => {
@@ -129,5 +154,54 @@ describe('AgentHub desktop window config', () => {
 
     expect(options.show).toBe(false);
     expect(options.backgroundColor).toBe('#10151d');
+  });
+
+  it('gives the setup window room for the hosted choice only in hosted distributions', () => {
+    const selfHosted = createWindowOptions({ kind: 'setup', preloadPath: 'preload.cjs' });
+    const hosted = createWindowOptions({ kind: 'setup', preloadPath: 'preload.cjs', hostedChoice: true });
+
+    expect(selfHosted.height).toBe(420);
+    expect(hosted.height).toBeGreaterThan(selfHosted.height ?? 0);
+    expect(hosted.webPreferences?.preload).toBe('preload.cjs');
+  });
+});
+
+describe('AgentHub desktop hosted distribution wiring', () => {
+  const mainSource = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  const setupPreload = readFileSync(new URL('./preload.cts', import.meta.url), 'utf8');
+  const consolePreload = readFileSync(new URL('./preload-console.cts', import.meta.url), 'utf8');
+
+  it('resolves the embedded hosted console before the first window and keeps explicit choices ahead of it', () => {
+    expect(mainSource).toContain('resolveHostedAppUrl({ appPath: app.getAppPath(), isPackaged: app.isPackaged })');
+    expect(mainSource).toContain('hostedUrl: hostedAppUrl');
+    expect(mainSource.indexOf('hostedAppUrl = resolveHostedAppUrl(')).toBeLessThan(
+      mainSource.indexOf('applyStartupTarget(readStoredServerUrl('),
+    );
+    expect(mainSource).not.toContain('process.env.AGENTHUB_HOSTED_APP_URL');
+  });
+
+  it('records hosted onboarding only after the trusted console actually loaded', () => {
+    expect(mainSource).toContain("window.webContents.on('did-finish-load'");
+    expect(mainSource).toContain("window.webContents.on('did-navigate'");
+    expect(mainSource).toContain("if (configSource !== 'hosted' || !consoleUrl || consoleStatus >= 400) return;");
+    expect(mainSource).toContain('isTrustedConsoleNavigation(window.webContents.getURL(), consoleUrl)');
+    expect(mainSource).toContain('markHostedOnboardingSeen(app.getPath(\'userData\'))');
+    expect(mainSource).toContain("window.webContents.on('did-fail-load'");
+    expect(mainSource).toContain('shouldShowConnectionError(errorCode, validatedURL, isMainFrame, consoleUrl)');
+  });
+
+  it('lets the console request the setup window without gaining setup privileges', () => {
+    expect(consolePreload).toContain("openServerSetup: () => ipcRenderer.invoke('agenthub:openServerSetup')");
+    expect(consolePreload).not.toContain('hostedAvailable');
+    expect(setupPreload).toContain('hostedAvailable: boolean');
+    expect(mainSource).toContain("ipcMain.handle('agenthub:openServerSetup'");
+    expect(mainSource).toContain('if (!isConsoleWindowSender(event.sender)) return false;');
+  });
+
+  it('offers a way back to the hosted console from the setup window only when one is embedded', () => {
+    expect(mainSource).toContain('hostedAvailable: Boolean(hostedAppUrl)');
+    expect(mainSource).toContain('if (!config.hostedAvailable) return;');
+    expect(mainSource).toContain('改用 AgentHub 云端');
+    expect(mainSource).toContain('连接到你的自托管 AgentHub 服务器。');
   });
 });

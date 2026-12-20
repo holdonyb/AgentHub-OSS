@@ -33,7 +33,7 @@ function pythonCommand() {
 }
 
 describe("macOS worker bundle", () => {
-  it("builds a macOS archive and records it in the published manifest", () => {
+  it("builds a macOS archive and records it in the published manifest", { timeout: 30_000 }, () => {
     const outputRoot = mkdtempSync(path.join(tmpdir(), "agenthub-macos-bundle-"));
     try {
       const result = spawnSync(
@@ -67,7 +67,7 @@ describe("macOS worker bundle", () => {
     }
   });
 
-  it("applies a verified macOS archive through the shared updater", () => {
+  it("applies a verified macOS archive through the shared updater", { timeout: 30_000 }, () => {
     const outputRoot = mkdtempSync(path.join(tmpdir(), "agenthub-macos-update-"));
     const installRoot = path.join(outputRoot, "installed");
     try {

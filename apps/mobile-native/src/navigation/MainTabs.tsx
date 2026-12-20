@@ -22,12 +22,16 @@ import type {
   NativeSettings,
   NativeUser,
 } from '../api/mobileApi';
+import { hostedConsoleEntryUrl } from '../config/hostedDistribution';
+import { dismissHostedStart, isHostedStartDismissed } from '../config/hostedPreferences';
 import { useNativeNotificationGuard } from '../notifications/useNativeNotificationGuard';
 import { FilesScreen } from '../screens/FilesScreen';
 import { SessionsScreen } from '../screens/SessionsScreen';
 import { TasksScreen } from '../screens/TasksScreen';
 import { WorkersScreen } from '../screens/WorkersScreen';
 import { TeamScreen } from '../screens/TeamScreen';
+import { HostedWorkScreen } from '../screens/HostedWorkScreen';
+import { expoSecureStore } from '../storage/expoSecureStore';
 import { palette, createThemedStyles, useThemeColors } from '../ui/theme';
 import { applyThemePreference, readThemePreference, saveThemePreference, type NativeThemeMode } from '../ui/themePreference';
 import { isSafeExternalUrl, openSafeExternalUrl, resolveClientDownloadUrl } from './openSafeExternalUrl';
@@ -43,6 +47,7 @@ export function ProfileScreen({
   csrfToken,
   user,
   serverUrl,
+  hostedConsoleUrl,
   busy,
   error,
   onLogout,
@@ -55,6 +60,7 @@ export function ProfileScreen({
   onOpenSession,
   onOpenTask,
   onOpenTeam,
+  onOpenCloud,
   release: controlledRelease,
   releaseBusy: controlledReleaseBusy,
   onCheckRelease,
@@ -66,10 +72,12 @@ export function ProfileScreen({
   csrfToken: string;
   user: NativeUser;
   onOpenTeam?(): void;
+  onOpenCloud?(): void;
   release?: NativeReleaseMetadata | null;
   releaseBusy?: boolean;
   onCheckRelease?(): Promise<NativeReleaseMetadata | null | void>;
   serverUrl: string;
+  hostedConsoleUrl?: string;
   busy: boolean;
   error: string | null;
   onLogout(): Promise<void>;
@@ -99,6 +107,7 @@ export function ProfileScreen({
   const release = controlledRelease !== undefined ? controlledRelease : localRelease;
   const releaseBusy = controlledReleaseBusy ?? localReleaseBusy;
   const currentVersion = Constants.expoConfig?.version ?? '未知';
+  const webConsoleUrl = hostedConsoleUrl ? hostedConsoleEntryUrl(hostedConsoleUrl, 'login') : null;
   const directDownloadUrl = (release?.downloadUrl && isSafeExternalUrl(release.downloadUrl))
     ? release.downloadUrl
     : resolveClientDownloadUrl(serverUrl);
@@ -319,6 +328,38 @@ export function ProfileScreen({
           <Text style={styles.detailLabel}>服务器</Text>
           <Text selectable style={styles.serverUrl}>{serverUrl}</Text>
         </View>
+        {onOpenCloud ? (
+          <View style={styles.profileDetails}>
+            <View style={styles.settingHeader}>
+              <View style={styles.settingCopy}>
+                <Text style={styles.detailLabel}>云端任务</Text>
+                <Text style={styles.settingHint}>发送任务、继续对话或查看执行机状态和额度。</Text>
+              </View>
+              <Pressable accessibilityRole="button" accessibilityLabel="打开云端任务" onPress={onOpenCloud}
+                style={({ pressed }) => [styles.settingButton, pressed && styles.buttonPressed]}>
+                <Text style={styles.settingButtonText}>进入</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+        {webConsoleUrl ? (
+          <View style={styles.profileDetails}>
+            <View style={styles.settingHeader}>
+              <View style={styles.settingCopy}>
+                <Text style={styles.detailLabel}>网页控制台</Text>
+                <Text style={styles.settingHint}>在浏览器中使用完整控制台，登录同一账号即可继续工作。</Text>
+              </View>
+              <Pressable
+                accessibilityLabel="在浏览器打开网页控制台"
+                accessibilityRole="button"
+                onPress={() => void openSafeExternalUrl(webConsoleUrl)}
+                style={({ pressed }) => [styles.settingButton, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.settingButtonText}>打开</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
         <View style={styles.profileDetails}>
           <View style={styles.settingHeader}>
             <View style={styles.settingCopy}>
@@ -496,6 +537,7 @@ interface MainTabsProps {
   csrfToken: string;
   user: NativeUser;
   serverUrl: string;
+  hostedConsoleUrl?: string;
   busy: boolean;
   error: string | null;
   onRequestError(error: unknown): void;
@@ -508,6 +550,7 @@ export function MainTabs({
   csrfToken,
   user,
   serverUrl,
+  hostedConsoleUrl,
   busy,
   error,
   onRequestError,
@@ -518,7 +561,7 @@ export function MainTabs({
   const colors = useThemeColors();
   const insets = useSafeAreaInsets();
   const bottomPadding = Math.max(insets.bottom, 8);
-  const currentVersion = Constants.expoConfig?.version ?? '1.4.1';
+  const currentVersion = Constants.expoConfig?.version ?? '1.5.0';
   const [release, setRelease] = useState<NativeReleaseMetadata | null>(null);
   const [releaseBusy, setReleaseBusy] = useState(false);
   const [dismissedReleaseVersion, setDismissedReleaseVersion] = useState<string | null>(null);
@@ -547,6 +590,39 @@ export function MainTabs({
   useEffect(() => {
     void checkRelease();
   }, [checkRelease]);
+
+  const [hostedStartVisible, setHostedStartVisible] = useState(false);
+  const [cloudOpen, setCloudOpen] = useState(false);
+  const [cloudAvailable, setCloudAvailable] = useState(false);
+  useEffect(() => {
+    if (!hostedConsoleUrl || user.role === 'viewer') {
+      setCloudAvailable(false);
+      setHostedStartVisible(false);
+      setCloudOpen(false);
+      return undefined;
+    }
+    let active = true;
+    void Promise.all([isHostedStartDismissed(expoSecureStore), api.getHostedStatus()]).then(
+      ([dismissed, status]) => {
+        if (!active) return;
+        const offered = status.cloud_enabled;
+        setCloudAvailable(offered);
+        setHostedStartVisible(offered && !dismissed);
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [api, hostedConsoleUrl, user.role]);
+  const dismissHostedStartCard = useCallback(() => {
+    setHostedStartVisible(false);
+    void dismissHostedStart(expoSecureStore);
+  }, []);
+  const openCloud = () => {
+    setCloudOpen(true);
+    dismissHostedStartCard();
+  };
 
   const bannerDownloadUrl = (release?.downloadUrl && isSafeExternalUrl(release.downloadUrl))
     ? release.downloadUrl
@@ -652,6 +728,34 @@ export function MainTabs({
           </View>
         </View>
       ) : null}
+      {hostedStartVisible && cloudAvailable ? (
+        <View style={[styles.hostedStartCard, { paddingTop: showUpdateBanner ? 10 : Math.max(insets.top, 10) }]}>
+          <View style={styles.hostedStartCopy}>
+            <Text style={styles.hostedStartTitle}>开始第一项工作</Text>
+            <Text style={styles.hostedStartBody}>
+              直接在这里发任务，执行机按需启动，无需自建 Worker。
+            </Text>
+          </View>
+          <View style={styles.hostedStartActions}>
+            <Pressable
+              accessibilityLabel="发起云端任务"
+              accessibilityRole="button"
+              onPress={openCloud}
+              style={({ pressed }) => [styles.topUpdateButton, styles.hostedStartButton, pressed && styles.buttonPressed]}
+            >
+              <Text style={styles.topUpdateButtonText}>发起云端任务</Text>
+            </Pressable>
+            <Pressable
+              accessibilityLabel="关闭首次工作提示"
+              accessibilityRole="button"
+              onPress={dismissHostedStartCard}
+              style={({ pressed }) => [styles.hostedStartLater, pressed && styles.buttonPressed]}
+            >
+              <Text style={styles.hostedStartLaterText}>稍后</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
       <Tab.Navigator
         screenOptions={({ route }) => {
           const definition = nativeTabs.find((tab) => tab.key === route.name)!;
@@ -744,9 +848,11 @@ export function MainTabs({
                     onOpenSession={openNotificationSession}
                     onOpenTask={openNotificationTask}
                     onOpenTeam={() => setTeamOpen(true)}
+                    onOpenCloud={cloudAvailable ? openCloud : undefined}
                     onRefreshNotifications={notificationGuard.refresh}
                     release={release}
                     releaseBusy={releaseBusy}
+                    hostedConsoleUrl={hostedConsoleUrl}
                     serverUrl={serverUrl}
                     user={user}
                   />
@@ -757,6 +863,11 @@ export function MainTabs({
           </Tab.Screen>
         ))}
       </Tab.Navigator>
+      <Modal animationType="slide" visible={cloudOpen && cloudAvailable} onRequestClose={() => setCloudOpen(false)}>
+        {cloudOpen && cloudAvailable ? <SafeAreaView style={{ flex: 1, backgroundColor: colors.canvas }}>
+          <HostedWorkScreen api={api} csrfToken={csrfToken} onRequestError={onRequestError} onClose={() => setCloudOpen(false)} />
+        </SafeAreaView> : null}
+      </Modal>
       <Modal animationType="slide" visible={teamOpen} onRequestClose={() => setTeamOpen(false)}>
         {teamOpen ? <SafeAreaView style={{ flex: 1, backgroundColor: colors.canvas }}>
           <Pressable accessibilityRole="button" accessibilityLabel="关闭团队" onPress={() => setTeamOpen(false)} style={{ minHeight: 44, paddingHorizontal: 20, justifyContent: 'center' }}>
@@ -933,6 +1044,21 @@ const useStyles = createThemedStyles((colors) => StyleSheet.create({
     minWidth: 32,
   },
   topUpdateDismissText: { color: colors.muted, fontSize: 18, fontWeight: '700', lineHeight: 20 },
+  hostedStartCard: {
+    backgroundColor: colors.surface,
+    borderBottomColor: colors.borderSoft,
+    borderBottomWidth: 1,
+    gap: 10,
+    paddingBottom: 12,
+    paddingHorizontal: 16,
+  },
+  hostedStartCopy: { gap: 4 },
+  hostedStartTitle: { color: colors.text, fontSize: 15, fontWeight: '700' },
+  hostedStartBody: { color: colors.muted, fontSize: 13, lineHeight: 19 },
+  hostedStartActions: { alignItems: 'center', flexDirection: 'row', gap: 12 },
+  hostedStartButton: { minHeight: 44, paddingHorizontal: 16 },
+  hostedStartLater: { alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingHorizontal: 6 },
+  hostedStartLaterText: { color: colors.muted, fontSize: 13, fontWeight: '600' },
   dismissButton: { alignItems: 'center', justifyContent: 'center', minHeight: 36, paddingHorizontal: 3 },
   dismissButtonText: { color: colors.muted, fontSize: 12, fontWeight: '700' },
   buttonPressed: { opacity: 0.65 },

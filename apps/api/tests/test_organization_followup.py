@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -31,7 +32,15 @@ def test_followup_claim_is_atomic_and_revocation_stops_queued_model(runtime, mon
         db.flush()
         grant_worker_creator(db, worker, owner["user"]["id"])
         db.commit()
+    # A correction between enabling the rule and dispatch must neither drop a
+    # new task nor select work from before the operator opted in.
+    previous = dispatched(runtime, key="old-review")
+    with app.state.SessionLocal() as db:
+        db.get(WorkTaskHead, previous["task_head_id"]).review_state = "accepted"
+        db.commit()
     path = f'/mandates/{mandate["id"]}/followup'
+    ahead = utcnow() + timedelta(minutes=1)
+    monkeypatch.setattr("app.organization_followup.utcnow", lambda: ahead)
     assert call(people[0], "PUT", path, {"request_key": "followup-on", "expected_version": 0, "enabled": True,
         "worker_id": "review-cloud", "backend": "codex", "model": "test-model"}).status_code == 200
     work = dispatched(runtime)
@@ -47,6 +56,7 @@ def test_followup_claim_is_atomic_and_revocation_stops_queued_model(runtime, mon
     with app.state.SessionLocal() as db:
         assert db.query(AssistantTurn).count() == 1
         signal = db.scalar(select(OrganizationSignal).where(OrganizationSignal.state == "followup"))
+        assert signal.task_head_id == work["task_head_id"]
         job = db.scalar(select(Job).where(Job.namespace == signal.note))
         assert loads_json(job.payload_json, {})["tools"] == []
         assert loads_json(job.payload_json, {})["model"] == "test-model"
@@ -58,6 +68,19 @@ def test_followup_claim_is_atomic_and_revocation_stops_queued_model(runtime, mon
         with pytest.raises(HTTPException) as caught:
             validate_job(db, db.scalar(select(Job).where(Job.job_id == job_id)))
         assert caught.value.detail["code"] in {"ORGANIZATION_FOLLOWUP_CHANGED", "ASSISTANT_INFERENCE_STALE"}
+
+    # Re-enabling under an earlier clock cannot replay the first, still
+    # accepted task, or revive the revoked model request.
+    behind = utcnow() - timedelta(minutes=1)
+    monkeypatch.setattr("app.organization_followup.utcnow", lambda: behind)
+    assert call(people[0], "PUT", path, {"request_key": "followup-on-again", "expected_version": 2,
+        "enabled": True, "worker_id": "review-cloud", "backend": "codex", "model": "test-model"}).status_code == 200
+    app.state.organization_followup_cursor = ""
+    assert tick(app) == 0
+    with app.state.SessionLocal() as db:
+        assert db.query(AssistantTurn).count() == 1
+        with pytest.raises(HTTPException):
+            validate_job(db, db.scalar(select(Job).where(Job.job_id == job_id)))
 
 
 def test_review_profile_route_and_skill_source_are_pinned(runtime):

@@ -5,7 +5,7 @@ import asyncio
 import logging
 import re
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -22,8 +22,10 @@ from app.core.space_changelog import ensure_sqlalchemy_commit_wakeup_listener, g
 from app.core.token_usage import TokenUsageRecorder
 from app.core.work_dispatch import work_dispatch_loop
 from app.external.router import router as external_router
+from app.hosted_mail import build_mailer
 from app.privacy_deletion import router as privacy_deletion_router
 from app.job_receipts import router as job_receipts_router
+from app.routers.hosted_gateway import router as hosted_gateway_router
 from app.companions import router as companions_router
 from app.session_handoff import router as session_handoff_router
 from app.shared_skills import router as shared_skills_router
@@ -129,10 +131,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_: FastAPI):
         from app.assistant_execution import loop as assistant_loop
         from app.assistant_api_execution import loop as assistant_api_loop
+        from app.cloud_runtime_reaper import loop as cloud_runtime_loop
         bg_app = _BgAppProxy()
         dispatch_stop = asyncio.Event()
         assistant_task = asyncio.create_task(assistant_loop(bg_app, dispatch_stop))
         assistant_api_task = asyncio.create_task(assistant_api_loop(bg_app, dispatch_stop))
+        cloud_runtime_task = asyncio.create_task(cloud_runtime_loop(bg_app, dispatch_stop)) if settings.cloud_runtime_enabled else None
         dispatch_task = asyncio.create_task(work_dispatch_loop(bg_app, dispatch_stop)) if settings.orchestration_v1_scheduler_enabled else None
         if push_dispatcher is not None:
             push_dispatcher.start()
@@ -147,6 +151,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             dispatch_stop.set()
             await assistant_task
             await assistant_api_task
+            if cloud_runtime_task is not None:
+                await cloud_runtime_task
             if dispatch_task is not None:
                 await dispatch_task
             file_transfer_cleanup.stop()
@@ -177,6 +183,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.file_transfer_cleanup = file_transfer_cleanup
     app.state.token_usage_recorder = token_usage_recorder
     app.state.remote_assist_hub = remote_assist_hub
+    app.state.hosted_mailer = build_mailer(settings)
     ensure_sqlalchemy_commit_wakeup_listener()
     app.state.space_changelog_hub = get_space_changelog_hub()
     if settings.external_mcp_enabled:
@@ -448,10 +455,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(providers.router)
     app.include_router(open_agents.router)
     app.include_router(sync.router)
-    app.include_router(voice.router)
-    app.include_router(voice_actions.router)
+    def require_metered_voice(request: Request) -> None:
+        if request.app.state.settings.hosted_enabled and request.url.path.rstrip("/").endswith(("/turn", "/previews")):
+            raise HTTPException(403, detail={"code": "HOSTED_VOICE_DISABLED", "message": "请通过云端管家提交任务。"})
+
+    app.include_router(voice.router, dependencies=[Depends(require_metered_voice)])
+    app.include_router(voice_actions.router, dependencies=[Depends(require_metered_voice)])
     app.include_router(assistant.router)
     app.include_router(job_receipts_router)
+    app.include_router(hosted_gateway_router)
     app.include_router(companions_router)
     app.include_router(session_handoff_router)
     app.include_router(shared_skills_router)

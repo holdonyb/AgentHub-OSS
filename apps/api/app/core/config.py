@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+from email.utils import parseaddr
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -120,6 +121,69 @@ class Settings(BaseSettings):
     voice_agent_base_url: str = "https://api.openai.com/v1"
     voice_agent_model: str = "gpt-4.1-mini"
     voice_agent_timeout_seconds: Annotated[float, Field(ge=1, le=120)] = 30.0
+    # Managed elastic execution machines. The control plane stays resident and
+    # these settings only become active when the operator explicitly enables
+    # cloud runtime provisioning.
+    cloud_runtime_enabled: bool = False
+    cloud_runtime_provider: Literal["gcp"] = "gcp"
+    cloud_runtime_project_id: str = ""
+    cloud_runtime_zone: str = "us-central1-a"
+    cloud_runtime_machine_type: str = "e2-small"
+    cloud_runtime_source_image: str = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
+    cloud_runtime_network: str = "global/networks/default"
+    cloud_runtime_subnetwork: str = ""
+    cloud_runtime_boot_disk_gb: Annotated[int, Field(ge=10, le=500)] = 30
+    cloud_runtime_worker_package_sha256: Annotated[str, Field(pattern=r"^(?:[a-fA-F0-9]{64})?$")] = ""
+    cloud_runtime_public_base_url: str = ""
+    cloud_runtime_backend: str = "codex"
+    cloud_runtime_cli_version: str = "0.167.0"
+    # Provider-side backstop if the control plane is offline. Set above the
+    # longest supported continuous session, independently of normal idle expiry.
+    cloud_runtime_max_run_seconds: Annotated[int, Field(ge=3600, le=604800)] = 86400
+    cloud_runtime_idle_seconds: Annotated[int, Field(ge=60, le=86400)] = 900
+    cloud_runtime_provision_timeout_seconds: Annotated[int, Field(ge=60, le=86400)] = 1800
+    cloud_runtime_retention_seconds: Annotated[int, Field(ge=3600, le=30 * 86400)] = 86400
+    cloud_runtime_reaper_interval_seconds: Annotated[int, Field(ge=10, le=3600)] = 60
+    cloud_runtime_request_timeout_seconds: Annotated[float, Field(ge=5, le=120)] = 30.0
+    # Hosted (managed, multi-tenant) mode. Off by default: a self-hosted install
+    # keeps owner bootstrap and invitations as its only sign-up paths.
+    hosted_enabled: bool = False
+    hosted_gateway_provider: Literal["configured", "vertex", "local"] = "configured"
+    hosted_local_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    hosted_local_model: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")] = "Qwen3-8B"
+    hosted_vertex_model: Annotated[str, Field(pattern=r"^google/gemini-[a-z0-9.-]{1,80}$")] = "google/gemini-3.5-flash-lite"
+    hosted_registration_enabled: bool = False
+    hosted_registration_method: Literal["email_code", "username"] = "email_code"
+    hosted_max_accounts: Annotated[int, Field(ge=0, le=10_000_000)] = 500
+    hosted_allowed_email_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    hosted_verification_code_ttl_seconds: Annotated[int, Field(ge=60, le=3600)] = 600
+    hosted_verification_max_attempts: Annotated[int, Field(ge=1, le=10)] = 5
+    hosted_verification_resend_seconds: Annotated[int, Field(ge=10, le=3600)] = 60
+    hosted_verification_email_hourly_limit: Annotated[int, Field(ge=1, le=100)] = 5
+    hosted_verification_ip_hourly_limit: Annotated[int, Field(ge=1, le=10_000)] = 10
+    hosted_verification_daily_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 1000
+    smtp_host: str = ""
+    smtp_port: Annotated[int, Field(ge=1, le=65535)] = 587
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_timeout_seconds: Annotated[float, Field(ge=1, le=60)] = 10.0
+    # Hosted cloud quotas. The lowest applicable limit wins; 0 on a global
+    # limit pauses hosted cloud execution for everyone.
+    hosted_cloud_backends: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["codex"])
+    hosted_cloud_profiles: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["default"])
+    hosted_usage_period: Literal["day", "month"] = "month"
+    hosted_member_machine_limit: Annotated[int, Field(ge=0, le=16)] = 1
+    hosted_account_machine_limit: Annotated[int, Field(ge=0, le=64)] = 2
+    hosted_space_machine_limit: Annotated[int, Field(ge=0, le=1024)] = 5
+    hosted_global_machine_limit: Annotated[int, Field(ge=0, le=100_000)] = 20
+    hosted_member_turn_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 100
+    hosted_account_turn_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 200
+    hosted_space_turn_limit: Annotated[int, Field(ge=0, le=10_000_000)] = 500
+    hosted_global_turn_limit: Annotated[int, Field(ge=0, le=100_000_000)] = 5000
+    hosted_member_concurrent_turns: Annotated[int, Field(ge=1, le=64)] = 2
+    hosted_space_concurrent_turns: Annotated[int, Field(ge=1, le=1024)] = 8
 
     @model_validator(mode="after")
     def validate_runtime_fabric_bounds(self) -> "Settings":
@@ -148,7 +212,58 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AGENTHUB_SECRET_ENCRYPTION_KEY must be at least 32 characters in production"
             )
+        if self.cloud_runtime_enabled:
+            if not self.cloud_runtime_project_id.strip():
+                raise ValueError("AGENTHUB_CLOUD_RUNTIME_PROJECT_ID is required when cloud runtime is enabled")
+            if not self.cloud_runtime_public_base_url.strip():
+                raise ValueError("AGENTHUB_CLOUD_RUNTIME_PUBLIC_BASE_URL is required when cloud runtime is enabled")
+            if self.cloud_runtime_backend not in {"codex", "claude"}:
+                raise ValueError("AGENTHUB_CLOUD_RUNTIME_BACKEND must be codex or claude")
+        is_production = self.environment.strip().lower() == "production"
+        if self.hosted_registration_enabled:
+            if not self.hosted_enabled:
+                raise ValueError("AGENTHUB_HOSTED_ENABLED is required when hosted registration is enabled")
+            if self.hosted_registration_method == "username" and self.hosted_allowed_email_domains:
+                raise ValueError("Username registration cannot enforce AGENTHUB_HOSTED_ALLOWED_EMAIL_DOMAINS")
+        if self.hosted_registration_enabled and self.hosted_registration_method == "email_code":
+            if not self.smtp_host.strip() or "@" not in parseaddr(self.smtp_from)[1]:
+                raise ValueError(
+                    "AGENTHUB_SMTP_HOST and a valid AGENTHUB_SMTP_FROM address are required when hosted registration is enabled"
+                )
+            if bool(self.smtp_username.strip()) != bool(self.smtp_password):
+                raise ValueError("AGENTHUB_SMTP_USERNAME and AGENTHUB_SMTP_PASSWORD must be configured together")
+            if is_production and self.smtp_security == "none":
+                raise ValueError("AGENTHUB_SMTP_SECURITY must be starttls or ssl in production")
+        if self.hosted_enabled:
+            if self.cloud_runtime_enabled and self.hosted_gateway_provider == "local":
+                import re
+                from urllib.parse import urlsplit
+                origin = self.cloud_runtime_public_base_url
+                if not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", origin) or not urlsplit(origin).hostname:
+                    raise ValueError("Local inference requires the trusted HTTPS control-plane origin")
+                key = self.hosted_local_key.get_secret_value()
+                if not re.fullmatch(r"[a-f0-9]{64}", key) or key in {
+                    self.secret_encryption_key, self.bootstrap_token, self.openai_api_key, self.voice_agent_api_key
+                }:
+                    raise ValueError("Local inference requires a distinct 32-byte hex key")
+            if self.cloud_runtime_enabled and self.hosted_gateway_provider == "vertex":
+                import re
+                if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", self.cloud_runtime_project_id):
+                    raise ValueError("A valid GCP project ID is required for the hosted Vertex gateway")
+            if is_production and not self.cookie_secure:
+                raise ValueError("AGENTHUB_COOKIE_SECURE must stay enabled for hosted mode in production")
+            if self.cloud_runtime_enabled and self.cloud_runtime_backend not in self.hosted_cloud_backends:
+                raise ValueError("AGENTHUB_HOSTED_CLOUD_BACKENDS must include AGENTHUB_CLOUD_RUNTIME_BACKEND")
         return self
+
+    @property
+    def hosted_gateway_model(self) -> str:
+        """The model is chosen by the control plane, independently of worker enrollment."""
+        if self.hosted_gateway_provider == "vertex":
+            return self.hosted_vertex_model
+        if self.hosted_gateway_provider == "local":
+            return self.hosted_local_model
+        return self.voice_agent_model.strip()
 
     @property
     def work_graph_canonical_projection_enabled(self) -> bool:
@@ -183,6 +298,20 @@ class Settings(BaseSettings):
                         items.append(cleaned)
             return frozenset(items)
         return normalized
+
+    @field_validator("hosted_allowed_email_domains", "hosted_cloud_backends", "hosted_cloud_profiles", mode="before")
+    @classmethod
+    def normalize_hosted_lists(cls, value: object) -> list[str] | object:
+        normalized = cls._normalize_string_list(value)
+        if not isinstance(normalized, list):
+            return normalized
+        parts = (part.strip().strip("'\"") for entry in normalized for part in str(entry).split(","))
+        return [part for part in parts if part]
+
+    @field_validator("hosted_allowed_email_domains")
+    @classmethod
+    def lowercase_hosted_email_domains(cls, value: list[str]) -> list[str]:
+        return [domain.lower().lstrip("@") for domain in value]
 
     @staticmethod
     def _normalize_string_list(value: object) -> list[str] | object:

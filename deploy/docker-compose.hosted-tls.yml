@@ -1,0 +1,42 @@
+# HTTPS edge for a hosted AgentHub instance.
+#
+# Apply it on top of docker-compose.hosted.yml (scripts/hosted-deploy.py does
+# this unless --edge external is given). Caddy owns ports 80 and 443, obtains
+# and renews the certificate for AGENTHUB_DOMAIN, and redirects HTTP to HTTPS.
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    init: true
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      AGENTHUB_DOMAIN: "${AGENTHUB_DOMAIN:?set AGENTHUB_DOMAIN to the host name of AGENTHUB_HOSTED_APP_URL}"
+    ports:
+      - "${AGENTHUB_PUBLIC_HTTP_PORT:-80}:80"
+      - "${AGENTHUB_PUBLIC_HTTPS_PORT:-443}:443"
+    volumes:
+      - hosted-caddy-data:/data
+      - hosted-caddy-config:/config
+      - ./docker/Caddyfile.hosted:/etc/caddy/Caddyfile:ro
+    networks:
+      hosted:
+        ipv4_address: "${AGENTHUB_HOSTED_NETWORK_PREFIX:-172.30.253}.2"
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  # Certificates and ACME account state. Keep these across upgrades so the
+  # edge does not request a new certificate on every start.
+  hosted-caddy-data:
+  hosted-caddy-config:

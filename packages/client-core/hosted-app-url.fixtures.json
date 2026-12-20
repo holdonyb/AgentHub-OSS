@@ -1,0 +1,41 @@
+{
+  "accepted": [
+    ["https://cloud.agenthub-fixture.dev", "https://cloud.agenthub-fixture.dev"],
+    [" https://cloud.agenthub-fixture.dev/ ", "https://cloud.agenthub-fixture.dev"],
+    ["https://Cloud.AgentHub-Fixture.Dev", "https://cloud.agenthub-fixture.dev"],
+    ["HTTPS://cloud.agenthub-fixture.dev", "https://cloud.agenthub-fixture.dev"],
+    ["https://cloud.agenthub-fixture.dev:443", "https://cloud.agenthub-fixture.dev"],
+    ["https://cloud.agenthub-fixture.dev:8443/", "https://cloud.agenthub-fixture.dev:8443"],
+    ["https://console.team.agenthub-fixture.dev", "https://console.team.agenthub-fixture.dev"]
+  ],
+  "rejected": [
+    ["", "empty"],
+    ["   ", "empty"],
+    ["not a url", "invalid_url"],
+    ["cloud.agenthub-fixture.dev", "invalid_url"],
+    ["https:cloud.agenthub-fixture.dev", "invalid_url"],
+    ["http://cloud.agenthub-fixture.dev", "https_required"],
+    ["ftp://cloud.agenthub-fixture.dev", "https_required"],
+    ["javascript:alert(1)", "https_required"],
+    ["https://user:secret@cloud.agenthub-fixture.dev", "origin_only"],
+    ["https://user@cloud.agenthub-fixture.dev", "origin_only"],
+    ["https://cloud.agenthub-fixture.dev/console", "origin_only"],
+    ["https://cloud.agenthub-fixture.dev/?mode=register", "origin_only"],
+    ["https://cloud.agenthub-fixture.dev?token=secret", "origin_only"],
+    ["https://cloud.agenthub-fixture.dev#welcome", "origin_only"],
+    ["https://localhost", "public_hostname_required"],
+    ["https://agenthub", "public_hostname_required"],
+    ["https://127.0.0.1", "public_hostname_required"],
+    ["https://192.168.1.8:8443", "public_hostname_required"],
+    ["https://[::1]", "public_hostname_required"],
+    ["https://agenthub.example.com", "reserved_domain"],
+    ["https://example.org", "reserved_domain"],
+    ["https://console.example.net", "reserved_domain"],
+    ["https://agenthub.test", "reserved_domain"],
+    ["https://agenthub.example", "reserved_domain"],
+    ["https://agenthub.invalid", "reserved_domain"],
+    ["https://agenthub.localhost", "reserved_domain"],
+    ["https://agenthub.local", "reserved_domain"],
+    ["https://agenthub.internal", "reserved_domain"]
+  ]
+}

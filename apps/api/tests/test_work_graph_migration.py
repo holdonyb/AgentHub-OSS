@@ -643,7 +643,7 @@ def test_immutable_0011_rebuilds_each_empty_historical_0010_shape(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0032_verification_and_model_policy"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0034_hosted_identity_and_quota"
             assert connection.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_projects'")) .scalar_one().upper().find("DEFAULT 1") >= 0
     finally:
         engine.dispose()
@@ -722,7 +722,7 @@ def test_0011_empty_downgrade_restores_pre_0011_shape_and_reupgrades(
     engine = create_db_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0032_verification_and_model_policy"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0034_hosted_identity_and_quota"
     finally:
         engine.dispose()
 
@@ -1228,7 +1228,7 @@ def test_migration_fresh_head_repeat_upgrade_and_downgrade_preserve_old_tables(
                 table_name
             )
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0032_verification_and_model_policy"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0034_hosted_identity_and_quota"
     finally:
         engine.dispose()
 
@@ -1363,7 +1363,9 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
 
     def race_and_fail(_connection, _cursor, statement, _parameters, _context, _executemany):
         nonlocal attempted_write, failed_drop
-        if "drop table" not in statement.lower():
+        # Head can include unrelated DROP statements before revision 0011.
+        # Probe the actual Work Graph DDL while its maintenance lock is held.
+        if "drop table work_steps" not in statement.lower():
             return
         if not attempted_write:
             attempted_write = True
@@ -1379,7 +1381,8 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
                                 created_at=datetime(2026, 8, 13), updated_at=datetime(2026, 8, 13),
                             )
                         )
-                    except OperationalError:
+                    except OperationalError as exc:
+                        assert "locked" in str(exc.orig).lower(), exc
                         write_outcomes.append("blocked")
                     else:
                         write_outcomes.append("accepted")
@@ -1387,7 +1390,7 @@ def test_migration_sqlite_downgrade_fences_concurrent_write_and_recovers_drop_fa
                         transaction.rollback()
             finally:
                 competitor.dispose()
-        if not failed_drop and "drop table work_steps" in statement.lower():
+        if not failed_drop:
             failed_drop = True
             raise RuntimeError("injected drop work_steps failure")
 

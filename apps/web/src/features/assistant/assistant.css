@@ -12,7 +12,10 @@
 .assistant-header span { color: var(--ah-muted); font-size: 13px; }
 .assistant-toolbar { flex-wrap: wrap; gap: 7px; }
 .assistant-toolbar select { flex: 1; min-width: 110px; max-width: 330px; }
-.assistant-file-source > label { display: flex; align-items: center; gap: 8px; width: 100%; }
+.assistant-model-source > label { display: flex; align-items: center; gap: 8px; max-width: 100%; white-space: nowrap; }
+.assistant-file-source > label { width: 100%; }
+.assistant-model-source small { color: var(--ah-muted-strong); line-height: 1.5; }
+.assistant-thread-actions > button { max-width: 100%; overflow-wrap: anywhere; }
 .assistant-file-source select { min-width: 0; }
 .assistant-panel select, .assistant-panel input:not([type=checkbox]), .assistant-panel textarea { border: 1px solid var(--ah-border); background: var(--ah-surface); border-radius: 8px; padding: 8px 10px; min-width: 0; }
 .assistant-notice { padding: 10px 18px; color: var(--ah-muted-strong); background: var(--ah-surface-soft); font-size: 13px; }
@@ -77,7 +80,11 @@
   .assistant-header span { display: none; }
   .assistant-toolbar { padding: 8px 12px; gap: 6px; }
   .assistant-toolbar > button { padding: 6px 8px; font-size: 12px; }
-  .assistant-toolbar select { width: 140px; }
+  .assistant-panel .assistant-thread-actions > select { flex: 1 1 124px; min-width: 112px; max-width: none; }
+  .assistant-model-source > label { width: 100%; font-size: 14px; }
+  .assistant-model-source select { width: 0; max-width: none; font-size: 14px; }
+  .assistant-target label:first-child { white-space: nowrap; }
+  .assistant-target label:first-child select { flex: 1; width: 0; }
   .assistant-mobile-tabs { display: flex !important; padding: 5px 12px; gap: 6px; border-bottom: 1px solid var(--ah-border-soft); }
   .assistant-mobile-tabs button[aria-pressed=true] { background: var(--ah-accent-soft); color: var(--ah-accent); border-color: transparent; }
   .assistant-reader { width: 100%; border-right: 0; }

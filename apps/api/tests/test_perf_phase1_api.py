@@ -121,7 +121,8 @@ def test_all_12_plus_get_routes_zero_dml_under_strict_sqlite_mode_ro(tmp_path: P
     init_database(engine)
     SessionLocal = create_session_local(engine)
 
-    now = datetime(2026, 12, 6, 4, 0, 0)
+    # Cookie lifetime and derived expiry projections use the live UTC clock.
+    now = utcnow()
     raw_owner_cookie = "ahs_ro_owner_cookie_token"
     raw_member_cookie = "ahs_ro_member_cookie_token"
     raw_pat = "ahp_ro_pat_bearer_token"
@@ -1881,7 +1882,8 @@ def test_g1_blocking2_pre_migration_db_without_body_pruned_at_readonly_200(tmp_p
     init_database(engine)
     SessionLocal = create_session_local(engine)
 
-    now = datetime(2026, 12, 6, 5, 0, 0)
+    # The read-only legacy fixture authenticates against the current clock.
+    now = utcnow()
     raw_cookie = "ahs_premig_owner_cookie"
     sid = "sess-premig-1"
 

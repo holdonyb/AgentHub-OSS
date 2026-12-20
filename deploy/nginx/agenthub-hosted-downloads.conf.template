@@ -1,0 +1,17 @@
+# Include in the hosted app's TLS server after publishing the hosted bundle.
+# Preserve the control service's /downloads/workers/ route.
+location ~ ^/updates(?:/(?:index\.html)?)?$ {
+    return 302 https://__AGENTHUB_SITE_DOMAIN__/download/;
+}
+location ~ ^/downloads/(?:desktop/(?:desktop-updates-manifest\.json|AgentHub-[A-Za-z0-9._-]+\.exe)|agenthub-(?:native-)?android-release\.apk|SHA256SUMS)$ {
+    root __AGENTHUB_DOWNLOADS_PARENT__;
+    try_files $uri =404;
+    types {
+        application/vnd.android.package-archive apk;
+        application/json json;
+    }
+    default_type application/octet-stream;
+    add_header Cache-Control "no-store" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+}

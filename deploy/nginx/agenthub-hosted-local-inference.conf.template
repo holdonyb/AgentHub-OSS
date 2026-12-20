@@ -1,0 +1,24 @@
+# Include in the hosted app's TLS server only. Replace the egress placeholder
+# with the reserved IP of the control node, never a forwarded client address.
+location = /_agenthub/inference/v1/chat/completions {
+    allow __AGENTHUB_CONTROL_EGRESS__;
+    deny all;
+    if ($request_method != POST) { return 405; }
+    if ($args != "") { return 400; }
+    client_max_body_size 512k;
+    client_body_buffer_size 512k;
+    proxy_pass_request_headers off;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Content-Type application/json;
+    proxy_set_header Host localhost;
+    proxy_set_header Connection close;
+    proxy_http_version 1.1;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 15s;
+    proxy_next_upstream off;
+    proxy_buffering off;
+    proxy_pass http://unix:/run/agenthub-hosted-proxy.sock:/v1/chat/completions;
+    access_log off;
+}
+location ^~ /_agenthub/ { return 404; }

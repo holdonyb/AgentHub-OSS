@@ -118,12 +118,12 @@ describe('ResourceAccessPanel', () => {
     await screen.findByRole('button', { name: 'Retry same action' });
     expect(screen.getByLabelText('Resource type')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Back to Work' })).toBeDisabled();
-    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(true));
     const first = post.mock.calls[0];
     fireEvent.click(screen.getByRole('button', { name: 'Retry same action' }));
     await screen.findByText('Access granted');
     expect(post.mock.calls[1]).toEqual(first);
-    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
     expect(get.mock.calls.filter(([url]) => url.endsWith('/workers/worker-1/grants')).length).toBeGreaterThan(1);
   });
 

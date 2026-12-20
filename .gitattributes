@@ -1,2 +1,6 @@
 *.sh text eol=lf
 .github/workflows/*.yml text eol=lf
+docs/HOSTED_ACCEPTANCE.md text eol=lf
+GOAL.json text eol=lf
+deploy/systemd/agenthub-hosted-* text eol=lf
+deploy/nginx/agenthub-hosted-*.conf.template text eol=lf

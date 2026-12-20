@@ -18,7 +18,7 @@
     "paths": {
       "@agenthub/protocol": ["../../packages/protocol/ts/src/index.ts"]
     },
-    "types": ["vitest/globals", "@testing-library/jest-dom"]
+    "types": ["node", "vitest/globals", "@testing-library/jest-dom"]
   },
   "include": ["src"],
   "references": []
