@@ -31,6 +31,8 @@ curl -fsS https://app.myagenthub.dev/api/auth/hosted
 
 ## 回滚
 
+`--keep-releases` 默认保留 5 个版本，包含当前版本和回滚版本。这两个链接的目标始终受保护，即使设为 1 也会保留两者。其余名额按版本目录名从新到旧分配。切换顺序和服务器时钟变化不会增加额外保留名额。
+
 ```bash
 sudo bash scripts/deploy-website.sh --rollback --site-root /var/www/agenthub-site
 ```

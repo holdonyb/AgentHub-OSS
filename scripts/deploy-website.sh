@@ -54,7 +54,7 @@ Options:
   --nginx-available-dir PATH      Nginx sites-available dir, default /etc/nginx/sites-available
   --nginx-enabled-dir PATH        Nginx sites-enabled dir, default /etc/nginx/sites-enabled
   --source-root PATH              Repository root, default current repo root
-  --keep-releases N               Releases kept on disk, default 5
+  --keep-releases N               Releases kept, default 5 (always keep current and previous)
   --render-only                   Render and switch inside the given paths only. Skips
                                   nginx -t and the reload, so it needs no root
   --rollback                      Switch back to the previous release and exit
@@ -568,7 +568,7 @@ rollback_release() {
 }
 
 prune_releases() {
-  local current_name previous_name entry name index total
+  local current_name previous_name entry name index total slots protected=0
   local -a candidates=()
   current_name="$(link_target_of "$current_link")"
   current_name="${current_name#releases/}"
@@ -582,14 +582,19 @@ prune_releases() {
     if [[ ! "$name" =~ $release_id_pattern || ! -f "$entry/site-release.json" ]]; then
       continue
     fi
+    # Protect the actual links before applying the retention budget. A
+    # rollback, clock correction or PID wrap can put either link anywhere
+    # in the timestamp-sorted list.
+    if [[ "$name" == "$current_name" || "$name" == "$previous_name" ]]; then
+      protected=$((protected + 1))
+      continue
+    fi
     candidates+=("$name")
   done
   total="${#candidates[@]}"
-  for ((index = 0; index < total - keep_releases; index++)); do
+  slots=$((keep_releases > protected ? keep_releases - protected : 0))
+  for ((index = 0; index < total - slots; index++)); do
     name="${candidates[index]}"
-    if [[ "$name" == "$current_name" || "$name" == "$previous_name" ]]; then
-      continue
-    fi
     rm -rf -- "${releases_dir:?}/$name"
     log "removed old release $name"
   done

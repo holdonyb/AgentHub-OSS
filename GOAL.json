@@ -42,6 +42,7 @@
     "apps/mobile-native/src/App.hosted.test.tsx",
     "apps/desktop/package.json",
     "package.json",
+    "apps/api/alembic/versions/0032_verification_and_model_policy.py",
     "apps/api/alembic/versions/0033_cloud_runtime_leases.py",
     "apps/api/alembic/versions/0034_hosted_identity_and_quota.py",
     "apps/api/tests/test_hosted_migration.py",

@@ -150,6 +150,18 @@ API_ROOT = Path(__file__).resolve().parents[1]
 _WRITE_PREFIXES = ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP", "VACUUM")
 
 
+def _prepare_cold_jobs(db, expected: int) -> None:
+    """Finish the fixture in bounded batches before measuring inbox latency."""
+    moved = 0
+    for _ in range(expected):
+        count = backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0)
+        assert count > 0, f"backfill stalled after {moved}/{expected} fixture rows"
+        moved += count
+        if moved >= expected:
+            break
+    assert moved == expected
+
+
 # ============================================================================
 # Disposable PostgreSQL 15 + SQLite 3.39+ Dual-Dialect Test Harness
 # ============================================================================
@@ -5171,8 +5183,7 @@ def test_p21_incremental_space_digest_cache_zero_cold_blob_queries_and_exact_par
 
             set_cold_job_split_mode(engine, "enabled")
             with app.state.SessionLocal() as db:
-                moved = backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0)
-                assert moved == 10
+                _prepare_cold_jobs(db, 10)
 
             adm2_hdrs = {"Authorization": f"Bearer {raw_adm_pat}", "X-AgentHub-Space": space_id}
 
@@ -5815,7 +5826,7 @@ def test_g21_r2_f2_5100_msg_thread_and_4442_sessions_2747_jobs_p95_under_50ms(
 
             set_cold_job_split_mode(eng_2a, "enabled")
             with app_2a.state.SessionLocal() as db:
-                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 8
+                _prepare_cold_jobs(db, 8)
 
             r_warm = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
             assert r_warm.status_code == 200
@@ -6016,13 +6027,7 @@ def test_g21_r2_f2_5100_msg_thread_and_4442_sessions_2747_jobs_p95_under_50ms(
 
             set_cold_job_split_mode(eng_2b, "enabled")
             with app_2b.state.SessionLocal() as db:
-                moved_2b = 0
-                for _ in range(60):
-                    b_cnt = backfill_cold_job_blobs(db, batch_size=100, max_duration_seconds=5.0)
-                    moved_2b += b_cnt
-                    if moved_2b >= 8:
-                        break
-                assert moved_2b == 8
+                _prepare_cold_jobs(db, 8)
 
             r_w2b = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
             assert r_w2b.status_code == 200
@@ -6210,7 +6215,7 @@ def test_g21_r2_f3_bulk_5109_timeline_updates_and_over_limit_fallback_zero_cold_
 
             set_cold_job_split_mode(engine, "enabled")
             with app.state.SessionLocal() as db:
-                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 8
+                _prepare_cold_jobs(db, 8)
 
             r_init = tc.get("/api/sync/inbox?limit=100", headers=hdrs)
             assert r_init.status_code == 200
@@ -7172,7 +7177,7 @@ def test_g21_r3_small_space_100_msgs_10_cold_jobs_zero_cold_sql(
 
             set_cold_job_split_mode(eng, "enabled")
             with app.state.SessionLocal() as db:
-                assert backfill_cold_job_blobs(db, batch_size=50, max_duration_seconds=5.0) == 10
+                _prepare_cold_jobs(db, 10)
 
             # Initial warm + 2 warmup increments
             r0 = tc.get("/api/sync/inbox?limit=100", headers=hdrs)

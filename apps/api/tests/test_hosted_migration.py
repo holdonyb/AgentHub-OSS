@@ -227,3 +227,116 @@ def test_downgrade_fences_late_writers_and_restores_dropped_tables_on_failure(mi
     command.downgrade(config, target)
     assert revision(engine) == target
     assert drop not in tables(engine)
+
+
+def _seed_agent_profile(connection) -> None:
+    connection.execute(text(
+        "INSERT INTO users(id,email,password_hash,role,is_active,created_at) "
+        "VALUES ('usr-owner','owner@example.com','unused','owner',:active,CURRENT_TIMESTAMP)"
+    ), {"active": True})
+    for statement in SELF_HOSTED_ROWS[1:]:
+        connection.execute(text(statement))
+    connection.exec_driver_sql(
+        "INSERT INTO agent_profiles(profile_id,space_id,display_name,owner_type,provider,"
+        "worker_selector_json,capabilities_json,allowed_roles_json,max_concurrency,cost_priority,status,"
+        "version,created_by,created_at,updated_at) VALUES "
+        "('profile-1','spc-owner','Keep','space','codex','{}','[]','[]',1,100,'ready',"
+        "1,'usr-owner',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+    )
+
+
+def test_model_policy_downgrade_preserves_rows_sync_objects_and_pragma(migration) -> None:
+    config, engine = migration
+    command.upgrade(config, "head")
+    command.downgrade(config, BEFORE_LEASES)
+    with engine.begin() as connection:
+        _seed_agent_profile(connection)
+        connection.exec_driver_sql("CREATE VIEW profile_names AS SELECT display_name FROM agent_profiles")
+        sync_objects = "SELECT name,sql FROM sqlite_master WHERE type IN ('trigger','index') ORDER BY name"
+        before = connection.exec_driver_sql(sync_objects).all()
+        assert any(name.startswith("trg_ah_p2_") for name, _ in before)
+
+    previous = "0031_phase2_changelog_and_job_blobs"
+    changes = []
+
+    def observe(conn, cursor, statement, parameters, context, executemany):
+        if statement.lower().startswith("pragma legacy_alter_table ="):
+            changes.append(statement.rsplit(" ", 1)[-1])
+        if "rename to agent_profiles" in statement.lower() and "alter table" in statement.lower():
+            raise RuntimeError("injected rename failure")
+
+    event.listen(Engine, "before_cursor_execute", observe)
+    try:
+        with pytest.raises(RuntimeError, match="injected rename failure"):
+            command.downgrade(config, previous)
+    finally:
+        event.remove(Engine, "before_cursor_execute", observe)
+    with engine.connect() as connection:
+        pragma = connection.exec_driver_sql("PRAGMA legacy_alter_table")
+        expected = ["ON", "OFF"] if pragma.returns_rows and pragma.scalar() == 0 else []
+    assert changes == expected
+    assert revision(engine) == BEFORE_LEASES
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT model_policy_json FROM agent_profiles").scalar_one() == "{}"
+        assert not inspect(connection).has_table("_alembic_tmp_agent_profiles")
+    command.downgrade(config, previous)
+    assert revision(engine) == previous
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT * FROM profile_names").scalar_one() == "Keep"
+        assert before == connection.exec_driver_sql(sync_objects).all()
+        assert "model_policy_json" not in {c["name"] for c in inspect(connection).get_columns("agent_profiles")}
+        assert not connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+        assert connection.exec_driver_sql("PRAGMA integrity_check").scalar_one() == "ok"
+    command.upgrade(config, "head")
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT model_policy_json FROM agent_profiles").scalar_one() == "{}"
+
+
+def test_model_policy_downgrade_refuses_custom_dependencies_and_configured_policy(migration) -> None:
+    config, engine = migration
+    command.upgrade(config, "head")
+    command.downgrade(config, BEFORE_LEASES)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE VIEW policy_view AS SELECT model_policy_json FROM agent_profiles")
+    previous = "0031_phase2_changelog_and_job_blobs"
+    with pytest.raises(RuntimeError, match="dependent custom schema"):
+        command.downgrade(config, previous)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP VIEW policy_view")
+        _seed_agent_profile(connection)
+        connection.execute(
+            text("UPDATE agent_profiles SET model_policy_json=:value"), {"value": '{"review":"restricted"}'}
+        )
+    with pytest.raises(RuntimeError, match="configured agent model policies"):
+        command.downgrade(config, previous)
+    assert revision(engine) == BEFORE_LEASES
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT model_policy_json FROM agent_profiles").scalar_one() == '{"review":"restricted"}'
+
+
+def test_postgresql_model_policy_downgrade_preserves_configured_policies(
+    monkeypatch: pytest.MonkeyPatch, isolated_postgres_url: str
+) -> None:
+    monkeypatch.setenv("AGENTHUB_DATABASE_URL", isolated_postgres_url)
+    config = Config(str(API_ROOT / "alembic.ini"))
+    engine = create_db_engine(isolated_postgres_url)
+    try:
+        command.upgrade(config, "head")
+        command.downgrade(config, BEFORE_LEASES)
+        with engine.begin() as connection:
+            _seed_agent_profile(connection)
+            connection.execute(
+                text("UPDATE agent_profiles SET model_policy_json=:value"), {"value": '{"review":"restricted"}'}
+            )
+        previous = "0031_phase2_changelog_and_job_blobs"
+        with pytest.raises(RuntimeError, match="configured agent model policies"):
+            command.downgrade(config, previous)
+        assert revision(engine) == BEFORE_LEASES
+        with engine.begin() as connection:
+            assert connection.exec_driver_sql("SELECT model_policy_json FROM agent_profiles").scalar_one() == '{"review":"restricted"}'
+            connection.exec_driver_sql("UPDATE agent_profiles SET model_policy_json='{}'")
+        command.downgrade(config, previous)
+        assert revision(engine) == previous
+        assert "model_policy_json" not in {c["name"] for c in inspect(engine).get_columns("agent_profiles")}
+    finally:
+        engine.dispose()

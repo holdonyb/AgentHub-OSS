@@ -718,6 +718,30 @@ def test_deploy_switches_releases_in_one_step_and_can_roll_back(tmp_path: Path) 
 
 
 @needs_bash
+@pytest.mark.parametrize("keep", [1, 2, 3])
+def test_pruning_counts_both_protected_links_even_after_clock_rollback(tmp_path: Path, keep: int) -> None:
+    source = make_source(tmp_path / "source")
+    stage = tmp_path / "stage"
+    site = stage / "site"
+    arguments = staging_arguments(source, stage)
+    assert deploy(*arguments).returncode == 0
+    live = (site / "current").resolve()
+    # Simulate two unprotected releases made before a backwards clock step.
+    future = ["20991231T235959Z-91", "20991231T235959Z-92"]
+    for name in future:
+        write(site / "releases" / name / "site-release.json", "{}")
+    # Matching names alone must not make unrelated directories eligible.
+    unmanaged = site / "releases" / "20000101T000000Z-33" / "other"
+    write(unmanaged, "keep")
+    result = deploy(*arguments, "--keep-releases", str(keep))
+    assert result.returncode == 0, result.stderr
+    assert (site / "previous").resolve(strict=True) == live
+    assert (site / "current").resolve(strict=True) != live
+    assert [name for name in future if (site / "releases" / name).exists()] == (future[-1:] if keep == 3 else [])
+    assert unmanaged.read_text(encoding="utf-8") == "keep"
+
+
+@needs_bash
 def test_failed_deploy_leaves_the_live_site_untouched(tmp_path: Path) -> None:
     source = make_source(tmp_path / "source")
     stage = tmp_path / "stage"
