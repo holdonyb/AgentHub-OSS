@@ -735,18 +735,29 @@ def update_state(ctx: Context, **changes: Any) -> None:
 
 
 def source_revision(repo_root: Path) -> str:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        return "unknown"
-    revision = result.stdout.strip()
-    return revision if result.returncode == 0 and revision else "unknown"
+    # A release archive has no Git metadata. Never attribute it to an
+    # unrelated checkout above the directory where it was unpacked.
+    if (repo_root / ".git").exists():
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return "unknown"
+        revision = result.stdout.strip() if result.returncode == 0 else ""
+    else:
+        marker = repo_root / ".source-revision"
+        try:
+            if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 66:
+                return "unknown"
+            revision = marker.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            return "unknown"
+    return revision if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision) else "unknown"
 
 
 # --- HTTP ----------------------------------------------------------------------

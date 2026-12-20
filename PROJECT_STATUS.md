@@ -2,9 +2,9 @@
 
 The active worktree is `feat/devin-hosted-20261220`. It contains the recovered website, onboarding, quota, model gateway and runtime work, including commits `e873dd7` and `d866a99`. See [the delivery contract](docs/HOSTED_ACCEPTANCE.md), [deployment](docs/HOSTED_DEPLOYMENT.md) and [provider setup](docs/HOSTED_GATEWAY.md). The earlier deployment notes below describe historical checkpoints.
 
-The 1.5.0 candidate includes the Web, Windows, native Android and Android compatibility entry points. Hosted registration uses either a username or verified email. The first submitted task requests a metered per-member machine. Opening the client, registering and reading history should allocate no machine. The public pilot uses a local, demand-loaded provider. Hosted inference is distinct from self-hosted subscriptions, team model policies and explicit local workspace grants. The pilot does not collect payments.
+The 1.5.0 pilot includes the Web, Windows, native Android and Android compatibility entry points. Hosted registration uses either a username or verified email. The first submitted task requests a metered per-member machine. Opening the client, registering and reading history should allocate no machine. The public pilot uses a local, demand-loaded provider. Hosted inference is distinct from self-hosted subscriptions, team model policies and explicit local workspace grants. The pilot does not collect payments.
 
-Release checks in progress include Linux regression, production image and website verification, installed clients and removal of temporary access. Verify against the release record before claiming live availability.
+The bilingual website, downloads and hosted application went live from `59306a4` on 2026-12-20. The [pilot record](docs/HOSTED_PILOT_150.md) separates the GCP machine exercise, provider exercise, installed-client observations and deployment boundaries. Subsequent application changes keep the 1.5.0 client downloads intact. Recheck the current release marker, active deployment state and cloud inventory for operational decisions.
 
 ## Historical checkpoints
 

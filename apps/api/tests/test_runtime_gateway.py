@@ -461,6 +461,10 @@ def test_dedicated_local_model_is_metered_and_never_exposes_its_key(hosted, monk
     hosted.provider.replies += [tool_call("list_projects"), answer("项目数为 0。")]
     assert key not in repr(hosted.settings) + hosted.settings.model_dump_json()
     assert not assistant_provider.provider_ready(hosted.settings)
+    listing = hosted.client.get("/api/assistant/runtimes", headers=hosted.headers).json()
+    runtime = next(item for item in listing["items"] if item["billing_source"] == "team_cloud_runtime")
+    assert runtime["model"] == "Qwen3-8B" and runtime["backend"] == "codex"
+    assert key not in json.dumps(listing)
     thread = new_thread(hosted)
     assert send_turn(hosted, thread).status_code == 200
     machine, runtime_env = boot_machine(hosted)

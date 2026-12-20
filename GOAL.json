@@ -47,7 +47,18 @@
     "apps/api/tests/test_hosted_migration.py",
     "apps/api/app/hosted_identity.py",
     "docs/HOSTED_DEPLOYMENT.md",
-    "docs/HOSTED_GATEWAY.md"
+    "docs/HOSTED_GATEWAY.md",
+    "apps/web/src/features/hosted/CloudRuntimeBar.tsx",
+    "apps/web/src/features/hosted/useHostedRuntime.ts",
+    "apps/web/src/features/hosted/hostedApi.ts",
+    "apps/web/src/features/assistant/AssistantPanel.tsx",
+    "apps/api/app/cloud_runtime_gcp.py",
+    "apps/api/app/hosted_quota.py",
+    "apps/api/tests/test_hosted_quota.py",
+    "apps/api/tests/test_android_download_channels.py",
+    "apps/mobile/android/app/build.gradle",
+    "apps/mobile-native/app.json",
+    "package-lock.json"
   ],
   "requirements": [
     {

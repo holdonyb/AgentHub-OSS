@@ -81,7 +81,7 @@ describe('cloud machine status', () => {
     const meter = screen.getByRole('progressbar', { name: '任务用量' });
     expect(meter).toHaveAttribute('aria-valuenow', '46');
     expect(meter).toHaveAttribute('aria-valuemax', '50');
-    expect(screen.getByText('1 / 1 台运行中')).toBeInTheDocument();
+    expect(screen.getByText('1 / 1 个已占用')).toBeInTheDocument();
     expect(screen.getByText('任务额度还剩 4 轮。')).toBeInTheDocument();
   });
 
@@ -200,8 +200,15 @@ describe('cloud machine bar', () => {
 
   it('explains full machine slots only to a member who does not hold one', () => {
     const usage = { active_machines: 1, machine_limit: 1, turns_used: 0, turn_limit: 20 };
-    const { rerender } = render(<CloudRuntimeBar locale="zh-CN" runtime={runtime({ usage, snapshot: { enabled: true, lease: lease('stopped') } })} canOperate />);
+    const { rerender } = render(<CloudRuntimeBar locale="zh-CN" runtime={runtime({ usage, snapshot: { enabled: true, lease: null } })} canOperate />);
     expect(screen.getByText(/云端执行机名额已满/)).toBeInTheDocument();
+    for (const [state, label] of [['stopping', '正在关停'], ['stopped', '已关停'], ['deleting', '正在回收']] as const) {
+      rerender(<CloudRuntimeBar locale="zh-CN" runtime={runtime({ usage, snapshot: { enabled: true, lease: lease(state) } })} canOperate />);
+      expect(screen.getByText('云端执行机 · ' + label)).toBeInTheDocument();
+      expect(screen.getByText('1 / 1 个已占用')).toBeInTheDocument();
+      expect(screen.queryByText(/云端执行机名额已满|台运行中/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '关停云机' })).not.toBeInTheDocument();
+    }
     rerender(<CloudRuntimeBar locale="zh-CN" runtime={runtime({ usage, snapshot: { enabled: true, lease: lease('ready') } })} canOperate />);
     expect(screen.queryByText(/云端执行机名额已满/)).not.toBeInTheDocument();
   });

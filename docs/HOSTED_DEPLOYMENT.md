@@ -30,6 +30,8 @@ sudo python3 scripts/hosted-deploy.py render --edge external --output-dir /var/l
 
 ## 发布
 
+从 Git 工作树执行时，工具读取当前提交。使用源码包时，在打包端记录完整提交号及压缩包 SHA-256，在服务器上核对摘要后再解压。将该提交号单独写入解压目录的 `.source-revision`，和源码一起限制为管理员可写。部署与备份记录会保存提交号。标记缺失或格式不合格时记录为 `unknown`。这个标记仅用于追溯版本，仍须单独验证包的来源与摘要。
+
 ```bash
 sudo python3 scripts/hosted-deploy.py deploy --edge external --health-timeout 240
 sudo python3 scripts/hosted-deploy.py status --edge external

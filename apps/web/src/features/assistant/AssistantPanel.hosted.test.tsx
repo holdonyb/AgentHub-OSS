@@ -79,6 +79,17 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('hosted member in the assistant', () => {
+  it('shows the configured model instead of the enrollment backend on an empty hosted workspace', async () => {
+    const machine: AssistantRuntimeOption = { worker_id: 'cloud:default', worker_name: '云端弹性执行机',
+      backend: 'codex', model: 'Qwen3-8B', supported: true, status: 'available', billing_source: 'team_cloud_runtime' };
+    installServer({ threads: [], runtimes: { api_available: false, items: [machine] } });
+    render(<AssistantPanel {...props} hostedCloud usageEnabled />);
+    expect(await screen.findByRole('option', { name: 'Qwen3-8B · 按需云机' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /codex/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('允许本次向此任务发送指令')).not.toBeInTheDocument();
+    expect(api.apiPost).not.toHaveBeenCalled();
+  });
+
   it('starts on the cloud machine without choosing a source, and nothing is created until a task is sent', async () => {
     installServer({ threads: [], runtimes: { api_available: false, items: [localComputer] } });
     render(<AssistantPanel {...props} hostedCloud usageEnabled />);
@@ -300,6 +311,7 @@ describe('hosted member in the assistant', () => {
     await ready();
     expect(await screen.findByText('云端执行机 · 已就绪')).toBeInTheDocument();
     expect(screen.getByText('云端执行机 · 默认模型')).toBeInTheDocument();
+    expect(screen.queryByText(/云端弹性执行机 · codex/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '关停云机' }));
     expect(api.apiPost).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '确认关停' }));

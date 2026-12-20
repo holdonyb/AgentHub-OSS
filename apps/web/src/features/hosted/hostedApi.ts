@@ -206,7 +206,7 @@ export function stopCloudRuntime(spaceId: string, csrfToken: string): Promise<Cl
     .then((payload) => normalizeCloudLease(record(payload)?.lease));
 }
 
-export type CloudPhase = 'unavailable' | 'standby' | 'starting' | 'ready' | 'idle' | 'stopped' | 'reclaimed' | 'failed';
+export type CloudPhase = 'unavailable' | 'standby' | 'starting' | 'ready' | 'idle' | 'stopping' | 'stopped' | 'reclaiming' | 'reclaimed' | 'failed';
 
 export function cloudPhase(snapshot: CloudRuntimeSnapshot | null): CloudPhase {
   if (!snapshot?.enabled) return 'unavailable';
@@ -220,8 +220,11 @@ export function cloudPhase(snapshot: CloudRuntimeSnapshot | null): CloudPhase {
     case 'idle':
       return 'idle';
     case 'stopping':
+      return 'stopping';
     case 'stopped':
       return 'stopped';
+    case 'deleting':
+      return 'reclaiming';
     case 'deleted':
       return 'reclaimed';
     case 'failed':
@@ -231,8 +234,8 @@ export function cloudPhase(snapshot: CloudRuntimeSnapshot | null): CloudPhase {
   }
 }
 
-/** The member currently holds a machine that counts against the machine limit. */
-export function cloudMachineHeld(phase: CloudPhase): boolean {
+/** A stop action is useful only while the instance is starting or running. */
+export function cloudMachineStoppable(phase: CloudPhase): boolean {
   return phase === 'starting' || phase === 'ready' || phase === 'idle';
 }
 

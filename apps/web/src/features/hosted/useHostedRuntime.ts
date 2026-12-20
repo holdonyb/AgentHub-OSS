@@ -118,10 +118,10 @@ export function useHostedRuntime({ enabled, usageEnabled, spaceId, csrfToken, vi
     if (enabled) void refresh();
   }, [enabled, usageEnabled, refresh]);
 
-  // A machine that is starting changes within seconds; otherwise a slow read is enough.
+  // Refresh more often during transitions without polling a hidden tab.
   const interval = !enabled || !(visible || urgent)
     ? 0
-    : cloudPhase(snapshot) === 'starting' ? WARMING_INTERVAL_MS : STEADY_INTERVAL_MS;
+    : ['starting', 'stopping', 'reclaiming'].includes(cloudPhase(snapshot)) ? WARMING_INTERVAL_MS : STEADY_INTERVAL_MS;
   useEffect(() => {
     if (!interval) return undefined;
     let stopped = false;

@@ -31,11 +31,11 @@ const reasons: Record<string, [string, string]> = {
   permission_required: ['打开任务，查看需要回答的问题或授权。', 'Open the task to answer its question or review its permission request.'],
 };
 
-export function ReceiptView({ receipt, locale }: { receipt: CommandReceipt; locale: LocaleCode }) {
+export function ReceiptView({ receipt, locale, cloud = false }: { receipt: CommandReceipt; locale: LocaleCode; cloud?: boolean }) {
   const label = (stage: string) => pickLocale(locale, ...(labels[stage] ?? ['状态待确认', 'Status unconfirmed']));
   const reason = receipt.reason && reasons[receipt.reason];
   return <div className={`command-receipt stage-${receipt.stage}`}>
-    <div className="command-receipt-heading" role="status"><strong>{label(receipt.stage)}</strong><span>{receipt.worker_name}{receipt.backend ? ` · ${receipt.backend}` : ''}</span></div>
+    <div className="command-receipt-heading" role="status"><strong>{label(receipt.stage)}</strong><span>{receipt.worker_name}{!cloud && receipt.backend ? ` · ${receipt.backend}` : ''}</span></div>
     {reason ? <p>{pickLocale(locale, ...reason)}</p> : null}
     <details><summary>{pickLocale(locale, '查看指令进度', 'Command progress')}</summary><ol>{receipt.milestones.map((item, index) => <li key={`${item.stage}-${index}`}><span>{label(item.stage)}</span>{item.at ? <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString(locale)}</time> : null}</li>)}</ol><small>{pickLocale(locale, '回执', 'Receipt')} · {receipt.job_id}</small></details>
   </div>;

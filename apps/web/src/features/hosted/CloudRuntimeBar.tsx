@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Cloud, Power, RefreshCw } from 'lucide-react';
 import { pickLocale, type LocaleCode } from '../../i18n';
 import {
-  cloudMachineHeld,
+  cloudMachineStoppable,
   cloudPhase,
   parseServerTime,
   quotaView,
@@ -32,7 +32,9 @@ export function cloudPhaseLabel(phase: CloudPhase, locale: LocaleCode): string {
     case 'starting': return t('正在启动', 'Starting');
     case 'ready': return t('已就绪', 'Ready');
     case 'idle': return t('空闲中', 'Idle');
+    case 'stopping': return t('正在关停', 'Stopping');
     case 'stopped': return t('已关停', 'Stopped');
+    case 'reclaiming': return t('正在回收', 'Reclaiming');
     case 'reclaimed': return t('已回收', 'Reclaimed');
     case 'failed': return t('启动未成功', 'Could not start');
     case 'unavailable': return t('尚未开通', 'Not available');
@@ -54,6 +56,10 @@ export function cloudPhaseDetail(phase: CloudPhase, lease: CloudLease | null, lo
     }
     case 'idle':
       return t('可以直接发送任务；继续空闲会自动关停。', 'Ready for tasks. It stops automatically if it stays idle.');
+    case 'stopping':
+      return t('正在关停执行机。关停后会暂时保留工作环境。', 'The machine is stopping. Its environment will be kept temporarily.');
+    case 'reclaiming':
+      return t('正在删除执行机和临时磁盘。回收后会释放名额。', 'The machine and its temporary disk are being deleted. The slot will be released when cleanup finishes.');
     case 'stopped': {
       const keptUntil = futureTime(lease?.retention_deadline);
       return keptUntil
@@ -101,11 +107,11 @@ function UsageSummary({ usage, locale }: { usage: HostedUsage; locale: LocaleCod
         </dd>
       </div>
       <div>
-        <dt>{t('云端执行机', 'Cloud machines')}</dt>
+        <dt>{t('云机名额', 'Machine slots')}</dt>
         <dd>
           <span>{quota.machinesLimited
-            ? t(`${usage.active_machines} / ${usage.machine_limit} 台运行中`, `${usage.active_machines} / ${usage.machine_limit} running`)
-            : t(`${usage.active_machines} 台运行中`, `${usage.active_machines} running`)}</span>
+            ? t(`${usage.active_machines} / ${usage.machine_limit} 个已占用`, `${usage.active_machines} / ${usage.machine_limit} in use`)
+            : t(`${usage.active_machines} 个已占用`, `${usage.active_machines} in use`)}</span>
         </dd>
       </div>
     </dl>
@@ -124,7 +130,7 @@ export function CloudRuntimeBar({ locale, runtime, canOperate, busy = false }: {
   const phase = cloudPhase(runtime.snapshot);
   const lease = runtime.snapshot?.lease ?? null;
   const quota = quotaView(runtime.usage);
-  const stoppable = canOperate && runtime.loaded && cloudMachineHeld(phase);
+  const stoppable = canOperate && runtime.loaded && cloudMachineStoppable(phase);
   useEffect(() => {
     if (!stoppable) setConfirming(false);
   }, [stoppable]);
@@ -188,8 +194,8 @@ export function CloudRuntimeBar({ locale, runtime, canOperate, busy = false }: {
       ) : quota.turnsLow ? (
         <p className="cloud-notice" role="status">{t(`任务额度还剩 ${quota.turnsRemaining} 轮。`, `${quota.turnsRemaining} turns left in the task allowance.`)}</p>
       ) : null}
-      {quota.machinesFull && runtime.loaded && phase !== 'unavailable' && !cloudMachineHeld(phase) ? (
-        <p className="cloud-notice" role="status">{t('云端执行机名额已满，其他执行机关停后才能启动新的执行机。', 'All cloud machine slots are in use. A new machine can start after another one stops.')}</p>
+      {quota.machinesFull && runtime.loaded && (phase === 'standby' || phase === 'reclaimed') && (!lease || lease.lifecycle_state === 'deleted') ? (
+        <p className="cloud-notice" role="status">{t('云端执行机名额已满，已有执行机回收后可再试。', 'All cloud machine slots are in use. Try again once a machine has been reclaimed.')}</p>
       ) : null}
     </section>
   );

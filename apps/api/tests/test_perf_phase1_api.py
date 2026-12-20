@@ -1882,7 +1882,8 @@ def test_g1_blocking2_pre_migration_db_without_body_pruned_at_readonly_200(tmp_p
     init_database(engine)
     SessionLocal = create_session_local(engine)
 
-    now = datetime(2026, 12, 6, 5, 0, 0)
+    # The read-only legacy fixture authenticates against the current clock.
+    now = utcnow()
     raw_cookie = "ahs_premig_owner_cookie"
     sid = "sess-premig-1"
 

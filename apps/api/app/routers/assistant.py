@@ -183,6 +183,9 @@ def runtimes(request: Request, response: Response, db: DbSession, actor: Actor =
         result.append({
             "worker_id": worker_id,
             "worker_name": "云端弹性执行机",
+            # Enrollment backend and inference model are independent. Only the
+            # server chooses the model and it is already recorded on each turn.
+            **({"model": settings.hosted_gateway_model} if settings.hosted_enabled else {}),
             "backend": backend,
             "status": cloud_status,
             "supported": True,

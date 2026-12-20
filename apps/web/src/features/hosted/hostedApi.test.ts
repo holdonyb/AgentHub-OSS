@@ -5,7 +5,7 @@ import {
   claimHostedWelcome,
   classifyHostedSendError,
   classifyRegistrationError,
-  cloudMachineHeld,
+  cloudMachineStoppable,
   cloudPhase,
   fetchCloudRuntime,
   fetchHostedUsage,
@@ -148,7 +148,9 @@ describe('cloud machine and usage', () => {
     [{ enabled: true, lease: { lifecycle_state: 'starting' } }, 'starting'],
     [{ enabled: true, lease: { lifecycle_state: 'ready' } }, 'ready'],
     [{ enabled: true, lease: { lifecycle_state: 'idle' } }, 'idle'],
+    [{ enabled: true, lease: { lifecycle_state: 'stopping' } }, 'stopping'],
     [{ enabled: true, lease: { lifecycle_state: 'stopped' } }, 'stopped'],
+    [{ enabled: true, lease: { lifecycle_state: 'deleting' } }, 'reclaiming'],
     [{ enabled: true, lease: { lifecycle_state: 'deleted' } }, 'reclaimed'],
     [{ enabled: true, lease: { lifecycle_state: 'failed' } }, 'failed'],
     [{ enabled: true, lease: { lifecycle_state: 'something-new' } }, 'standby'],
@@ -156,9 +158,9 @@ describe('cloud machine and usage', () => {
     expect(cloudPhase(payload ? normalizeCloudRuntime(payload) : null)).toBe(phase);
   });
 
-  it('counts only a starting or running machine as held', () => {
-    expect((['starting', 'ready', 'idle'] as const).every(cloudMachineHeld)).toBe(true);
-    expect((['standby', 'stopped', 'reclaimed', 'failed', 'unavailable'] as const).some(cloudMachineHeld)).toBe(false);
+  it('offers stop only for a starting or running machine', () => {
+    expect((['starting', 'ready', 'idle'] as const).every(cloudMachineStoppable)).toBe(true);
+    expect((['standby', 'stopping', 'stopped', 'reclaiming', 'reclaimed', 'failed', 'unavailable'] as const).some(cloudMachineStoppable)).toBe(false);
   });
 
   it('accepts only complete, non-negative usage figures', () => {

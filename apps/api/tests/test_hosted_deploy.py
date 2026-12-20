@@ -431,6 +431,23 @@ def test_compose_never_inherits_ambient_settings(tool: Any, tmp_path: Path, monk
 # --- Upgrade, backup, rollback and retirement ---------------------------------
 
 
+def test_archive_source_revision_is_validated_and_does_not_consult_parent_git(
+    tool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    revision = "abcde12345" * 4
+    marker = tmp_path / ".source-revision"
+    git_revision = "1" * 40
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, git_revision))
+    assert tool.source_revision(tmp_path) == "unknown"
+    for invalid in (b"HEAD", b"a" * 39, b"b" * 41, b"c" * 67, b"\xff", b"c" * 40 + b"\nuntrusted"):
+        marker.write_bytes(invalid)
+        assert tool.source_revision(tmp_path) == "unknown"
+    marker.write_text(revision + "\n", encoding="ascii")
+    assert tool.source_revision(tmp_path) == revision
+    (tmp_path / ".git").write_text("gitdir: separate", encoding="ascii")
+    assert tool.source_revision(tmp_path) == git_revision
+
+
 def test_worker_digest_is_measured_before_switch_and_on_rollback(tmp_path: Path) -> None:
     env_file = write_env(tmp_path, AGENTHUB_CLOUD_RUNTIME_ENABLED="true",
                          AGENTHUB_CLOUD_RUNTIME_PROJECT_ID="agenthub-runtime-test")
